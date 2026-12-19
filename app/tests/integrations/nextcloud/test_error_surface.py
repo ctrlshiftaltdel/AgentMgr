@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 
-import httpx
+import httpx2
 import pytest
 
 from app.integrations.nextcloud.credentials import NextcloudCredentials
@@ -84,12 +84,12 @@ def test_transport_error_detail_is_exception_class_name_only() -> None:
     from app.integrations.nextcloud.client import NextcloudMcpAdapter
     from app.integrations.nextcloud.transport import UpstreamTransport
 
-    class BrokenTransport(httpx.AsyncBaseTransport):
+    class BrokenTransport(httpx2.AsyncBaseTransport):
         def handle_async_request(self, request):
-            raise httpx.ConnectError("synthetic refusal with maybe-sensitive context")
+            raise httpx2.ConnectError("synthetic refusal with maybe-sensitive context")
 
     config = make_config()
-    client = httpx.AsyncClient(transport=BrokenTransport())
+    client = httpx2.AsyncClient(transport=BrokenTransport(), trust_env=False)
     adapter = NextcloudMcpAdapter(
         config, transport=UpstreamTransport(config, http_client=client)
     )

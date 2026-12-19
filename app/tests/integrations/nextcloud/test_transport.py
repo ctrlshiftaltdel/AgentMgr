@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import httpx
+import httpx2
 import pytest
 
 from app.integrations.nextcloud.credentials import NextcloudCredentials
 from app.integrations.nextcloud.errors import NextcloudUpstreamError
 from app.integrations.nextcloud.transport import (
+    UpstreamTransport,
     append_forwarded_for,
     forwardable_headers,
 )
@@ -82,7 +83,7 @@ def test_append_forwarded_for_unit() -> None:
 
 
 def test_forwardable_headers_strips_cookies_keeps_challenge() -> None:
-    headers = httpx.Headers(
+    headers = httpx2.Headers(
         [
             ("content-type", "application/json"),
             ("set-cookie", SYNTHETIC_SET_COOKIE),
@@ -109,9 +110,9 @@ def test_forwardable_headers_from_real_401_response() -> None:
     # 端到端：假上游 401 响应（含挑战与 cookie）→ 剥离处理保留挑战、剥离 cookie。
     fake = FakeUpstream()
     fake.accepted_authorization = "Basic other-synthetic"
-    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=fake))
+    client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=fake), trust_env=False)
 
-    async def _fetch() -> httpx.Response:
+    async def _fetch() -> httpx2.Response:
         return await client.post(
             FAKE_URL,
             headers={"Authorization": SYNTHETIC_BASIC, "Accept": "application/json"},
@@ -156,7 +157,7 @@ def test_unexpected_status_maps_to_stable_error() -> None:
 
 
 def test_503_keeps_retry_after_via_forwardable_headers() -> None:
-    headers = httpx.Headers([("retry-after", "1"), ("content-type", "text/plain")])
+    headers = httpx2.Headers([("retry-after", "1"), ("content-type", "text/plain")])
     forwardable = forwardable_headers(headers)
     assert ("retry-after", "1") in forwardable
 
@@ -166,3 +167,43 @@ def test_config_url_is_used_for_every_request() -> None:
     adapter = make_adapter(fake, make_config(upstream_url=FAKE_URL))
     run(adapter.list_tools(_credentials()))
     assert all(item["path"] == "/apps/mcp/" for item in fake.received)
+
+
+def test_self_built_client_disables_trust_env() -> None:
+    # N3：自建客户端必须显式 trust_env=False（出口卫生：宿主的代理 /
+    # SSL 环境变量不得改变上游请求去向或信任根；TLS 校验保持开启）。
+    transport = UpstreamTransport(make_config())
+    assert transport._client.trust_env is False
+
+
+def test_injected_client_must_not_trust_env() -> None:
+    # N3：注入的客户端若 trust_env=True，fail closed 拒绝。
+    trusting = httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=FakeUpstream()), trust_env=True
+    )
+    with pytest.raises(ValueError) as excinfo:
+        UpstreamTransport(make_config(), http_client=trusting)
+    assert "trust_env" in str(excinfo.value)
+
+
+def test_readonly_retry_does_not_retry_on_timeout() -> None:
+    # N1：超时不重试（上游可能仍在处理）——即便配置了只读重试也只尝试一次。
+    attempts = 0
+
+    class TimingOutTransport(httpx2.AsyncBaseTransport):
+        def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+            nonlocal attempts
+            attempts += 1
+            raise httpx2.ReadTimeout("synthetic timeout")
+
+    from app.integrations.nextcloud.client import NextcloudMcpAdapter
+
+    config = make_config(read_retries=3)
+    client = httpx2.AsyncClient(transport=TimingOutTransport(), trust_env=False)
+    adapter = NextcloudMcpAdapter(
+        config, transport=UpstreamTransport(config, http_client=client)
+    )
+    with pytest.raises(NextcloudUpstreamError) as excinfo:
+        run(adapter.list_tools(_credentials()))
+    assert excinfo.value.code == "upstream_timeout"
+    assert attempts == 1

@@ -111,7 +111,8 @@ class FakeUpstream:
     * ``force_status_by_method``：按 RPC 方法（或 ``"*"`` 匹配任意请求）逐
       请求弹出的强制状态码队列（405/406/503 等；503 附 ``Retry-After: 1``）；
     * ``sleep_seconds``：每请求延迟（配合小超时覆盖超时分支）；
-    * ``corrupt``：畸形响应模式（非 JSON / 缺 result / 坏 jsonrpc 字段等）；
+    * ``corrupt``：畸形响应模式（非 JSON / 缺 result / 坏 jsonrpc 字段 /
+      ``id_mismatch`` 响应 id 不匹配等）；
     * ``discover_server_info``：``server/discover`` 的 ``_meta`` serverInfo
       （可设为不同版本，覆盖"两处版本不一致"分支）；
     * ``tool_behaviors``：``tools/call`` 按 ``{"<name>": "is_error"|"jsonrpc_error"|...}``
@@ -342,6 +343,9 @@ class FakeUpstream:
             payload: dict[str, Any] = {"jsonrpc": "2.0", "id": rpc_id}
         elif mode == "bad_jsonrpc_version":
             payload = {"jsonrpc": "1.0", "id": rpc_id, "result": result}
+        elif mode == "id_mismatch":
+            # 响应 id 与请求不匹配（N5 fail-closed 分支）。
+            payload = {"jsonrpc": "2.0", "id": 99999, "result": result}
         elif mode == "missing_protocol_version":
             trimmed = dict(result)
             trimmed.pop("protocolVersion", None)

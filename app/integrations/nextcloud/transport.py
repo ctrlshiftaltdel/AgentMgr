@@ -11,12 +11,21 @@
   AgentMgr 出口地址，一次口令爆破会连坐全部用户（TH-36，W3-38 §3.13）。
 * **体量上限**：流式读取响应，累计超过 ``max_response_bytes`` 即中断并报
   稳定错误码，防止大响应拖垮治理面（ADR-011 §3.10 第 5 条；W3-38 §3.6）。
-* **只读重试**：仅对连接失败、超时与 503 重试，次数来自配置（默认 0）；
+* **只读重试**：仅对**连接失败与 503** 重试，次数来自配置（默认 0）；
+  **超时不重试**（超时意味着上游可能仍在处理，重试有重复请求风险）；
   写请求与身份回验永不重试（调用方传 ``retries=0``）。
+* **出口卫生**：HTTP 客户端显式 ``trust_env=False``——宿主的
+  ``HTTPS_PROXY`` / ``ALL_PROXY`` / ``SSL_CERT_FILE`` 等环境变量不得改变
+  上游请求的去向或信任根；TLS 校验保持开启（从不 ``verify=False``）。
+  注入的客户端同样必须 ``trust_env=False``，否则 fail closed。
 * **响应头剥离**（:func:`forwardable_headers`）：按白名单只保留 MCP 响应
   需要的头，``Set-Cookie`` 一律剥离（上游会把会话 cookie 发给 Bearer 请求，
   透传会越过凭据边界，W3-38 补测.3）；401 / 403 的 ``WWW-Authenticate``
   挑战（RFC 9728 ``resource_metadata``）与 503 的 ``Retry-After`` 保留。
+
+依赖说明：本模块用 ``httpx2``（``mcp==2.3.0`` 的传递依赖，uv.lock 固定
+2.16.0）；``httpx`` 在 ``pyproject.toml`` 只属于 dev 依赖组，生产运行环境
+（``uv sync --no-dev``）没有它。
 """
 
 from __future__ import annotations
@@ -25,7 +34,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-import httpx
+import httpx2
 
 from app.integrations.nextcloud.config import NextcloudAdapterConfig
 from app.integrations.nextcloud.credentials import NextcloudCredentials
@@ -56,7 +65,7 @@ class UpstreamResponse:
     """上游原始响应（状态码、头、已完整读取的 body）。"""
 
     status: int
-    headers: httpx.Headers
+    headers: httpx2.Headers
     body: bytes
 
     @property
@@ -75,7 +84,7 @@ def append_forwarded_for(forwarded_for: str | None, client_addr: str) -> str:
     return f"{existing}, {client}" if existing else client
 
 
-def forwardable_headers(headers: httpx.Headers) -> list[tuple[str, str]]:
+def forwardable_headers(headers: httpx2.Headers) -> list[tuple[str, str]]:
     """按白名单返回可转发给 MCP 客户端的响应头。
 
     ``Set-Cookie`` 不在白名单，恒被剥离；``WWW-Authenticate``（401/403 的
@@ -92,23 +101,31 @@ def forwardable_headers(headers: httpx.Headers) -> list[tuple[str, str]]:
 class UpstreamTransport:
     """对上游 MCP 端点的 POST 传输（JSON-RPC over Streamable HTTP）。
 
-    ``http_client`` 可注入（测试用 ``httpx.ASGITransport`` 驱动进程内假上游，
-    不发起真实网络请求）；缺省自建 ``httpx.AsyncClient``，跟随重定向恒关闭
-    （上游无 3xx 语义；3xx 属「无法判定」，由调用方按稳定错误码拒绝）。
+    ``http_client`` 可注入（测试用 ``httpx2.ASGITransport`` 驱动进程内假上游，
+    不发起真实网络请求）；缺省自建 ``httpx2.AsyncClient``，跟随重定向恒关闭
+    （上游无 3xx 语义；3xx 属「无法判定」，由调用方按稳定错误码拒绝）、
+    ``trust_env=False``（出口卫生，见模块文档）。注入的客户端必须已经
+    ``trust_env=False``，否则 :class:`ValueError` fail closed。
     """
 
     def __init__(
         self,
         config: NextcloudAdapterConfig,
         *,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: httpx2.AsyncClient | None = None,
     ) -> None:
         self._config = config
-        self._client = http_client or httpx.AsyncClient(
-            timeout=httpx.Timeout(config.timeout_seconds),
-            follow_redirects=False,
-        )
-        # 请求头白名单由构造保证：httpx 客户端默认的 ``User-Agent`` 不属于
+        if http_client is None:
+            self._client = httpx2.AsyncClient(
+                timeout=httpx2.Timeout(config.timeout_seconds),
+                follow_redirects=False,
+                trust_env=False,
+            )
+        else:
+            if http_client.trust_env:
+                raise ValueError("upstream_http_client_trust_env")
+            self._client = http_client
+        # 请求头白名单由构造保证：HTTP 客户端默认的 ``User-Agent`` 不属于
         # 白名单，从（自建或注入的）客户端默认头中移除。
         self._client.headers.pop("user-agent", None)
 
@@ -145,10 +162,11 @@ class UpstreamTransport:
     ) -> UpstreamResponse:
         """POST 一个 JSON-RPC 载荷并完整读取响应（受体量上限保护）。
 
-        ``retries`` 仅对连接失败 / 超时 / 503 生效且必须由调用方按请求性质
-        决定：身份回验与写调用恒传 0（回验失败不重试、写不自动重试）。
-        重试立即进行、无退避——上游 503 带 ``Retry-After: 1``（源码语义，
-        W3-38 §4），治理面不按它等待，重试耗尽即失败。
+        ``retries`` 仅对**连接失败与 503** 生效（超时不重试——上游可能仍在
+        处理，重试有重复请求风险），且必须由调用方按请求性质决定：身份回验
+        与写调用恒传 0（回验失败不重试、写不自动重试）。重试立即进行、
+        无退避——上游 503 带 ``Retry-After: 1``（源码语义，W3-38 §4），
+        治理面不按它等待，重试耗尽即失败。
         """
         xff: str | None = None
         if client_addr is not None:
@@ -163,11 +181,11 @@ class UpstreamTransport:
                 return await self._post_once(
                     headers=headers, content=content, max_bytes=max_bytes
                 )
-            except httpx.TransportError as exc:
+            except httpx2.TransportError as exc:
                 if attempt >= retries:
                     code = (
                         "upstream_timeout"
-                        if isinstance(exc, httpx.TimeoutException)
+                        if isinstance(exc, httpx2.TimeoutException)
                         else "upstream_connection_error"
                     )
                     raise NextcloudUpstreamError(code, detail=type(exc).__name__) from exc
@@ -199,12 +217,12 @@ class UpstreamTransport:
                 return UpstreamResponse(
                     status=status, headers=response.headers, body=body
                 )
-        except httpx.TimeoutException as exc:
+        except httpx2.TimeoutException as exc:
             raise NextcloudUpstreamError(
                 "upstream_timeout", detail=type(exc).__name__
             ) from exc
 
-    async def _read_body(self, response: httpx.Response, max_bytes: int) -> bytes:
+    async def _read_body(self, response: httpx2.Response, max_bytes: int) -> bytes:
         chunks: list[bytes] = []
         received = 0
         async for chunk in response.aiter_bytes():

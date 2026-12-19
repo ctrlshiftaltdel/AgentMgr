@@ -7,7 +7,7 @@ fail closed 映射为稳定错误码；回验失败不重试；失败立即使�
 
 from __future__ import annotations
 
-import httpx
+import httpx2
 import pytest
 
 from app.integrations.nextcloud.client import NextcloudMcpAdapter
@@ -97,18 +97,18 @@ def test_verify_identity_503_fails_closed_without_retry() -> None:
     assert len(initialize_calls) == 1
 
 
-def _adapter_over_transport(transport: httpx.AsyncBaseTransport):
+def _adapter_over_transport(transport: httpx2.AsyncBaseTransport):
     config = make_config(read_retries=3)
-    client = httpx.AsyncClient(transport=transport)
+    client = httpx2.AsyncClient(transport=transport, trust_env=False)
     return NextcloudMcpAdapter(
         config, transport=UpstreamTransport(config, http_client=client)
     )
 
 
 def test_verify_identity_timeout_fails_closed() -> None:
-    class TimeoutTransport(httpx.AsyncBaseTransport):
-        def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            raise httpx.ReadTimeout("synthetic timeout")
+    class TimeoutTransport(httpx2.AsyncBaseTransport):
+        def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+            raise httpx2.ReadTimeout("synthetic timeout")
 
     adapter = _adapter_over_transport(TimeoutTransport())
     with pytest.raises(NextcloudUpstreamError) as excinfo:
@@ -117,9 +117,9 @@ def test_verify_identity_timeout_fails_closed() -> None:
 
 
 def test_verify_identity_connection_error_fails_closed() -> None:
-    class BrokenTransport(httpx.AsyncBaseTransport):
-        def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError("synthetic refusal")
+    class BrokenTransport(httpx2.AsyncBaseTransport):
+        def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+            raise httpx2.ConnectError("synthetic refusal")
 
     adapter = _adapter_over_transport(BrokenTransport())
     with pytest.raises(NextcloudUpstreamError) as excinfo:
@@ -223,14 +223,23 @@ def test_cache_hit_within_ttl_accepts_revoked_credentials() -> None:
 def test_verify_identity_never_retries_on_transport_error() -> None:
     attempts = 0
 
-    class CountingBrokenTransport(httpx.AsyncBaseTransport):
-        def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    class CountingBrokenTransport(httpx2.AsyncBaseTransport):
+        def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
             nonlocal attempts
             attempts += 1
-            raise httpx.ConnectError("synthetic refusal")
+            raise httpx2.ConnectError("synthetic refusal")
 
     adapter = _adapter_over_transport(CountingBrokenTransport())
     with pytest.raises(NextcloudUpstreamError):
         run(_verify(adapter))
     # 配置了只读重试，回验仍然只尝试一次（回验失败不重试）。
     assert attempts == 1
+
+
+def test_verify_identity_rejects_response_id_mismatch() -> None:
+    # N5：响应 id 与请求 id 不一致 → 无法绑定到请求，fail closed。
+    fake = FakeUpstream(corrupt="id_mismatch")
+    adapter = make_adapter(fake)
+    with pytest.raises(NextcloudUpstreamError) as excinfo:
+        run(_verify(adapter))
+    assert excinfo.value.code == "upstream_bad_response"

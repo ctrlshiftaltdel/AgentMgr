@@ -126,3 +126,28 @@ def test_recheck_cache_from_env_rejects_invalid_ttl() -> None:
             recheck_cache_from_env(
                 {RECHECK_SALT_ENV: "synthetic-salt", RECHECK_CACHE_TTL_ENV: ttl}
             )
+
+
+def test_cache_rejects_invalid_max_entries() -> None:
+    for bad in (0, -1, True, "many"):
+        with pytest.raises(NextcloudConfigError):
+            make_cache(max_entries=bad)  # type: ignore[arg-type]
+
+
+def test_cache_evicts_oldest_beyond_max_entries() -> None:
+    # N4：条目数上限——字典不得随不同凭据无限增长；FIFO 淘汰最旧条目，
+    # 被淘汰的凭据下次回验重新打上游（安全方向）。
+    cache = make_cache(max_entries=2)
+    first = NextcloudCredentials.from_authorization_header(SYNTHETIC_BASIC)
+    second = NextcloudCredentials.from_authorization_header(SYNTHETIC_BEARER)
+    third = NextcloudCredentials.from_authorization_header(
+        "Bearer synthetic-third-token"
+    )
+    cache.put(first, "uid-1")
+    cache.put(second, "uid-2")
+    assert len(cache) == 2
+    cache.put(third, "uid-3")
+    assert len(cache) == 2
+    assert cache.get(first) is None  # 最旧条目已被淘汰
+    assert cache.get(second).uid == "uid-2"  # type: ignore[union-attr]
+    assert cache.get(third).uid == "uid-3"  # type: ignore[union-attr]

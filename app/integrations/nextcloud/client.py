@@ -257,9 +257,10 @@ class NextcloudMcpAdapter:
     ) -> ToolCallOutcome:
         """按原名转发工具调用，返回归一化结果（不做任何治理判断）。
 
-        ``readonly`` 只影响重试：只读调用可按配置重试（连接失败 / 超时 /
-        503），写调用**永不**自动重试。业务拒绝（HTTP 200 + ``isError`` /
-        JSON-RPC error）返回 ``is_error=True`` 的结果，绝不当作成功。
+        ``readonly`` 只影响重试：只读调用可按配置重试（**仅连接失败与
+        503**；超时不重试，见 :mod:`~.transport`），写调用**永不**自动重试。
+        业务拒绝（HTTP 200 + ``isError`` / JSON-RPC error）返回
+        ``is_error=True`` 的结果，绝不当作成功。
         """
         if not isinstance(name, str) or not name:
             raise ValueError("tool_name_required")
@@ -268,7 +269,7 @@ class NextcloudMcpAdapter:
         await self._open_session(
             credentials, client_addr=client_addr, forwarded_for=forwarded_for
         )
-        response = await self._send(
+        request_id, response = await self._send(
             "tools/call",
             {"name": name, "arguments": arguments},
             credentials,
@@ -277,7 +278,7 @@ class NextcloudMcpAdapter:
             retries=self._config.read_retries if readonly else 0,
         )
         try:
-            result = self._parse_result(response)
+            result = self._parse_result(response, request_id)
         except _JsonRpcErrorBubble as bubble:
             code, message = _jsonrpc_error_fields(bubble.error)
             return ToolCallOutcome(
@@ -308,11 +309,16 @@ class NextcloudMcpAdapter:
         forwarded_for: str | None,
         retries: int,
         with_protocol_version_header: bool = True,
-    ) -> UpstreamResponse:
-        """发一个 JSON-RPC 请求（或通知），返回状态已核对的原始响应。"""
+    ) -> tuple[int | None, UpstreamResponse]:
+        """发一个 JSON-RPC 请求（或通知），返回 (请求 id, 状态已核对的响应)。
+
+        通知（``params is _NOTIFICATION``）没有 id，返回 ``None``。
+        """
+        request_id: int | None = None
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not _NOTIFICATION:
-            payload["id"] = next(self._ids)
+            request_id = next(self._ids)
+            payload["id"] = request_id
             payload["params"] = params
         response = await self._transport.post_jsonrpc(
             payload,
@@ -325,7 +331,7 @@ class NextcloudMcpAdapter:
             retries=retries,
         )
         self._raise_for_status(response)
-        return response
+        return request_id, response
 
     async def _rpc(
         self,
@@ -338,7 +344,7 @@ class NextcloudMcpAdapter:
         retries: int,
     ) -> dict[str, Any]:
         """JSON-RPC 请求 → ``result``；协议层的 ``error`` 视为上游失败。"""
-        response = await self._send(
+        request_id, response = await self._send(
             method,
             params,
             credentials,
@@ -348,7 +354,7 @@ class NextcloudMcpAdapter:
             with_protocol_version_header=True,
         )
         try:
-            return self._parse_result(response)
+            return self._parse_result(response, request_id)
         except _JsonRpcErrorBubble as bubble:
             code, _message = _jsonrpc_error_fields(bubble.error)
             raise NextcloudUpstreamError(
@@ -369,7 +375,7 @@ class NextcloudMcpAdapter:
         所有公开方法的协议前置。``initialize`` 恒不重试——它是身份相关
         请求，回验失败不重试（ADR-011 §3.1 第 6 条）。
         """
-        response = await self._send(
+        request_id, response = await self._send(
             "initialize",
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -383,7 +389,7 @@ class NextcloudMcpAdapter:
             with_protocol_version_header=False,
         )
         try:
-            result = self._parse_result(response)
+            result = self._parse_result(response, request_id)
         except _JsonRpcErrorBubble as bubble:
             code, _message = _jsonrpc_error_fields(bubble.error)
             raise NextcloudUpstreamError(
@@ -417,8 +423,11 @@ class NextcloudMcpAdapter:
         client_addr: str | None,
         forwarded_for: str | None,
     ) -> None:
-        """``notifications/initialized``（实测 202 空 body，W3-38 §2）。"""
-        response = await self._send(
+        """``notifications/initialized``（实测 202 空 body，W3-38 §2）。
+
+        通知没有请求 id，202 空 body 不做 JSON-RPC 解析。
+        """
+        _request_id, response = await self._send(
             "notifications/initialized",
             _NOTIFICATION,
             credentials,
@@ -458,12 +467,16 @@ class NextcloudMcpAdapter:
             www_authenticate=response.www_authenticate,
         )
 
-    def _parse_result(self, response: UpstreamResponse) -> dict[str, Any]:
+    def _parse_result(
+        self, response: UpstreamResponse, request_id: int | None
+    ) -> dict[str, Any]:
         """解析 JSON-RPC 响应体；畸形一律 ``upstream_bad_response``。
 
-        返回 ``result``。JSON-RPC ``error`` 以 :class:`_JsonRpcErrorBubble`
-        冒泡（``tools/call`` 的业务错误要归一化为 ``ToolCallOutcome``，
-        其余调用点转为 ``upstream_jsonrpc_error``）。
+        ``id`` 必须与请求 id 严格一致（响应无法绑定到请求即不可判定，
+        fail closed）；通知（``request_id=None``）不进本方法——202 空 body
+        在调用点单独处理。返回 ``result``。JSON-RPC ``error`` 以
+        :class:`_JsonRpcErrorBubble` 冒泡（``tools/call`` 的业务错误要归一化
+        为 ``ToolCallOutcome``，其余调用点转为 ``upstream_jsonrpc_error``）。
         """
         try:
             payload = json.loads(response.body)
@@ -478,6 +491,10 @@ class NextcloudMcpAdapter:
         if payload.get("jsonrpc") != "2.0":
             raise NextcloudUpstreamError(
                 "upstream_bad_response", detail="jsonrpc_field_invalid"
+            )
+        if payload.get("id") != request_id:
+            raise NextcloudUpstreamError(
+                "upstream_bad_response", detail="response_id_mismatch"
             )
         if "error" in payload:
             error = payload["error"]

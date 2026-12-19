@@ -1,6 +1,6 @@
 """契约测试的共享构造辅助（不依赖任何 conftest 夹具）。
 
-测试一律通过 ``httpx.ASGITransport`` 驱动进程内假上游，不发起任何真实
+测试一律通过 ``httpx2.ASGITransport`` 驱动进程内假上游，不发起任何真实
 网络请求。异步用例用 :func:`run`（``asyncio.run``）包装，不依赖 async
 pytest 插件——本目录必须能在 ``--noconftest`` 下独立运行。
 """
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import httpx
+import httpx2
 
 from app.integrations.nextcloud.client import NextcloudMcpAdapter
 from app.integrations.nextcloud.config import NextcloudAdapterConfig
@@ -49,8 +49,13 @@ def make_adapter(
     *,
     cache: RecheckCache | None = None,
 ) -> NextcloudMcpAdapter:
-    """把假上游挂进 ASGITransport，返回适配器（进程内，零真实网络）。"""
-    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=fake))
+    """把假上游挂进 ASGITransport，返回适配器（进程内，零真实网络）。
+
+    注入的客户端与生产路径同一纪律：``trust_env=False``（N3）。
+    """
+    client = httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=fake), trust_env=False
+    )
     transport = UpstreamTransport(config or make_config(), http_client=client)
     return NextcloudMcpAdapter(config or make_config(), transport=transport, cache=cache)
 

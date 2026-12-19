@@ -35,19 +35,21 @@ Streamable HTTP 端点（JSON 模式，非 SSE）。本包注释与实现引用�
 凭据只经 ``Authorization`` 头原样透传（:mod:`.credentials`）；不出现在
 任何返回值、异常文本、日志或 ``repr`` / ``str`` 里（``repr`` 恒为遮蔽
 形式）。适配器不存储凭据、不接触 cookie 值（只剥离）、不接触刷新令牌、
-不实现令牌端点调用。配置（:mod:`.config`）与回验缓存盐（:mod:
-`.recheck_cache`）只从环境变量读取非秘密项，缺失即 fail closed。
+不实现令牌端点调用。配置（:mod:`.config`）只从环境变量读取**非秘密**项，
+缺失即 fail closed；回验缓存的 HMAC 盐（``AJAIMGR_NEXTCLOUD_RECHECK_SALT``，
+:mod:`.recheck_cache`）是**部署注入的秘密**——不进配置对象、不进任何
+``repr``，单独从环境变量读取，缺失时缓存禁用（宁可每请求回验）。
 
 配置项与缺失行为
 ----------------
 ===========================================  ========  =====================
 环境变量                                      必填      缺失 / 非法行为
 ===========================================  ========  =====================
-``AJAIMGR_NEXTCLOUD_UPSTREAM_URL``            是        ``config_missing``
+``AJAIMGR_NEXTCLOUD_UPSTREAM_URL``            是        ``upstream_url_missing``
 ``AJAIMGR_NEXTCLOUD_TIMEOUT_SECONDS``         否（30）  非法 → 配置错误
 ``AJAIMGR_NEXTCLOUD_READ_RETRIES``            否（0）   非法 → 配置错误
 ``AJAIMGR_NEXTCLOUD_MAX_RESPONSE_BYTES``      否（512K）非法 → 配置错误
-``AJAIMGR_NEXTCLOUD_RECHECK_SALT``            否        缺失 → 缓存禁用
+``AJAIMGR_NEXTCLOUD_RECHECK_SALT``            否        缺失 → 缓存禁用（秘密）
 ``AJAIMGR_NEXTCLOUD_RECHECK_CACHE_TTL_SECONDS`` 否（30） 非法 / >60 → 配置错误
 ===========================================  ========  =====================
 
@@ -59,8 +61,8 @@ Streamable HTTP 端点（JSON 模式，非 SSE）。本包注释与实现引用�
 --------
 见 :class:`~.client.NextcloudMcpAdapter`（``verify_identity`` /
 ``handshake_info`` / ``list_tools`` / ``tool_guide`` / ``call_tool``）、
-:class:`~.transport.forwardable_headers`（响应头剥离）与
-:class:`~.transport.append_forwarded_for`（XFF 追加）。测试一律使用
+:func:`~.transport.forwardable_headers`（响应头剥离）与
+:func:`~.transport.append_forwarded_for`（XFF 追加）。测试一律使用
 进程内 ASGI 假上游，不对真实 Nextcloud 发任何请求。
 """
 

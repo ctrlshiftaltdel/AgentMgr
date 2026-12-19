@@ -48,6 +48,12 @@ DEFAULT_TTL_SECONDS = 30.0
 #: 硬上限 60 秒；配置超过即非法，不静默钳制。
 MAX_TTL_SECONDS = 60.0
 
+#: 缓存条目数默认上限：试点量级（20–100 人）的交互式 MCP 下，一个进程内
+#: 同时活跃的凭据数远低于此；上限只是防"字典只增不减"的兜底。
+DEFAULT_MAX_ENTRIES = 1024
+#: 上限的防呆硬顶；超过即配置错误。
+MAX_MAX_ENTRIES = 65536
+
 
 @dataclass(frozen=True)
 class _Entry:
@@ -67,15 +73,30 @@ class RecheckCache:
 
     ``salt`` 为 ``None`` / 空串时缓存**禁用**：:meth:`get` 恒 miss、
     :meth:`put` 恒忽略——调用方无需区分"没有缓存"与"缓存被禁用"。
+
+    ``max_entries`` 是条目数上限（默认 :data:`DEFAULT_MAX_ENTRIES`）：
+    缓存已满时 :meth:`put` 按插入序**淘汰最旧**条目（FIFO），字典不会
+    随不同凭据无限增长；被淘汰的凭据下次回验重新打上游（安全方向）。
     """
 
-    def __init__(self, *, salt: str | None, ttl_seconds: float = DEFAULT_TTL_SECONDS) -> None:
+    def __init__(
+        self,
+        *,
+        salt: str | None,
+        ttl_seconds: float = DEFAULT_TTL_SECONDS,
+        max_entries: int = DEFAULT_MAX_ENTRIES,
+    ) -> None:
         if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
             raise NextcloudConfigError("recheck_cache_ttl_invalid")
         if not 0 < ttl_seconds <= MAX_TTL_SECONDS:
             raise NextcloudConfigError("recheck_cache_ttl_invalid")
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int):
+            raise NextcloudConfigError("recheck_cache_max_entries_invalid")
+        if not 0 < max_entries <= MAX_MAX_ENTRIES:
+            raise NextcloudConfigError("recheck_cache_max_entries_invalid")
         self._salt = salt if (isinstance(salt, str) and salt) else None
         self._ttl_seconds = float(ttl_seconds)
+        self._max_entries = max_entries
         self._entries: dict[str, _Entry] = {}
 
     @property
@@ -106,6 +127,11 @@ class RecheckCache:
     def put(self, credentials: NextcloudCredentials, uid: str) -> None:
         if self._salt is None:
             return
+        if len(self._entries) >= self._max_entries:
+            # FIFO 淘汰最旧条目（dict 保插入序）；被淘汰的凭据下次回验
+            # 重新打上游，不会出现"无上限增长"。
+            oldest = next(iter(self._entries))
+            del self._entries[oldest]
         self._entries[self._key(credentials)] = _Entry(
             uid=uid,
             verified_at=time.time(),
