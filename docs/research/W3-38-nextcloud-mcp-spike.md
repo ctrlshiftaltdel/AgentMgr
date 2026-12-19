@@ -6,7 +6,7 @@
 - 凭据：专用测试账号（`<test-account>`）的账号口令，Basic 认证；口令仅在探测进程内从本地环境文件按键名读取，未回显、未落盘、未进任何命令行参数
 - 证据文件：探测脚本与全部原始输出在仓库外草稿目录（`<scratch-dir>`），不入库；本报告只含脱敏后的结构化事实
 - 占位符约定：`<nextcloud-url>`（Nextcloud 实例地址）、`<test-account>`（专用测试账号）、`<scratch-dir>`（仓库外草稿目录）
-- 请求总量：**52 次记录在案**（含 4 次执行者客户端缺陷造成的无害 GET 探测；另有约 10 次 SDK 内部协议请求与 4 次 Master 预检脚本复跑），远低于 150 次上限；无认证失败重试循环
+- 请求总量：执行者**52 次记录在案**（其中 **3 次**为执行者客户端缺陷造成的无害 GET 探测，HTTP 405 空 body——首轮共 4 个请求，第 4 个是 OCS 的合法 GET 并正常成功；另有约 10 次 SDK 内部协议请求与 4 次 Master 预检脚本复跑未逐条入台账），远低于 150 次上限；无认证失败重试循环。台账文件此后另追加 19 条 `master-*` 行，为 Master 独立复测的请求，不属于执行者探测
 - 副作用核查：除第 8 项的**恰好一次**无 `confirm` 预览外，未调用任何非 `read` 工具；预览后经只读 `files_list` 核对未产生任何对象；未对 Nextcloud 发送任何 PUT / DELETE / PATCH；未完成任何 OAuth 授权流程；未创建任何凭据
 
 ## 1. 摘要结论表
@@ -22,7 +22,7 @@
 | 7 | 上游拒绝形态 | **部分验证** | 未知工具/无权模块/不存在路径都是 **HTTP 200 + 业务层错误**（`-32602` 或 `isError=true`），认证失败才是 401；停用用户无法实测 |
 | 8 | 写工具预览（无 `confirm`） | **已验证** | `files_mkdir` 恰好一次预览 → 200，返回可读 plan + `structuredContent`（`requiresConfirmation=true`、`recoverable=true`），**无 `plan_state` 字段**；只读核对确认零副作用 |
 | 9 | Login flow v2 与应用密码端点 | **部分验证** | `POST /index.php/login/v2` → 200（`login`/`poll.token`/`poll.endpoint`，只记字段名）；`cloud/user/apppasswords` 不存在（404）、`core/getapppassword` 未认证 401（路由存在）；自撤销 DELETE 未发（只读边界），流程后半段（批准）未走 |
-| 10 | `module`/`operation` 能力映射来源 | **已验证** | `tools/list` 刻意不暴露（上游源码注释明示）；运行时可经 `mcp_guide(tool=<name>)` 逐工具取回（文本行 `Module: … Grant operation: …` + `structuredContent.module`）；静态映射可由上游 v1.4.0 README 工具表 + 源码模块定义离线生成，并用 `tools/list` 工具名做一致性校验 |
+| 10 | `module`/`operation` 能力映射来源 | **已验证** | `tools/list` 刻意不暴露（上游源码注释明示）；运行时可经 `mcp_guide(tool=<name>)` 逐工具取回（文本行 `Module: … Grant operation: …` + `structuredContent.module`）；授权键封闭词汇 = `GrantCatalog::CATALOG`，静态映射另可由 README v1.4.0 工具表 + 源码定义离线生成，并用 `tools/list` 工具名做一致性校验；模块名 ≠ 工具名前缀（`people` 模块的工具是 `users_search`） |
 | 11 | 受信页面二次验证两条候选路径 | **部分验证** | (a) 同源会话：匿名 `Set-Cookie` 全部 `Secure+HttpOnly+SameSite`（Path=/），结构上同源页面必收到会话 cookie，实际转交核验未做；(b) OAuth 自托管客户端：元数据齐全（PKCE 仅 S256、公共客户端、`client_id_metadata_document_supported=true`），授权端点未认证统一 401（redirect_uri 差异不可观测），伪造 code → 400 `invalid_grant` |
 | 12 | 文件直传通道（checkout） | **已验证** | 令牌由 `files_checkout`（权限键 `files.edit`）与 `files_upload`（确认后）签发；下载 5 分钟 / 上传 15 分钟、单次使用、绑定用户+文件+ETag；大小上限为管理员可配 `checkout-limit`（MiB）与 PHP `post_max_size` 取小；无效令牌 GET → 404「Invalid edit link.」 |
 | 13 | 暴力破解防护的来源地址归因 | **部分验证** | 核心节流器按「受信代理校正后的客户端 IP/子网」归因（源码 `getRemoteAddress()`：仅当 `REMOTE_ADDR ∈ trusted_proxies` 才读 `forwarded_for_headers`，默认 `HTTP_X_FORWARDED_FOR`）；上游 OAuth token 端点显式 `#[BruteForceProtection]`；无真实失败流量实测归因 |
@@ -34,8 +34,8 @@
 - 上游：Nextcloud 35.0.3；「MCP for Cloud」**1.4.0**（上游开源仓库 `sintax-tech/mcp-for-nextcloud`，tag `v1.4.0`）。版本由 Master 核对（执行者未复核主机侧），协议面由执行者实测：`initialize` 回报 `protocolVersion 2025-06-18`、`serverInfo {"name":"mcp-for-cloud","version":"1.4.0"}`，与主机侧核对一致。
 - 协议：MCP Streamable HTTP（JSON，非 SSE）；`initialize` 响应**不带 `Mcp-Session-Id`**，服务器无状态；`notifications/initialized` → 202 空 body。`initialize` 能力：`prompts`/`resources`/`tools`（三者皆有，`resources` 能力值得关注但本期未测）。
 - 凭据类型：**Basic + 账号口令**（所有者未生成应用密码，本报告所有"Basic"结论均指账号口令；应用密码的差异未实测）。OAuth 访问令牌不存在（未完成授权流程），只测了无效 Bearer / 缺失凭据的 401 形态。
-- 测试账号授权面：`tools/list` 发布 **102 个工具**（13 个模块前缀：`files`/`calendar`/`tasks`/`deck`/`forms`/`mail`/`people`/`activity`/`notifications`/`availability`/`status`/`routines`/`mcp`），其中 `readOnlyHint=true` 44 个、`false` 58 个；`mcp_guide` 明示「Grants and disabled apps are already applied」，即列表已按该账号授权过滤。
-- 只读边界执行情况：见文首「副作用核查」。探测期间唯一的意外是执行者客户端初期把 4 个带 body 的 JSON-RPC 请求误发为 GET（HTTP 405，空 body）——属只读探测请求的方法错误，无副作用；已修正后重发。
+- 测试账号授权面：`tools/list` 发布 **102 个工具**。**工具名前缀**（13 个）：`activity`/`availability`/`calendar`/`deck`/`files`/`forms`/`mail`/`mcp`/`notifications`/`routines`/`status`/`tasks`/`users`；**授权模块名**（`mcp_guide` 列出、对账号可用的 12 个）：`files`/`calendar`/`tasks`/`deck`/`people`/`mail`/`forms`/`activity`/`notifications`/`availability`/`status`/`routines`。两者**不是同一回事**：模块 `people` 的唯一工具是 `users_search`（前缀 `users`，账号的工具列表里没有任何 `people_*` 工具；上游 README v1.4.0 模块表作「People | `users_search`」），模块 `mcp`（`mcp_status`/`mcp_guide`）不出现在授权模块清单里。其中 `readOnlyHint=true` 44 个、`false` 58 个；`mcp_guide` 明示「Grants and disabled apps are already applied」，即列表已按该账号授权过滤。
+- 只读边界执行情况：见文首「副作用核查」。探测期间唯一的意外是执行者客户端初期把 **3 个**带 body 的 JSON-RPC 请求误发为 GET（HTTP 405，空 body；`initialize`/`notifications/initialized`/`tools/list` 各 1 次，台账可查）——属只读探测请求的方法错误，无副作用；已修正后重发。
 
 ## 3. 逐项结果
 
@@ -150,8 +150,13 @@
 
 1. **`tools/list` 不暴露**（实测项 3 + 上游源码注释「留在服务端，给 guide」）。
 2. **运行时逐工具取回**：`mcp_guide {tool:"files_list"}` 文本第 7 行即「Module: Files (`files`). Grant operation: `read`.」；`{tool:"files_delete"}` → 「Module: Files (`files`). Grant operation: `delete`.」；`structuredContent.module="files"`、`structuredContent.tool.confirmation=["confirm"]`（`files_delete` 为 `["confirm","confirm_shared"]`）。粒度 = 每工具 1 次调用（102 次可全量枚举；模块级 guide 只给 module + 读写分类，不给 operation）。
-3. **静态离线映射**：上游 v1.4.0 README 的工具表逐行给出「工具名 → 权限键」（如 `files_checkout | files.edit`、`files_upload | files.create`）；源码模块定义带 `module`/`operation`（`ToolRegistry::present()`），operation 枚举 `{read, create, edit, delete, move, transfer, restore}`，另有 `grantAnyOf` 变体；`annotations` 由 operation 派生（`ToolPresentation::annotations`：`readOnlyHint ⟺ operation==read`；`destructiveHint`/`idempotentHint` 由操作集合派生）。
-4. **权限键语义**（README）：`<module>.<operation>`（如 `files.read`、`mail.messages`、`files.delete`）；组授予 `mcp_group_grants`、用户覆盖偏好 `grant_<module>_<operation>`；默认表：read 除 `logs.read` 外默认 Allow，全部写与 `_system.eligible` 默认 Deny；组只授予（Allow），个人覆盖可 Allow/Deny；LDAP 等非 Database 后端的组**不可**授予权限。
+3. **静态离线映射与操作集合**：上游 v1.4.0 README 的工具表逐行给出「工具名 → 权限键」（如 `files_checkout | files.edit`、`files_upload | files.create`）；源码模块定义带 `module`/`operation`（`ToolRegistry::present()`）。操作词汇有**两层，均来源可核对**：
+   - **授权操作目录（管理员可授予的 `<module>.<operation>` 键）——封闭集合**：`GrantCatalog::CATALOG`（v1.4.0 `mcp/lib/Access/Grants/GrantCatalog.php`，模块作者文档 `docs/en/adding-a-module.md` 指明其为唯一词汇来源）。逐模块清单：`files`=read/edit/create/move/restore/share/link/delete/tags/comments；`notes`=read/create/edit/move/delete；`deck`=read/create/edit/move/delete/labels；`contacts`=read/create/edit/delete；`tasks`=read/create/edit/delete；`calendar`=read/create/edit/move/delete/transfer/availability；`people`=read；`talk`=read/reply/attach/quote/create；`logs`=read；`mail`=read/messages/attachments/flags/move/draft/send/save；`tables`=read/create/edit/schema/share；`forms`=read/results/create/edit；`polls`=read/results/links/create/configure/options/options.remove/share/invite；`collectives`=read/create/edit/move/collective.create/members；`activity`=read；`notifications`=read/dismiss；`availability`=read/absence；`status`=read/edit；`routines`=prepare/meeting/mailtask。注意其中含**非动词键**（`mail.messages`/`mail.attachments`/`deck.labels`/`files.tags`/`files.comments`/`tables.schema`/`calendar.availability`/`collective.create`/`options.remove` 等）。
+   - **工具定义 `operation` 字段的取值（ADR 能力名 `nextcloud.<module>.<operation>` 的直接输入）——已见值（对 v1.4.0 全部模块定义源码的提取，约 140 个定义，含本账号未发布模块；非穷举，升级复核时须重新提取）**：`read`、`create`、`edit`、`delete`、`move`、`restore`、`share`、`transfer`、`send`、`comments`、`tags`、`absence`、`dismiss`、`meeting`、`mailtask`、`attach`、`reply`、`quote`、`save`、`schema`。构造函数文档只写「`read`，或它执行的写」，不构成封闭枚举；`ToolPresentation::DESTRUCTIVE_OPERATIONS` 另预留 `replace`（但 `files_replace` 实际声明 `edit`）；`send` 仅由 Mail 的 `SendMessage` 使用（`mail.send` 授权，Mail 应用未启用或版本不受支持时整个工具不发布——测试账号的 102 工具里就没有它）。
+   - `annotations` 由 operation 派生（`ToolPresentation::annotations`：`readOnlyHint ⟺ operation==read`；`destructiveHint` 由 `DESTRUCTIVE_OPERATIONS={delete,restore,transfer,move,edit,replace,reply,attach,quote}` 派生、模块可加强；`idempotentHint` 由 `{read,restore}` 派生）。
+4. **同一工具按入参落到不同授权键（`grantAnyOf`）**：`files_share`/`files_unshare` 的定义恒为 `operation: 'share'`、`grantAnyOf: ['share','link']`——共享给个人/组消费 `files.share`，创建公开链接消费 `files.link`（README v1.4.0 工具表第 379–380 行「files.share (person/group) or files.link (link)」；源码 `ShareFile.php`/`UnshareFile.php`）。敏感读同理：`calendar_check_availability`/`calendar_suggest_times` 是 `operation: 'read'` + `grantAnyOf: ['availability']`，`mail` 的消息/附件读是 `operation: 'read'` + `grantAnyOf: [mail.messages / mail.attachments]`。`ToolDefinition` 对 `grantAnyOf` 的定义是「写操作类型取决于入参时的授权备选」，且 guide 的越权文案按 `grantAnyOf ?? [operation]` 拼接。**对 ADR 的含义**：能力名仍可取定义字段（`nextcloud.files.share@1.4.0` 单值），但 (a) 每次调用实际消费的权限键要按入参解析后记入审计元数据；(b) 门禁类别可按操作映射（`share` 与 `link` 在 ADR §4 都属审批类，此例不受影响），但 #111 建目录时不得把 `grantAnyOf` 工具拆成多个能力名，除非所有者决定按授权键拆分；(c) payload 哈希本就覆盖全部入参（§3.5.3），入参变化即失配，与该机制吻合。
+5. **权限键语义**（README）：`<module>.<operation>`（如 `files.read`、`mail.messages`、`files.delete`）；组授予 `mcp_group_grants`、用户覆盖偏好 `grant_<module>_<operation>`；默认表：read 除 `logs.read` 外默认 Allow，全部写与 `_system.eligible` 默认 Deny；组只授予（Allow），个人覆盖可 Allow/Deny；LDAP 等非 Database 后端的组**不可**授予权限。
+6. **模块名 ≠ 工具名前缀**（「废弃名称前缀推断」的最直接实例）：模块 `people` 的唯一工具是 `users_search`（README v1.4.0 模块表作「People | `users_search`」；`GrantCatalog` 中 `people` 模块仅 `read` 一个授权操作），账号的 `tools/list` 里没有任何 `people_*` 工具；模块 `mcp`（`mcp_status`/`mcp_guide`）不在授权模块清单里。按「工具名前缀 = 模块名」推断会把 `users_search` 归进一个并不存在的 `users` 模块。
 
 **结论**：**已验证**。ADR §10.7 的答案：`tools/list` 条目不携带 `module`/`operation`；推荐组合 = **离线静态映射表（按上游版本钉住）+ 会话建立时用 `tools/list` 工具名做一致性校验 + 对抽查工具用 `mcp_guide` 逐工具核对 Grant operation 行**。`annotations.readOnlyHint` 可作为初筛信号但非权威（它是派生值）。
 
@@ -203,11 +208,11 @@
 | ADR 条目 | 实测结果 | 建议修订 |
 |---|---|---|
 | §1 上游事实 1–5 | OAuth 2.1 元数据/端点形状、连接资格语义、confirm/plan_state 载荷形状全部落实 | 按本文 §3 的字段级事实把「待 #108」标注升级为实测标注（注明 Basic=账号口令、应用密码差异未测） |
-| §3.1 身份来源（第 1/2 条） | OCS 回验可行（200 + `data.id`）；新增更轻量的核心 `X-User-Id` 响应头；上游 fail-closed 503 语义实测吻合（`PolicyUnavailable` → 503 + `Retry-After: 1`） | 回验端点冻结为 OCS `cloud/user`，`X-User-Id` 头列为低成本旁证（注明「核心行为、非上游应用契约」）；补充：上游业务拒绝是 HTTP 200 + `isError`，回验成功判据不能只看 HTTP 状态码 |
+| §3.1 身份来源（第 1/2 条） | OCS 回验可行（200 + `data.id`）；新增更轻量的核心 `X-User-Id` 响应头；上游 fail-closed 503 语义与源码吻合、**未实测**（`PolicyUnavailable` → 503 + `Retry-After: 1` 出自 `McpController.php`，需上游策略不可用才触发，超出只读边界） | 回验端点冻结为 OCS `cloud/user`，`X-User-Id` 头列为低成本旁证（注明「核心行为、非上游应用契约」）；补充：上游业务拒绝是 HTTP 200 + `isError`，回验成功判据不能只看 HTTP 状态码 |
 | §3.1 第 3 条（uid 形态） | uid = 登录名（`data.id`/`X-User-Id` 均同） | 回填：uid 形态为登录名字符串；大小写变体未测，绑定表匹配建议按精确匹配 + 审计 |
 | §3.1 第 6 条 / TH-36 | 归因链完整（§3.13） | 把「真实客户端 IP 经受信代理头传给上游」从部署要求细化为：AgentMgr 追加（不覆盖）XFF；宿主 nginx 指令归属核查列入 #116；补充上游 token 端点有显式节流、Basic 失败归核心 |
 | §3.2 权限透传 | `tools/list` 按用户过滤证实（guide 文案 + 源码 `definitions()` 逐请求重读授权）；权限键默认表获取（read Allow 除 logs.read、写 Deny、eligible Deny、LDAP 组不可授予） | §3.2.2「上游已发布」机制证实且上游**每次请求重读授权**；默认表数据可进 `polset_nextcloud` v1.0.0 的生成输入（#111） |
-| §3.3 能力命名（第 1/5 条） | `module`/`operation` 不在 `tools/list`（§10.7 答案）；operation 枚举 `{read,create,edit,delete,move,transfer,restore}` + `grantAnyOf`；静态映射来源 = README v1.4.0 工具表 + 源码定义；运行时逐工具 `mcp_guide` 可取回 | §10.7 关闭：推荐「离线静态映射（钉上游版本）+ `tools/list` 名称一致性校验 + `mcp_guide` 抽查」三件套；废弃「名称前缀推断」备选（不必再考虑）；能力名构造规则保持，但注意 `grantAnyOf` 工具的操作不是单值 |
+| §3.3 能力命名（第 1/5 条） | `module`/`operation` 不在 `tools/list`（§10.7 答案）；操作词汇两层均来源可核对：授权键 = `GrantCatalog::CATALOG`（v1.4.0 封闭清单，含 `mail.messages` 等非动词键），定义字段 `operation` 已见 20 个值（read/create/edit/delete/move/restore/share/transfer/send/comments/tags/absence/dismiss/meeting/mailtask/attach/reply/quote/save/schema；非穷举，升级复核重提取）；`files_share`/`files_unshare` 按 `grantAnyOf` 按入参消费 `files.share` 或 `files.link`；模块名 ≠ 工具名前缀（`people` ↔ `users_search`）；静态映射来源 = README v1.4.0 工具表 + 源码定义 + GrantCatalog；运行时逐工具 `mcp_guide` 可取回 | §10.7 关闭：推荐「离线静态映射（钉上游版本）+ `tools/list` 名称一致性校验 + `mcp_guide` 抽查」三件套；废弃「名称前缀推断」备选（不必再考虑）；能力名取定义字段单值，`grantAnyOf` 工具实际消费的授权键按入参解析后记入审计；是否按授权键拆分能力名留 #111 决定 |
 | §3.3 第 2 条（版本来源） | 版本可见来源两处：`initialize.serverInfo.version` 与 `server/discover._meta`；`tools/list` 无版本 | 版本来源补充 `server/discover`；`upstream_self_reported` 语义不变 |
 | §3.4 生命周期 | 无冲突新事实；`PlanChanged` → 新 plan 信封证实 | 无需修订；可在 §3.4.2 补一句「上游确认调用状态变化时返回新 plan，payload 哈希失配即拒绝（§3.5.3）与上游行为吻合」 |
 | §3.5 门禁组合 | 预览/confirm/plan_state 语义实测吻合（信封恒 `requiresConfirmation:true`；`confirm` 永不 required；`plan_state` 为 HMAC 字符串） | §3.5.1 的「上游文档说明」升级为实测；目录生成的 confirm 信号输入补 `annotations` 派生关系（`readOnlyHint ⟺ read`）作为初筛说明（权威仍是静态映射的 operation） |
@@ -223,7 +228,7 @@
 
 | 项 | 未验证内容 | 需要的配合 |
 |---|---|---|
-| 1/9/11(b) | 真实 OAuth Bearer 的端到端可用性（initialize/tools/list 带 Bearer）；授权 consent 流程；应用密码与账号口令在 Basic 上的行为差异；应用密码自撤销 | 所有者用测试账号在浏览器完成**一次**上游授权（生成真实 Bearer/凭据，存放方式同本次），并告知；执行者即可补测（仍只读） |
+| 1/9/11(b) | 真实 OAuth Bearer 的端到端可用性（initialize/tools/list 带 Bearer）；Bearer 身份下核心 `X-User-Id` 头是否仍存在、OCS 是否接受 Bearer（直接决定 #110 对 Bearer 的回验实现方式）；授权 consent 流程；应用密码与账号口令在 Basic 上的行为差异；应用密码自撤销 | 所有者用测试账号在浏览器完成**一次**上游授权（生成真实 Bearer/凭据，存放方式同本次），并告知；执行者即可补测（仍只读） |
 | 11(a) | 浏览器已登录会话经受信代理转交上游核验出 uid 的实际链路 | 所有者用测试账号在浏览器登录一次，配合受信页面原型联调（#114 前） |
 | 2 | uid 大小写变体行为；OAuth 令牌「只被 MCP 端点接受」的端到端实测 | 前者不建议实测（会制造额外失败记录）；后者随 Bearer 补测 |
 | 7 | 停用用户的拒绝形态 | 所有者愿意时临时停用一个**另一个**专用测试账号再测（本次账号不可停用） |
@@ -241,19 +246,30 @@
 4. Login flow v2 响应中的令牌值与授权 URL 完整内容（只记字段名与路径前缀形态）；`Set-Cookie` 值（只记 cookie 名与属性标志）。
 5. 探测脚本与全部原始输出（含真实域名与账号的请求台账、`tools_full.json`、guide 全文）只存在于 `<scratch-dir>`，不入库、不进 PR。
 
-## 附：探测方法索引（脱敏）
+## 附：探测方法索引（脱敏，含可复现调用形式）
 
-| 脚本（`<scratch-dir>`） | 覆盖实测项 | 请求数 |
-|---|---|---|
-| `probe_01_core.py`（+ Master 预检脚本复跑对照） | 1/2/3/10/12 基础 | 4 + 4 |
-| `probe_02_sdk.py`（`uv run --no-project --with "mcp==2.3.0" --with httpx`） | 4 | 裸 `server/discover` 6 + SDK 内部约 10 |
-| `probe_03a_schema.py` / `probe_03_readtools.py` / `probe_03b_guide_detail.py` | 2/6/10 | 7 |
-| `probe_04_reject.py`（含 1 次 401 挑战详情补充） | 1/7 | 9 |
-| `probe_05_origin.py` | 5 | 3 |
-| `probe_06_preview.py`（`files_mkdir` 预览恰好一次 + 只读核对） | 8 | 2 |
-| `probe_07_loginflow.py` | 9/11(a) | 4 |
-| `probe_08_oauth.py` / `probe_08b_endpoints.py` / 元数据补充 | 11(b) | 8 |
-| `probe_09_checkout.py` | 12 | 1 |
-| `server/discover._meta` 补充 | 3 | 1 |
+约定：`<python>`＝uv 管理的 CPython 3.13 解释器；`<uv>`＝uv 可执行文件；`<scratch-dir>`＝仓库外草稿目录；`<repo-root>`＝仓库根（其下 `.env` 为本地环境文件，只被脚本按键名读取）。所有调用都在 shell 内先 `export PYTHONIOENCODING=utf-8`；执行者台账请求数以 `<scratch-dir>/requests.log` 中执行者行为准（Master 复测另追加 `master-*` 行 19 条，不计入）。
 
-上游源码引用（`sintax-tech/mcp-for-nextcloud` tag `v1.4.0`）：`mcp/lib/Mcp/Tools/ToolRegistry.php`（`list()` 只回传 5 键；逐请求重读授权；`present()` 内含 module/operation）、`mcp/lib/Mcp/Confirmation/WriteGate.php`（confirm 注入与预览信封）、`mcp/lib/Mcp/Guide/ToolGuide.php`（单工具文本含 `Grant operation` 行）、`mcp/lib/Mcp/Tools/ToolPresentation.php`（annotations 由 operation 派生）、`mcp/lib/Controller/McpController.php`（Origin 校验、身份解析、503 语义）、`mcp/lib/Controller/OAuthController.php`（`#[BruteForceProtection]`、throttle）、`mcp/appinfo/routes.php`（checkout 公开路由、well-known 元数据路由）、`mcp/README.md`（工具 → 权限键表、TTL 常量、授权默认表）。Nextcloud 核心引用（master 分支）：`lib/private/AppFramework/Http/Request.php::getRemoteAddress()`、`lib/public/Security/Bruteforce/IThrottler.php`、`lib/public/AppFramework/Http/Response.php`（`X-User-Id`）。
+| 步骤（脚本在 `<scratch-dir>`） | 调用形式（占位符） | 覆盖实测项 | 台账请求数 |
+|---|---|---|---|
+| `probe_01_core.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_01_core.py` | 1/2/3/10/12 基础 | 8（其中 3 次为 GET 误发 405；OCS 用户接口 2 次） |
+| Master 预检脚本复跑对照 | `cd <repo-root> && PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_base.py`（Master 编写，不入执行者台账） | 1/3/4 对照 | 4 |
+| `probe_02_sdk.py` | `PYTHONIOENCODING=utf-8 <uv> run --no-project --with "mcp==2.3.0" --with httpx python <scratch-dir>/probe_02_sdk.py` | 4 | 裸 `server/discover` 6（SDK 内部协议请求约 10 次不逐条入台账） |
+| `probe_03a_schema.py`（tools/list 全量留档） | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_03a_schema.py` | 3 | 1 |
+| `probe_03_readtools.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_03_readtools.py` | 2/6/10 | 6（`mcp_status`/`mcp_guide` 全量/`mcp_guide` 单工具/`files_list`/`files_search`/`calendar_list_calendars` 各 1） |
+| `probe_03b_guide_detail.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_03b_guide_detail.py` | 10 | 1（`mcp_guide {tool:"files_list"}` 全文留档） |
+| `probe_04_reject.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_04_reject.py` | 1/7 | 7（未知工具/无权模块/不存在路径/不存在用户名 401 ×1/无凭据/无效 Bearer ×2） |
+| 内联一次性脚本（401 挑战详情） | 同上解释器；请求 = 无凭据 `initialize`，打印 `WWW-Authenticate` 全文（域名打码） | 1 | 1 |
+| `probe_05_origin.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_05_origin.py` | 5 | 3（同源 `Origin`/外域 `Origin`/外域 `Host` 各 1） |
+| `probe_06_preview.py`（`files_mkdir` 预览恰好一次 + 只读核对） | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_06_preview.py` | 8 | 2 |
+| `probe_07_loginflow.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_07_loginflow.py` | 9/11(a) | 4（login v2 恰好 1 次；应用密码端点候选 2 次未认证 GET；匿名首页 1 次） |
+| `probe_08_oauth.py`（四个 well-known 候选路径） | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_08_oauth.py` | 11(b) | 5 |
+| 内联一次性脚本（MCP 路径下授权服务器元数据） | 同上解释器；请求 = 未认证 `GET /apps/mcp/.well-known/oauth-authorization-server` | 11(b) | 1 |
+| `probe_08b_endpoints.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_08b_endpoints.py` | 11(b) | 3（authorize 合法/非法 redirect_uri 各 1；token 伪造 code 1） |
+| `probe_09_checkout.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_09_checkout.py` | 12 | 1 |
+| 内联一次性脚本（`mcp_guide {tool:"files_delete"}` + `openid-configuration` 变体） | 同上解释器 | 10/11(b) | 2 |
+| 内联一次性脚本（`server/discover` 的 `_meta` 补充） | 同上解释器 | 3 | 1 |
+
+合计 52 行（与台账一致；3 次 GET 误发含在内）。
+
+上游源码引用（`sintax-tech/mcp-for-nextcloud` tag `v1.4.0`）：`mcp/lib/Mcp/Tools/ToolRegistry.php`（`list()` 只回传 5 键；逐请求重读授权；`present()` 内含 module/operation）、`mcp/lib/Mcp/Confirmation/WriteGate.php`（confirm 注入与预览信封）、`mcp/lib/Mcp/Guide/ToolGuide.php`（单工具文本含 `Grant operation` 行）、`mcp/lib/Mcp/Tools/ToolPresentation.php`（annotations 由 operation 派生；`DESTRUCTIVE_OPERATIONS`/`IDEMPOTENT_OPERATIONS`）、`mcp/lib/Mcp/Tools/ToolDefinition.php`（`operation`/`grantAnyOf` 字段语义）、`mcp/lib/Access/Grants/GrantCatalog.php`（授权操作目录，权限键封闭词汇）、`mcp/lib/Controller/McpController.php`（Origin 校验、身份解析、503 语义）、`mcp/lib/Controller/OAuthController.php`（`#[BruteForceProtection]`、throttle）、`mcp/appinfo/routes.php`（checkout 公开路由、well-known 元数据路由）、`mcp/README.md`（工具 → 权限键表、TTL 常量、授权默认表、模块表）、`docs/en/adding-a-module.md`（模块作者规则，指向 GrantCatalog）。Nextcloud 核心引用（master 分支）：`lib/private/AppFramework/Http/Request.php::getRemoteAddress()`、`lib/public/Security/Bruteforce/IThrottler.php`、`lib/public/AppFramework/Http/Response.php`（`X-User-Id`）。
