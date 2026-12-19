@@ -3,6 +3,7 @@
 - 状态：Phase 0 冻结候选；**除 `docs/security/managed-execution-boundary.md` 记录的合成基座证据外，本文件不声称任何缓解已实现或已实测**
 - 契约版本：1.0.0（尚未冻结发布的候选版本）
 - 关联：Issue #77、[ADR-001](../architecture/ADR-001-product-boundary.md)、[governance-decision](../contracts/governance-decision.schema.json)、[task-envelope](../contracts/task-envelope.schema.json)、[execution-grant](../contracts/execution-grant.schema.json)、[runtime-adapter](../contracts/runtime-adapter.md)、[task-state-machine](../architecture/task-state-machine.md)、[ADR-011](../architecture/ADR-011-nextcloud-governed-resource-access.md)（TH-31…TH-36，2026-12-19 Issue #122 合入）
+- 修订记录：2026-12-19（Issue #126）——TH-33/TH-34 引用的 ADR-011 待确认事项已同步为已确认（受信页面认证顺序、试点凭据发放策略；所有者确认见 Epic #106「所有者确认（2026-12-19）」评论）。威胁的技术内容、编号与负向测试不变；TH-31…TH-36 状态仍为 `设计（未实现）`
 
 ## 1. 范围、边界与状态标记
 
@@ -327,14 +328,14 @@
 - **受影响边界**：B0 → B2。
 - **缓解**：同源拦截全入口阻断＋负向证据（#117）；上游校验 `Origin`（外域 403）而**不校验 `Host`**（W3-38 §3.5）——拦截必须发生在路由层，不能依赖上游 Host 检查；AgentMgr → 上游内部直连不带 `Origin` 天然放行（同上实测），不与拦截冲突；WebDAV / OCS 直连记为接受的产品剩余风险（ADR-011 §3.11 第 2 条）。
 - **负向测试**：从每个入口（客户端网络、宿主本机、AgentMgr 主机）直连上游 MCP 协议端点断言全部失败或被重定向到治理路径（ADR-011 §5.1 ㉖）。
-- **剩余风险**：**已收窄（W3-38 补测.3）**——OAuth 访问令牌不能用于 WebDAV 也不能用于 OCS（均 401），直连绕路的凭据只剩**应用密码与账号口令**；checkout 令牌是 ADR-011 §3.9 第 6 条的有意例外（短时效、单次使用）。应用密码若被发放则可直连 WebDAV / OCS，无法技术阻断（所有者决策点：试点凭据发放策略，ADR-011 §10 第 3 项）。
+- **剩余风险**：**已收窄（W3-38 补测.3）**——OAuth 访问令牌不能用于 WebDAV 也不能用于 OCS（均 401），直连绕路的凭据只剩**应用密码与账号口令**；checkout 令牌是 ADR-011 §3.9 第 6 条的有意例外（短时效、单次使用）。应用密码若被发放则可直连 WebDAV / OCS，无法技术阻断（试点凭据发放策略已确认：只发 MCP OAuth 连接、不发应用密码，在 #118 的基线配置中落实——Epic #106 确认表第 3 项，2026-12-19；ADR-011 §10 第 3 项）。
 - **状态**：`设计（未实现）`。
 
 ### TH-34 决策渠道身份不足/渠道绑定绕过（Nextcloud 接入）
 
 - **威胁/风险**：以共享令牌登录或聊天「同意」冒充决策人；渠道校验被绕过；决策人上游账号本身被攻陷。
 - **受影响边界**：B2/B4。
-- **缓解**：受信页面 Nextcloud 二次验证（推荐顺序 B OAuth 授权码 → A 同源会话核验 → C 兜底；选择与降级顺序待所有者确认，ADR-011 §3.7 保持 NEEDS_HUMAN_DECISION）。#108 实测支撑：方案 B 静态要素齐备（发现链完整、PKCE 仅 `S256`、纯公共客户端），时序含「上游登录 / consent」一跳——上游 consent 属于身份证明与凭据签发，治理决定仍在受信页面，二者审计分开记录（W3-38 §3.11）；方案 A 的上游 cookie 全部 `Secure`+`HttpOnly`+`SameSite` 且 MCP 端点接受会话身份（源码），实际转交未测，凭据敏感性顾虑保留（W3-38 §3.11）。渠道绑定 satisfy/consume 校验；审批人＝目录解析的配置审批人；微信与 MCP 调用不能满足 `web` 绑定确认。
+- **缓解**：受信页面 Nextcloud 二次验证（顺序已确认：B OAuth 授权码 → A 同源会话核验 → C 兜底——Epic #106 确认表第 1 项，2026-12-19；ADR-011 §3.7）。#108 实测支撑：方案 B 静态要素齐备（发现链完整、PKCE 仅 `S256`、纯公共客户端），时序含「上游登录 / consent」一跳——上游 consent 属于身份证明与凭据签发，治理决定仍在受信页面，二者审计分开记录（W3-38 §3.11）；方案 A 的上游 cookie 全部 `Secure`+`HttpOnly`+`SameSite` 且 MCP 端点接受会话身份（源码），实际转交未测，凭据敏感性顾虑保留（W3-38 §3.11）。渠道绑定 satisfy/consume 校验；审批人＝目录解析的配置审批人；微信与 MCP 调用不能满足 `web` 绑定确认。
 - **负向测试**：`channel="wechat"` 或 MCP 工具调用 satisfy `web` 绑定确认断言 `task_confirmation_channel_mismatch`；审批人＝requester/owner 断言 `self_approval_forbidden`（ADR-011 §5.1 ⑭/⑮/⑳/㉑/㉒）。
 - **剩余风险**：决策人上游账号被攻陷（上游账号安全，不在 AgentMgr 管辖）；方案 A 的会话 cookie 内存驻留窗口。
 - **状态**：`设计（未实现）`。

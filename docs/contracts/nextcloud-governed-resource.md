@@ -1,10 +1,11 @@
 # Nextcloud 受治理资源接入契约（Epic #106 支撑文档）
 
-- 状态：Proposed；随 [ADR-011](../architecture/ADR-011-nextcloud-governed-resource-access.md) 冻结，所有者评审前不构成实现授权
+- 状态：Accepted（2026-12-19，随 [ADR-011](../architecture/ADR-011-nextcloud-governed-resource-access.md) 转为 Accepted；所有者在 Epic #106 确认全部开放问题）
 - 基线：`origin/main` @ `594038d`；上游应用「MCP for Cloud」安装版本 **1.4.0**（`sintax-tech/mcp-for-nextcloud`）
 - 占位符约定：`<nextcloud-url>`、`<nextcloud-host>`、`<agentmgr-host>`、`<test-host>`
 - 本文档包含：能力映射表、`polset_nextcloud` 策略文档样例、工具调用时序、上游事实登记表。
 - 修订记录：2026-12-19（Issue #122）——上游字段级事实已按 #108 只读实测标注（PR #121，合并提交 `e0bbd43`；实测报告 `docs/research/W3-38-nextcloud-mcp-spike.md`，引用形如「W3-38 §3.10」）；U5/U10/U11/U12 已验证、U13 已过时；同日补入 #123 Bearer 补测（PR #125，合并提交 `804c2aa`；引用形如「W3-38 补测.2」，新增 U14）；仍未验证项在登记表如实注明（资源范围字段级形状、内部直连端点形态）。
+- 修订记录：2026-12-19（Issue #126）——状态随 ADR-011 转为 Accepted（所有者确认见 Epic #106「所有者确认（2026-12-19）」评论）；§1 `grantAnyOf` 条目与 §2 门禁默认说明同步为已确认（ADR-011 §10 第 2/9 项）。技术内容不变
 
 ## 1. 能力映射表
 
@@ -12,7 +13,7 @@
 
 - **能力名** = `nextcloud.<definition.module>.<definition.operation>@<上游版本>`（来源是工具定义字段，不是工具名）。
 - **工具 `name` 原样透传**给客户端（原名透传原则），并记入目录条目与审计；能力名与工具名的对应关系在目录条目中成对保存。
-- 【实测，W3-38 §3.3、§3.10】`tools/list` 条目**不携带** `module` / `operation`（顶层键恰为 `annotations`/`description`/`inputSchema`/`name`/`title`；上游源码注释明言这些字段「留在服务端给 guide」）。能力映射来源冻结为三件套：按上游版本钉住的离线静态映射（README 工具表 + 工具定义 + `GrantCatalog::CATALOG`）＋会话建立时 `tools/list` 工具名一致性校验＋`mcp_guide` 逐工具抽查。「名称前缀推断」备选废弃——反例：模块 `people` 的唯一工具是 `users_search`（ADR-011 §3.3 第 5 条；其 §10 第 7 项开放问题已关闭）。
+- 【实测，W3-38 §3.3、§3.10】`tools/list` 条目**不携带** `module` / `operation`（顶层键恰为 `annotations`/`description`/`inputSchema`/`name`/`title`；上游源码注释明言这些字段「留在服务端给 guide」）。能力映射来源冻结为三件套：按上游版本钉住的离线静态映射（README 工具表 + 工具定义 + `GrantCatalog::CATALOG`）＋会话建立时 `tools/list` 工具名一致性校验＋`mcp_guide` 逐工具抽查。「名称前缀推断」备选废弃——反例：模块 `people` 的唯一工具是 `users_search`（ADR-011 §3.3 第 5 条；其 §10 第 7 项已由 #108 实测关闭）。
 
 | 上游事实 | AgentMgr 能力（读类） | AgentMgr 能力（写类） | 默认门禁类别 |
 |---|---|---|---|
@@ -22,7 +23,7 @@
 | `delete` / `share` / `link` / `send` 类操作的确认调用 | — | 同上 | 独立审批（+确认，若上游也要求 `confirm`） |
 
 - `<上游版本>`＝目录生成时观察到的上游应用 semver（本基线 `1.4.0`）；版本来源记录 `upstream_self_reported`，管理员核实后升 `operator_verified`（ADR-011 §3.3）。【实测，W3-38 §3.3】版本的可观测来源两处且一致：`initialize.serverInfo.version` 与 `server/discover` 结果的 `_meta`；`tools/list` 条目不带版本；`annotations.readOnlyHint` 是由 operation 派生的值，只作目录生成初筛、非权威。
-- **`grantAnyOf` 工具（建议，待所有者确认，ADR-011 §3.3 第 5 条、§10 第 9 项）**：一个工具一个能力，取工具定义单值 `operation`；实际消费的授权键按入参解析后记入审计元数据（如 `files_share`：共享给个人/组 → `files.share`、创建公开链接 → `files.link`；能力名仍为 `nextcloud.files.share@<上游版本>` 单值）。门禁类别按 `operation` 映射，`share` 与 `link` 同属审批类；#111 建目录时不得把 `grantAnyOf` 工具拆成多个能力名（除非所有者决定按授权键拆分）。
+- **`grantAnyOf` 工具（已确认：ADR-011 §3.3 第 5 条、§10 第 9 项；Epic #106 确认表第 9 项，2026-12-19）**：一个工具一个能力，取工具定义单值 `operation`；实际消费的授权键按入参解析后记入审计元数据（如 `files_share`：共享给个人/组 → `files.share`、创建公开链接 → `files.link`；能力名仍为 `nextcloud.files.share@<上游版本>` 单值）。门禁类别按 `operation` 映射，`share` 与 `link` 同属审批类；#111 建目录时不得把 `grantAnyOf` 工具拆成多个能力名（已确认按单能力方案，不按授权键拆分——Epic #106 确认表第 9 项）。
 - **资源范围是连接器级**（ADR-011 §3.2 第 5 条）：`resource_scope` 由 B2 在服务端构造为 `{"scope_type": "connector", "connector_ids": ["conn_nextcloud_mcp"], "data_classifications": <连接器部署配置常量>}`；连接器标识 `conn_nextcloud_mcp` 满足 `app/governance/policies.py:112` 的 `conn_*` 冻结模式。**不做逐资源 `res_*` 枚举**：资源级收窄由上游资源范围与系统标签排除负责；具体上游资源标识（id 或加盐哈希）只作为**审计元数据**记录，不进入 `resource_scope.resource_ids`。
 - 数据分类常量建议初始 `["public", "internal", "confidential"]`；`restricted` 不在本期常量内（AgentMgr 没有上游资源的分类事实，不伪造；受限类资源的可见性由上游保证，残余说明见 ADR-011 §3.2/§3.11）。
 - 模块级默认拒绝沿用上游：上游未对用户发布的模块/操作不出现在目录中，AgentMgr 直接拒绝，不设 `hard_denies`（ADR-011 §3.2、§4）。
@@ -30,7 +31,7 @@
 
 ## 2. `polset_nextcloud` 策略文档样例（非发布稿）
 
-**静态核对说明**：以下样例经**静态核对**（顶层与规则键均在 `parse_policy_document` 的允许集合内、`description` 合法、`default_effect` 为 deny、预算字段满足 `max_runtime_seconds ≤ ttl_seconds` 等），**未实际执行解析器**；#111 发布前须以真实解析器运行一次。`<module>`/操作名与数值是**占位**，实际 v1.0.0 由 #111 依据 #108 实测结论生成——含上游默认授权表（`read` 除 `logs.read` 外默认 Allow；全部写操作与 `_system.eligible` 默认 Deny；LDAP 等非 Database 后端的组不可授予；W3-38 §3.10），该表是 #111 的生成输入——并经所有者确认（ADR-011 §4）。规则数组**顺序即求值优先序**（先到先得、deny 恒优先，`app/governance/policies.py:306-321`）：read → preview → 审批类 → 一般写。
+**静态核对说明**：以下样例经**静态核对**（顶层与规则键均在 `parse_policy_document` 的允许集合内、`description` 合法、`default_effect` 为 deny、预算字段满足 `max_runtime_seconds ≤ ttl_seconds` 等），**未实际执行解析器**；#111 发布前须以真实解析器运行一次。`<module>`/操作名与数值是**占位**，实际 v1.0.0 由 #111 依据 #108 实测结论生成——含上游默认授权表（`read` 除 `logs.read` 外默认 Allow；全部写操作与 `_system.eligible` 默认 Deny；LDAP 等非 Database 后端的组不可授予；W3-38 §3.10），该表是 #111 的生成输入——门禁默认已由所有者确认照 ADR-011 §4 的表发布（Epic #106 确认表第 2 项，2026-12-19）。规则数组**顺序即求值优先序**（先到先得、deny 恒优先，`app/governance/policies.py:306-321`）：read → preview → 审批类 → 一般写。
 
 ```json
 {
@@ -143,7 +144,7 @@
 - `hard_denies` 刻意为空：模块级默认拒绝在上游（未发布即不可见）；AgentMgr 只收窄（ADR-011 §4）。
 - 范围是连接器级：`allowed_scope_types=["connector"]` + `allowed_connector_ids=["conn_nextcloud_mcp"]`；无 `allowed_resource_ids`（逐资源枚举被 ADR-011 §3.2 第 5 条排除）。Grant 签发时 B2 构造的请求范围必须与规则允许的连接器范围互为子集（`scope_is_subset`，`app/governance/policies.py:797-823`）。
 - 单次消费由 Grant 形态保证（`single_use`，写类确认引用存在时强制，`app/governance/grants.py:535-540`），不靠 `max_calls` 单独表达。
-- 审批类双门禁（确认+审批）是建议值；所有者可改为仅审批（把 `required_confirmation` 改 false 并重发版本）。
+- 审批类双门禁（确认+审批）已由所有者确认（Epic #106 确认表第 2 项，2026-12-19）：上游也要求 `confirm` 时确认与审批双门禁；如需调整须修改并重发策略版本。
 - 上游若出现未入表的写操作（规则未命中）→ PDP `capability_not_granted`（fail closed，`app/governance/pdp.py:1482-1484`）；这正是「只收窄」的机器化表达。
 
 ## 3. 工具调用时序
