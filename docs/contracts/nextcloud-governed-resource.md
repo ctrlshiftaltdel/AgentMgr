@@ -4,7 +4,7 @@
 - 基线：`origin/main` @ `594038d`；上游应用「MCP for Cloud」安装版本 **1.4.0**（`sintax-tech/mcp-for-nextcloud`）
 - 占位符约定：`<nextcloud-url>`、`<nextcloud-host>`、`<agentmgr-host>`、`<test-host>`
 - 本文档包含：能力映射表、`polset_nextcloud` 策略文档样例、工具调用时序、上游事实登记表。
-- 修订记录：2026-12-19（Issue #122）——上游字段级事实已按 #108 只读实测标注（PR #121，合并提交 `e0bbd43`；实测报告 `docs/research/W3-38-nextcloud-mcp-spike.md`，引用形如「W3-38 §3.10」）；U5/U10/U11/U12 已验证、U13 已过时；仍未验证项在登记表如实注明（Bearer 凭据、资源范围字段级形状、内部直连端点形态）。
+- 修订记录：2026-12-19（Issue #122）——上游字段级事实已按 #108 只读实测标注（PR #121，合并提交 `e0bbd43`；实测报告 `docs/research/W3-38-nextcloud-mcp-spike.md`，引用形如「W3-38 §3.10」）；U5/U10/U11/U12 已验证、U13 已过时；同日补入 #123 Bearer 补测（PR #125，合并提交 `804c2aa`；引用形如「W3-38 补测.2」，新增 U14）；仍未验证项在登记表如实注明（资源范围字段级形状、内部直连端点形态）。
 
 ## 1. 能力映射表
 
@@ -153,7 +153,7 @@
 ```text
 MCP 客户端                 同源反向代理/AgentMgr B2                上游 Nextcloud（MCP for Cloud 1.4.0）
     │  MCP initialize/tools/list + 用户凭据         │                                    │
-    ├──────────────────────────────►│ 凭据回验（§3.1，OCS cloud/user；按来源/身份限流 TH-36）──►│
+    ├──────────────────────────────►│ 凭据回验（§3.1：Basic→OCS cloud/user，Bearer→MCP 响应头；按来源/身份限流 TH-36）─►│
     │                               │◄────────────── uid + 连接资格 ──────────────┤
     │                               │ 绑定解析（channel_routing.resolve_principal）
     │                               │ → GovernancePrincipal（verified_signed_token / verified_session）
@@ -203,7 +203,7 @@ MCP 客户端                 同源反向代理/AgentMgr B2                上�
 
 | # | 事实 | 版本/出处 | 状态 |
 |---|---|---|---|
-| U1 | OAuth 2.1：PKCE S256、仅公共客户端、访问令牌受众绑定 MCP 端点 | 1.4.0 README | **已验证（#108）**：401 挑战带 RFC 9728 `resource_metadata`（`scope="mcp"`）；发现元数据完整（PKCE 仅 `S256`、`token_endpoint_auth_methods=["none"]` 纯公共客户端、受众/`resource` 绑定）（W3-38 §3.1、§3.11） |
+| U1 | OAuth 2.1：PKCE S256、仅公共客户端、访问令牌受众绑定 MCP 端点 | 1.4.0 README | **已验证（#108、#123）**：401 挑战带 RFC 9728 `resource_metadata`（`scope="mcp"`）；发现元数据完整（PKCE 仅 `S256`、`token_endpoint_auth_methods=["none"]` 纯公共客户端）；「受众绑定 MCP 端点」已由元数据推断升级为**直接验证**——Bearer 对 MCP 端点全通，对 OCS 与 WebDAV 均拒绝（W3-38 §3.1、§3.11、补测.2、补测.3） |
 | U2 | Basic + 应用密码两种认证 | 1.4.0 README | 部分验证（#108）：Basic（账号口令）对 OCS/`initialize`/`tools/list` 全通；**应用密码未测**（所有者未生成；W3-38 §3.1、§5） |
 | U3 | 连接资格（connection eligibility）控制可用性 | 1.4.0 README/源码注释 | **已验证生效形态（#108）**：`tools/list` 按账号授权过滤（102 工具对应 12 个授权模块），`mcp_guide` 明示 grants 与停用应用已应用；管理配置的字段级形状未实测（W3-38 §2、§3.10） |
 | U4 | 用户/组模块授权，权限键命名 `<module>.<operation>` | 1.4.0 README | **已验证（#108）**：授权键封闭词汇＝`GrantCatalog::CATALOG`（逐模块清单见 W3-38 §3.10，含非动词键）；上游每次请求重读授权；默认表：`read` 除 `logs.read` 外默认 Allow、全部写操作与 `_system.eligible` 默认 Deny、非 Database 后端的组不可授予（W3-38 §3.10；ADR-011 §3.2，#111 生成输入） |
@@ -213,6 +213,7 @@ MCP 客户端                 同源反向代理/AgentMgr B2                上�
 | U8 | 非 `read` 操作发布带 `confirm`；不带 `confirm` 的调用是预览 | 1.4.0 README/源码注释 | **已验证（#108）**：58 个非 `read` 工具全部带 `confirm`（boolean、永不 `required`）；预览信封恒带 `requiresConfirmation: true`，实测恰好一次预览零副作用（W3-38 §3.3、§3.8） |
 | U9 | 部分工具要求回传 `plan_state` | 1.4.0 源码注释 | **已验证（#108）**：27 个工具入参带 `plan_state`（type string、不 `required`、不透明字符串；状态变化时上游返回新 plan）；值形态部分验证（README 说明为预览缓存身份的 HMAC，预览值本身未实测）（W3-38 §3.3、§3.8） |
 | U10 | 文件直传通道 `GET/PUT/POST /apps/mcp/checkout/{token}`，token 由工具调用签发 | 1.4.0 源码注释 | **已验证（#108）**：下载 5 分钟 / 上传 15 分钟（源码常量 300s/900s）、单次使用、绑定用户＋文件＋当前 ETag；大小上限＝管理员可配 `checkout-limit`（MiB）与 PHP `post_max_size` 取小；路由公开无 CSRF、**令牌即凭据**；签发者 `files_checkout`（`files.edit`）与 `files_upload`（`files.create`，确认后）（W3-38 §3.12；治理例外见 ADR-011 §3.9 第 6 条、§3.11 第 6 条） |
-| U11 | OAuth 元数据端点、会话核验端点、内部直连端点形态 | — | **已验证（#108，OAuth 部分）**：发现链完整（`oauth-protected-resource` → `oauth-authorization-server`，均未认证可读；`issuer`、`authorization_endpoint`、`token_endpoint`、`jwks_uri`、`code_challenge_methods_supported=["S256"]`、`grant_types` 含 `refresh_token`）；授权端点未认证统一 401、伪造 code → 400 `invalid_grant`（W3-38 §3.11）。**内部直连端点形态 #108 未覆盖**，仍由 #116/#117 验证 |
-| U12 | `uid` 的精确形态（用户 id vs 登录名、大小写） | — | **已验证（#108）**：OCS `cloud/user` 的 `data.id` 与核心 `X-User-Id` 头均等于登录名（小写）；大小写变体未测，绑定按精确匹配；`X-User-Id` 是核心行为而非上游应用契约（W3-38 §3.2；ADR-011 §3.1） |
+| U11 | OAuth 元数据端点、会话核验端点、内部直连端点形态 | — | **已验证（#108、#123）**：发现链完整（`oauth-protected-resource` → `oauth-authorization-server`，均未认证可读；`issuer`、`authorization_endpoint`、`token_endpoint`、`jwks_uri`、`code_challenge_methods_supported=["S256"]`、`grant_types` 含 `refresh_token`、未声明 `revocation_endpoint`）；授权端点未认证统一 401、伪造 code → 400 `invalid_grant`；**授权码 + PKCE 流程已端到端走通**（回环客户端、随机端口、`state`/`iss` 回调参数、令牌端点 200 `token_type=Bearer`/`expires_in=3600`/`scope=mcp`）（W3-38 §3.11、补测.2）。**内部直连端点形态 #108/#123 未覆盖**，仍由 #116/#117 验证 |
+| U12 | `uid` 的精确形态（用户 id vs 登录名、大小写） | — | **已验证（#108、#123）**：OCS `cloud/user` 的 `data.id` 与核心 `X-User-Id` 头均等于登录名（小写），**Bearer 下 `X-User-Id` 同样等于登录名**（OCS 带 Bearer 401，身份只取自 MCP 响应头）；大小写变体未测，绑定按精确匹配；`X-User-Id` 是核心行为而非上游应用契约（W3-38 §3.2、补测.2；ADR-011 §3.1） |
 | U13 | 服务开关未启用（实例现状） | 所有者/管理员确认 | **已过时（#108）**：服务开关现已启用，本次实测全部走通（W3-38 §2、§4） |
+| U14 | Bearer 凭据形态（#123 补测）：访问令牌为不透明串（非 JWT，无 ID 令牌）、默认签发刷新令牌（未请求 `offline_access` 仍签发）、`expires_in=3600`；MCP 响应带 `Set-Cookie`；撤销即时生效（401 带 `error="invalid_token"`）；授权会在个人设置留下带刷新令牌的连接记录、无客户端自助撤销标准端点 | #123 补测（W3-38 补测.2、补测.3、补测.4） | **已验证（#123）**：MCP 端点接受 Bearer 且能力目录与凭据类型无关；OCS 与 WebDAV 拒绝 Bearer；刷新流程、自然过期形态、应用密码差异未验证（W3-38 补测.5） |
