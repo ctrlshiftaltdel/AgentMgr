@@ -161,7 +161,7 @@ MCP 客户端                 同源反向代理/AgentMgr B2                上�
     ├──────────────────────────────►│ [服务端] submit_task（governed 读任务，无门禁；范围=连接器级，
     │                               │            max_calls=1/max_runtime=60）     │
     │                               │ [PDP] allow → issue_grant（single_use）     │
-    │                               │ claim_task(worker_id=b2pep-*, fencing token)
+    │                               │ claim_specific_task(task_id, worker_id=b2pep-*)
     │                               │ start_attempt（T23 dispatch.accepted，exec_* 句柄）
     │                               │ recheck_execution（PEP 重验）                │
     │                               │ 受控转发（原凭据，不落库）──────────────────►│
@@ -178,7 +178,7 @@ MCP 客户端                 同源反向代理/AgentMgr B2                上�
     │                               │◄─ 受信页面：Nextcloud 二次验证 → satisfy_confirmation(channel="web")
     │                               │   （审批类：目录解析的配置审批人在页面 record_approval）
     │                               │ [PDP 重评] allow → issue_grant（single_use）  │
-    │                               │ claim_task + start_attempt（T23，exec_* 句柄）
+    │                               │ claim_specific_task(task_id) + start_attempt（T23，exec_* 句柄）
     │                               │ recheck_execution（PEP 重验 + 消费确认，channel="web"）
     │                               │ 受控转发（原凭据）─────────────────────────►│ 上游 ACL/授权照常生效
     │                               │◄────────────── 执行结果 ────────────────────┤
