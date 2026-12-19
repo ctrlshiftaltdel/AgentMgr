@@ -253,8 +253,8 @@
 | 步骤（脚本在 `<scratch-dir>`） | 调用形式（占位符） | 覆盖实测项 | 台账请求数 |
 |---|---|---|---|
 | `probe_01_core.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_01_core.py` | 1/2/3/10/12 基础 | 8（其中 3 次为 GET 误发 405；OCS 用户接口 2 次） |
-| Master 预检脚本复跑对照 | `cd <repo-root> && PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_base.py`（Master 编写，不入执行者台账） | 1/3/4 对照 | 4 |
-| `probe_02_sdk.py` | `PYTHONIOENCODING=utf-8 <uv> run --no-project --with "mcp==2.3.0" --with httpx python <scratch-dir>/probe_02_sdk.py` | 4 | 裸 `server/discover` 6（SDK 内部协议请求约 10 次不逐条入台账） |
+| Master 预检脚本复跑对照 | `cd <repo-root> && PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_base.py`（Master 编写；4 次请求未入执行者台账，见脚注） | 1/3/4 对照 | 0（未入台账） |
+| `probe_02_sdk.py` | `PYTHONIOENCODING=utf-8 <uv> run --no-project --with "mcp==2.3.0" --with httpx python <scratch-dir>/probe_02_sdk.py` | 4 | 6（裸 `server/discover`；SDK 内部协议请求约 10 次不逐条入台账） |
 | `probe_03a_schema.py`（tools/list 全量留档） | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_03a_schema.py` | 3 | 1 |
 | `probe_03_readtools.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_03_readtools.py` | 2/6/10 | 6（`mcp_status`/`mcp_guide` 全量/`mcp_guide` 单工具/`files_list`/`files_search`/`calendar_list_calendars` 各 1） |
 | `probe_03b_guide_detail.py` | `PYTHONIOENCODING=utf-8 <python> <scratch-dir>/probe_03b_guide_detail.py` | 10 | 1（`mcp_guide {tool:"files_list"}` 全文留档） |
@@ -270,6 +270,6 @@
 | 内联一次性脚本（`mcp_guide {tool:"files_delete"}` + `openid-configuration` 变体） | 同上解释器 | 10/11(b) | 2 |
 | 内联一次性脚本（`server/discover` 的 `_meta` 补充） | 同上解释器 | 3 | 1 |
 
-合计 52 行（与台账一致；3 次 GET 误发含在内）。
+本列合计 **52**，即台账中执行者的全部行（含 3 次 GET 误发 405）。另有两类请求**未入台账**、故不计入本列：Master 预检脚本复跑 4 次（见上表对应行）、`probe_02_sdk.py` 的 SDK 内部协议请求约 10 次。
 
 上游源码引用（`sintax-tech/mcp-for-nextcloud` tag `v1.4.0`）：`mcp/lib/Mcp/Tools/ToolRegistry.php`（`list()` 只回传 5 键；逐请求重读授权；`present()` 内含 module/operation）、`mcp/lib/Mcp/Confirmation/WriteGate.php`（confirm 注入与预览信封）、`mcp/lib/Mcp/Guide/ToolGuide.php`（单工具文本含 `Grant operation` 行）、`mcp/lib/Mcp/Tools/ToolPresentation.php`（annotations 由 operation 派生；`DESTRUCTIVE_OPERATIONS`/`IDEMPOTENT_OPERATIONS`）、`mcp/lib/Mcp/Tools/ToolDefinition.php`（`operation`/`grantAnyOf` 字段语义）、`mcp/lib/Access/Grants/GrantCatalog.php`（授权操作目录，权限键封闭词汇）、`mcp/lib/Controller/McpController.php`（Origin 校验、身份解析、503 语义）、`mcp/lib/Controller/OAuthController.php`（`#[BruteForceProtection]`、throttle）、`mcp/appinfo/routes.php`（checkout 公开路由、well-known 元数据路由）、`mcp/README.md`（工具 → 权限键表、TTL 常量、授权默认表、模块表）、`docs/en/adding-a-module.md`（模块作者规则，指向 GrantCatalog）。Nextcloud 核心引用（master 分支）：`lib/private/AppFramework/Http/Request.php::getRemoteAddress()`、`lib/public/Security/Bruteforce/IThrottler.php`、`lib/public/AppFramework/Http/Response.php`（`X-User-Id`）。
