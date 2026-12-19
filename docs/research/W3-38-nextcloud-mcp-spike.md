@@ -297,21 +297,23 @@
 
 | #123 实测项 | 结论 | 一句话证据 |
 |---|---|---|
-| 1 Bearer 可用性 | **已验证** | `initialize` / `notifications/initialized` / `tools/list` / `mcp_status` / `files_list` 全部 200 / 202；响应字节数与 Basic 一致 |
+| 1 Bearer 可用性 | **已验证** | `initialize` / `notifications/initialized` / `tools/list` / `mcp_status` / `files_list` 全部 200 / 202；工具面与响应体量同 Master 复测的 Basic 结果（见实测项 1） |
 | 2 Bearer 下如何得到 uid | **已验证** | MCP 端点的每个已认证响应都带 `X-User-Id`，值等于专用测试账号；OCS `cloud/user` 带 Bearer → 401；令牌是不透明串，不能本地解析 |
 | 3 无效 / 过期 Bearer 的拒绝形态 | **部分验证** | 撤销后三个请求均 401，挑战带 `error="invalid_token"`；自然过期未测 |
-| 4 授权流程形态 | **部分验证** | 同意页、回调参数、令牌响应已验证；未请求 `offline_access` 仍然签发刷新令牌；刷新流程与授权码有效期未测 |
-| 5 撤销后的响应形态 | **已验证** | 个人设置中断开后立即 401，不再带 `X-User-Id` |
+| 4 授权流程形态 | **部分验证** | 同意页出现、回调参数、令牌响应已验证；未请求 `offline_access` 仍然签发刷新令牌；刷新流程与授权码有效期未测 |
+| 5 撤销后的响应形态 | **已验证** | 个人设置中撤销后立即 401，`initialize` 与 `mcp_status` 的响应不再带 `X-User-Id` |
 
 **实测项 1 — 可用性（已验证）。** 凭据由 Basic 换成 Bearer 后：
 
-| 请求 | 状态 | 字节数 | 与 Basic 对比 |
+| 请求 | 状态 | 字节数 | 与 Basic 对比（基线为 Master 复测） |
 |---|---|---|---|
 | `initialize` | 200 | 1428 | 相同 |
 | `notifications/initialized` | 202 | 0 | 相同 |
 | `tools/list` | 200 | 159 336 | 相同：102 个工具，`readOnlyHint=true` 44 个 |
 | `tools/call` `mcp_status` | 200 | 95 | 相同，文本「MCP endpoint available」 |
 | `tools/call` `files_list {path:"/"}` | 200 | 5801 | 相同：9 条 |
+
+对比基线是 Master 在 #108 审查时用 Basic 复测的结果：`mcp_status` 95 字节、`files_list` 5801 字节。§3.2 与 §3.6 记录的执行者首轮数字是 97 与 5803 字节，相差 2 字节；`initialize` 与 `tools/list` 两处与执行者的数字完全相同。
 
 对同一账号，Bearer 与 Basic 看到的工具面一致。ADR-011 的能力目录不因凭据类型而变化。
 
@@ -322,7 +324,7 @@
 - 访问令牌是 52 个字符的不透明串，不是 JWT，AgentMgr 无法本地解析或验签。元数据声明了 `jwks_uri` 与 RS256，但本次令牌响应的键只有 `access_token` / `token_type` / `expires_in` / `refresh_token` / `scope`，没有 ID 令牌。
 - OCS `cloud/user` 带 Bearer → **401**（OCS 状态码 997「Current user is not logged in」，无 `WWW-Authenticate`）。**OCS 不接受 Bearer**，§3.2 记录的 OCS 回验只对 Basic 成立。
 
-**实测项 3 — 拒绝形态（部分验证）。** 撤销后三个请求（`initialize`、`tools/list`、`mcp_status`）均为 HTTP 401、0 字节、无 `X-User-Id`，`WWW-Authenticate` 为：
+**实测项 3 — 拒绝形态（部分验证）。** 撤销后三个请求（`initialize`、`tools/list`、`mcp_status`）均为 HTTP 401、0 字节；`initialize` 与 `mcp_status` 的响应不再带 `X-User-Id`，`WWW-Authenticate` 为：
 
 ```text
 Bearer error="invalid_token", resource_metadata="<nextcloud-url>/apps/mcp/.well-known/oauth-protected-resource", scope="mcp"
@@ -339,11 +341,11 @@ Bearer error="invalid_token", resource_metadata="<nextcloud-url>/apps/mcp/.well-
 - 令牌端点：HTTP 200，196 字节；`token_type=Bearer`、`expires_in=3600`、`scope=mcp`。
 - **刷新令牌：没有请求 `offline_access` 也签发了 `refresh_token`。** 上游默认给客户端一个长期凭据。刷新流程本身未执行，授权码有效期未测（换令牌在数秒内完成）。
 
-**实测项 5 — 撤销（已验证）。** 入口是 MCP 应用的个人设置「Your connected clients」，对该客户端点「Disconnect」；页面文案称撤销后客户端立即失效。实测撤销后同一令牌立即 401（见实测项 3）。
+**实测项 5 — 撤销（已验证）。** 入口是 MCP 应用的个人设置「Your connected clients」：对列表中的客户端执行撤销。上游 v1.4.0 源码中该按钮文案为「Revoke」，确认框文案称撤销后客户端立即退出登录。所有者操作的具体控件 Master 未独立观察；实测撤销后同一令牌立即 401（见实测项 3）。
 
 ### 补测.3 额外观察
 
-- **WebDAV 不接受 Bearer。** `PROPFIND /remote.php/dav/files/<test-account>/`（`Depth: 0`）带 Bearer → HTTP 401，`WWW-Authenticate: Basic realm="Nextcloud", charset="UTF-8"`。OAuth 访问令牌只被 MCP 端点接受，不能用于 WebDAV，也不能用于 OCS。能绕开治理面的直连凭据只有应用密码与账号口令。
+- **WebDAV 不接受 Bearer。** `PROPFIND /remote.php/dav/files/<test-account>/`（`Depth: 0`）带 Bearer → HTTP 401，`WWW-Authenticate: Basic realm="Nextcloud", charset="UTF-8"`。OAuth 访问令牌只被 MCP 端点接受，不能用于 WebDAV，也不能用于 OCS。除上游工具签发的短时效、单次使用的 checkout 令牌（§3.12，ADR-011 §3.9 第 6 条的有意例外）外，能绕开治理面直连的凭据只有应用密码与账号口令。
 - **Bearer 请求的 MCP 响应带 `Set-Cookie`。** `initialize` 的响应头含 `set-cookie`，令牌端点的响应头也含。网关转发上游响应时必须剥离，否则会把 Nextcloud 的会话 cookie 带给 MCP 客户端。
 - 令牌端点的响应头含 `x-nextcloud-bruteforce-throttled`（值未记录）。
 
@@ -351,10 +353,11 @@ Bearer error="invalid_token", resource_metadata="<nextcloud-url>/apps/mcp/.well-
 
 1. **身份回验（ADR §3.1）按凭据类型分两条路径。** Basic：OCS `cloud/user`，或任意 MCP 响应的 `X-User-Id`。Bearer：只能用 MCP 端点响应的 `X-User-Id`，因为 OCS 拒绝 Bearer、令牌本身不可解析。建议（待所有者确认）：两类凭据统一用一次轻量 MCP 调用取 uid——写操作必须在转发前知道身份，读操作为了审计与限流也需要；`mcp_status`（95 字节）或 `initialize`（1428 字节）都可以。
 2. **凭据与审计（ADR §3.10）。** 上游默认签发刷新令牌，访问令牌有效期 3600 秒；AgentMgr 只经手访问令牌，不经手刷新令牌。
-3. **撤销即时生效。** 上游逐请求验证令牌，撤销后立即 401 `invalid_token`；AgentMgr 不需要自己缓存撤销状态，也不应缓存身份校验结果超过单次请求。
-4. **转发响应头（ADR §3.9）。** 剥离上游响应的 `Set-Cookie`，只透传 MCP 响应需要的头。
+3. **撤销即时生效。** 上游逐请求验证令牌，撤销后立即 401 `invalid_token`。AgentMgr 不需要自己维护撤销状态；ADR §3.10 第 2 条的短 TTL 回验缓存只会让已撤销的凭据在 TTL 内继续被 AgentMgr 受理，随后的转发会被上游拒绝，不产生上游副作用。是否保留该缓存由 ADR 修订决定。
+4. **转发响应头（ADR §3.9）。** 剥离上游响应的 `Set-Cookie`，只透传 MCP 响应需要的头；401 响应的 `WWW-Authenticate` 挑战（含 `resource_metadata`）必须保留，它是客户端发现授权服务器的入口（§3.1，RFC 9728）。
 5. **治理绕路的残余风险。** OAuth 令牌不能用于 WebDAV / OCS（已验证），绕路风险只来自应用密码与账号口令，支持「试点只发 MCP OAuth 连接」的建议。
 6. **能力目录与凭据类型无关。** 同一账号在 Bearer 与 Basic 下的 `tools/list` 完全一致。
+7. **失败与重试（ADR §3.1 第 6 条）。** 令牌端点的响应带 `x-nextcloud-bruteforce-throttled` 头，上游对失败的令牌请求有显式节流。AgentMgr 不代客户端调用令牌端点；B2 面的失败重试策略不得把一次失败放大为对上游的重复验证请求。
 
 ### 补测.5 未验证项
 
@@ -369,4 +372,4 @@ Bearer error="invalid_token", resource_metadata="<nextcloud-url>/apps/mcp/.well-
 
 ### 补测.6 脱敏说明
 
-授权链接、`state`、`code_challenge`、回调参数值、令牌值均未记录。脱敏后的结果文件与请求台账在仓库外草稿目录，不入库。
+授权链接（含 `state` 与 `code_challenge`）曾写入草稿目录的文件并提供给所有者打开，一次性使用后已失效，文件已删除。PKCE verifier、授权码、回调参数值与令牌值从未落盘、从未打印。脱敏后的结果文件与请求台账在仓库外草稿目录，不入库。
