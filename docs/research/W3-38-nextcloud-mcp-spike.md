@@ -340,9 +340,9 @@ Bearer error="invalid_token", resource_metadata="<nextcloud-url>/apps/mcp/.well-
 - 回调参数：`code`、`state`、`iss`（与元数据的 `authorization_response_iss_parameter_supported` 一致）；`state` 核对通过。
 - 令牌端点：HTTP 200，196 字节；`token_type=Bearer`、`expires_in=3600`、`scope=mcp`。
 - **刷新令牌：没有请求 `offline_access` 也签发了 `refresh_token`。** 上游默认给客户端一个长期凭据。刷新流程本身未执行，授权码有效期未测（换令牌在数秒内完成）。
-- **「Allow」会在用户的个人设置里建立一条连接记录。** 上游源码 `OAuthController::consent` 把连接与授权码放在同一事务里建立；个人设置页面的文案是「MCP clients you signed in with OAuth. Revoking signs a client out at once.」。Master 未独立观察该记录在页面上的呈现；所有者随后在该列表执行撤销，令牌立即失效（实测项 3、5）。
+- **授权流程会在用户的个人设置里留下一条带刷新令牌的连接记录。** 分两步：上游源码 `OAuthController::consent` 在同一事务里建立用户的「已连接」状态与授权码；「Your connected clients」列表里的条目是随后换令牌时写入的授权记录（`OAuthStore`，含刷新令牌）。个人设置页面的文案是「MCP clients you signed in with OAuth. Revoking signs a client out at once; you can sign in again later.」。Master 未独立观察该记录在页面上的呈现；所有者随后在该列表执行撤销，令牌立即失效（实测项 3、5）。
 - **没有供客户端自助撤销的标准端点。** 上游源码 v1.4.0：发现元数据（`ServerMetadata`）未声明 `revocation_endpoint`，路由里与 OAuth 相关的只有 `authorize`、`consent`、`token` 三个。撤销入口是个人设置的「Revoke」，或以用户本人身份调用应用接口 `DELETE /apps/mcp/api/my/connections/{id}`；MCP 访问令牌能否用于该接口未验证。
-- 刷新令牌的有效期常量为 30 天，刷新时轮换（上游源码 `TokenLifetime::REFRESH_TTL`；未实测）。
+- 刷新令牌的有效期常量为 30 天，刷新时轮换（上游源码 `TokenLifetime::REFRESH_TTL`、`OAuthStore::rotate`；未实测）。
 
 **实测项 5 — 撤销（已验证）。** 入口是 MCP 应用的个人设置「Your connected clients」：对列表中的客户端执行撤销。上游 v1.4.0 源码中该按钮文案为「Revoke」，确认框文案称撤销后客户端立即退出登录。所有者操作的具体控件 Master 未独立观察；实测撤销后同一令牌立即 401（见实测项 3）。
 
