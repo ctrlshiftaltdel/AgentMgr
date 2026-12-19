@@ -3,9 +3,10 @@
 - 状态：Proposed（所有者在 Issue #107 评审中确认「受信页面认证方式」与「初始门禁默认表」之前，依赖本 ADR 的实现 Issue 不得派发）
 - 日期：2026-12-19
 - 代码基线：`origin/main` @ `594038d`（Issue #107 派发基线）
-- 上游基线：Nextcloud 实例安装的第三方应用「MCP for Cloud」，安装版本 **1.4.0**（上游仓库 `sintax-tech/mcp-for-nextcloud`）；该应用的服务开关当前未启用
+- 上游基线：Nextcloud 实例安装的第三方应用「MCP for Cloud」，安装版本 **1.4.0**（上游仓库 `sintax-tech/mcp-for-nextcloud`）；服务开关已启用（原「当前未启用」的记录已过时，见契约文档 U13；W3-38 §2、§4）
 - 关联：Epic #106（所有者决策）、Issue #107、#108（真实环境只读 Spike）、#109–#119（Phase 1/2 实现）；[ADR-001](ADR-001-product-boundary.md)、[task-state-machine](task-state-machine.md)、[threat-model](../security/threat-model.md)、[runtime-adapter](../contracts/runtime-adapter.md)、[nextcloud-governed-resource 契约](../contracts/nextcloud-governed-resource.md)
-- 证据标记约定：**【代码】**＝已由代码证实（`file:line`，基线 594038d）；**【上游】**＝已由上游文档证实（注明版本与出处）；**【部分】**＝部分证实；**【待 #108】**＝需真实环境验证，本期只冻结设计不声称事实
+- 证据标记约定：**【代码】**＝已由代码证实（`file:line`，基线 594038d）；**【上游】**＝已由上游文档证实（注明版本与出处）；**【部分】**＝部分证实；**【待 #108】**＝需真实环境验证，本期只冻结设计不声称事实；**【实测】**＝已由 #108 真实环境只读实测证实（出处标注 W3-38 报告章节，形如「W3-38 §3.10」）
+- 修订记录：2026-12-19（Issue #122）——依据 #108 实测（PR #121，合并提交 `e0bbd43`；报告 `docs/research/W3-38-nextcloud-mcp-spike.md`）修订：§1 上游事实、§3.1（回验端点、拒绝形态、uid 形态、来源地址归因）、§3.2（逐请求重读授权、上游默认授权表）、§3.3（能力映射三件套、操作词汇两层来源、版本来源、`grantAnyOf` 规则建议）、§3.4/§3.5（预览/`confirm`/`plan_state` 语义升级为实测）、§3.7（受信页面认证实测事实）、§3.9（Origin/Host 实测、checkout 例外参数）、§3.10（刷新令牌、响应体量预算）、§3.11（残余风险）、§5（TH-31…TH-36 已合入威胁模型）、§8、§10（第 7 项关闭；新增第 8/9 项）。ADR 状态仍为 Proposed
 
 ## 1. 背景
 
@@ -34,7 +35,7 @@
 2. 支持 Basic 与应用密码两种认证。
 3. 有连接资格（connection eligibility）、用户/组模块授权 `<module>.<operation>`、资源范围、系统标签排除。
 4. 所有非 `read` 操作发布时带 `confirm` 属性；不带 `confirm` 的调用是**预览**，部分工具还要求回传 `plan_state`。
-5. 服务开关未启用；连接资格、模块授权的确切字段名、`confirm`/`plan_state` 的确切载荷形状、OAuth 元数据端点形状均**待 #108 验证**。
+5. 服务开关已启用（原「未启用」记录过时；【实测】W3-38 §4：#108 探测全部走通）；连接资格（`tools/list` 按账号授权过滤，`mcp_guide` 明示 grants 已应用）、授权键封闭词汇（`GrantCatalog::CATALOG`）、`confirm`/`plan_state` 载荷形状、OAuth 元数据端点形状均已实测证实（【实测】W3-38 §3.2、§3.3、§3.8、§3.10、§3.11）。仍开放：Bearer 凭据端到端可用性与身份解析、应用密码与账号口令的差异（W3-38 §5；补测 Issue #123）。
 
 ## 2. 决策总览
 
@@ -65,38 +66,38 @@ B2 是 ADR-001 §2.3 的独立信任边界：**不复用** B1 的内部令牌适
 
 **决策**：
 
-1. 客户端每个请求携带用户自己的 Nextcloud 凭据。OAuth bearer 令牌走上游 OAuth 2.1 的验证路径；Basic/应用密码走上游的 Basic 认证路径。【上游 1.4.0；具体端点与响应形状**待 #108**】
-2. AgentMgr **逐请求**用原凭据向上游回验（不是本地验签）：得到 `uid` 与连接资格事实。回验失败即拒绝。上游不可达时 fail closed（503 语义），绝不降级放行——与内部令牌的 fail-closed 模型一致（`app/api/deps.py:115-118`）。
-3. `uid` → 治理主体：以 `(channel_type="nextcloud", external_user_id=<uid>)` 复合键查 `employee_channel_bindings`（`app/identity/channel_routing.py:306-311`），要求恰好一条、`status='active'`、`verified_at` 非空、员工 `active`、公司匹配；任一不满足即拒绝，对外文案不可区分（`app/identity/channel_routing.py:105,316-364`）。绑定由管理员在现有后台绑定页创建并核验（Epic 第 5 项）。
+1. 客户端每个请求携带用户自己的 Nextcloud 凭据。OAuth bearer 令牌由上游应用自有的验证器校验并绑定 MCP `resource` 受众；Basic/会话身份由 Nextcloud 核心解析。【实测】Basic（账号口令）对 OCS/`initialize`/`tools/list` 全通（200）；无凭据与无效 Bearer 均 401 且带 RFC 9728 `resource_metadata` 挑战（`scope="mcp"`）（W3-38 §3.1）。**Bearer 凭据下的端到端可用性与身份解析未验证**（W3-38 §5；补测 Issue #123）；应用密码与账号口令在 Basic 上的差异未实测。
+2. AgentMgr **逐请求**用原凭据向上游回验（不是本地验签）：得到 `uid` 与连接资格事实。回验失败即拒绝。**回验端点冻结为 OCS `cloud/user`**（【实测】一次请求同时返回 `data.id`、`enabled`、组数等回验事实，W3-38 §3.2）；核心 `X-User-Id` 响应头可作低成本旁证（实测值与 OCS 一致；注意它是 Nextcloud 核心为已认证响应统一附加的行为，**属核心实现细节而非上游应用契约**，W3-38 §3.2）。**回验成功判据必须解析 MCP 结果层**：上游把业务拒绝（无权模块/不存在路径/未知工具）表达为 **HTTP 200 + `isError` / JSON-RPC error**，只有认证失败才用 HTTP 401（【实测】W3-38 §3.7），不能只看 HTTP 状态码。上游不可达时 fail closed（503 语义），绝不降级放行——与内部令牌的 fail-closed 模型一致（`app/api/deps.py:115-118`）；503 的具体语义（`PolicyUnavailable` → 503 + `Retry-After: 1`）**源码吻合，未实测**（需上游策略不可用才触发，超出只读边界；W3-38 §4）。
+3. `uid` → 治理主体：以 `(channel_type="nextcloud", external_user_id=<uid>)` 复合键查 `employee_channel_bindings`（`app/identity/channel_routing.py:306-311`），要求恰好一条、`status='active'`、`verified_at` 非空、员工 `active`、公司匹配；任一不满足即拒绝，对外文案不可区分（`app/identity/channel_routing.py:105,316-364`）。**uid 形态【实测，W3-38 §3.2】**：OCS `data.id` 与核心 `X-User-Id` 均等于登录名（小写字符串）；大小写变体行为未测（不在只读边界内做失败探测），绑定匹配按**精确匹配**处理并记审计。绑定由管理员在现有后台绑定页创建并核验（Epic 第 5 项）。
 4. 通过后经 `resolve_employee_principal` 产出 `GovernancePrincipal`（`app/governance/principal.py:242-299`）。`identity_assurance` 取冻结枚举内的值（`app/governance/principal.py:49-51`）：OAuth bearer 回验成功 → `verified_signed_token`；Basic/应用密码回验成功 → `verified_session`。**不新增枚举值**（受冻结契约约束，`docs/contracts/governance-decision.schema.json`）。
 5. 拒绝语义：对外单一稳定错误码 + 单一文案（沿用 `REJECTION_MESSAGE` 模式，`app/identity/channel_routing.py:105`），具体原因只进审计 `details`；同一身份的重复拒绝在 60 秒窗口内去重（`app/identity/channel_routing.py:123,213-258`）。身份标识只记加盐 HMAC 哈希（§3.10）。
-6. **回验不被用作暴力破解中继**（TH-36）：B2 面必须按来源与身份哈希限流（失败计数、退避、封禁）；回验失败**不重试**（当次请求直接拒绝，由客户端自行决定是否换凭据重来）；部署上把真实客户端地址经受信代理头传给上游，并把上游的受信代理配置列为 #116/#117 的部署要求——否则上游看到的来源全是 AgentMgr 的地址，口令爆破会连坐所有正常用户。负向测试见 §5.2 TH-36。
+6. **回验不被用作暴力破解中继**（TH-36）：B2 面必须按来源与身份哈希限流（失败计数、退避、封禁）——这是第一道防线，不依赖上游节流兜底；回验失败**不重试**（当次请求直接拒绝，由客户端自行决定是否换凭据重来）。**来源地址归因【实测，W3-38 §3.13】**：上游核心节流器按「受信代理校正后的客户端 IP/子网」归因（仅当 `REMOTE_ADDR ∈ trusted_proxies` 才按 `forwarded_for_headers` 读转发链）。因此：(a) AgentMgr 转发时必须**追加（不得覆盖）**真实客户端地址到 `X-Forwarded-For`——覆盖会丢弃转发链，使上游把所有失败归因到 AgentMgr 出口地址，一次口令爆破会连坐全部用户；(b) 从上游回溯的代理链（宿主 nginx → AgentMgr）必须全部在 `trusted_proxies` 内；(c) 宿主 nginx 的 `proxy_set_header X-Forwarded-For $remote_addr` 指令**所属站点块**的核查列入 #116 的部署验收（若该指令位于 AgentMgr 流量经过的站点块，会丢弃到达 nginx 之前的转发链）；(d) 上游 OAuth 令牌端点有显式节流（`BruteForceProtection`），Basic 失败归核心会话处理。负向测试见 [threat-model.md](../security/threat-model.md) TH-36。
 
-**证据**：【代码】第 3/5 条（file:line 如上）；【上游】第 1/2 条（1.4.0 README）；第 1/2 条的回验端点与第 3 条的 `uid` 精确形态（用户 id 还是登录名、大小写敏感性）**待 #108 验证**。
+**证据**：【代码】第 3/5 条（file:line 如上）；【上游】第 1 条的认证路径分工（1.4.0 源码，W3-38 §3.1）；【实测】回验端点、`X-User-Id` 旁证、拒绝形态、uid 形态与归因机制（W3-38 §3.2、§3.7、§3.13）；Bearer 身份解析未验证（W3-38 §5，Issue #123）。
 
 ### 3.2 权限透传
 
 **决策**：
 
 1. 「谁能对哪个模块、操作、资源做什么」的**唯一来源是 Nextcloud**：上游应用的用户/组模块授权（`<module>.<operation>`）、资源范围、系统标签排除与原生 ACL。【上游 1.4.0】AgentMgr 不镜像、不同步、不维护第二份权限矩阵。
-2. 「上游已发布」是唯一的能力事实：AgentMgr 在会话建立时用回验后的凭据调用上游 `tools/list`，**只有上游对该用户发布的工具才进入 AgentMgr 目录**；上游未发布的工具，AgentMgr 直接以稳定错误码拒绝（`capability_not_granted` 语义），不进入 PDP。已发布才进入 `polset_nextcloud` 的评估（PDP 规则未命中同样拒绝，`app/governance/pdp.py:1482-1484`）。
+2. 「上游已发布」是唯一的能力事实：AgentMgr 在会话建立时用回验后的凭据调用上游 `tools/list`，**只有上游对该用户发布的工具才进入 AgentMgr 目录**；上游未发布的工具，AgentMgr 直接以稳定错误码拒绝（`capability_not_granted` 语义），不进入 PDP。已发布才进入 `polset_nextcloud` 的评估（PDP 规则未命中同样拒绝，`app/governance/pdp.py:1482-1484`）。**【实测】**`tools/list` 确按账号授权过滤（`mcp_guide` 明示 grants 与停用应用已应用；测试账号 102 个工具对应 12 个授权模块，W3-38 §2、§3.10），且上游**每次请求重读授权**（源码 `ToolRegistry` 逐请求重读，W3-38 §4）——上游撤销在上游侧即时生效；AgentMgr 目录在会话内的不回溯性见第 3 条。**上游默认授权表【实测，W3-38 §3.10】**：`read` 除 `logs.read` 外默认 Allow；全部写操作与 `_system.eligible` 默认 Deny；组授予只 Allow、个人覆盖可 Allow/Deny；LDAP 等非 Database 后端的组**不可**授予权限。该默认表是 #111 生成 `polset_nextcloud` v1.0.0 的输入。
 3. AgentMgr 叠加的门禁与用户无关（§4），因此**收窄不变式**成立：AgentMgr 的任何 allow 都以上游 allow 为前提。**上游撤销的感知时点**：PEP 的每次重验针对的是 AgentMgr 侧的策略版本与决策/Grant 绑定（`app/governance/pep.py:538-608`），它不知道上游撤销；上游撤销的实际生效路径是「转发被上游拒绝（401/403 语义）」＋「目录在下次重建（下会话）时不再包含该工具」。目录内未失效的旧目录条目在一个会话内不回溯生效。
 4. 上游授权失败（401/403 语义）按 §3.1 拒绝语义处理，不得转换为「无门禁放行」。
 5. **`resource_scope` 与数据分类的来源（服务端构造，客户端不可提供）**：`validate_resource_scope(require_concrete=True)` 要求至少一个资源或连接器、且至少一个数据分类（`app/governance/policies.py:688-786`）；`scope_is_subset` 要求数据分类是规则允许集合的子集（`app/governance/policies.py:797-823`）。透传模型下 AgentMgr **没有** Nextcloud 资源的数据分类事实，客户端又不能提供权威字段（`reject_client_asserted_identity`，`app/governance/principal.py:201-214`）。冻结：B2 在**服务端**构造**连接器级范围**——`scope_type="connector"`、`connector_ids=["conn_nextcloud_mcp"]`、`data_classifications` 取**连接器的部署配置常量**（建议初始 `["public","internal","confidential"]`；`restricted` 不在本期常量内：凡是按上游策略属于受限类的资源，其可见性由上游的资源范围与系统标签排除保证，AgentMgr 不伪造自己没有的分类事实；所有者可在部署配置中收紧该常量）。**不做逐资源 `res_*` 枚举**：现有范围模型是集合成员判断、不支持路径前缀，资源级收窄由上游资源范围负责；具体上游资源标识只作为**审计元数据**记录（§3.10），不进入 `resource_scope.resource_ids`（新建文件在调用前没有稳定 id，任何"逐资源先注册"的设计都会把授权变成可绕过的两段式）。
 
-**证据**：【上游】第 3 条（1.4.0 README）；【代码】PDP/PEP 的既有拒绝与版本绑定机制（file:line 如上）。上游 `tools/list` 的按用户过滤行为与目录缓存策略**待 #108 验证**。
+**证据**：【上游】第 3 条（1.4.0 README）；【代码】PDP/PEP 的既有拒绝与版本绑定机制（file:line 如上）；【实测】按用户过滤、逐请求重读授权与上游默认授权表（W3-38 §2、§3.10、§4）。上游无会话状态（`initialize` 不返回 `Mcp-Session-Id`，W3-38 §2），「目录缓存」即每会话重建。
 
 ### 3.3 能力命名
 
 **决策**：
 
-1. AgentMgr 能力标识固定为 `nextcloud.<definition.module>.<definition.operation>@x.y.z`，匹配既有冻结模式 `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*@[0-9]+\.[0-9]+\.[0-9]+$`（`app/governance/policies.py:71-73`）。**事实基础**【上游 1.4.0】：上游的**权限键**是 `<module>.<operation>` 形式（如 `files.read`、`mail.send`），但**工具名**是下划线风格（README 中的 `routines_create_meeting`、`files_image_view`、`mcp_status`、`mcp_guide` 等）；工具定义内部携带 `module` / `operation` 字段（源码 WriteGate 读取 `$definition['operation']`）。因此**能力名的来源是工具定义的 `module` / `operation` 字段，不是工具名**；客户端可见的工具 `name` **原样透传**（原名透传原则，Epic 架构摘要）并记入目录与审计。能力名 ≠ 工具名是本 ADR 的冻结事实。
-2. 版本段 `x.y.z`＝**上游应用自身的语义化版本**（本基线为 `1.4.0`）。来源是目录生成时观察到的上游版本；目录条目记录 `observed_at` 与版本来源 `upstream_self_reported`，只有管理员核实过的版本才能标 `operator_verified`（沿用 runtime-adapter §2.1/§2.2 的版本来源语义，`docs/contracts/runtime-adapter.md:54-72`）。
+1. AgentMgr 能力标识固定为 `nextcloud.<definition.module>.<definition.operation>@x.y.z`，匹配既有冻结模式 `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*@[0-9]+\.[0-9]+\.[0-9]+$`（`app/governance/policies.py:71-73`）。**事实基础**【上游 1.4.0】：上游的**权限键**是 `<module>.<operation>` 形式（如 `files.read`、`mail.send`），但**工具名**是下划线风格（README 中的 `routines_create_meeting`、`files_image_view`、`mcp_status`、`mcp_guide` 等）；工具定义内部携带 `module` / `operation` 字段（源码 WriteGate 读取 `$definition['operation']`）。因此**能力名的来源是工具定义的 `module` / `operation` 字段，不是工具名**；客户端可见的工具 `name` **原样透传**（原名透传原则，Epic 架构摘要）并记入目录与审计。能力名 ≠ 工具名是本 ADR 的冻结事实。**操作词汇有两层来源【实测，W3-38 §3.10】**：(a) **授权键**（管理员可授予的 `<module>.<operation>` 权限键）是**封闭集合**——`GrantCatalog::CATALOG`（v1.4.0，模块作者文档指明其为唯一词汇来源；逐模块清单见 W3-38 §3.10，含 `mail.messages`、`files.tags` 等非动词键）；(b) 工具定义的 `operation` 字段取值**非穷举**——v1.4.0 全部模块定义源码提取已见约 20 个值（构造函数文档只写「`read`，或它执行的写」，不构成封闭枚举；升级上游时须重新提取）。
+2. 版本段 `x.y.z`＝**上游应用自身的语义化版本**（本基线为 `1.4.0`）。来源是目录生成时观察到的上游版本；目录条目记录 `observed_at` 与版本来源 `upstream_self_reported`，只有管理员核实过的版本才能标 `operator_verified`（沿用 runtime-adapter §2.1/§2.2 的版本来源语义，`docs/contracts/runtime-adapter.md:54-72`）。**版本的可观测来源有两处【实测，W3-38 §3.3】**：`initialize.serverInfo.version` 与 `server/discover` 结果的 `_meta["io.modelcontextprotocol/serverInfo"]`（实测二者 name/version 一致）；`tools/list` 条目不带版本。`annotations.readOnlyHint` 是由 operation 派生的值（`readOnlyHint ⟺ operation==read`），只作目录生成的**初筛**信号，不是权威来源（W3-38 §3.10）。
 3. 上游升级后新版本产生**新的能力标识**；旧版本目录条目停用（不删除，保持审计可读）。策略规则可用 `@*` 通配或钉住版本（`capability_matches` 支持，`app/governance/policies.py:324-336`）；Grant 的 `tool_contract_version` 逐调用重验（`app/governance/pep.py:598-608`），上游版本漂移使旧 Grant 失效（TH-32）。
-4. 预览与确认是**两个能力**（§3.5）：`nextcloud.<module>.<operation>.preview@x.y.z`（无门禁读类）与 `nextcloud.<module>.<operation>@x.y.z`（受门禁写类），映射自同一上游工具的 `confirm` 属性两种调用形态。【部分：`confirm` 属性的确切字段形状待 #108】
-5. **`module` / `operation` 字段是否出现在 `tools/list` 条目中对客户端可见，是 #108 的必测项**。若不可见，能力映射就没有可靠来源——列为开放问题（§10.7），备选及其风险：(a) 管理面目录接口（管理员从上游应用侧导出模块/操作清单）：准确但引入运营依赖，升级时可能滞后；(b) 工具名前缀推断（`files_image_view` → module `files`）：零成本但**不可靠**，推断错误会把门禁类别分错（TH-35 的放大器），只能作为显式标注了风险的临时手段。两者都不能替代 `(a)` 的正式目录来源被确认前的发布冻结。
+4. 预览与确认是**两个能力**（§3.5）：`nextcloud.<module>.<operation>.preview@x.y.z`（无门禁读类）与 `nextcloud.<module>.<operation>@x.y.z`（受门禁写类），映射自同一上游工具的 `confirm` 属性两种调用形态。【实测】`confirm` 是 boolean 入参、**永不 `required`**；58 个非 `read` 工具全部携带（W3-38 §3.3）。
+5. **能力映射来源（已冻结；§10 第 7 项开放问题关闭）**【实测，W3-38 §3.3、§3.10】：`tools/list` 条目**不携带** `module`/`operation`/`version`/`_meta`（顶层键恰为 `annotations`/`description`/`inputSchema`/`name`/`title`；上游源码注释明言 grant 的 module、operation「留在服务端给 guide」）。映射来源冻结为**三件套**：(a) **按上游版本钉住的离线静态映射**（来源＝上游 README 工具表 + 工具定义源码 + `GrantCatalog::CATALOG`）；(b) **会话建立时用 `tools/list` 工具名做一致性校验**；(c) 用 `mcp_guide` 对抽查工具逐个核对（单工具文本含 `Module: … Grant operation: …` 行，102 个工具可全量枚举）。**「名称前缀推断」备选废弃**，反例：模块 `people` 的唯一工具是 `users_search`（前缀 `users`），按前缀推断会把它归进一个并不存在的 `users` 模块（W3-38 §2、§3.10）。**`grantAnyOf` 工具的能力命名规则（建议，待所有者确认，§10 第 9 项）**：一个工具一个能力，取工具定义的单值 `operation`（如 `files_share` → `nextcloud.files.share@1.4.0`）；`files_share`/`files_unshare` 定义恒为 `operation: 'share'` + `grantAnyOf: ['share','link']`，实际消费的授权键按入参解析（共享给个人/组 → `files.share`，创建公开链接 → `files.link`）并**记入审计元数据**（§3.10 第 4 条）；门禁类别按 `operation` 映射，`share` 与 `link` 在 §4 同属审批类，此例不受影响；#111 建目录时不得把 `grantAnyOf` 工具拆成多个能力名，除非所有者决定按授权键拆分。
 
-**证据**：【代码】能力模式与匹配（file:line 如上）；【上游】权限键 `<module>.<operation>`、下划线风格工具名、定义内 `module`/`operation` 字段（1.4.0 README 与源码注释 WriteGate）；字段可见性**待 #108**（§10.7）。
+**证据**：【代码】能力模式与匹配（file:line 如上）；【上游】权限键 `<module>.<operation>`、下划线风格工具名、定义内 `module`/`operation` 字段（1.4.0 README 与源码注释 WriteGate）；【实测】字段不可见、映射三件套、操作词汇两层来源、`grantAnyOf` 行为（W3-38 §2、§3.3、§3.10）。
 
 ### 3.4 生命周期映射
 
@@ -104,7 +105,7 @@ B2 是 ADR-001 §2.3 的独立信任边界：**不复用** B1 的内部令牌适
 
 1. **读操作不使用长寿命「会话任务」。重新论证后的替代形态：逐调用 governed 任务。** Epic 措辞「读操作＝无门禁、受会话预算约束」若落成"每会话一个长寿命读任务"，与既有预算/租约模型直接冲突：【代码】`start_attempt` 强制要求持有带 fencing token 的租约（`app/tasks/service.py:2966-3005`，`DEFAULT_LEASE_SECONDS = 300` 在 `:151`）；运行预算按**尝试开启至今的墙钟时间**累计——开放尝试的空闲时间同样计费（`_assert_task_budget` → `_attempt_runtime_elapsed`，`app/tasks/service.py:491-523,550-609`）；策略规则的 `max_runtime_seconds` 缺省 300（`app/governance/policies.py:530-541`）。三者叠加的后果：空闲超过 300 秒的会话任务，其租约会被恢复 Worker 按失联处理（`recover_expired_leases`，`app/tasks/worker.py:389`起），任务进入 `unknown` 并撤销 Grant；即便续租，墙钟预算也会在用户读与读之间的空闲中被耗尽。长寿命会话任务需要后台心跳续租与"空闲不计费"两项不存在的新机制，且语义上把"预算"从工作量变成了挂钟时长。
    **冻结形态**：读调用（含 `*.preview` 调用）**逐调用**创建 `governed_resource_access` 任务（无人工门禁，PDP 按读/预览规则放行），Grant 为 `single_use`、`max_calls=1`、`max_runtime_seconds=60`（显式设置，覆盖一次上游转发）、`ttl_seconds=300`（`max_runtime_seconds ≤ ttl_seconds` 的策略校验，`app/governance/policies.py:530-541`）。租约只覆盖"受理转发→上游返回"的几十秒窗口，不存在空闲计费与租约失效问题。「会话预算」的诚实落点是 **B2 面按身份哈希的限流**（与 TH-36 同一机制：每身份每窗口读调用上限、超限退避），而不是某个长寿命任务的内部计数器；任务级预算由策略规则承担（§4）。逐调用任务的行数开销（任务+决策+Grant+事件）在试点量级（20–100 人、交互式 MCP）可接受；被拒备选及取舍见 §7。
-2. **写操作**（上游非 `read`，带 `confirm`）：单次 `governed_resource_access` 任务。预览调用按读形态逐调用建任务（无门禁）；确认调用有自己的 governed 任务 + 门禁（§3.5）+ `recheck_execution`。Grant 为 `single_use`（默认即单次，`app/governance/grants.py:393`；有确认引用时强制单次，`app/governance/grants.py:535-540`），`recheck_execution` 在转发前消费确认与调用次数（`app/tasks/service.py:6885-6895`）。
+2. **写操作**（上游非 `read`，带 `confirm`）：单次 `governed_resource_access` 任务。预览调用按读形态逐调用建任务（无门禁）；确认调用有自己的 governed 任务 + 门禁（§3.5）+ `recheck_execution`。Grant 为 `single_use`（默认即单次，`app/governance/grants.py:393`；有确认引用时强制单次，`app/governance/grants.py:535-540`），`recheck_execution` 在转发前消费确认与调用次数（`app/tasks/service.py:6885-6895`）。【实测，W3-38 §3.3、§3.8】上游在确认调用时若状态已变化，不写任何东西并返回**新 plan**（`PlanChanged` 语义）——payload 哈希覆盖全部入参（§3.5 第 3 条），入参（含 `plan_state`）任何变化即哈希失配拒绝，与上游行为吻合。
 3. **任务角色与执行事实的产生者**【代码】：B1 的既有提交把 requester/owner/assignee/executor 全部置为解析出的同一主体（`app/api/rest/operations.py:372-385`）。冻结：B2 的读任务与写任务同样取 **requester = accountable owner = assignee = executor = 已解析的同一主体**（`person`；闭集先例 `app/tasks/intake.py:165-181,476-489`——客户端不能命名任何角色）；审批类任务的 approver＝目录解析（§3.4 第 6 条）。`start_attempt` / `mark_running` / `record_attempt_result` / `complete_task` 的操作者都是 **B2 执行器以该主体身份调用**——它就是绑定的 executor，`_require_execution_producer` 通过（`app/tasks/service.py:288-317`）；`complete_task` 的自证拒绝仅针对 `principal_type != "person"` 的执行者（`app/tasks/service.py:3956-3964`），人员主体不受影响，且仍须通过结构化证据验证与 `_assert_completion_authority`（`app/tasks/service.py:3967`）。`boundary = b2_pep` 的落点：当前核心服务不盖章，状态机文档要求每个 `execution.*` 事件携带 `boundary`（`docs/architecture/task-state-machine.md:65`）。实现上需要**对 `app/tasks/service.py` 做一处最小改动**：`_perform_transition` 虽有 `extra` 参数（`app/tasks/service.py:851-864`），但 `start_attempt` / `mark_running` / `record_attempt_result` 都没有把它对外暴露（`start_attempt` 内部写死 `extra={"attempt": …, "worker_id": …}`，`app/tasks/service.py:3117-3129`），B2 无法不经改动地传入 `boundary`。冻结要求：给这三个函数增加 `boundary` 透传（默认行为不变），B2 调用时传 `boundary="b2_pep"`，写入任务事件与审计 details。这是 **#112 的实现要求**；#112 的收窄路径已包含 `app/tasks/service.py`（仅确需最小改动、PR 逐处说明），该改动即属此列。
 4. **B2 边界事件的时点**（`docs/architecture/task-state-machine.md:53-59,97,104-109`）：`dispatch.accepted`（T23，`app/tasks/service.py:2966-3130`，绑定 `exec_*` 句柄，`3018-3023`）在 B2 执行器**接受该次受控转发请求**时写入；`execution.started` 在上游受理并开始处理时写入（`mark_running`，`app/tasks/service.py:3188-3235`）；`execution.completed` 在上游返回结果、进入 `verifying` 时写入（`record_attempt_result(outcome="completed")`，`app/tasks/service.py:3327-3341`）；`execution.failed`/`timed_out`/`lost`/`stopped` 按上游事实映射（`app/tasks/service.py:3304-3354`）。产生者固定为 B2 PEP/执行器（`b2_pep`），不是客户端、不是 Runtime Adapter。
 5. **B2 执行器的租约协议**【代码】：每任务一次——(a) **按任务 id 领取租约**：新增 `claim_specific_task(task_id, *, worker_id, execution_mode="governed_resource_access", lease_seconds=缺省 300)`（落点 `app/tasks/worker.py`，#112/#113 实现）。**为什么不是现有原语**：`claim_task` 是"领取优先级最高的下一个可受理任务"（`app/tasks/worker.py:161-315`：`Task.state == "queued"` 全队列扫描 + 模式过滤 + `SKIP LOCKED` + 公平排序 + owner 状态复核/升级 + 运行预算升级），**没有按任务 id 领取的参数**——B2 执行器要执行的是**自己刚创建的那一个任务**，用它会把队列里更早的同类任务（例如另一个用户已确认、尚未重试的写任务）租给 B2，而 B2 自己的任务没有租约、`start_attempt` 的 `_assert_lease`（`app/tasks/service.py:2824-2876`）直接失败；`acquire_recovery_lease`（`app/tasks/service.py:2878-2965`）则明确排除 `queued` 任务且要求受信服务/身份管理员主体，语义是崩溃恢复，不是同步领取。给 `claim_task` 加 `task_id` 过滤会把"队列公平领取"与"同步自执行领取"两种契约塞进同一函数、模糊其守卫语义（owner 升级、依赖检查、预算升级是否还适用），因此选择**新增独立入口**，复用同一套 TaskLease / fencing-token 签发逻辑（取该任务历史最大 fencing token + 1；存在已过期的未释放租约则先释放再签发更高 token）。**并发语义冻结**：任务行 `FOR UPDATE` 加载；只允许领取 `state="queued"` 的任务，否则 `task_invalid_transition` 拒绝——已 `dispatched` 且有活租约 → 拒绝（`task_lease_active` 语义）；已 `dispatched` 但租约过期 → **不静默重租**，拒绝并交由恢复路径（`acquire_recovery_lease` + `recover_expired_leases`）处理；同一 B2 worker 释放后再次领取自己的任务 → 允许，签发更高 fencing token；与轮询 Worker 抢同一行 → 行锁串行化，输者看到活租约即拒绝，fencing token 单调递增保证 stale token 永远写不进执行事实；领取时复核 owner 状态与 `execution_mode` 匹配（不代为升级，非 active 即拒绝）。(b) `start_attempt(worker_id, fencing_token, execution_ref="exec_*")`（T23）；(c) 上游转发在租约窗口内完成；仅当单次上游调用的预期时长可能超过租约窗口一半时才 `renew_lease`（`app/tasks/worker.py:320-355`；过期租约不可续，只能恢复）；(d) 结果写入后任务收口，`release_lease` 幂等释放（`app/tasks/worker.py:362-387`）。**与恢复 Worker 的并发**：租约使 B2 成为每任务唯一写者；`recover_expired_leases`（`app/tasks/worker.py:389`起）只处理租约已过期的任务——B2 进程在调用中途崩溃时，该任务按 `execution.lost → unknown` 失联处理并撤销 Grant（`execution_evidence_lost`），B2 不得以过期 fencing token 写任何执行事实（`renew_lease`/`release_lease` 均拒绝 stale token）。**任务级 `max_runtime_seconds` / `max_calls` / `max_cost_units` 由 B2 在 `submit_task` 时按匹配的已发布策略规则显式设置**（客户端不可设置；任务预算随后仍被决策钳制，`_clamp_budget`，`app/tasks/service.py:393-489`），不依赖缺省值。
@@ -116,12 +117,12 @@ B2 是 ADR-001 §2.3 的独立信任边界：**不复用** B1 的内部令牌适
 
 **决策**：
 
-1. **上游预览 / `confirm` / `plan_state` 的语义**【上游 1.4.0】：非 `read` 工具不带 `confirm` 的调用是预览（无副作用）；带 `confirm` 才执行；部分工具要求把预览产出的 `plan_state` 回传给确认调用。**AgentMgr 的门禁永远加在确认调用上**；预览调用只需 PDP allow（按 `*.preview` 能力，读类规则）。禁止在门禁未满足时转发任何带 `confirm` 的调用。
+1. **上游预览 / `confirm` / `plan_state` 的语义**【实测，W3-38 §3.3、§3.8；原「上游文档说明」升级为实测】：非 `read` 工具不带 `confirm` 的调用是预览（无副作用——实测恰好一次 `files_mkdir` 预览，只读核对确认零副作用）；带 `confirm` 才执行；**预览信封恒带 `requiresConfirmation: true`**；`confirm` **永不 `required`**；`plan_state` 是**不透明字符串**（README v1.4.0 说明其本质是对预览缓存身份的 HMAC；值形态本身部分验证），仅 **27 个工具**的入参要求回传；确认调用时状态已变化则上游返回新 plan（§3.4 第 2 条）。**AgentMgr 的门禁永远加在确认调用上**；预览调用只需 PDP allow（按 `*.preview` 能力，读类规则）。禁止在门禁未满足时转发任何带 `confirm` 的调用。
 2. **与 AgentMgr 确认/审批的组合规则**：门禁来源只有已发布的 `polset_nextcloud` 策略文档（数据，`required_confirmation` / `required_approval`，`app/governance/policies.py:271-272`）；上游 `confirm` 属性只是**目录生成的输入信号**（决定一个工具是否拆出 `*.preview` 能力），不是运行时门禁依据（TH-35：上游版本漂移可能改变 confirm 语义）。PDP 的组合求值顺序固定（先确认后审批，`app/governance/pdp.py:1589-1693`）；`delete`/`share`/`link`/`send` 类按 §4 可同时要求确认与审批（两个字段同时为 true，PDP 顺序求值，缺一进 `needs_confirmation`/`needs_approval`）。
 3. **payload 哈希覆盖**：RFC 8785 JCS 规范化 SHA-256（`app/governance/policies.py:209-255`）。确认/审批绑定的 payload 哈希覆盖**完整上游调用参数对象**：工具名、全部参数（含目标资源引用）、`confirm` 标志与 `plan_state` 回传值，再叠加任务 `execution_payload`（goal、resource_scope、requested_capabilities、execution_mode，`app/tasks/service.py:1838-1848`）。确认创建后参数或 `plan_state` 任何变化 → `payload_hash_mismatch` 拒绝并 `confirmation.rejected`（`app/tasks/service.py:6255-6265,6327-6352`）；一次性消费防重放（`app/governance/grants.py:967`；`app/tasks/service.py:6424-6432`）。
 4. 确认人资格：requester 或 accountable owner（`_confirmer_authorized`，`app/tasks/service.py:6180-6184`）；审批人独立且必须等于目录解析出的配置审批人（`app/tasks/service.py:6532-6549`）。默认审批人解析沿用现有目录规则（请求人经理 → 同公司管理/财务/行政），解析不到 fail closed。`TaskEvidenceVerifier` 保证只有本任务的、未消费的、未过期的、由合格确认人满足的确认才能通过 PEP（`app/tasks/service.py:6685-6780`）。
 
-**证据**：【代码】PDP/PEP/确认/审批机制（file:line 如上）；【上游】confirm/预览/`plan_state` 语义（1.4.0 README）；字段级形状**待 #108**。
+**证据**：【代码】PDP/PEP/确认/审批机制（file:line 如上）；【实测】confirm/预览/`plan_state` 语义与载荷形状（W3-38 §3.3、§3.8；`plan_state` 具体值形态部分验证）。
 
 ### 3.6 确认的渠道绑定
 
@@ -141,9 +142,9 @@ B2 是 ADR-001 §2.3 的独立信任边界：**不复用** B1 的内部令牌适
 **推荐方案（Recommendation）：Nextcloud 二次验证；推荐顺序 B → A → C（按凭据敏感性排序）**。受信页面由 AgentMgr 提供、挂在 `<agentmgr-host>`（或同源拦截后的路径）之下；决策人须证明其 Nextcloud 身份后才能看到并提交决定：
 
 1. 页面后端要求决策人完成一次 Nextcloud 身份证明，AgentMgr 用该证明向上游回验得到 `uid`（复用 §3.1 的回验与绑定解析），要求解析出的员工 == 该任务的 `approver_employee_id` / 合格确认人（`record_approval` 已强制实际审批人 == 配置审批人，`app/tasks/service.py:6538-6549`）。
-2. 具体形态与推荐顺序（**待 #108 验证**上游能力后由所有者拍板；#108 的实测项 9/11 正是对 (a)(b) 两条路径的可行性确认）：
-   - **B（推荐首选）：OAuth 授权码流程**——AgentMgr 作为上游 OAuth 的（可能需要注册的）客户端发起授权码 + PKCE 流程，回验取 `uid`。**推荐理由：凭据敏感性最低**——AgentMgr 进程只接触受众受限的短时授权码/令牌，不接触任何长效凭据。代价：需要管理员在上游注册一个客户端应用（一次性配置；与「AgentMgr 不持有 Nextcloud 特权凭据」不冲突，公共客户端无秘密），决策人多一次登录交互。
-   - **A（次选）：同源会话核验**——决策人在浏览器里已登录 Nextcloud；受信页面经同源反向代理读取该会话状态并由 AgentMgr 回验（利用 Epic 决策 1 的同源拓扑，用户无感知）。**必须知情的风险**：这条路径实际是让 AgentMgr 进程**短暂持有浏览器的 Nextcloud 会话凭据**（cookie）并转交上游核验——完整交互会话的权限大于 MCP 受众令牌与应用密码，一旦在内存窗口内泄漏，影响面是整个上游账号会话。若所有者选择 A，缓解为：凭据仅在请求处理期驻留内存、不落盘、不进缓存、不进日志，核验完成后立即丢弃；只转发到上游的会话核验端点，不用于任何其它上游调用。前提：上游/宿主暴露可核验会话身份的端点（待 #108）。
+2. 具体形态与推荐顺序（上游能力已由 #108 实测——实测项 9/11，W3-38 §3.9、§3.11；选择与降级顺序仍待所有者拍板）：
+   - **B（推荐首选）：OAuth 授权码流程**——AgentMgr 作为上游 OAuth 的（可能需要注册的）客户端发起授权码 + PKCE 流程，回验取 `uid`。**推荐理由：凭据敏感性最低**——AgentMgr 进程只接触受众受限的短时授权码/令牌，不接触任何长效凭据。代价：需要管理员在上游注册一个客户端应用（一次性配置；与「AgentMgr 不持有 Nextcloud 特权凭据」不冲突，公共客户端无秘密），决策人多一次登录交互。**时序含「上游登录 / consent」一跳【实测，W3-38 §3.11】**：受信页面把决策人带到上游页面完成登录与 consent 批准，回跳后 AgentMgr 才能核验。**审计语义**：上游 consent 属于**身份证明与凭据签发**步骤，治理决定仍在受信页面完成（Epic 第 3 项）——二者在审计中分开记录（上游授权事件 vs 受信页面决定事件），语义在 #114 前定稿。实测：上游自托管 OAuth 客户端的静态要素齐备（发现链完整；PKCE 仅 `S256`、纯公共客户端 `token_endpoint_auth_methods=["none"]`、RFC 客户端元数据发现 `client_id_metadata_document_supported=true`）；端到端授权流程未走（需所有者一次浏览器授权）。
+   - **A（次选）：同源会话核验**——决策人在浏览器里已登录 Nextcloud；受信页面经同源反向代理读取该会话状态并由 AgentMgr 回验（利用 Epic 决策 1 的同源拓扑，用户无感知）。**必须知情的风险**：这条路径实际是让 AgentMgr 进程**短暂持有浏览器的 Nextcloud 会话凭据**（cookie）并转交上游核验——完整交互会话的权限大于 MCP 受众令牌与应用密码，一旦在内存窗口内泄漏，影响面是整个上游账号会话。**【实测，W3-38 §3.11】**上游匿名响应的 `Set-Cookie` 全部 `Secure`、`HttpOnly`、`SameSite`（Lax/Strict）、`Path=/`（会话 cookie、`oc_sessionPassphrase`、`__Host-nc_sameSiteCookielax/strict`）——同源部署下浏览器必然把这些 cookie 发给 AgentMgr 页面，`HttpOnly` 只挡 JS 读取、不妨碍服务端转交；上游源码证实 MCP 端点接受会话身份（`authenticate()` 先取会话用户）。**实际「浏览器登录 + 转交核验出 uid」未测**（需所有者配合）；**本方案的凭据敏感性顾虑不因实测结果减轻**。若所有者选择 A，缓解为：凭据仅在请求处理期驻留内存、不落盘、不进缓存、不进日志，核验完成后立即丢弃；只转发到上游的会话核验端点，不用于任何其它上游调用。
    - **C（兜底，不推荐为最终态）：现有共享令牌登录 + Nextcloud 应用密码二次输入核验**。实现最薄，但把凭据输入引入决策页面（凭据经过页面后端，扩大 §3.10 的暴露面），仅作为 A/B 均不可行时的降级。
 3. 会话安全沿用现有机制：签名 HttpOnly + SameSite cookie、短期 TTL（`app/api/admin_auth.py:127-149,238-246`）；决策动作一次性、绑定 payload 哈希、防重放（`satisfy_confirmation` 已有）。
 
@@ -152,7 +153,7 @@ B2 是 ADR-001 §2.3 的独立信任边界：**不复用** B1 的内部令牌适
 | 方案 | 身份强度 | AgentMgr 持有的凭据（敏感性） | 实现成本 | 主要风险 |
 |---|---|---|---|---|
 | B OAuth 授权码 | 高 | 授权码/短时令牌（受众受限；**最低**） | 中高（需注册客户端） | 多一次登录交互；依赖上游 OAuth 客户端注册 |
-| A 同源会话核验 | 高 | **完整交互会话 cookie（最高）**，内存短持有 | 中（依赖上游端点，待 #108） | 凭据敏感性最高；上游无核验端点则不可行 |
+| A 同源会话核验 | 高 | **完整交互会话 cookie（最高）**，内存短持有 | 中（上游 MCP 端点接受会话身份【实测/源码，W3-38 §3.11】；实际转交链路未测） | 凭据敏感性最高（顾虑保留） |
 | C 共享令牌 + 应用密码核验 | 中 | 应用密码明文经过页面后端 | 低 | 凭据暴露面扩大；共享令牌仍可转述 |
 | D 维持现状（仅共享令牌登录） | 低 | 无新增 | 无 | **被拒**：不能证明审批人身份（TH-34） |
 
@@ -174,13 +175,13 @@ B2 是 ADR-001 §2.3 的独立信任边界：**不复用** B1 的内部令牌适
 **决策**：
 
 1. Nextcloud 宿主的反向代理把 MCP 协议端点（`<nextcloud-url>/apps/mcp/`）路由到 AgentMgr（`<agentmgr-host>`）；客户端看到的地址与授权服务器不变（Epic 决策 1）。所有入口一致：**直连上游 MCP 端点必须在所有入口被阻断**，否则任务与审计记录 `governed_bypass_possible`（`docs/architecture/task-state-machine.md:50`）。
-2. **Host / Origin 处理**【代码】：AgentMgr MCP 传输层启用 DNS-rebinding 防护，`Host` 必须命中 `AJAIMGR_MCP_ALLOWED_HOSTS`（`app/api/mcp/server.py:81,570-594`），Origin 白名单由允许 Host 派生（http/https 两种 schemes，`585-589`）。部署要求：反向代理**原样转发 `Host`**（客户端可见的 `<nextcloud-host>`），并把该 Host 加入允许列表；代理设置 `X-Forwarded-Proto=https`，AgentMgr 不信任其它转发头。禁止在代理层改写 Host 为内部名（会让 Origin 校验与授权服务器的同源性失真）。**挂载路径与代理转发路径的关系**：B2 面保持客户端可见的 `/apps/mcp/` 原路径——代理原样转发路径、不改写，AgentMgr 把该路径映射到 B2 处理器；改写路径会破坏「客户端看到的地址不变」并使审计中的路径语义失真。
-3. **AgentMgr → 上游的路径**：必须走**非拦截路径**（宿主内部直连：内部监听地址 / 宿主回环 / 独立内部端口），绝不经公网反向代理绕回，否则「执行器 → 上游」会再次被路由回 AgentMgr 形成拦截环，且无法区分「透传调用」与「客户端直连」。上游端点的内部形态（内部端口/监听地址）**待 #108**；#116/#117 负责部署证据。
+2. **Host / Origin 处理**【代码】：AgentMgr MCP 传输层启用 DNS-rebinding 防护，`Host` 必须命中 `AJAIMGR_MCP_ALLOWED_HOSTS`（`app/api/mcp/server.py:81,570-594`），Origin 白名单由允许 Host 派生（http/https 两种 schemes，`585-589`）。部署要求：反向代理**原样转发 `Host`**（客户端可见的 `<nextcloud-host>`），并把该 Host 加入允许列表；代理设置 `X-Forwarded-Proto=https`，AgentMgr 不信任其它转发头。禁止在代理层改写 Host 为内部名（会让 Origin 校验与授权服务器的同源性失真）。**【实测，W3-38 §3.5】**上游只校验 `Origin`（与授权服务器地址比较 scheme/host/port；外域 `Origin` → **403** 空 body），**不校验 `Host`**（外域 `Host` 仍 200）；同源 `Origin` 与无 `Origin` 均 200。因此「原样转发 `Host`」的理由是**同源语义**（保持 `Origin` 与授权服务器 URL 的同源关系），而非上游强制——Host 改写不会在上游失败，但本条的转发要求不变。**挂载路径与代理转发路径的关系**：B2 面保持客户端可见的 `/apps/mcp/` 原路径——代理原样转发路径、不改写，AgentMgr 把该路径映射到 B2 处理器；改写路径会破坏「客户端看到的地址不变」并使审计中的路径语义失真。
+3. **AgentMgr → 上游的路径**：必须走**非拦截路径**（宿主内部直连：内部监听地址 / 宿主回环 / 独立内部端口），绝不经公网反向代理绕回，否则「执行器 → 上游」会再次被路由回 AgentMgr 形成拦截环，且无法区分「透传调用」与「客户端直连」。上游端点的内部形态（内部端口/监听地址）#108 未覆盖（W3-38 §5），仍由 #116/#117 部署证据。【实测，W3-38 §3.5】上游不校验 `Host`、无 `Origin` 放行——AgentMgr 的内部直连**不带 `Origin` 天然通过**，无需伪造浏览器头。
 4. B2 面挂载：独立于 B1 的 `/mcp` 挂载（`app/api/mcp/server.py:641-650`）与内部令牌适配器；B2 面的传输安全仍复用同一 `_transport_security_settings` 机制，但认证层替换为 §3.1 的凭据回验（#109/#110/#112 实现）。
 5. 负向证据要求：从每个入口（客户端网络、宿主本机、AgentMgr 主机）直连上游 MCP 协议端点必须失败或被重定向到治理路径；证据进入 #117 验收。
-6. **checkout 文件直传通道是有意例外，且是所有者知情项**【上游 1.4.0】：上游除 MCP 协议端点外还有 `GET/PUT/POST /apps/mcp/checkout/{token}` 文件直传通道，其 `{token}` 由工具调用签发。按本拓扑只拦截协议端点，文件字节在客户端与 Nextcloud 之间直达——**不经 AgentMgr、不进 AgentMgr 审计**。冻结立场：治理发生在**令牌签发**——签发该 token 的上游工具调用按**其操作类别**受治理（读类：无人工门禁但留审计；写类：走 §3.5 全门禁；签发下载令牌的调用很可能属读类，**确切类别待 #108**），传输本身是记录在案的例外；残余风险＝签发后的 token 泄露（持有 token 者可在 TTL 内直传）、TTL 与大小上限的确切值**待 #108**。取舍：若也拦截 checkout，文件内容将流经 AgentMgr（带宽/存储/隐私面扩大，且与「凭据透传、轻量治理面」的定位冲突）；不拦截则治理与审计覆盖不到文件字节本身（审计只有元数据：签发调用的门禁记录、能力、资源标识哈希）。#117 的验收必须与所选立场对应：按例外处理时，负向证据只覆盖协议端点，checkout 例外写入商用就绪记录的剩余风险；若所有者要求拦截，#116/#117 增加该通道的路由与验收。该决定列入 §10.6。
+6. **checkout 文件直传通道是有意例外，且是所有者知情项**【上游 1.4.0 + 实测，W3-38 §3.12】：上游除 MCP 协议端点外还有 `GET/PUT/POST /apps/mcp/checkout/{token}` 文件直传通道，其 `{token}` 由工具调用签发。按本拓扑只拦截协议端点，文件字节在客户端与 Nextcloud 之间直达——**不经 AgentMgr、不进 AgentMgr 审计**。冻结立场：治理发生在**令牌签发**——签发该 token 的上游工具调用按**其操作类别**受治理：【实测】签发下载 + 上传链接的 `files_checkout` 是**非 `read` 写类**（权限键 `files.edit`、`destructiveHint=true`，走 §3.5 全门禁）；`files_upload`（权限键 `files.create`）在 `confirm: true` 后返回 `uploadUrl`，同为确认调用。传输本身是记录在案的例外。**实测参数（写入残余风险记录，§3.11 第 6 条）**：下载令牌 TTL 5 分钟 / 上传 15 分钟（源码常量 300s / 900s）；**单次使用**；绑定「用户 + 文件 + 当前 ETag」；大小上限＝管理员可配 `checkout-limit`（MiB）与 PHP `post_max_size` 取小；checkout 路由**公开、无 CSRF**（上游源码注释：path 里的 token 就是凭据——**令牌即凭据**）；无效令牌 GET → 404。取舍：若也拦截 checkout，文件内容将流经 AgentMgr（带宽/存储/隐私面扩大，且与「凭据透传、轻量治理面」的定位冲突）；不拦截则治理与审计覆盖不到文件字节本身（审计只有元数据：签发调用的门禁记录、能力、资源标识哈希）。#117 的验收必须与所选立场对应：按例外处理时，负向证据只覆盖协议端点，checkout 例外写入商用就绪记录的剩余风险；若所有者要求拦截，#116/#117 增加该通道的路由与验收。该决定列入 §10 第 6 项。
 
-**证据**：【代码】Host/Origin 机制（file:line 如上）；【部分】上游内部端点形态**待 #108**；部署阻断证明**待 #116/#117**。
+**证据**：【代码】Host/Origin 机制（file:line 如上）；【实测】Origin 校验（外域 403）、Host 不校验、无 `Origin` 放行、checkout 参数（W3-38 §3.5、§3.12）；上游内部端点形态未验证（W3-38 §5，#116/#117）。
 
 ### 3.10 凭据与审计
 
@@ -188,10 +189,11 @@ B2 是 ADR-001 §2.3 的独立信任边界：**不复用** B1 的内部令牌适
 
 1. **不落库**：Nextcloud 凭据（bearer 令牌、Basic 头、应用密码）只存在于请求处理期间；不写入任何表、迁移、日志、审计 `details`、Trace、任务 payload、确认/审批引用或错误响应。`tasks.payload` 与审计只记录哈希与元数据。现有先例：审计身份只记加盐 HMAC 哈希（`app/identity/channel_routing.py:150-176`）；审计字段白名单（`app/security/gateway.py:110-124`）；日志禁止项（`docs/DEPLOYMENT-REQUIREMENTS.md` §7）。
 2. **进程内缓存**：只允许以**凭据的 HMAC-SHA256** 为键的短 TTL 缓存；缓存的**值是回验结果**（uid、连接资格、回验时间），**不是凭据本身**。盐来自部署注入的专用环境变量（沿用 `AJAIMGR_IDENTITY_HASH_SALT` 的模式，`app/identity/channel_routing.py:109,150-162`）；盐缺失时禁止缓存（宁可每请求回验，不得退化出可被离线爆破的键）。TTL 建议初始 30 秒、上限 60 秒；回验失败立即失效对应条目；进程重启即全失效。禁止把缓存序列化到磁盘或跨进程共享。
-3. **上游转发**：B2 执行器向上游转发时使用原凭据（透传）；转发失败不得重试到凭据过期之后；`recheck_execution` 与转发在同一请求处理期内完成，凭据不跨请求滞留（读会话缓存的是回验结果，转发仍用当次请求带来的原凭据——客户端每次 MCP 调用都带凭据，这是透传模型的前提【上游 1.4.0 的客户端认证模型，待 #108 确认令牌生命周期】）。
-4. **审计内容**：记录调用元数据——工具 `name` 与 `nextcloud.<module>.<operation>` 能力标识（§3.3）、`call_id`、`task_id`/`grant_id`/`decision_id`、`conn_nextcloud_mcp` 连接器标识与**上游资源标识（id 或加盐哈希）作为审计元数据**（仅描述"动了哪个资源"，不构成授权范围——授权范围是连接器级，见 §3.2 第 5 条）、结果稳定码、字节数/条数等粗粒度计数；**不记录**文件名、文档内容、文件正文、用户数据字段值。读结果回传给客户端属于 MCP 响应，不属于审计。
+3. **上游转发**：B2 执行器向上游转发时使用原凭据（透传）；转发失败不得重试到凭据过期之后；`recheck_execution` 与转发在同一请求处理期内完成，凭据不跨请求滞留（读会话缓存的是回验结果，转发仍用当次请求带来的原凭据——客户端每次 MCP 调用都带凭据，这是透传模型的前提）。**【实测，W3-38 §3.11】上游授权服务器支持刷新令牌**（发现元数据 `grant_types` 含 `refresh_token`；PKCE 仅 `S256`、纯公共客户端）——即客户端可**长期持有凭据**并自行刷新；AgentMgr 逐请求只见到当次请求携带的访问凭据，不存储、不代管刷新令牌（第 1 条不落库不变式覆盖一切凭据形态）。
+4. **审计内容**：记录调用元数据——工具 `name` 与 `nextcloud.<module>.<operation>` 能力标识（§3.3）、`call_id`、`task_id`/`grant_id`/`decision_id`、`conn_nextcloud_mcp` 连接器标识与**上游资源标识（id 或加盐哈希）作为审计元数据**（仅描述"动了哪个资源"，不构成授权范围——授权范围是连接器级，见 §3.2 第 5 条）、结果稳定码、字节数/条数等粗粒度计数；**不记录**文件名、文档内容、文件正文、用户数据字段值。读结果回传给客户端属于 MCP 响应，不属于审计。对 `grantAnyOf` 工具，**实际消费的授权键按入参解析后记入审计元数据**（§3.3 第 5 条的建议规则，待所有者确认）。
+5. **响应体量预算**【实测，W3-38 §3.6】：`tools/list` 响应实测约 **159 KB**（102 工具）、`mcp_guide`（无参）实测约 **108 KB**，是本期观测到的最大上游响应面；`files_list` 无分页与截断机制（响应体量随目录内容线性增长）。因此**目录生成与 `mcp_guide` 等大响应工具的转发必须设响应体量预算**（上限可配、超限拒绝并记审计），防止大响应拖垮治理面或被用作资源耗尽向量（TH-24、TH-36 的限流之外叠加单响应上限）。
 
-**证据**：【代码】HMAC 哈希/白名单/fail-closed 先例（file:line 如上）；缓存与转发的实现归 #109；本条冻结其必须满足的不变式。
+**证据**：【代码】HMAC 哈希/白名单/fail-closed 先例（file:line 如上）；缓存与转发的实现归 #109；本条冻结其必须满足的不变式；【实测】刷新令牌与响应体量（W3-38 §3.6、§3.11）。
 
 ### 3.11 残余风险
 
@@ -200,6 +202,7 @@ B2 是 ADR-001 §2.3 的独立信任边界：**不复用** B1 的内部令牌适
 3. **凭据透传的固有暴露**：凭据经过 AgentMgr 进程内存（虽不落库）。进程被攻破时窗口内的凭据可被读取；短 TTL 缓存、不序列化、最小日志面（§3.10）把窗口压到最小，但不能归零（TH-31）。
 4. **上游是快速迭代的第三方应用**：`confirm`/`plan_state`/目录语义可能在升级后变化；本 ADR 要求每条上游事实注明版本与出处，升级必须重跑 #108 的核对清单并复审目录与策略（TH-32）。
 5. **读内容不进审计≠读不受治理**：读结果内容只出现在 MCP 响应；审计只有元数据。内容保密性完全依赖上游 ACL 与传输 TLS；AgentMgr 不提供内容级 DLP。
+6. **checkout 直传通道的残余风险（实测参数，W3-38 §3.12）**：签发后的 token 一旦泄露，持有者即可在 TTL 内不经治理面直传——下载令牌 5 分钟 / 上传 15 分钟、**单次使用**、绑定「用户 + 文件 + 当前 ETag」，大小上限为 `checkout-limit`（MiB，管理员可配）与 PHP `post_max_size` 取小；checkout 路由**公开、无 CSRF，令牌即凭据**。TTL/单次/绑定把泄露窗口压到最小，但字节本身不经 AgentMgr、不进审计（§3.9 第 6 条的治理例外，§10 第 6 项由所有者知情确认）。
 
 ### 3.12 自动开通（只记录扩展点）
 
@@ -226,7 +229,7 @@ Epic 决策 4 的三类默认，落成策略文档建议如下（完整可解析
 
 ## 5. 威胁映射与负向测试清单
 
-`docs/security/threat-model.md` 现有 **TH-01…TH-30**（其 §1.3 自述 30 项；Issue #107 所写「TH-01…TH-24，可新增 TH-25 起」中的 TH-25…TH-30 已被既有内容占用，故本 ADR 的新增编号从 **TH-31** 起）。本 ADR 不修改 `threat-model.md`（不在允许路径内）；下表是映射与**候选新条目**，待后续文档任务合入。每条负向测试在实现 Issue 落地时必须真实运行并记录命令/退出码/SHA。
+`docs/security/threat-model.md` 现有 **TH-01…TH-36**：TH-01…TH-30 为既有条目；**TH-31…TH-36（Nextcloud 受治理资源接入）已于 2026-12-19（Issue #122）按本 ADR 冻结点合入该文档**，条目全文以 [threat-model.md](../security/threat-model.md) §2 为准，本 ADR 不再重复候选文本。下表是本 ADR 冻结点到威胁的映射。每条负向测试在实现 Issue 落地时必须真实运行并记录命令/退出码/SHA。
 
 ### 5.1 映射到既有威胁
 
@@ -238,21 +241,16 @@ Epic 决策 4 的三类默认，落成策略文档建议如下（完整可解析
 | 生命周期 §3.4 | TH-06（Grant 重放）、TH-12（取消竞态）、TH-25/TH-26/TH-27（决策重放/Grant 越界/模式混淆） | 单次写 Grant；`recheck_execution` 要求 dispatched/running；终态撤 Grant；事件产生者固定 B2 | ⑩用已消费/过期/撤销 Grant 转发 → `grant_consumed`/`grant_expired`/`grant_revoked`；⑪`queued` 任务直接 recheck → `task_invalid_transition`；⑫读调用超过任务 `max_calls`/运行预算 → `budget_exceeded`；⑬B2 之外的主体写 `dispatch.accepted` → 状态机拒绝 |
 | 租约与预算 §3.4 | TH-06、TH-13（失联对账）、TH-24（资源耗尽） | B2 租约协议（claim/renew/release + fencing token）；墙钟预算显式设置；恢复 Worker 只处理过期租约 | ㊵以过期 fencing token 调 `renew_lease`/`release_lease`/写执行事实 → `task_fencing_token_stale`/`task_lease_not_held`；㊶B2 进程在调用中途崩溃、租约过期后 → 恢复 Worker 按 `execution.lost → unknown` 处理、Grant 同事务撤销（`execution_evidence_lost`），B2 不得复活该任务；㊷运行预算耗尽后再接受转发请求 → `budget_exceeded` 且无上游副作用 |
 | 门禁组合 §3.5 | TH-08/TH-28（自审）、TH-09（审批绕过）、TH-10（payload 重放）、TH-23（注入业务参数） | 门禁只在已发布策略；确认绑定全参数+`plan_state` 哈希；审批人独立且==配置审批人 | ⑭owner 确认自己的任务 → `task_confirmation_actor_invalid`；⑮审批人==requester/owner/executor → `self_approval_forbidden`；⑯确认后改参数/`plan_state` → `payload_hash_mismatch` + `confirmation.rejected`；⑰重放已消费确认 → `replay_detected`；⑱`awaiting_approval` 任务请求转发 → `approval_missing`；⑲文档内容含注入指令试图改参 → 参数变化即哈希失配拒绝 |
-| 渠道绑定 §3.6 | TH-10、TH-34（新，见 5.2） | `web` 绑定；满足与消费渠道校验；微信不能 satisfy | ⑳`channel="wechat"` 或省略渠道 satisfy `web` 绑定确认 → `task_confirmation_channel_mismatch`；㉑MCP 工具调用满足确认 → 拒绝；㉒消费渠道不符 → `task_confirmation_channel_mismatch` |
+| 渠道绑定 §3.6 | TH-10、TH-34（见 5.2 / threat-model.md §2） | `web` 绑定；满足与消费渠道校验；微信不能 satisfy | ⑳`channel="wechat"` 或省略渠道 satisfy `web` 绑定确认 → `task_confirmation_channel_mismatch`；㉑MCP 工具调用满足确认 → 拒绝；㉒消费渠道不符 → `task_confirmation_channel_mismatch` |
 | 通知 §3.8 | TH-24（资源耗尽） | Outbox 去重键；退避上限；白名单字段 | ㉓同一门禁事件重复入队 → 单条通知；㉔投递失败达上限 → `failed` 且带内仍在；㉕通知 payload 含禁字段 → 构造断言拒绝 |
 | 拓扑 §3.9 | TH-14（本地绕行）、TH-15（共享管理员令牌） | 同源拦截；Host/Origin 白名单；B2 不复用内部令牌 | ㉖各入口直连上游 MCP 端点 → 全部阻断（#117 负向证据）；㉗内部令牌调 B2 面 → 401/403；㉘Host 不在白名单 → 传输层拒绝；㉙Host 被代理改写 → Origin 校验失败（部署负向） |
 | 凭据与审计 §3.10 | TH-17（凭据泄漏）、TH-20（审计篡改） | 不落库；HMAC 键短 TTL 缓存；审计白名单+哈希 | ㉚构造含合成凭据的请求/异常 → 日志/审计/Trace/错误响应/DB 均无原值；㉛缓存键非 HMAC 或 TTL 超限 → 实现评审断言拒绝；㉜审计含文件内容/文件名 → 断言不存在 |
 | 残余风险 §3.11 | TH-14 | `governed_bypass_possible` 如实记录 | ㉝阻断未证明期间的任务/审计记录缺该标记 → 断言失败 |
 | 自动开通 §3.12 | TH-01/TH-02 | 无实现无开关 | ㉞确认无任何自动创建绑定路径（代码评审 + 配置扫描断言） |
 
-### 5.2 候选新增威胁（TH-31 起，待合入 threat-model.md）
+### 5.2 新增威胁（已合入 threat-model.md）
 
-- **TH-31 凭据经治理面的泄漏/滞留**：透传模型使凭据流经 AgentMgr 进程。缓解＝§3.10 全部不变式（不落库、HMAC 键短 TTL 缓存只存回验结果、不序列化、白名单审计）。负向测试＝㉚/㉛/㉜ + 进程内存转储审查（试点期人工抽查）。剩余风险＝进程被攻破的内存窗口（§3.11 第 3 条）。
-- **TH-32 上游目录漂移/伪造工具面**：上游升级改变工具语义而名字不变，或目录缓存过期导致按旧目录放行。缓解＝能力版本=上游版本、目录条目版本来源、每次会话重建目录、Grant 的 `tool_contract_version` 逐调用重验、升级必跑 #108 核对清单。负向测试＝⑧ + 目录在会话中途变化 → 下一调用目录失配拒绝。剩余风险＝上游自报版本不准（`operator_verified` 前只作参考）。
-- **TH-33 直连绕过受治理路径**：客户端或第三方绕过同源代理直连上游 MCP 端点，或经 WebDAV/OCS 绕开 MCP 面。缓解＝全入口拦截 + 负向证据（#117）；WebDAV/OCS 记为接受的产品剩余风险（§3.11）。负向测试＝㉖。剩余风险＝应用密码若被发放则无法阻断（所有者决策点）。
-- **TH-34 决策渠道身份不足/渠道绑定绕过**：以共享令牌登录或聊天「同意」冒充决策人；渠道校验被绕过。缓解＝§3.7 受信页面 Nextcloud 二次验证（方案 A/B/C 待所有者确认）、§3.6 渠道绑定 satisfy/consume 校验、审批人==配置审批人。负向测试＝⑭/⑮/⑳/㉑/㉒。剩余风险＝决策人账号本身被攻陷（上游账号安全，不在 AgentMgr 管辖）。
-- **TH-35 门禁分类漂移（上游 confirm 语义不可作唯一门禁依据）**：上游升级后某写操作不再带 `confirm` 属性，若门禁只看 confirm 信号则该操作会静默落入无门禁类。缓解＝门禁唯一来源是 `polset_nextcloud` 策略文档（按操作类别分类，与 confirm 信号无关）；confirm 信号只决定 `*.preview` 能力拆分；升级复核清单强制重发布目录+策略版本。负向测试＝㉟构造「上游无 confirm 的写操作」→ 仍按策略类别要求门禁；㊱上游新操作未入策略 → 目录含但规则未命中 → `capability_not_granted`（fail closed）。
-- **TH-36 治理面成为上游认证的暴力破解中继**：逐请求回验意味着任何匿名调用方都能让 AgentMgr 拿任意 `uid`/口令猜测去敲上游；且上游看到的来源是 AgentMgr 的地址，爆破会连坐所有正常用户（上游侧封禁/告警都指向 AgentMgr）。缓解＝B2 面按来源与身份哈希限流（失败计数、指数退避、封禁窗口）；回验失败**不重试**（当次请求直接拒绝，失败计数只由真实请求驱动）；真实客户端地址经受信代理头传给上游并配置上游受信代理（#116/#117 部署要求，§3.1 第 6 条）；失败回验进审计（含来源与身份哈希，无口令）。负向测试＝㊲同一来源连续伪造凭据 → 触发限流/退避，后续请求在封禁窗口内被拒且审计计数单调；㊳单次回验失败 → 上游恰好收到一次该凭据的验证请求（无重试放大），AgentMgr 返回稳定拒绝；㊴部署核对：上游日志/审计看到的客户端地址为经受信代理头传递的真实客户端地址，而非 AgentMgr 地址。剩余风险＝分布式慢速猜测（低于限流阈值）；需要上游侧的账号安全机制兜底。
+TH-31…TH-36 已按本 ADR 冻结点合入 [threat-model.md](../security/threat-model.md) §2（2026-12-19，Issue #122；状态全部为 `设计（未实现）`——本功能尚未实现）：TH-31 凭据经治理面的泄漏/滞留（§3.10）；TH-32 上游目录漂移/伪造工具面（§3.3、§3.5）；TH-33 直连绕过受治理路径（§3.9、§3.11）；TH-34 决策渠道身份不足/渠道绑定绕过（§3.6、§3.7）；TH-35 门禁分类漂移（§3.5、§3.3）；TH-36 治理面成为上游认证的暴力破解中继（§3.1 第 6 条，含来源地址归因细化——追加而非覆盖 `X-Forwarded-For`、代理链全部在 `trusted_proxies` 内、宿主 nginx 指令站点块核查列入 #116 部署验收）。
 
 ## 6. 后果
 
@@ -293,7 +291,7 @@ Epic 决策 4 的三类默认，落成策略文档建议如下（完整可解析
 ## 8. 验证与验收关联
 
 - 本 ADR 是分析/冻结交付：不声称任何上游行为、拦截拓扑或通知投递已验证。
-- 上游事实的复核清单（连接资格字段、模块授权形状、资源范围与系统标签排除、confirm/`plan_state` 载荷、OAuth 元数据、内部端点形态、uid 形态）由 #108 在真实环境逐项实测并回填本 ADR 修订。
+- 上游事实的复核清单已由 #108 在真实环境逐项只读实测（2026-12-19，PR #121，合并提交 `e0bbd43`；报告 `docs/research/W3-38-nextcloud-mcp-spike.md`），结论已按修订记录回填本 ADR。仍未验证：Bearer 凭据端到端可用性与身份解析（补测 Issue #123）、资源范围与系统标签排除的字段级形状、上游内部端点形态（#116/#117）、checkout 真实签发与字节流、停用用户拒绝形态、`prompts`/`resources` 能力内容（W3-38 §5）。
 - 每条冻结点的验证归属：§3.1/§3.2 → #109/#110；§3.3/§3.5/§4 → #111；§3.4/§3.5 → #112/#113；§3.6/§3.7 → #114；§3.8 → #115；§3.9 → #116/#117；§3.10 → #109+#113；§3.11 → #117/#119；端到端 → #119。
 - §5 的负向测试是各实现 Issue 验收规格的一部分；未真实运行的测试不得标记通过。
 - CI 门禁不变：`kit-validate`、`privacy-scan`、`app-tests`。
@@ -308,10 +306,12 @@ Epic 决策 4 的三类默认，落成策略文档建议如下（完整可解析
 
 ## 10. 开放问题（NEEDS_HUMAN_DECISION 汇总）
 
-1. **受信页面认证方式**（§3.7）：推荐顺序 **B OAuth 授权码（首选，凭据敏感性最低）→ A 同源会话核验（次选；须知情 AgentMgr 将内存短暂持有完整会话 cookie）→ C 共享令牌+应用密码核验（兜底）**。#108 的实测项 9/11 正是对 A/B 的可行性确认。所有者在 #107 评审时确认选择与降级顺序。
+1. **受信页面认证方式**（§3.7）：推荐顺序 **B OAuth 授权码（首选，凭据敏感性最低）→ A 同源会话核验（次选；须知情 AgentMgr 将内存短暂持有完整会话 cookie）→ C 共享令牌+应用密码核验（兜底）**。#108 已实测（W3-38 §3.9、§3.11）：方案 B 静态要素齐备，但 consent 决定发生在上游页面（属身份证明与凭据签发，治理决定仍在受信页面）；方案 A 的 cookie 结构可行、上游 MCP 端点接受会话身份（源码），实际转交未测，敏感性顾虑保留。所有者仍需确认选择与降级顺序。
 2. **初始门禁默认表**（§4）：三类门禁、双门禁取舍、读/写/审批预算。#111 发布 `polset_nextcloud` v1.0.0 前所有者确认。
 3. **试点凭据发放策略**（§3.11 第 2 条）：是否试点只发 MCP OAuth 连接、禁用应用密码（Epic 建议），由所有者决定并在 #118 的基线配置中落实。
 4. **读任务的形态与「会话预算」的解释**（§3.4 第 1 条）：「会话级多次使用 Grant」**不可按字面落地**（长寿命任务被租约与墙钟预算模型拒绝），冻结为逐调用 governed 任务 + B2 面按身份哈希限流承担会话预算。这是对 Epic 措辞的实现替代而非字面机制（Grant 必须绑任务，`app/governance/grants.py:430-431`）；所有者评审本 ADR 时确认接受该替代（含行数开销），#112 派发前必须定稿。
 5. **未发现「Epic 决策不可实现」项**：Epic 五项决策在本基线代码上均可按原样落地，无需更改决策本身；唯一的措辞级偏差是第 4 条开放问题对「会话级」的实现替代。
-6. **checkout 文件直传通道的治理例外**（§3.9 第 6 条）：治理发生在令牌签发、传输本身不经 AgentMgr 不进审计——所有者须知情并决定接受该例外（写入剩余风险记录）还是要求拦截 checkout（文件内容流经 AgentMgr）；#117 的验收随之对齐。
-7. **`module` / `operation` 字段的可见性**（§3.3 第 5 条）：若 `tools/list` 条目对客户端不携带这两个字段，能力命名没有可靠来源；备选（管理面目录接口 / 名称前缀推断）及其风险见 §3.3。#108 必测，结论回填本 ADR。
+6. **checkout 文件直传通道的治理例外**（§3.9 第 6 条、§3.11 第 6 条）：治理发生在令牌签发、传输本身不经 AgentMgr 不进审计。#108 已实测例外参数（下载 5 分钟 / 上传 15 分钟、单次使用、绑定用户 + 文件 + 当前 ETag、大小上限可配、路由公开、令牌即凭据；W3-38 §3.12），实测支持维持「治理在令牌签发」立场。所有者仍须知情并决定接受该例外（写入剩余风险记录）还是要求拦截 checkout（文件内容流经 AgentMgr）；#117 的验收随之对齐。
+7. **`module` / `operation` 字段的可见性**（§3.3 第 5 条）：**已关闭（2026-12-19，#108）**——实测 `tools/list` 不携带这两个字段（W3-38 §3.3、§3.10）；映射来源冻结为「离线静态映射（钉上游版本）+ `tools/list` 工具名一致性校验 + `mcp_guide` 抽查」三件套，「名称前缀推断」备选废弃（反例：模块 `people` 的唯一工具是 `users_search`）。不再需要所有者决定。
+8. **Bearer 凭据下的身份解析**（§3.1 第 1/2 条）：**未验证**——Bearer 身份下核心 `X-User-Id` 是否仍在、OCS 是否接受 Bearer、AgentMgr 如何取得用户身份均未实测（W3-38 §5）；直接决定 #110 对 Bearer 路径的实现方式。由补测 Issue #123 处理（需所有者配合一次浏览器授权）；结论出来前 Bearer 路径不得实现。
+9. **`grantAnyOf` 工具的能力命名规则**（§3.3 第 5 条）：**建议（待所有者确认）**——一个工具一个能力（取工具定义单值 `operation`），实际消费的授权键按入参解析后记入审计元数据，门禁类别按 `operation` 映射（`share` 与 `link` 同属审批类）；是否按授权键拆分能力名由所有者在 #111 建目录前决定。

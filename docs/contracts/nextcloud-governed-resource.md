@@ -3,7 +3,8 @@
 - 状态：Proposed；随 [ADR-011](../architecture/ADR-011-nextcloud-governed-resource-access.md) 冻结，所有者评审前不构成实现授权
 - 基线：`origin/main` @ `594038d`；上游应用「MCP for Cloud」安装版本 **1.4.0**（`sintax-tech/mcp-for-nextcloud`）
 - 占位符约定：`<nextcloud-url>`、`<nextcloud-host>`、`<agentmgr-host>`、`<test-host>`
-- 本文档包含：能力映射表、`polset_nextcloud` 策略文档样例、工具调用时序、上游事实登记表。全部上游字段级形状**待 #108 验证**后定稿。
+- 本文档包含：能力映射表、`polset_nextcloud` 策略文档样例、工具调用时序、上游事实登记表。
+- 修订记录：2026-12-19（Issue #122）——上游字段级事实已按 #108 只读实测标注（PR #121，合并提交 `e0bbd43`；实测报告 `docs/research/W3-38-nextcloud-mcp-spike.md`，引用形如「W3-38 §3.10」）；U5/U10/U11/U12 已验证、U13 已过时；仍未验证项在登记表如实注明（Bearer 凭据、资源范围字段级形状、内部直连端点形态）。
 
 ## 1. 能力映射表
 
@@ -11,7 +12,7 @@
 
 - **能力名** = `nextcloud.<definition.module>.<definition.operation>@<上游版本>`（来源是工具定义字段，不是工具名）。
 - **工具 `name` 原样透传**给客户端（原名透传原则），并记入目录条目与审计；能力名与工具名的对应关系在目录条目中成对保存。
-- `module` / `operation` 是否在 `tools/list` 条目中对客户端可见是 **#108 必测项**；不可见时的备选（管理面目录接口 / 名称前缀推断）及风险见 ADR-011 §3.3 第 5 条、§10.7。
+- 【实测，W3-38 §3.3、§3.10】`tools/list` 条目**不携带** `module` / `operation`（顶层键恰为 `annotations`/`description`/`inputSchema`/`name`/`title`；上游源码注释明言这些字段「留在服务端给 guide」）。能力映射来源冻结为三件套：按上游版本钉住的离线静态映射（README 工具表 + 工具定义 + `GrantCatalog::CATALOG`）＋会话建立时 `tools/list` 工具名一致性校验＋`mcp_guide` 逐工具抽查。「名称前缀推断」备选废弃——反例：模块 `people` 的唯一工具是 `users_search`（ADR-011 §3.3 第 5 条；其 §10 第 7 项开放问题已关闭）。
 
 | 上游事实 | AgentMgr 能力（读类） | AgentMgr 能力（写类） | 默认门禁类别 |
 |---|---|---|---|
@@ -20,7 +21,8 @@
 | 非 `read` 工具的确认调用（带 `confirm`） | — | `nextcloud.<module>.<operation>@<上游版本>` | 人工确认 |
 | `delete` / `share` / `link` / `send` 类操作的确认调用 | — | 同上 | 独立审批（+确认，若上游也要求 `confirm`） |
 
-- `<上游版本>`＝目录生成时观察到的上游应用 semver（本基线 `1.4.0`）；版本来源记录 `upstream_self_reported`，管理员核实后升 `operator_verified`（ADR-011 §3.3）。
+- `<上游版本>`＝目录生成时观察到的上游应用 semver（本基线 `1.4.0`）；版本来源记录 `upstream_self_reported`，管理员核实后升 `operator_verified`（ADR-011 §3.3）。【实测，W3-38 §3.3】版本的可观测来源两处且一致：`initialize.serverInfo.version` 与 `server/discover` 结果的 `_meta`；`tools/list` 条目不带版本；`annotations.readOnlyHint` 是由 operation 派生的值，只作目录生成初筛、非权威。
+- **`grantAnyOf` 工具（建议，待所有者确认，ADR-011 §3.3 第 5 条、§10 第 9 项）**：一个工具一个能力，取工具定义单值 `operation`；实际消费的授权键按入参解析后记入审计元数据（如 `files_share`：共享给个人/组 → `files.share`、创建公开链接 → `files.link`；能力名仍为 `nextcloud.files.share@<上游版本>` 单值）。门禁类别按 `operation` 映射，`share` 与 `link` 同属审批类；#111 建目录时不得把 `grantAnyOf` 工具拆成多个能力名（除非所有者决定按授权键拆分）。
 - **资源范围是连接器级**（ADR-011 §3.2 第 5 条）：`resource_scope` 由 B2 在服务端构造为 `{"scope_type": "connector", "connector_ids": ["conn_nextcloud_mcp"], "data_classifications": <连接器部署配置常量>}`；连接器标识 `conn_nextcloud_mcp` 满足 `app/governance/policies.py:112` 的 `conn_*` 冻结模式。**不做逐资源 `res_*` 枚举**：资源级收窄由上游资源范围与系统标签排除负责；具体上游资源标识（id 或加盐哈希）只作为**审计元数据**记录，不进入 `resource_scope.resource_ids`。
 - 数据分类常量建议初始 `["public", "internal", "confidential"]`；`restricted` 不在本期常量内（AgentMgr 没有上游资源的分类事实，不伪造；受限类资源的可见性由上游保证，残余说明见 ADR-011 §3.2/§3.11）。
 - 模块级默认拒绝沿用上游：上游未对用户发布的模块/操作不出现在目录中，AgentMgr 直接拒绝，不设 `hard_denies`（ADR-011 §3.2、§4）。
@@ -28,7 +30,7 @@
 
 ## 2. `polset_nextcloud` 策略文档样例（非发布稿）
 
-**静态核对说明**：以下样例经**静态核对**（顶层与规则键均在 `parse_policy_document` 的允许集合内、`description` 合法、`default_effect` 为 deny、预算字段满足 `max_runtime_seconds ≤ ttl_seconds` 等），**未实际执行解析器**；#111 发布前须以真实解析器运行一次。`<module>`/操作名与数值是**占位**，实际 v1.0.0 由 #111 在 #108 核对后生成，并经所有者确认（ADR-011 §4）。规则数组**顺序即求值优先序**（先到先得、deny 恒优先，`app/governance/policies.py:306-321`）：read → preview → 审批类 → 一般写。
+**静态核对说明**：以下样例经**静态核对**（顶层与规则键均在 `parse_policy_document` 的允许集合内、`description` 合法、`default_effect` 为 deny、预算字段满足 `max_runtime_seconds ≤ ttl_seconds` 等），**未实际执行解析器**；#111 发布前须以真实解析器运行一次。`<module>`/操作名与数值是**占位**，实际 v1.0.0 由 #111 依据 #108 实测结论生成——含上游默认授权表（`read` 除 `logs.read` 外默认 Allow；全部写操作与 `_system.eligible` 默认 Deny；LDAP 等非 Database 后端的组不可授予；W3-38 §3.10），该表是 #111 的生成输入——并经所有者确认（ADR-011 §4）。规则数组**顺序即求值优先序**（先到先得、deny 恒优先，`app/governance/policies.py:306-321`）：read → preview → 审批类 → 一般写。
 
 ```json
 {
@@ -151,7 +153,7 @@
 ```text
 MCP 客户端                 同源反向代理/AgentMgr B2                上游 Nextcloud（MCP for Cloud 1.4.0）
     │  MCP initialize/tools/list + 用户凭据         │                                    │
-    ├──────────────────────────────►│ 凭据回验（§3.1，待 #108 端点；按来源/身份限流 TH-36）─►│
+    ├──────────────────────────────►│ 凭据回验（§3.1，OCS cloud/user；按来源/身份限流 TH-36）──►│
     │                               │◄────────────── uid + 连接资格 ──────────────┤
     │                               │ 绑定解析（channel_routing.resolve_principal）
     │                               │ → GovernancePrincipal（verified_signed_token / verified_session）
@@ -201,16 +203,16 @@ MCP 客户端                 同源反向代理/AgentMgr B2                上�
 
 | # | 事实 | 版本/出处 | 状态 |
 |---|---|---|---|
-| U1 | OAuth 2.1：PKCE S256、仅公共客户端、访问令牌受众绑定 MCP 端点 | 1.4.0 README | 已由上游文档证实 |
-| U2 | Basic + 应用密码两种认证 | 1.4.0 README | 已由上游文档证实 |
-| U3 | 连接资格（connection eligibility）控制可用性 | 1.4.0 README/源码注释 | 已由上游文档证实；字段级形状待 #108 |
-| U4 | 用户/组模块授权，权限键命名 `<module>.<operation>` | 1.4.0 README | 已由上游文档证实；操作枚举待 #108 |
-| U5 | 工具名为下划线风格（如 `routines_create_meeting`、`files_image_view`、`mcp_status`）；工具定义内部带 `module`/`operation` 字段（WriteGate 读取 `$definition['operation']`） | 1.4.0 README/源码注释 | 已由上游文档证实；`tools/list` 条目是否对客户端暴露 `module`/`operation` 待 #108（必测项，ADR-011 §10.7） |
-| U6 | 资源范围（resource scopes）限制 | 1.4.0 README | 已由上游文档证实；形状待 #108 |
-| U7 | 系统标签排除 | 1.4.0 README | 已由上游文档证实 |
-| U8 | 非 `read` 操作发布带 `confirm`；不带 `confirm` 的调用是预览 | 1.4.0 README/源码注释 | 已由上游文档证实；载荷形状待 #108 |
-| U9 | 部分工具要求回传 `plan_state` | 1.4.0 源码注释 | 已由上游文档证实；形状待 #108 |
-| U10 | 文件直传通道 `GET/PUT/POST /apps/mcp/checkout/{token}`，token 由工具调用签发 | 1.4.0 源码注释 | 已由上游文档证实；token TTL 与大小上限待 #108（治理例外见 ADR-011 §3.9 第 6 条） |
-| U11 | OAuth 元数据端点、会话核验端点、内部直连端点形态 | — | 待 #108 验证 |
-| U12 | `uid` 的精确形态（用户 id vs 登录名、大小写） | — | 待 #108 验证 |
-| U13 | 服务开关未启用（实例现状） | 所有者/管理员确认 | 已由 Epic #106 记录 |
+| U1 | OAuth 2.1：PKCE S256、仅公共客户端、访问令牌受众绑定 MCP 端点 | 1.4.0 README | **已验证（#108）**：401 挑战带 RFC 9728 `resource_metadata`（`scope="mcp"`）；发现元数据完整（PKCE 仅 `S256`、`token_endpoint_auth_methods=["none"]` 纯公共客户端、受众/`resource` 绑定）（W3-38 §3.1、§3.11） |
+| U2 | Basic + 应用密码两种认证 | 1.4.0 README | 部分验证（#108）：Basic（账号口令）对 OCS/`initialize`/`tools/list` 全通；**应用密码未测**（所有者未生成；W3-38 §3.1、§5） |
+| U3 | 连接资格（connection eligibility）控制可用性 | 1.4.0 README/源码注释 | **已验证生效形态（#108）**：`tools/list` 按账号授权过滤（102 工具对应 12 个授权模块），`mcp_guide` 明示 grants 与停用应用已应用；管理配置的字段级形状未实测（W3-38 §2、§3.10） |
+| U4 | 用户/组模块授权，权限键命名 `<module>.<operation>` | 1.4.0 README | **已验证（#108）**：授权键封闭词汇＝`GrantCatalog::CATALOG`（逐模块清单见 W3-38 §3.10，含非动词键）；上游每次请求重读授权；默认表：`read` 除 `logs.read` 外默认 Allow、全部写操作与 `_system.eligible` 默认 Deny、非 Database 后端的组不可授予（W3-38 §3.10；ADR-011 §3.2，#111 生成输入） |
+| U5 | 工具名为下划线风格（如 `routines_create_meeting`、`files_image_view`、`mcp_status`）；工具定义内部带 `module`/`operation` 字段（WriteGate 读取 `$definition['operation']`） | 1.4.0 README/源码注释 | **已验证（#108）**：`tools/list` 条目**不暴露** `module`/`operation`（顶层键恰 5 个）；映射来源冻结为离线静态映射＋`tools/list` 名称校验＋`mcp_guide` 抽查；「名称前缀推断」废弃（`people` 模块唯一工具是 `users_search`）（W3-38 §3.3、§3.10；ADR-011 §3.3 第 5 条，§10 第 7 项已关闭） |
+| U6 | 资源范围（resource scopes）限制 | 1.4.0 README | 已由上游文档证实；**#108 未实测字段级形状**（W3-38 §5），保持待复核 |
+| U7 | 系统标签排除 | 1.4.0 README | 已由上游文档证实；**#108 未实测**（W3-38 §5），保持待复核 |
+| U8 | 非 `read` 操作发布带 `confirm`；不带 `confirm` 的调用是预览 | 1.4.0 README/源码注释 | **已验证（#108）**：58 个非 `read` 工具全部带 `confirm`（boolean、永不 `required`）；预览信封恒带 `requiresConfirmation: true`，实测恰好一次预览零副作用（W3-38 §3.3、§3.8） |
+| U9 | 部分工具要求回传 `plan_state` | 1.4.0 源码注释 | **已验证（#108）**：27 个工具入参带 `plan_state`（type string、不 `required`、不透明字符串；状态变化时上游返回新 plan）；值形态部分验证（README 说明为预览缓存身份的 HMAC，预览值本身未实测）（W3-38 §3.3、§3.8） |
+| U10 | 文件直传通道 `GET/PUT/POST /apps/mcp/checkout/{token}`，token 由工具调用签发 | 1.4.0 源码注释 | **已验证（#108）**：下载 5 分钟 / 上传 15 分钟（源码常量 300s/900s）、单次使用、绑定用户＋文件＋当前 ETag；大小上限＝管理员可配 `checkout-limit`（MiB）与 PHP `post_max_size` 取小；路由公开无 CSRF、**令牌即凭据**；签发者 `files_checkout`（`files.edit`）与 `files_upload`（`files.create`，确认后）（W3-38 §3.12；治理例外见 ADR-011 §3.9 第 6 条、§3.11 第 6 条） |
+| U11 | OAuth 元数据端点、会话核验端点、内部直连端点形态 | — | **已验证（#108，OAuth 部分）**：发现链完整（`oauth-protected-resource` → `oauth-authorization-server`，均未认证可读；`issuer`、`authorization_endpoint`、`token_endpoint`、`jwks_uri`、`code_challenge_methods_supported=["S256"]`、`grant_types` 含 `refresh_token`）；授权端点未认证统一 401、伪造 code → 400 `invalid_grant`（W3-38 §3.11）。**内部直连端点形态 #108 未覆盖**，仍由 #116/#117 验证 |
+| U12 | `uid` 的精确形态（用户 id vs 登录名、大小写） | — | **已验证（#108）**：OCS `cloud/user` 的 `data.id` 与核心 `X-User-Id` 头均等于登录名（小写）；大小写变体未测，绑定按精确匹配；`X-User-Id` 是核心行为而非上游应用契约（W3-38 §3.2；ADR-011 §3.1） |
+| U13 | 服务开关未启用（实例现状） | 所有者/管理员确认 | **已过时（#108）**：服务开关现已启用，本次实测全部走通（W3-38 §2、§4） |

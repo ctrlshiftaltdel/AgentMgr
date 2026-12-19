@@ -2,7 +2,7 @@
 
 - 状态：Phase 0 冻结候选；**除 `docs/security/managed-execution-boundary.md` 记录的合成基座证据外，本文件不声称任何缓解已实现或已实测**
 - 契约版本：1.0.0（尚未冻结发布的候选版本）
-- 关联：Issue #77、[ADR-001](../architecture/ADR-001-product-boundary.md)、[governance-decision](../contracts/governance-decision.schema.json)、[task-envelope](../contracts/task-envelope.schema.json)、[execution-grant](../contracts/execution-grant.schema.json)、[runtime-adapter](../contracts/runtime-adapter.md)、[task-state-machine](../architecture/task-state-machine.md)
+- 关联：Issue #77、[ADR-001](../architecture/ADR-001-product-boundary.md)、[governance-decision](../contracts/governance-decision.schema.json)、[task-envelope](../contracts/task-envelope.schema.json)、[execution-grant](../contracts/execution-grant.schema.json)、[runtime-adapter](../contracts/runtime-adapter.md)、[task-state-machine](../architecture/task-state-machine.md)、[ADR-011](../architecture/ADR-011-nextcloud-governed-resource-access.md)（TH-31…TH-36，2026-12-19 Issue #122 合入）
 
 ## 1. 范围、边界与状态标记
 
@@ -12,7 +12,7 @@
 |---|---|---|
 | **B0** | 客户端本地环境 | 用户设备上的 Shell、文件、浏览器、个人凭据；AgentMgr 无法远程强制约束 |
 | **B1** | 客户端 MCP / REST | 已认证但请求内容（含模型生成参数）不可信 |
-| **B2** | 服务端 Agent 业务工具 MCP / PEP | 每次调用重新授权；禁止任意 SQL/Shell |
+| **B2** | 服务端 Agent 业务工具 MCP / PEP | 每次调用重新授权；禁止任意 SQL/Shell；含 Nextcloud 受治理资源接入治理面（ADR-011：凭据透传 + 上游逐请求回验；上游 Nextcloud「MCP for Cloud」是该边界之外的上游系统） |
 | **B3** | Runtime Adapter / 运行时控制 | 高权限内部边界；独立 workload identity |
 | **B4** | 管理 REST / 最小管理界面 | 人类管理员；不得自动获得审批权 |
 | **B5** | 数据、秘密与审计存储 | 只存凭据引用；审计与 Trace 分离 |
@@ -29,7 +29,7 @@
 
 ### 1.3 总览
 
-本模型覆盖 **30 项威胁**。TH-01～TH-24 覆盖 Issue #77 的最低要求与补充项；TH-25～TH-30 针对本轮复审新增的决策重放、Grant 越界、模式混淆、自审、停用主体与完成检查绕过。每项均列出风险、边界、缓解、负向测试与剩余风险。负向测试只使用冻结的 API、事件、状态与原因码标识，不引用未定义字符串。
+本模型覆盖 **36 项威胁**。TH-01～TH-24 覆盖 Issue #77 的最低要求与补充项；TH-25～TH-30 针对本轮复审新增的决策重放、Grant 越界、模式混淆、自审、停用主体与完成检查绕过；TH-31～TH-36 针对 Nextcloud 受治理资源接入（ADR-011，Issue #122 合入），其中的上游行为事实来自 #108 真实环境只读实测（`docs/research/W3-38-nextcloud-mcp-spike.md`）。每项均列出风险、边界、缓解、负向测试与剩余风险。负向测试只使用冻结的 API、事件、状态与原因码标识，不引用未定义字符串。
 
 ## 2. 威胁明细
 
@@ -303,6 +303,60 @@
 - **剩余风险**：验证器实现缺陷、证据源伪造；需要独立验证器与证据哈希校验。
 - **状态**：`设计（未实现）`。
 
+### TH-31 凭据经治理面的泄漏/滞留（Nextcloud 接入）
+
+- **威胁/风险**：Nextcloud 受治理资源接入（ADR-011）采用凭据透传：用户自己的上游凭据（OAuth bearer / Basic）逐请求流经 AgentMgr 治理面进程；进程被攻破或凭据滞留（日志、缓存、转储、错误响应）即泄漏用户上游凭据。上游授权服务器支持刷新令牌（客户端可长期持有凭据，W3-38 §3.11），泄漏后果随凭据寿命放大。
+- **受影响边界**：B2（治理面进程内存）→ B5。
+- **缓解**：ADR-011 §3.10 全部不变式——凭据不落库（不写任何表/日志/审计/Trace/任务 payload/确认审批引用/错误响应）；进程内只允许以凭据 HMAC-SHA256 为键的短 TTL 缓存且值仅为回验结果（盐缺失禁用缓存）；不序列化到磁盘、不跨进程共享；AgentMgr 逐请求只见当次请求携带的凭据，不存储、不代管刷新令牌；审计字段白名单（沿用 `app/security/gateway.py` 先例）。
+- **负向测试**：构造含合成凭据的请求与异常，断言日志/审计/Trace/错误响应/DB 均无原值；缓存键非 HMAC 或 TTL 超限断言实现拒绝；断言审计不含文件内容与用户数据字段值（ADR-011 §5.1 ㉚/㉛/㉜）。
+- **剩余风险**：进程被攻破时的内存窗口不能归零；试点期人工内存转储抽查（ADR-011 §3.11 第 3 条）。
+- **状态**：`设计（未实现）`。
+
+### TH-32 上游目录漂移/伪造工具面（Nextcloud 接入）
+
+- **威胁/风险**：上游应用（MCP for Cloud）升级后工具语义改变而名字不变，或目录缓存过期，导致按旧目录放行；上游自报版本不准确。
+- **受影响边界**：B2。
+- **缓解**：能力版本＝上游 semver；目录条目带版本来源（`upstream_self_reported` / `operator_verified`）；版本可观测来源两处且须一致——`initialize.serverInfo.version` 与 `server/discover` 结果的 `_meta`（W3-38 §3.3）；`annotations.readOnlyHint` 是派生值，只作目录生成初筛、非权威（W3-38 §3.10）；能力映射来源冻结为三件套：按上游版本钉住的离线静态映射 + 会话建立时 `tools/list` 工具名一致性校验 + `mcp_guide` 逐工具抽查（W3-38 §3.10）；Grant 的 `tool_contract_version` 逐调用重验；升级必跑 #108 核对清单（契约文档 §4）。
+- **负向测试**：上游版本升级后用旧 Grant 调用断言 `tool_contract_mismatch`；目录条目缺版本来源断言拒绝发布目录；目录在会话中途变化断言下一调用失配拒绝。
+- **剩余风险**：上游自报版本在管理员核实（`operator_verified`）前只作参考。
+- **状态**：`设计（未实现）`。
+
+### TH-33 直连绕过受治理路径（Nextcloud 接入）
+
+- **威胁/风险**：客户端或第三方绕过同源代理直连上游 MCP 端点，或经 WebDAV / OCS 直连绕开 MCP 治理面，产生不受治理、不进审计的副作用。
+- **受影响边界**：B0 → B2。
+- **缓解**：同源拦截全入口阻断＋负向证据（#117）；上游校验 `Origin`（外域 403）而**不校验 `Host`**（W3-38 §3.5）——拦截必须发生在路由层，不能依赖上游 Host 检查；AgentMgr → 上游内部直连不带 `Origin` 天然放行（同上实测），不与拦截冲突；WebDAV / OCS 直连记为接受的产品剩余风险（ADR-011 §3.11 第 2 条）。
+- **负向测试**：从每个入口（客户端网络、宿主本机、AgentMgr 主机）直连上游 MCP 协议端点断言全部失败或被重定向到治理路径（ADR-011 §5.1 ㉖）。
+- **剩余风险**：应用密码若被发放则可直连 WebDAV / OCS，无法技术阻断（所有者决策点：试点凭据发放策略，ADR-011 §10 第 3 项）。
+- **状态**：`设计（未实现）`。
+
+### TH-34 决策渠道身份不足/渠道绑定绕过（Nextcloud 接入）
+
+- **威胁/风险**：以共享令牌登录或聊天「同意」冒充决策人；渠道校验被绕过；决策人上游账号本身被攻陷。
+- **受影响边界**：B2/B4。
+- **缓解**：受信页面 Nextcloud 二次验证（推荐顺序 B OAuth 授权码 → A 同源会话核验 → C 兜底；选择与降级顺序待所有者确认，ADR-011 §3.7 保持 NEEDS_HUMAN_DECISION）。#108 实测支撑：方案 B 静态要素齐备（发现链完整、PKCE 仅 `S256`、纯公共客户端），时序含「上游登录 / consent」一跳——上游 consent 属于身份证明与凭据签发，治理决定仍在受信页面，二者审计分开记录（W3-38 §3.11）；方案 A 的上游 cookie 全部 `Secure`+`HttpOnly`+`SameSite` 且 MCP 端点接受会话身份（源码），实际转交未测，凭据敏感性顾虑保留（W3-38 §3.11）。渠道绑定 satisfy/consume 校验；审批人＝目录解析的配置审批人；微信与 MCP 调用不能满足 `web` 绑定确认。
+- **负向测试**：`channel="wechat"` 或 MCP 工具调用 satisfy `web` 绑定确认断言 `task_confirmation_channel_mismatch`；审批人＝requester/owner 断言 `self_approval_forbidden`（ADR-011 §5.1 ⑭/⑮/⑳/㉑/㉒）。
+- **剩余风险**：决策人上游账号被攻陷（上游账号安全，不在 AgentMgr 管辖）；方案 A 的会话 cookie 内存驻留窗口。
+- **状态**：`设计（未实现）`。
+
+### TH-35 门禁分类漂移（上游 confirm 语义不可作唯一门禁依据）
+
+- **威胁/风险**：上游升级后某写操作不再带 `confirm` 属性，若门禁只看 confirm 信号，该操作会静默落入无门禁类；此外模块名 ≠ 工具名前缀（实测反例：模块 `people` 的唯一工具是 `users_search`，W3-38 §2、§3.10），名称推断会把门禁类别分错。
+- **受影响边界**：B2。
+- **缓解**：门禁唯一来源是已发布的 `polset_nextcloud` 策略文档（按操作类别分类，与 confirm 信号无关）；confirm 信号只决定 `*.preview` 能力拆分；能力映射按 TH-32 的三件套来源，不做名称前缀推断；升级复核清单强制重发布目录与策略版本。
+- **负向测试**：构造「上游无 confirm 的写操作」断言仍按策略类别要求门禁；上游新操作未入策略断言 `capability_not_granted`（fail closed）（ADR-011 §5.1 ㉟/㊱）。
+- **剩余风险**：静态映射与上游版本的同步滞后；升级复核流程依赖运营纪律。
+- **状态**：`设计（未实现）`。
+
+### TH-36 治理面成为上游认证的暴力破解中继（来源地址归因失真）
+
+- **威胁/风险**：逐请求回验意味着任何匿名调用方都能让 AgentMgr 拿任意 `uid`/口令猜测去敲上游；上游核心节流器按「受信代理校正后的客户端地址」归因失败（W3-38 §3.13）——若归因失真，上游把所有失败归因到 AgentMgr 出口地址，一次口令爆破会连坐全部正常用户（共享延迟/封禁），上游侧告警也指向错误对象。
+- **受影响边界**：B2 → 上游 Nextcloud。
+- **缓解**：B2 面按来源与身份哈希限流（失败计数、指数退避、封禁窗口）是第一道防线，不依赖上游节流兜底；回验失败**不重试**（当次请求直接拒绝，无重试放大）。**来源地址归因要求（W3-38 §3.13）**：AgentMgr 转发时必须**追加（不得覆盖）**真实客户端地址到 `X-Forwarded-For`；从上游回溯的代理链（宿主 nginx → AgentMgr）必须全部在上游 `trusted_proxies` 内；宿主 nginx 的 `proxy_set_header X-Forwarded-For` 指令**所属站点块**的核查列入 #116 的部署验收（该指令若位于 AgentMgr 流量经过的站点块会丢弃既有转发链）；上游 OAuth 令牌端点有显式节流（`BruteForceProtection`），Basic 失败归核心会话处理；失败回验进审计（来源与身份哈希，无口令）。
+- **负向测试**：同一来源连续伪造凭据断言触发限流/退避且审计计数单调；单次回验失败断言上游恰好收到一次该凭据的验证请求（无重试放大）、AgentMgr 返回稳定拒绝；部署核对断言上游日志/审计看到的客户端地址为经受信代理头传递的真实客户端地址而非 AgentMgr 地址（ADR-011 §5.1 ㊲/㊳/㊴）。
+- **剩余风险**：分布式慢速猜测（低于限流阈值）需要上游侧账号安全机制兜底；真实失败流量的归因观测属部署验证（#116/#117，W3-38 §5）。
+- **状态**：`设计（未实现）`。
+
 ## 3. 覆盖与验收对照
 
 | 要求覆盖项 | 对应威胁 |
@@ -335,6 +389,12 @@
 | Grant 晚于决策过期 | TH-26 |
 | 模式混淆 | TH-27 |
 | 完成检查绕过 | TH-30 |
+| 凭据经治理面泄漏/滞留（Nextcloud 透传，ADR-011） | TH-31 |
+| 上游目录漂移/伪造工具面（Nextcloud 接入） | TH-32 |
+| 直连绕过受治理路径（Nextcloud 接入） | TH-33 |
+| 决策渠道身份不足/绑定绕过（Nextcloud 接入） | TH-34 |
+| 门禁分类漂移（上游 confirm 语义） | TH-35 |
+| 治理面暴力破解中继（来源地址归因失真） | TH-36 |
 
 ## 4. 诚实声明与后续验证
 
@@ -345,3 +405,4 @@
 5. 任何 mitigation 标记为 `部分（未按本契约验证）` 的现有能力，必须按本契约重新做负向测试后才能升级标记。
 6. 新增执行模式、工具类别或信任边界时，必须更新本威胁模型并重新评估硬失败条件。
 7. 负向测试中的原因码、事件名、状态名和字段名必须来自本契约包；新增标识必须先更新 Schema/fixtures，再写测试。
+8. TH-31～TH-36 对应的 Nextcloud 受治理资源接入（ADR-011）**尚未实现**；这些条目中的上游行为事实来自 #108 真实环境只读实测（`docs/research/W3-38-nextcloud-mcp-spike.md`；Basic 凭据、上游应用 1.4.0，其中 8 项已验证、5 项部分验证），不构成任何缓解已实现或已实测的证据；全部负向测试是 #109–#119 的待实现验收规格。Bearer 凭据下的身份解析未验证（补测 Issue #123）。
