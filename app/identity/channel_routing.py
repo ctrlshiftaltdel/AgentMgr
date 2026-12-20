@@ -96,6 +96,8 @@ __all__ = [
     "REJECTION_DEDUPE_WINDOW_SECONDS",
     "REJECTION_MESSAGE",
     "ChannelIdentityRejectedError",
+    "hash_channel_identity",
+    "record_rejection_audit",
     "resolve_principal",
 ]
 
@@ -277,6 +279,40 @@ def _reject(
         reason=reason,
     )
     raise ChannelIdentityRejectedError(reason=reason)
+
+
+def hash_channel_identity(channel_type: str, external_user_id: str) -> str | None:
+    """公开别名：把 ``(channel_type, external_user_id)`` 加盐哈希（盐缺失 → ``None``）。
+
+    与 :func:`resolve_principal` 内部拒绝审计使用**同一个**哈希函数，保证同一渠道
+    身份在拒绝审计与成功审计中的身份哈希可互相关联；盐缺失时返回 ``None``，调用方
+    必须省略身份标识而绝不写明文。Issue #110 的 Nextcloud 身份来源在成功审计里经
+    此函数记录 ``external_user_id_hash``。
+    """
+    return _hash_channel_identity(channel_type, external_user_id)
+
+
+def record_rejection_audit(
+    session: Session,
+    *,
+    channel_type: str,
+    external_user_id: str,
+    reason: str,
+) -> None:
+    """公开入口：写一条 ``channel_identity.rejected`` 拒绝审计并**提交**。
+
+    供 :func:`resolve_principal` **之外**的拒绝路径复用完全相同的审计形态（同一
+    动作名、同一加盐哈希规则、同一 60 秒去重窗口、同一「审计失败仍拒绝」降级）。
+    Issue #110 的 Nextcloud 身份来源在「凭据无效 / 上游回验失败」时经此函数落
+    拒绝审计——彼时尚无已验证的 uid，``external_user_id`` 传空串（哈希固定，代表
+    「拒绝时身份未知」），因此未认证流量对审计表的写入仍被去重窗口约束。
+    """
+    _record_rejection_audit(
+        session,
+        channel_type=channel_type,
+        external_user_id=external_user_id,
+        reason=reason,
+    )
 
 
 def resolve_principal(

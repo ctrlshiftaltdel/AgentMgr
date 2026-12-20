@@ -291,23 +291,38 @@ class GovernanceMCPServer(MCPServer):
             raise
 
 
-def _run(ctx: Context, operation: str, call):
-    """Resolve the trusted header principal, run one operation, map errors.
+def _resolve_actor_from_request_headers(session, headers):
+    """The B1 principal resolver: internal token + ``X-Employee-Id`` header.
 
-    The HTTP request headers are client-supplied input for transport purposes;
-    they are trusted only because the existing internal-token + employee-header
-    adapter validates them against the directory.  Tool arguments are never a
-    principal source.
+    Injected as the default ``actor_resolver`` into :func:`_run`; its behaviour
+    is frozen (Issue #110 keeps the B1 ``/mcp`` face on the existing identity
+    source unchanged).
     """
+    return resolve_actor_from_headers(
+        session,
+        authorization=headers.get("authorization"),
+        employee_header=headers.get("x-employee-id"),
+    )
+
+
+def _run(ctx: Context, operation: str, call, *, actor_resolver=None):
+    """Resolve the trusted principal, run one operation, map errors.
+
+    The principal source is injectable (ADR-011 §2): ``actor_resolver`` is a
+    ``(session, headers) -> TrustedActor`` callable.  The default is the
+    existing header resolver above, so the B1 behaviour — internal token +
+    ``X-Employee-Id`` validated against the directory — is unchanged.  The B2
+    registration module (#112) injects the Nextcloud credential resolver from
+    :mod:`app.api.rest.principal` to reuse the same ``operations`` functions on
+    the governed face.  Tool arguments are never a principal source.
+    """
+    if actor_resolver is None:
+        actor_resolver = _resolve_actor_from_request_headers
     headers = ctx.headers or {}
     with SessionLocal() as session:
         try:
             with operations.unit_of_work(session):
-                actor = resolve_actor_from_headers(
-                    session,
-                    authorization=headers.get("authorization"),
-                    employee_header=headers.get("x-employee-id"),
-                )
+                actor = actor_resolver(session, headers)
                 return call(session, actor)
         except (ApiError, GovernanceError, TaskError) as exc:
             raise _tool_error(exc) from None
