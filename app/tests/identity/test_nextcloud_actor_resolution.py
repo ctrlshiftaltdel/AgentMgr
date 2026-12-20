@@ -12,6 +12,15 @@
 * 成功路径写 ``channel_identity.resolved`` 审计（actor = 已验证员工，uid 只以
   加盐哈希出现）；凭据片段不出现在任何审计字段；
 * 回验失败不重试（桩只被调用一次）；去重窗口约束未认证流量的审计写入放大；
+* 上游**可用性**失败（超时 / 连接失败 / 上游 503 / 非凭据判定的异常状态）与
+  身份拒绝分离：fail closed 为 503 ``service_unavailable``，审计用独立原因码
+  ``upstream_unavailable``（同样走去重窗口、不写上游 detail/状态码/凭据）；
+  上游 401/403、畸形响应、缺 ``X-User-Id``、协议版本不符等身份/信任类结果
+  保持统一 401 + ``verification_failed``；
+* 投影阶段治理拒绝（``resolve_employee_principal`` / ``require_active`` 抛出的
+  ``GovernanceError``）归入统一 401，审计以已验证 uid 的加盐哈希记原因；
+* 缺省适配器（``adapter=None``）在 ``finally`` 中关闭（成功与所有拒绝路径各
+  一次）；注入适配器绝不被关闭；
 * 配置缺失 → 503 fail closed。
 
 每个测试自行造 company/employee/binding 并在 teardown 清理，不残留数据。审计
@@ -36,12 +45,15 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.api.errors import AuthError, ServiceUnavailableError
+from app.api.rest import principal as principal_module
 from app.api.rest.principal import (
     NEXTCLOUD_CHANNEL_TYPE,
     NEXTCLOUD_RESOLVED_AUDIT_ACTION,
     resolve_actor_from_nextcloud,
 )
 from app.db.models.organization import Company, Department, Employee
+from app.governance.principal import GovernancePrincipal
+from app.identity.channel_routing import hash_channel_identity
 from app.identity.models import EmployeeChannelBinding
 from app.integrations.nextcloud import (
     IdentityVerification,
@@ -183,6 +195,7 @@ class StubVerifier:
     uid: str | None = "synthetic-user"
     error: NextcloudUpstreamError | None = None
     calls: int = field(default=0)
+    closed: int = field(default=0)
     seen_credentials: list[NextcloudCredentials] = field(default_factory=list)
     seen_client_addr: list[str | None] = field(default_factory=list)
     seen_forwarded_for: list[str | None] = field(default_factory=list)
@@ -201,6 +214,10 @@ class StubVerifier:
         if self.error is not None:
             raise self.error
         return IdentityVerification(uid=self.uid or "", verified_at=1_700_000_000.0)
+
+    async def aclose(self) -> None:
+        """记录关闭次数：缺省路径必须关闭，注入路径不得被关闭。"""
+        self.closed += 1
 
 
 def _resolve(engine: Engine, *, authorization: str, stub: StubVerifier, **kwargs):
@@ -460,6 +477,228 @@ def test_unauthenticated_flood_is_deduped_in_audit(
     assert after <= before + 1, "dedupe window must bound write amplification"
 
 
+# --- 上游可用性失败：503 语义，不混入身份拒绝（M1） ------------------------------
+
+
+_AVAILABILITY_ERRORS = [
+    NextcloudUpstreamError("upstream_timeout", detail="ReadTimeout"),
+    NextcloudUpstreamError("upstream_connection_error", detail="ConnectError"),
+    NextcloudUpstreamError("upstream_unavailable", status=503, detail="upstream_503"),
+    NextcloudUpstreamError("upstream_unexpected_status", status=503, detail="status_503"),
+    NextcloudUpstreamError("upstream_unexpected_status", status=500, detail="status_500"),
+    NextcloudUpstreamError("upstream_unexpected_status", status=429, detail="status_429"),
+    NextcloudUpstreamError("upstream_unexpected_status", status=404, detail="status_404"),
+    NextcloudUpstreamError("upstream_unexpected_status", status=None),
+]
+
+
+@pytest.mark.parametrize(
+    "error",
+    _AVAILABILITY_ERRORS,
+    ids=["timeout", "connection_error", "unavailable_503", "unexpected_503",
+         "unexpected_500", "unexpected_429", "unexpected_404", "unexpected_none"],
+)
+def test_upstream_availability_failures_are_503_not_401(
+    engine: Engine, org: Org, monkeypatch: pytest.MonkeyPatch, error: NextcloudUpstreamError
+) -> None:
+    """上游不可达/异常状态 → 503 ``ServiceUnavailableError``（不重试、不泄露细节）。"""
+    monkeypatch.setenv(SALT_ENV, TEST_SALT)
+    stub = StubVerifier(error=error)
+    with pytest.raises(ServiceUnavailableError) as excinfo:
+        _resolve(engine, authorization=SYNTHETIC_BASIC, stub=stub)
+    exc = excinfo.value
+    assert exc.status_code == 503
+    assert exc.code == "service_unavailable"
+    assert stub.calls == 1, "availability failure must not trigger a retry"
+    rendered = f"{exc!r} {exc} {exc.message}"
+    for fragment in SECRET_FRAGMENTS:
+        assert fragment not in rendered
+    assert "synthetic-user" not in rendered
+    if error.detail:
+        assert error.detail not in rendered, "upstream detail must not leak"
+    assert "503" not in rendered and "429" not in rendered and "404" not in rendered
+
+
+def test_availability_rejections_have_distinct_audit_reason_and_dedupe(
+    engine: Engine, org: Org, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """可用性失败记独立原因码 ``upstream_unavailable``，走去重窗口、不记上游 detail。"""
+    monkeypatch.setenv(SALT_ENV, TEST_SALT)
+    before = len(_rejection_audits(engine, reason="upstream_unavailable"))
+    errors = (
+        NextcloudUpstreamError("upstream_timeout", detail="ReadTimeout"),
+        NextcloudUpstreamError("upstream_connection_error", detail="ConnectError"),
+        NextcloudUpstreamError("upstream_unavailable", status=503, detail="upstream_503"),
+        NextcloudUpstreamError("upstream_unexpected_status", status=503, detail="status_503"),
+    )
+    for error in errors:
+        with pytest.raises(ServiceUnavailableError):
+            _resolve(engine, authorization=SYNTHETIC_BASIC, stub=StubVerifier(error=error))
+    rows = _rejection_audits(engine, reason="upstream_unavailable")
+    assert rows, "availability failures must be audited under their own reason"
+    assert len(rows) <= before + 1, "60 s dedupe window must bound audit write amplification"
+
+    expected_hash = hash_channel_identity(NEXTCLOUD_CHANNEL_TYPE, "")
+    for row in rows:
+        assert row.action == "channel_identity.rejected"
+        assert row.resource_id == expected_hash, "identity unknown → hash of the empty id"
+        details = row.details or {}
+        assert set(details) <= {"channel_type", "reason", "external_user_id_hash"}
+        assert details.get("channel_type") == NEXTCLOUD_CHANNEL_TYPE
+        assert details.get("reason") == "upstream_unavailable"
+        rendered = str(details)
+        for fragment in SECRET_FRAGMENTS:
+            assert fragment not in rendered
+        for leaked in ("ReadTimeout", "ConnectError", "upstream_503", "status_503"):
+            assert leaked not in rendered, "upstream detail must not enter the audit"
+
+
+_IDENTITY_REJECTION_ERRORS = [
+    NextcloudUpstreamError(
+        "upstream_unauthorized",
+        status=401,
+        detail="status_401",
+        www_authenticate='Bearer resource_metadata="https://<nextcloud-url>/.well-known/oauth-protected-resource"',
+    ),
+    NextcloudUpstreamError("upstream_forbidden", status=403, detail="status_403"),
+    NextcloudUpstreamError("upstream_bad_response", detail="body_not_json"),
+    NextcloudUpstreamError("upstream_bad_response", status=200, detail="x_user_id_missing"),
+    NextcloudUpstreamError("upstream_protocol_version_mismatch", detail="upstream_reported_other_version"),
+    NextcloudUpstreamError("upstream_jsonrpc_error", status=200, detail="jsonrpc_code_-32602"),
+    NextcloudUpstreamError("upstream_method_not_allowed", status=405, detail="status_405"),
+    NextcloudUpstreamError("upstream_not_acceptable", status=406, detail="status_406"),
+    # 未列举/默认分支（如缺 X-User-Id 的适配器码、响应过大、未来新增码）也 fail closed 到统一 401。
+    NextcloudUpstreamError("identity_header_missing", status=200, detail="x_user_id_missing"),
+    NextcloudUpstreamError("upstream_response_too_large", status=200, detail="bytes_gt_524288"),
+    NextcloudUpstreamError("future_unknown_code", status=200),
+]
+
+
+@pytest.mark.parametrize(
+    "error",
+    _IDENTITY_REJECTION_ERRORS,
+    ids=["unauthorized_401", "forbidden_403", "bad_response_json", "bad_response_no_uid",
+         "protocol_version_mismatch", "jsonrpc_error", "method_not_allowed_405",
+         "not_acceptable_406", "identity_header_missing", "response_too_large",
+         "unknown_default"],
+)
+def test_identity_trust_failures_stay_uniform_401(
+    engine: Engine, org: Org, monkeypatch: pytest.MonkeyPatch, error: NextcloudUpstreamError
+) -> None:
+    """身份/信任类回验失败（含未列举默认分支）保持统一 401 ``verification_failed``。"""
+    monkeypatch.setenv(SALT_ENV, TEST_SALT)
+    availability_before = len(_rejection_audits(engine, reason="upstream_unavailable"))
+    stub = StubVerifier(error=error)
+    with pytest.raises(AuthError) as excinfo:
+        _resolve(engine, authorization=SYNTHETIC_BASIC, stub=stub)
+    exc = excinfo.value
+    assert exc.status_code == 401
+    assert exc.code == "unauthorized"
+    assert exc.message == "authentication required"
+    assert stub.calls == 1, "verification failure must not be retried"
+    rendered = f"{exc!r} {exc} {exc.message}"
+    for fragment in SECRET_FRAGMENTS:
+        assert fragment not in rendered
+    assert "synthetic-user" not in rendered
+    if error.www_authenticate:
+        assert error.www_authenticate not in rendered, "upstream challenge must not pass through"
+    rows = _rejection_audits(engine, reason="verification_failed")
+    assert rows, "identity/trust rejections must stay audited as verification_failed"
+    assert (
+        len(_rejection_audits(engine, reason="upstream_unavailable")) == availability_before
+    ), "identity failures must not be classified as availability failures"
+
+
+# --- 投影阶段治理拒绝：仍归入统一 401（N2） --------------------------------------
+
+
+def test_projection_stage_governance_race_is_uniform_401_and_audited(
+    engine: Engine, org: Org, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """绑定已通过、投影前员工瞬间非 active（竞态）→ 统一 401 + 加盐哈希审计。"""
+    monkeypatch.setenv(SALT_ENV, TEST_SALT)
+    uid = "synthetic-projection-race"
+    _add_binding(engine, employee_id=org.active_employee.id, external_user_id=uid)
+    real_resolve = principal_module.resolve_principal
+
+    def racing_resolve(session: Session, **kwargs: Any):
+        principal = real_resolve(session, **kwargs)
+        employee = session.get(Employee, principal.employee_id)
+        assert employee is not None
+        employee.status = "inactive"
+        session.flush()
+        return principal
+
+    monkeypatch.setattr(principal_module, "resolve_principal", racing_resolve)
+    with pytest.raises(AuthError) as excinfo:
+        _resolve(engine, authorization=SYNTHETIC_BASIC, stub=StubVerifier(uid=uid))
+    exc = excinfo.value
+    assert exc.status_code == 401
+    assert exc.code == "unauthorized"
+    assert exc.message == "authentication required"
+    assert "synthetic-projection-race" not in f"{exc!r} {exc} {exc.message}"
+
+    expected_hash = hash_channel_identity(NEXTCLOUD_CHANNEL_TYPE, uid)
+    assert expected_hash is not None
+    audits = [
+        row
+        for row in _rejection_audits(engine, reason="principal_disabled")
+        if row.resource_id == expected_hash
+    ]
+    assert audits, "projection denial must be audited under the verified uid's salted hash"
+    rendered = str(audits[-1].details or {})
+    assert uid not in rendered, "uid plaintext must never be audited"
+    for fragment in SECRET_FRAGMENTS:
+        assert fragment not in rendered
+
+
+def test_inactive_governance_principal_from_projection_is_uniform_401(
+    engine: Engine, org: Org, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``require_active()`` 抛出的 GovernanceError 也被归入统一 401 + 审计。"""
+    monkeypatch.setenv(SALT_ENV, TEST_SALT)
+    uid = "synthetic-projection-stale"
+    _add_binding(engine, employee_id=org.active_employee.id, external_user_id=uid)
+
+    def stale_employee_principal(
+        session: Session,
+        *,
+        employee_id: int,
+        identity_assurance: str,
+        principal_type: str,
+    ) -> GovernancePrincipal:
+        return GovernancePrincipal(
+            principal_id=f"prin_{employee_id:04d}",
+            principal_type=principal_type,
+            employee_id=employee_id,
+            service_identity_id=None,
+            company_id=org.company.id,
+            role_ids=(),
+            account_status="inactive",
+            identity_assurance=identity_assurance,
+        )
+
+    monkeypatch.setattr(
+        principal_module, "resolve_employee_principal", stale_employee_principal
+    )
+    with pytest.raises(AuthError) as excinfo:
+        _resolve(engine, authorization=SYNTHETIC_BASIC, stub=StubVerifier(uid=uid))
+    exc = excinfo.value
+    assert exc.status_code == 401
+    assert exc.code == "unauthorized"
+    assert exc.message == "authentication required"
+    assert uid not in f"{exc!r} {exc} {exc.message}"
+
+    expected_hash = hash_channel_identity(NEXTCLOUD_CHANNEL_TYPE, uid)
+    audits = [
+        row
+        for row in _rejection_audits(engine, reason="principal_disabled")
+        if row.resource_id == expected_hash
+    ]
+    assert audits, "require_active denial must be audited as principal_disabled"
+    assert uid not in str(audits[-1].details or {})
+
+
 # --- 歧义（防御性「必须恰好一条」） ----------------------------------------------
 
 
@@ -540,6 +779,138 @@ def test_missing_config_via_default_adapter_path(
             )
     assert excinfo.value.status_code == 503
     assert excinfo.value.code == "service_unavailable"
+
+
+# --- 适配器生命周期：缺省新建者必须关闭，注入者绝不关闭（N1） --------------------
+
+
+def test_default_adapter_is_closed_on_success(
+    engine: Engine, org: Org, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``adapter=None``：经工厂新建的适配器在成功返回前 ``aclose()`` 恰好一次。"""
+    _add_binding(engine, employee_id=org.active_employee.id, external_user_id="synthetic-user")
+    built: list[StubVerifier] = []
+
+    def factory() -> StubVerifier:
+        stub = StubVerifier(uid="synthetic-user")
+        built.append(stub)
+        return stub
+
+    monkeypatch.setattr(principal_module, "nextcloud_adapter_from_env", factory)
+    with Session(engine) as session:
+        actor = _run(
+            resolve_actor_from_nextcloud(session, authorization=SYNTHETIC_BASIC)
+        )
+        session.commit()
+    assert actor.employee_id == org.active_employee.id
+    assert len(built) == 1
+    assert built[0].calls == 1
+    assert built[0].closed == 1, "an adapter built for this call must be closed once"
+
+
+@pytest.mark.parametrize(
+    "authorization, error, expected",
+    [
+        ("Digest c3ludGhldGlj", None, AuthError),
+        (
+            SYNTHETIC_BASIC,
+            NextcloudUpstreamError("upstream_unauthorized", status=401),
+            AuthError,
+        ),
+        (
+            SYNTHETIC_BASIC,
+            NextcloudUpstreamError("upstream_forbidden", status=403),
+            AuthError,
+        ),
+        (
+            SYNTHETIC_BASIC,
+            NextcloudUpstreamError("upstream_timeout", detail="ReadTimeout"),
+            ServiceUnavailableError,
+        ),
+    ],
+    ids=["invalid_credentials", "upstream_401", "upstream_403", "upstream_timeout"],
+)
+def test_default_adapter_is_closed_on_rejection_paths(
+    engine: Engine,
+    org: Org,
+    monkeypatch: pytest.MonkeyPatch,
+    authorization: str,
+    error: NextcloudUpstreamError | None,
+    expected: type[Exception],
+) -> None:
+    """缺省路径的每一条拒绝分支（凭据非法 / 身份拒绝 / 可用性 503）都关闭适配器。"""
+    monkeypatch.setenv(SALT_ENV, TEST_SALT)
+    built: list[StubVerifier] = []
+
+    def factory() -> StubVerifier:
+        stub = StubVerifier(error=error)
+        built.append(stub)
+        return stub
+
+    monkeypatch.setattr(principal_module, "nextcloud_adapter_from_env", factory)
+    with Session(engine) as session:
+        with pytest.raises(expected):
+            _run(
+                resolve_actor_from_nextcloud(session, authorization=authorization)
+            )
+    assert len(built) == 1
+    assert built[0].closed == 1, "rejection paths must still close the built adapter"
+
+
+def test_default_adapter_is_closed_when_projection_rejects(
+    engine: Engine, org: Org, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回验成功但绑定拒绝（投影阶段）时，缺省适配器同样被关闭一次。"""
+    monkeypatch.setenv(SALT_ENV, TEST_SALT)
+    built: list[StubVerifier] = []
+
+    def factory() -> StubVerifier:
+        stub = StubVerifier(uid="never-bound-default-adapter")
+        built.append(stub)
+        return stub
+
+    monkeypatch.setattr(principal_module, "nextcloud_adapter_from_env", factory)
+    with Session(engine) as session:
+        with pytest.raises(AuthError):
+            _run(
+                resolve_actor_from_nextcloud(session, authorization=SYNTHETIC_BASIC)
+            )
+    assert len(built) == 1
+    assert built[0].calls == 1
+    assert built[0].closed == 1
+
+
+def test_injected_adapter_is_never_closed(
+    engine: Engine, org: Org, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """注入适配器归调用方所有：成功与拒绝后都不得调用其 ``aclose()``。"""
+    monkeypatch.setenv(SALT_ENV, TEST_SALT)
+    _add_binding(engine, employee_id=org.active_employee.id, external_user_id="synthetic-user")
+
+    ok = StubVerifier(uid="synthetic-user")
+    actor = _resolve(engine, authorization=SYNTHETIC_BASIC, stub=ok)
+    assert actor.employee_id == org.active_employee.id
+    assert ok.closed == 0, "an injected adapter must not be closed by this module"
+
+    failing = StubVerifier(error=NextcloudUpstreamError("upstream_unauthorized", status=401))
+    with pytest.raises(AuthError):
+        _resolve(engine, authorization=SYNTHETIC_BASIC, stub=failing)
+    assert failing.closed == 0
+
+    unavailable = StubVerifier(error=NextcloudUpstreamError("upstream_unavailable", status=503))
+    with pytest.raises(ServiceUnavailableError):
+        _resolve(engine, authorization=SYNTHETIC_BASIC, stub=unavailable)
+    assert unavailable.closed == 0
+
+    # 投影阶段拒绝同样不能关闭注入适配器
+    unbound = StubVerifier(uid="never-bound-injected")
+    with pytest.raises(AuthError):
+        _resolve(
+            engine,
+            authorization=SYNTHETIC_BASIC,
+            stub=unbound,
+        )
+    assert unbound.closed == 0
 
 
 # --- 凭据不落库 ------------------------------------------------------------------

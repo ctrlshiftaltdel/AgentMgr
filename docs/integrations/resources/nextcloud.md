@@ -29,6 +29,26 @@ Authorization 头（Basic / Bearer，原样透传，不落库）
   令牌是不透明串，本服务不做任何签名验证（所有者已确认，ADR-011 §3.1 第 4 条）。
 - 回验失败不重试；回验结果的短 TTL 缓存由上游适配器提供（键为凭据的 HMAC），
   系统不新增第二层缓存。
+- **身份拒绝与上游可用性失败分开**（ADR-011 §3.1 第 2 条）：
+  - 身份/信任类结果（上游 401/403、畸形响应、缺 `X-User-Id`、协议版本不符、
+    上游 JSON-RPC error 等）→ 统一 401 `unauthorized`（`authentication required`），
+    原因只进审计 `verification_failed`；
+  - 上游不可用/异常状态（连接超时、连接失败、上游 503，以及不构成凭据判定的
+    异常状态码如 429/404）→ fail closed 为 **503 `service_unavailable`**
+    （不重试），审计用独立原因 `upstream_unavailable`，不记上游状态码 / detail /
+    凭据。MCP 客户端收到 401 会去重新授权，因此不能把「上游挂了」报成身份拒绝；
+  - 上游地址等配置缺失/非法同样 fail closed 为 503 `service_unavailable`
+    （部署条件，与身份拒绝和上面的上游可用性失败分开）。
+- 绑定与目录通过后的**投影阶段**治理拒绝（如竞态下员工瞬间非 active、assurance
+  不在已验证集合）同样归入统一 401，不外泄可区分的治理错误码；审计
+  `channel_identity.rejected` 以已验证 uid 的加盐哈希为身份、原因记该治理原因码
+  （如 `principal_disabled`）。
+- 适配器生命周期：`resolve_actor_from_nextcloud` 在缺省（未注入适配器）时每次调用
+  新建一个适配器，并在请求结束时（成功、拒绝、异常所有退出路径）`aclose()` 关闭；
+  **注入的适配器归调用方所有，本模块不会关闭它**。长期调用方（#112 治理面、
+  #114 受信页面）必须自行构建、共享并在自身生命周期结束时关闭适配器（避免每请求
+  新建 HTTP 客户端，也才能共享 #109 的回验缓存、避免每次调用新建适配器各自
+  30 秒缓存形同虚设）；测试注入进程内桩即可（协议只要求 `verify_identity`）。
 
 ## 2 绑定的创建与核验（管理员操作）
 
@@ -76,14 +96,22 @@ Authorization 头（Basic / Bearer，原样透传，不落库）
    `resource_type = channel_identity`、`details.channel_type = "nextcloud"`。
 2. `details.reason` 是内部原因，取值：
    - `credentials_invalid`：Authorization 头不是合法的 Basic/Bearer 凭据；
-   - `verification_failed`：上游回验失败（凭据已失效/撤销、上游不可达、上游
-     响应异常——具体上游状态码在上游适配器的错误码里，不进本审计）；
+   - `upstream_unavailable`：上游不可用/异常状态（超时、连接失败、上游 503，
+     或 429/404 等不构成凭据判定的异常状态码）——对客户端是 503
+     `service_unavailable` 而非 401；audit 不记上游 detail / 状态码；
+   - `verification_failed`：上游回验的身份/信任类失败（凭据已失效/撤销的上游
+     401/403、上游响应畸形、缺 `X-User-Id`、协议版本不符等——具体上游状态码在
+     上游适配器的错误码里，不进本审计）；
    - `unbound`：无该 `(nextcloud, uid)` 绑定（含 uid 与绑定记录大小写不一致）；
    - `revoked`：绑定已解绑；
    - `unverified`：绑定未核验（`verified_at` 为空）；
    - `employee_inactive`：绑定指向的员工非 active；
    - `company_mismatch`：调用方指定的期望公司与员工所属公司不一致；
-   - `ambiguous`：同一复合键命中多条绑定（数据异常，需清理）。
+   - `ambiguous`：同一复合键命中多条绑定（数据异常，需清理）；
+   - `principal_disabled` / `principal_unbound` / `identity_unverified`（治理
+     原因码）：绑定与目录复核已通过，但投影成治理主体时被拒（如员工在两步之间
+     瞬间变为非 active 的竞态）；此时审计 `resource_id` 是**已验证 uid** 的加盐
+     哈希，对客户端仍是统一 401。
 3. 身份标识只有 `external_user_id_hash`（加盐 HMAC-SHA256 的十六进制串）。
    把可疑登录名与 `channel_type` 用同一盐自行计算 HMAC 后比对 `resource_id` /
    `details.external_user_id_hash`，即可确认是哪个登录名被拒（盐由部署注入，
@@ -92,8 +120,16 @@ Authorization 头（Basic / Bearer，原样透传，不落库）
    内反复出现时，先看时间戳最近的窗口是否覆盖。
 5. 成功解析也有审计：`action = channel_identity.resolved`，`actor_id` 是解析出
    的员工，uid 同样只以加盐哈希出现。
-6. 部署性故障（上游地址未配置）对客户端表现为 503 `service_unavailable`，不与
-   身份拒绝混用；检查 `AJAIMGR_NEXTCLOUD_UPSTREAM_URL` 等环境变量。
+6. 对客户端表现为 503 `service_unavailable` 的部署性/上游性故障，不与身份拒绝
+   混用，分两类排查：
+   - 部署配置缺失/非法（`AJAIMGR_NEXTCLOUD_UPSTREAM_URL` 等未配置或非法）：
+     请求期即 503，不写身份拒绝审计（尚未进入回验）；检查环境变量；
+   - 上游不可达（超时、连接失败、上游 503、异常状态码）：同样 503，审计
+     `action = channel_identity.rejected`、`details.reason = "upstream_unavailable"`
+     （60 秒去重窗口内对同一原因只记一条）；检查上游地址可达性、上游服务状态
+     与网络，**不是**凭据或绑定问题，无需让用户重新授权。
+7. 拒绝审计只记 `details.channel_type` / `details.reason` 与加盐哈希；上游返回的
+   状态码、`WWW-Authenticate` 挑战、响应头和凭据片段都不进入审计或响应体。
 
 ## 5 自动开通（本期不实现）
 
