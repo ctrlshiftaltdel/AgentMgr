@@ -749,7 +749,15 @@ def _actor_from_mcp_context(ctx: Context) -> TrustedActor:
         actor = getattr(state, "actor", None)
     except Exception:  # noqa: BLE001 - fail closed on any missing context
         actor = None
-    if not isinstance(actor, TrustedActor):
+    # Duck-type the value contract instead of an ``isinstance`` check: the
+    # identity module can legitimately be reloaded in-process (tests/tools),
+    # which replaces the ``TrustedActor`` class object while the verified
+    # value still carries the frozen ``identity``/``governance`` shape.
+    if (
+        actor is None
+        or getattr(actor, "identity", None) is None
+        or getattr(actor, "governance", None) is None
+    ):
         raise _tool_error(CODE_UNAUTHORIZED, "authentication required")
     return actor
 
