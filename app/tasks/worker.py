@@ -28,7 +28,7 @@ from app.db.models.organization import Employee
 from app.governance.principal import GovernancePrincipal, audit_actor_id
 from app.tasks import priority as scheduling
 from app.tasks import service
-from app.tasks.errors import TaskError
+from app.tasks.errors import TaskError, TaskNotFound
 from app.tasks.models import Task, TaskAttempt, TaskLease
 from app.tasks.service import DEFAULT_LEASE_SECONDS
 from app.workflow.service import enqueue_event
@@ -38,6 +38,7 @@ __all__ = [
     "LeaseRecovery",
     "RecoveryChecker",
     "SlaEscalation",
+    "claim_specific_task",
     "claim_task",
     "escalate_overdue_tasks",
     "release_lease",
@@ -300,6 +301,133 @@ def claim_task(
             "worker_id": worker_id,
             "fencing_token": lease.fencing_token,
             "lease_expires_at": lease.lease_expires_at.isoformat(),
+        },
+    )
+    enqueue_event(
+        session,
+        event_type="worker.leased",
+        aggregate_type="task",
+        aggregate_id=task.task_id,
+        idempotency_key=f"task:worker.leased:{task.task_id}:{lease.fencing_token}",
+        payload={
+            "task_id": task.task_id,
+            "fencing_token": lease.fencing_token,
+            "worker_id": worker_id,
+        },
+    )
+    return LeaseClaim(task=task, lease=lease)
+
+
+def claim_specific_task(
+    session: Session,
+    *,
+    task_id: str,
+    worker_id: str,
+    execution_mode: str = "governed_resource_access",
+    lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    now: datetime | None = None,
+) -> LeaseClaim:
+    """Claim one named, already-queued task (ADR-011 §3.4 item 5).
+
+    This is the synchronous B2 PEP entry point: the executor runs the task it
+    just created itself, so it cannot use :func:`claim_task` (which picks the
+    queue's highest-priority admissible row and could lease an unrelated task).
+    The same ``TaskLease`` / fencing-token issuance rules are reused.
+
+    Concurrency contract (frozen):
+
+    * the task row is loaded ``FOR UPDATE``; only ``state == "queued"`` is
+      claimable -- any other state is refused with
+      ``task_invalid_transition`` (never silently re-leased);
+    * a live lease on the task (any state) is refused as
+      ``task_lease_active``; a non-queued task whose lease has expired is
+      refused and left to the recovery path (``acquire_recovery_lease`` /
+      ``recover_expired_leases``), never re-leased here;
+    * a queued task carrying an unreleased *expired* lease has that lease
+      released first and a higher fencing token is issued, so a stale worker
+      token can never write execution facts again;
+    * the accountable owner's live account status and the task's
+      ``execution_mode`` are re-checked (no escalation / mode upgrade).
+    """
+    timestamp = now or _utcnow()
+    if not worker_id:
+        raise TaskError(
+            "required_input_missing",
+            "worker_id is required",
+            context={"field": "worker_id"},
+        )
+    task = session.scalar(
+        select(Task).where(Task.task_id == task_id).with_for_update()
+    )
+    if task is None:
+        raise TaskNotFound(task_id)
+    current = session.scalar(
+        select(TaskLease)
+        .where(TaskLease.task_id == task.task_id, TaskLease.released_at.is_(None))
+        .order_by(TaskLease.id.desc())
+        .limit(1)
+        .with_for_update()
+    )
+    if current is not None and _to_utc(current.lease_expires_at) > timestamp:
+        raise TaskError(
+            "task_lease_active",
+            "another worker still holds a live lease on this task",
+            context={"task_id": task.task_id, "worker_id": current.worker_id},
+        )
+    if task.state != "queued":
+        raise TaskError(
+            "task_invalid_transition",
+            "a named claim only accepts a queued task; non-queued tasks go "
+            "through the recovery path",
+            context={"task_id": task.task_id, "state": task.state},
+        )
+    if task.execution_mode != execution_mode:
+        raise TaskError(
+            "task_invalid_transition",
+            "the task execution mode does not match this claimer",
+            context={
+                "task_id": task.task_id,
+                "execution_mode": task.execution_mode,
+                "requested_mode": execution_mode,
+            },
+        )
+    status = _owner_status(session, task)
+    if status != "active":
+        raise TaskError(
+            "task_owner_inactive",
+            "the accountable owner is not active",
+            context={"task_id": task.task_id, "owner_account_status": status},
+        )
+    task.owner_account_status = status
+    if current is not None:
+        # Expired, unreleased lease on a still-queued task: release it so the
+        # fresh, higher fencing token is unambiguous.
+        current.released_at = timestamp
+        session.flush()
+    highest = session.scalar(
+        select(func.max(TaskLease.fencing_token)).where(
+            TaskLease.task_id == task.task_id
+        )
+    )
+    lease = TaskLease(
+        task_id=task.task_id,
+        worker_id=worker_id,
+        fencing_token=int(highest or 0) + 1,
+        acquired_at=timestamp,
+        lease_expires_at=timestamp + timedelta(seconds=max(1, lease_seconds)),
+    )
+    session.add(lease)
+    session.flush()
+    _audit(
+        session,
+        actor=None,
+        action="task.worker.leased",
+        task=task,
+        details={
+            "worker_id": worker_id,
+            "fencing_token": lease.fencing_token,
+            "lease_expires_at": lease.lease_expires_at.isoformat(),
+            "claim": "specific",
         },
     )
     enqueue_event(

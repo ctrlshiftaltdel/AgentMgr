@@ -165,6 +165,31 @@ def _new_id(prefix: str) -> str:
     return prefix + uuid.uuid4().hex[:24]
 
 
+#: Closed set of execution boundaries recorded on execution facts
+#: (``docs/architecture/task-state-machine.md`` §3; ADR-011 §3.4 items 3/4).
+EXECUTION_BOUNDARIES: frozenset[str] = frozenset(
+    {"b1_client", "b2_pep", "b3_runtime"}
+)
+
+
+def _boundary_fields(boundary: str | None) -> dict[str, Any]:
+    """Validate and return the optional ``boundary`` extra for one transition.
+
+    B2 (#112) passes ``boundary="b2_pep"`` so the task event payload and the
+    audit ``details`` carry the event producer; callers that omit it keep the
+    previous shape (default behaviour unchanged).
+    """
+    if boundary is None:
+        return {}
+    if not isinstance(boundary, str) or boundary not in EXECUTION_BOUNDARIES:
+        raise TaskError(
+            "required_input_missing",
+            "boundary must be one of the frozen execution boundaries",
+            context={"field": "boundary"},
+        )
+    return {"boundary": boundary}
+
+
 def _rfc3339(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -2974,6 +2999,7 @@ def start_attempt(
     execution_ref: str | None = None,
     idempotency_key: str | None = None,
     expected_revision: int | None = None,
+    boundary: str | None = None,
     now: datetime | None = None,
 ) -> Task:
     """``queued -> dispatched`` (T23): the boundary accepted the submission.
@@ -2981,8 +3007,12 @@ def start_attempt(
     This is the **only** place ``attempt`` increments.  A lease with a current
     fencing token is mandatory, and the mode determines which execution handle
     must be bound (``rtask_*`` for Managed, ``exec_*`` otherwise).
+
+    ``boundary`` is an optional pass-through into the task event payload and
+    audit details (e.g. ``b2_pep``); omitting it keeps the previous behaviour.
     """
     timestamp = now or _utcnow()
+    boundary_fields = _boundary_fields(boundary)
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
     _require_execution_producer(actor, task)
@@ -3123,7 +3153,7 @@ def start_attempt(
         ctx=ctx,
         expected_revision=expected_revision,
         reason_code="policy_allowed",
-        extra={"attempt": task.attempt, "worker_id": worker_id},
+        extra={"attempt": task.attempt, "worker_id": worker_id, **boundary_fields},
         now=timestamp,
         on_reject=_restore,
     )
@@ -3194,10 +3224,16 @@ def mark_running(
     fencing_token: int | None = None,
     evidence_ref: str | None = None,
     expected_revision: int | None = None,
+    boundary: str | None = None,
     now: datetime | None = None,
 ) -> Task:
-    """``dispatched -> running`` (T29) on fresh execution evidence."""
+    """``dispatched -> running`` (T29) on fresh execution evidence.
+
+    ``boundary`` is an optional pass-through into the task event payload and
+    audit details (ADR-011 §3.4 item 3/4); omitting it keeps the previous shape.
+    """
     timestamp = now or _utcnow()
+    boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
     _require_execution_producer(actor, task)
     _assert_lease(
@@ -3226,7 +3262,7 @@ def mark_running(
         target="running",
         ctx=ctx,
         expected_revision=expected_revision,
-        extra={"evidence_ref": evidence_ref} if evidence_ref else None,
+        extra={**({"evidence_ref": evidence_ref} if evidence_ref else {}), **boundary_fields} or None,
         now=timestamp,
     )
     if attempt is not None:
@@ -3250,6 +3286,7 @@ def record_attempt_result(
     reason: str | None = None,
     side_effects_reconciled: bool = False,
     expected_revision: int | None = None,
+    boundary: str | None = None,
     now: datetime | None = None,
 ) -> Task:
     """Record an execution-boundary result (no model self-report).
@@ -3258,8 +3295,12 @@ def record_attempt_result(
     / ``stopped``.  ``lost`` enters ``unknown`` and revokes the grant in the same
     transaction.  A completed run always goes to ``verifying`` -- never directly
     to success.
+
+    ``boundary`` is an optional pass-through into the task event payload and
+    audit details (ADR-011 §3.4 item 3/4); omitting it keeps the previous shape.
     """
     timestamp = now or _utcnow()
+    boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
     _require_execution_producer(actor, task)
     _assert_managed_lease(
@@ -3388,6 +3429,7 @@ def record_attempt_result(
             session, task, actor, event=event, target=target, ctx=ctx,
             expected_revision=expected_revision,
             reason_code="stop_not_confirmed" if outcome == "lost" else error_code,
+            extra=boundary_fields or None,
             now=timestamp,
         )
     except TaskError:
