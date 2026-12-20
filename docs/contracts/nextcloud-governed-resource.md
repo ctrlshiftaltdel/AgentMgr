@@ -6,6 +6,7 @@
 - 本文档包含：能力映射表、`polset_nextcloud` 策略文档样例、工具调用时序、上游事实登记表。
 - 修订记录：2026-12-19（Issue #122）——上游字段级事实已按 #108 只读实测标注（PR #121，合并提交 `e0bbd43`；实测报告 `docs/research/W3-38-nextcloud-mcp-spike.md`，引用形如「W3-38 §3.10」）；U5/U10/U11/U12 已验证、U13 已过时；同日补入 #123 Bearer 补测（PR #125，合并提交 `804c2aa`；引用形如「W3-38 补测.2」，新增 U14）；仍未验证项在登记表如实注明（资源范围字段级形状、内部直连端点形态）。
 - 修订记录：2026-12-19（Issue #126）——状态随 ADR-011 转为 Accepted（所有者确认见 Epic #106「所有者确认（2026-12-19）」评论）；§1 `grantAnyOf` 条目与 §2 门禁默认说明同步为已确认（ADR-011 §10 第 2/9 项）。技术内容不变
+- 修订记录：2026-12-20（Issue #111）——§2 样例已用真实解析器实测通过并作为 v1.0.0 数据发布（说明从「未实际执行解析器」更新为实测结论）；新增 §5 实现锚点：静态映射入库（176 条 @1.4.0，含授权键封闭词汇）、目录生成/一致性校验/`mcp_guide` 抽查/`grantAnyOf` 入参解析的代码落点与服务层发布路径
 
 ## 1. 能力映射表
 
@@ -29,9 +30,9 @@
 - 模块级默认拒绝沿用上游：上游未对用户发布的模块/操作不出现在目录中，AgentMgr 直接拒绝，不设 `hard_denies`（ADR-011 §3.2、§4）。
 - 能力目录条目至少记录：能力标识、上游工具 `name`（原样）、定义 `module` / `operation`、上游版本、版本来源、confirm 信号、观察时间、上游授权事实（该用户已发布）。
 
-## 2. `polset_nextcloud` 策略文档样例（非发布稿）
+## 2. `polset_nextcloud` 策略文档样例（v1.0.0 已实测发布）
 
-**静态核对说明**：以下样例经**静态核对**（顶层与规则键均在 `parse_policy_document` 的允许集合内、`description` 合法、`default_effect` 为 deny、预算字段满足 `max_runtime_seconds ≤ ttl_seconds` 等），**未实际执行解析器**；#111 发布前须以真实解析器运行一次。`<module>`/操作名与数值是**占位**，实际 v1.0.0 由 #111 依据 #108 实测结论生成——含上游默认授权表（`read` 除 `logs.read` 外默认 Allow；全部写操作与 `_system.eligible` 默认 Deny；LDAP 等非 Database 后端的组不可授予；W3-38 §3.10），该表是 #111 的生成输入——门禁默认已由所有者确认照 ADR-011 §4 的表发布（Epic #106 确认表第 2 项，2026-12-19）。规则数组**顺序即求值优先序**（先到先得、deny 恒优先，`app/governance/policies.py:306-321`）：read → preview → 审批类 → 一般写。
+**实测结论（2026-12-20，Issue #111）**：以下样例已用**真实解析器**（`app/governance/policies.py` 的 `parse_policy_document`）运行通过（`app/tests/governance/test_nextcloud_catalog.py::test_initial_policy_document_parses_with_the_real_parser` 及预算/顺序/匹配专项测试），并经服务层 `create_draft` + `publish` 作为 **v1.0.0** 发布（`app/governance/nextcloud_policy.py::publish_initial_policy`；发布测试 `test_nextcloud_policy_publish.py` 验证审计与主体）。下面的 JSON 就是发布的文档本体：`<module>`/操作名与数值不再是占位。规则数组**顺序即求值优先序**（先到先得、deny 恒优先，`app/governance/policies.py:306-321`）：read → preview → 审批类 → 一般写。
 
 ```json
 {
@@ -218,3 +219,19 @@ MCP 客户端                 同源反向代理/AgentMgr B2                上�
 | U12 | `uid` 的精确形态（用户 id vs 登录名、大小写） | — | **已验证（#108、#123）**：OCS `cloud/user` 的 `data.id` 与核心 `X-User-Id` 头均等于登录名（小写），**Bearer 下 `X-User-Id` 同样等于登录名**（OCS 带 Bearer 401，身份只取自 MCP 响应头）；大小写变体未测，绑定按精确匹配；`X-User-Id` 是核心行为而非上游应用契约（W3-38 §3.2、补测.2；ADR-011 §3.1） |
 | U13 | 服务开关未启用（实例现状） | 所有者/管理员确认 | **已过时（#108）**：服务开关现已启用，本次实测全部走通（W3-38 §2、§4） |
 | U14 | Bearer 凭据形态（#123 补测）：访问令牌为不透明串（非 JWT，无 ID 令牌）、默认签发刷新令牌（未请求 `offline_access` 仍签发）、`expires_in=3600`；MCP 响应带 `Set-Cookie`；撤销即时生效（401 带 `error="invalid_token"`）；授权会在个人设置留下带刷新令牌的连接记录、无客户端自助撤销标准端点 | #123 补测（W3-38 补测.2、补测.3、补测.4） | **实测部分已验证（#123）**：MCP 端点接受 Bearer 且能力目录与凭据类型无关；OCS 与 WebDAV 拒绝 Bearer；撤销即时生效（所有者在个人设置撤销后令牌立即 401，W3-38 补测.2 实测项 5）；刷新流程、自然过期形态、应用密码差异未验证（W3-38 补测.5）。**源码部分（上游 v1.4.0 源码，未实测）**：连接记录的建立机制与页面呈现、发现元数据未声明 `revocation_endpoint`（OAuth 相关路由仅 authorize/consent/token）、刷新令牌 30 天常量与刷新时轮换（W3-38 补测.2 实测项 4、补测.4） |
+
+## 5. 实现锚点（Issue #111，2026-12-20）
+
+映射三件套（ADR-011 §3.3 第 5 条）的代码落点与数据边界：
+
+| 件 | 落点 | 内容 |
+|---|---|---|
+| 离线静态映射 | `app/governance/nextcloud_tool_map.py` | 上游 v1.4.0 的 176 条工具定义（`工具名 → (module, operation, grantAnyOf)`，按工具名排序）＋ `GrantCatalog::CATALOG` 授权键封闭词汇（19 个授权模块）。只含事实数据，不含上游代码或文案（上游是 AGPL-3.0）。来源与升级复核步骤见该模块 docstring |
+| 目录生成与一致性校验 | `app/governance/nextcloud_catalog.py` | `build_catalog(tools, upstream_version)`：纯函数，输入是 #109 `list_tools` 结果与 `handshake_info` 版本；上游发布了映射外工具 → 稳定错误码 `nextcloud_tool_unmapped` fail closed；映射内未发布的工具不进目录；`has_confirm` 写工具另生成 `*.preview` 能力；版本非 semver → `nextcloud_version_invalid`；`resolve_consumed_grant_keys` 按入参解析实际消费的授权键（`files_share`/`files_unshare`：`with="link"` → `files.link`，人/组 → `files.share`；单一备选敏感读直接取该键），供 #113 写审计元数据 |
+| `mcp_guide` 抽查 | `app/governance/nextcloud_catalog.py::verify_guide_text` | 解析单工具 guide 文本的 `Module: … Grant operation: …` 行并与映射比对，不一致返回 `consistent=False` 的报告（供运维核对与升级复核；行缺失按不一致处理） |
+| 初始策略文档与发布 | `app/governance/nextcloud_policy.py` | `initial_policy_document()` 是数据（§2 的 v1.0.0 本体）；`publish_initial_policy(session, principal)` 经服务层 `create_draft` + `publish` 发布并写审计；**不在应用启动时自动发布**，`polset_default` 行为不变 |
+
+- 静态映射的提取方法（升级时必须重做）：从新版本源码快照重新提取各模块工具定义的 `name`/`module`/`operation`/`grantAnyOf`，与新版本 `GrantCatalog::CATALOG`、README 工具表交叉核对，再以管理账号 `tools/list` 全量与逐工具 `mcp_guide` 抽查核对（第 3 件的入口即上面的 `verify_guide_text`）。
+- 映射与实测的交叉核对结论（1.4.0）：#108 实测发布的 102 个工具全部在映射内；README 单授权键条目逐条一致；模块计数与 `mcp_guide` 概览一致（files 28、calendar 9、tasks 7、deck 26、people 1、activity 1、notifications 2、availability 2、status 3；mail/forms/routines/polls 等因账号授权只发布子集）；`people` 模块唯一工具 `users_search`（「名称前缀推断」反例）有专项测试。
+- 特例登记：`mcp_status`（协议层合成定义，无 `module` 字段，记为 `mcp.read`）、`mcp_guide`（定义字面量 `module: 'guide'`, `operation: 'read'`）不在授权模块清单内（W3-38 §3.10 第 6 条），不参与授权键词汇校验。
+- 已知未含在本基线内的上游行为：`files_replace` 实际声明 `edit`（上游源码预留 `replace` 但未使用）；`mail_send_message` 仅在 Mail 应用启用且版本受支持时发布（实测账号未发布，W3-38 §3.10 第 3 条）。上游升级时这两点随映射重提取一并复核。
