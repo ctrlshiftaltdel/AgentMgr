@@ -487,7 +487,7 @@ def test_settings_from_env_fails_closed_when_required_variable_missing(
     "overrides",
     [
         {"AJAIMGR_TRUSTED_PAGE_OAUTH_AUTHORIZE_URL": "http://nextcloud.example/apps/mcp/oauth/authorize"},
-        {"AJAIMGR_TRUSTED_PAGE_OAUTH_TOKEN_URL": "https://user:placeholder@nextcloud.example/token"},
+        {"AJAIMGR_TRUSTED_PAGE_OAUTH_TOKEN_URL": "ftp://nextcloud.example/token"},
         {"AJAIMGR_TRUSTED_PAGE_OAUTH_CLIENT_ID": "bad client id"},
         {"AJAIMGR_TRUSTED_PAGE_SESSION_SECRET": "too-short"},
         {"AJAIMGR_TRUSTED_PAGE_SESSION_TTL_SECONDS": "999999"},

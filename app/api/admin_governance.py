@@ -78,9 +78,9 @@ def _to_response(result: RedirectPageResult | HtmlPageResult) -> Response:
             url=result.location, status_code=result.status_code
         )
         for op in result.cookies:
-            response.set_cookie(
-                key=op.name, value=op.value, **dict(op.options)
-            )
+            options = dict(op.options)
+            options.pop("key", None)
+            response.set_cookie(key=op.name, value=op.value, **options)
         for deletion in result.deleted_cookies:
             response.delete_cookie(key=deletion.name, path=deletion.path)
     else:

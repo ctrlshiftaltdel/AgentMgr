@@ -350,7 +350,6 @@ class TrustedGovernanceService:
         self._token_transport = token_transport
         self._state_store = state_store or OneTimeStore()
         self._csrf_store = csrf_store or OneTimeStore()
-        self._owns_adapter = adapter is None
 
     # -- 配置 -----------------------------------------------------------------
 
@@ -943,15 +942,23 @@ class TrustedGovernanceService:
                 )
             assert confirmation is not None
             if confirmation.status == "pending":
-                csrf = self._csrf_store.issue(
-                    {
-                        "employee_id": actor.employee_id,
-                        "action": "confirm",
-                        "task_id": task.task_id,
-                        "confirmation_id": confirmation.confirmation_id,
-                    },
-                    ttl_seconds=settings.session_ttl_seconds,
-                )
+                try:
+                    csrf = self._csrf_store.issue(
+                        {
+                            "employee_id": actor.employee_id,
+                            "action": "confirm",
+                            "task_id": task.task_id,
+                            "confirmation_id": confirmation.confirmation_id,
+                        },
+                        ttl_seconds=settings.session_ttl_seconds,
+                    )
+                except OneTimeStoreFull:
+                    return _notice(
+                        503,
+                        "受信决策页面暂时不可用",
+                        "当前无法打开新的决定表单，请稍后重试。",
+                        reminder=True,
+                    )
                 expired = _as_utc(confirmation.expires_at) <= _utcnow()
                 return HtmlPageResult(
                     status_code=200,
@@ -980,6 +987,17 @@ class TrustedGovernanceService:
             if denial is None and task.workflow_instance_id is None:
                 denial = "task_approval_not_found"
             if denial is not None:
+                if denial in {"self_approval_forbidden", "task_approval_not_found"} and (
+                    actor.principal_id
+                    in {task.requester_principal_id, task.owner_principal_id}
+                ):
+                    # 已确认的请求人/责任人：页面只给中性状态，不展示审批表单。
+                    return _notice(
+                        200,
+                        "等待独立审批",
+                        "确认已记录，当前等待独立审批人处理。",
+                        reminder=True,
+                    )
                 return _notice(
                     403,
                     "无权审批该任务",
@@ -987,15 +1005,23 @@ class TrustedGovernanceService:
                     reason=denial,
                     reminder=True,
                 )
-            csrf = self._csrf_store.issue(
-                {
-                    "employee_id": actor.employee_id,
-                    "action": "approve",
-                    "task_id": task.task_id,
-                    "confirmation_id": "",
-                },
-                ttl_seconds=settings.session_ttl_seconds,
-            )
+            try:
+                csrf = self._csrf_store.issue(
+                    {
+                        "employee_id": actor.employee_id,
+                        "action": "approve",
+                        "task_id": task.task_id,
+                        "confirmation_id": "",
+                    },
+                    ttl_seconds=settings.session_ttl_seconds,
+                )
+            except OneTimeStoreFull:
+                return _notice(
+                    503,
+                    "受信决策页面暂时不可用",
+                    "当前无法打开新的决定表单，请稍后重试。",
+                    reminder=True,
+                )
             return HtmlPageResult(
                 status_code=200,
                 template=TEMPLATE_DECISION,
