@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>受信治理决策</h1>
+<div class="card">
+  <p class="muted">已核验身份：{{ verified_label }}（{{ verified_ref }}）</p>
+  <div class="ok"><strong>请自行撤销本次连接记录：</strong>本次 Nextcloud 身份核验会在你的 Nextcloud 个人设置「Your connected clients」中留下一条连接记录（含刷新令牌）。请在完成后自行在该列表点击对应客户端的「Revoke」撤销；AgentMgr 不代为撤销，也不会保存或使用刷新令牌。</div>
+</div>
+<div class="card">
+  <h2>操作摘要</h2>
+  <table>
+    <tr><th style="width:180px">任务号</th><td>{{ task_id }}</td></tr>
+    <tr><th>任务状态</th><td>{{ task_state }}</td></tr>
+    {% if task_summary %}<tr><th>任务摘要</th><td>{{ task_summary }}</td></tr>{% endif %}
+    <tr><th>工具名</th><td>{{ summary.tool_name or "（未提供）" }}</td></tr>
+    <tr><th>操作类别</th><td>{{ summary.operation_category or "（未识别）" }}</td></tr>
+    {% if summary.capability %}<tr><th>能力</th><td>{{ summary.capability }}</td></tr>{% endif %}
+    <tr><th>载荷哈希</th><td><code>{{ payload_hash }}</code></td></tr>
+    {% if confirmation_id %}<tr><th>确认标识</th><td>{{ confirmation_id }}</td></tr>{% endif %}
+    {% if confirmation_expires_at %}<tr><th>确认有效期至</th><td>{{ confirmation_expires_at }}</td></tr>{% endif %}
+  </table>
+  <h2 style="margin-top:14px">参数摘要</h2>
+  {% if summary.parameters %}
+  <table>
+    <thead><tr><th style="width:180px">参数</th><th>摘要值</th></tr></thead>
+    <tbody>
+      {% for name, value in summary.parameters %}<tr><td>{{ name }}</td><td>{{ value }}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  {% if summary.omitted_parameters %}<p class="muted">另有 {{ summary.omitted_parameters }} 项参数未展示。</p>{% endif %}
+  {% else %}
+  <p class="muted">（无可展示的参数摘要）</p>
+  {% endif %}
+</div>
+{% if action == "confirm" %}
+<div class="card">
+  <h2>确认执行</h2>
+  <p>确认即表示你同意按上述操作摘要执行该操作。每次确认只能提交一次，提交后不可更改。</p>
+  {% if expired_warning %}<div class="err">{{ expired_warning }}</div>{% endif %}
+  <form method="post" action="/admin/governance/tasks/{{ task_id }}/confirm">
+    <input type="hidden" name="confirmation_id" value="{{ confirmation_id }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="btn" type="submit">确认执行该操作</button>
+  </form>
+</div>
+{% elif action == "approve" %}
+<div class="card">
+  <h2>独立审批</h2>
+  <p>请选择批准或拒绝。每次审批只能提交一次，提交后不可更改。</p>
+  <form method="post" action="/admin/governance/tasks/{{ task_id }}/approve">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="btn" type="submit" name="decision" value="approve">批准</button>
+    <button class="btn danger" type="submit" name="decision" value="reject">拒绝</button>
+  </form>
+</div>
+{% endif %}
+{% endblock %}

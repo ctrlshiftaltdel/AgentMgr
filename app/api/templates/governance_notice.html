@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card" style="max-width:640px;margin:60px auto">
+  <h1>{{ heading }}</h1>
+  <p>{{ detail }}</p>
+  {% if show_connection_notice %}
+  <div class="ok" style="margin-top:14px">
+    <strong>请自行撤销本次连接记录：</strong>本次 Nextcloud 身份核验会在你的 Nextcloud 个人设置「Your connected clients」中留下一条连接记录（含刷新令牌）。请在完成后自行在该列表点击对应客户端的「Revoke」撤销；AgentMgr 不代为撤销，也不会保存或使用刷新令牌。
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

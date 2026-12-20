@@ -235,3 +235,87 @@ MCP 客户端                 同源反向代理/AgentMgr B2                上�
 - 映射与实测的交叉核对结论（1.4.0）：#108 实测发布的 102 个工具全部在映射内；README 单授权键条目逐条一致；模块计数与 `mcp_guide` 概览一致（files 28、calendar 9、tasks 7、deck 26、people 1、activity 1、notifications 2、availability 2、status 3；mail/forms/routines/polls 等因账号授权只发布子集）；`people` 模块唯一工具 `users_search`（「名称前缀推断」反例）有专项测试。
 - 特例登记：`mcp_status`（协议层合成定义，无 `module` 字段，记为 `mcp.read`）、`mcp_guide`（定义字面量 `module: 'guide'`, `operation: 'read'`）不在授权模块清单内（W3-38 §3.10 第 6 条），不参与授权键词汇校验。
 - 已知未含在本基线内的上游行为：`files_replace` 实际声明 `edit`（上游源码预留 `replace` 但未使用）；`mail_send_message` 仅在 Mail 应用启用且版本受支持时发布（实测账号未发布，W3-38 §3.10 第 3 条）。上游升级时这两点随映射重提取一并复核。
+
+## 6. 受信页面 `channel_identity_ref` 约定与审计事件（Issue #114 定稿）
+
+受信治理决策页面（确认 / 审批，方案 B：Nextcloud OAuth 授权码 + PKCE S256）在
+`app/security/approval/` 实现；本节约定 #113 铸造确认时使用的
+`channel_identity_ref` 形态与校验方式，以及上游授权（身份证明）事件与受信页面
+决定事件的审计语义。实现锚点：`app/security/approval/identity.py`（引用与比对）、
+`app/security/approval/service.py`（流程与审计）。
+
+### 6.1 `channel_identity_ref`（`chan_nc_<binding_id>`）
+
+确认的 `channel_binding` 固定为（字段集合恰为两个键；PDP `validate_channel_binding`
+已要求两者同时存在）：
+
+```json
+{"channel": "web", "channel_identity_ref": "chan_nc_<binding_id>"}
+```
+
+- **取值**：`<binding_id>` 是决策人（确认人）在 `employee_channel_bindings` 中的
+  `channel_type='nextcloud'`、`status='active'`、`verified_at IS NOT NULL` 绑定的自增主键
+  `id` 的**规范十进制**（无前导零）。前缀 `chan_nc_` 中的 `nc` 表示 Nextcloud，避免与
+  其它渠道的 `chan_*` 引用歧义。
+- **生成**（#113 铸造确认时）：`app.security.approval.identity.channel_identity_ref_for_binding(binding_id)`
+  → `chan_nc_<id>`；对 B2 写任务，确认人即服务端解析出的 requester（= accountable
+  owner = 同一次 Nextcloud 请求的已验证主体），取其 `nextcloud` 绑定行的 `id`。
+- **模式**：`^chan_nc_[1-9][0-9]{0,18}$`——是 PDP 冻结模式
+  `^chan_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$`（`app/governance/pdp.py` `validate_channel_binding`）
+  的严格子集；最小 `chan_nc_1`（8 字符）与 19 位 id 均满足 PDP 模式。
+  非规范形态（前导零、非数字、超长、其它前缀）一律拒绝。
+- **校验方式（受信页面入口强制）**：身份核验经 #109 适配器 + #110
+  `resolve_actor_from_nextcloud` 得到已验证 `uid` 与员工后，按
+  `(channel_type='nextcloud', external_user_id=uid, employee_id=<已核验员工>)` 取唯一绑定行
+  （要求 `active` 且已核验），由该行 `id` 重新生成期望引用
+  `chan_nc_<id>`；确认的 `channel_binding` 必须**恰好**为
+  `{"channel": "web", "channel_identity_ref": <期望引用>}`，否则拒绝并审计
+  （`task_confirmation_channel_mismatch` / `task_confirmation_identity_ref_mismatch`）。
+  由此「该确认只能由持有此绑定的人在受信页面上满足」成为可校验事实：非 `web` 渠道、
+  缺失绑定、未知键或引用指向另一绑定/另一员工均无法满足确认。
+- **配套约束（既有服务层语义，未改动）**：满足确认时服务层以
+  `satisfy_confirmation(..., channel="web")` 校验 `channel_binding.channel`；带
+  `channel_binding` 的确认要能通过 T15/T19 的 `confirmation_valid` 守卫，任务
+  `sla.confirmation_channel` 必须为 `"web"`（`app/tasks/service.py::_base_context`）。
+  #113 提交需确认的写任务时设置 `sla={"confirmation_channel": "web"}`，并在
+  `_open_confirmation` 的 `channel_binding` 扩展中写入上述对象。
+- **与审批门禁的关系**：`channel_binding` 只属于确认（`task_confirmations`）；独立审批
+  不经确认绑定，审批人资格由任务配置审批人 + 受信页面 Nextcloud 核验 + 服务端既有的
+  `record_approval` 职责分离校验共同决定（审批人须以本人已核验身份在受信页面提交）。
+
+### 6.2 受信页面审计事件语义
+
+**身份核验（上游授权 / 身份证明）事件**——与决定事件分开记录，只记身份哈希、员工
+引用与方式：
+
+| 事件（`action`） | 触发 | `actor_id` | `resource_type` / `resource_id` | `details`（白名单） |
+|---|---|---|---|---|
+| `governance.trusted_page.identity_verified` | 受信页面 OAuth 核验成功且核验出的员工是该任务的合格决策人 | 已核验员工 ID | `governance_trusted_page` / `prin_*` | `method`（固定 `nextcloud_oauth_pkce_s256`）、`employee_ref`（`prin_*`）、`identity_hash`（上游 `nextcloud` uid 的加盐 HMAC；盐未配置时省略，绝不写明文） |
+| `governance.trusted_page.identity_rejected` | 身份已核验但绑定不可用 / 不是该任务的合格决策人（确认人须为 requester 或 accountable owner；审批人须为配置的独立审批人）或任务不可用 | 已核验员工 ID | `governance_trusted_page` / `prin_*` | `method`、`employee_ref`、`identity_hash`（如有）、`result="rejected"`、`reason_code`、`task_id`、`gate`（`confirmation` / `approval` / 其它） |
+
+- `identity_verified` 的 `details` **只有** 上述三个键；不含 uid、授权码、访问令牌、
+  刷新令牌、PKCE verifier、邮箱或任何凭据原文。
+- 未认证的回调失败（`state` 不符 / 重放、flow cookie 不符、上游返回 `error`、令牌端点
+  失败、回验失败）没有可归因的已核验人员，**不写页面审计**（避免匿名写放大）；回验失败
+  由 #110 解析器按既有 `channel_identity.rejected`（加盐哈希 + 60 秒去重）记录。
+- 令牌响应中的 `refresh_token` 从不读取、不保存、不进审计/日志/会话；授权码、访问
+  令牌、PKCE verifier 同样不落库、不进审计。
+
+**受信页面决定事件**：
+
+- **成功的决定**：沿用服务层既有审计，页面**不重复记录**——确认走
+  `task.confirmation.satisfied`（`satisfy_confirmation`）及其后的状态迁移审计
+  （`task.event.*`）；审批走 `task.event.approval.recorded` / `task.event.approval.rejected`
+  等既有事件。审计主体为受信会话绑定的已核验员工，任务为 `resource_id`，哈希证据为
+  任务行与确认/审批引用中的 `payload_hash`（JCS SHA-256）。
+- **被拒的决定**（含拒绝）：页面入口写 `governance.trusted_page.decision_rejected`——
+  `actor_id` = 已核验决策人员工 ID；`resource_type="task"`、`resource_id=<task_id>`；
+  `details = {"task_id", "gate" ("confirmation"|"approval"), "payload_hash", "result":"rejected",
+  "reason_code", "confirmation_id"（确认门禁时）}`，不含凭据。覆盖：CSRF/一次性令牌无效
+  （`csrf_token_invalid`）、任务状态不符（`task_invalid_transition`）、决策人不符
+  （`task_confirmation_actor_invalid` / `self_approval_forbidden` /
+  `separation_of_duties_violation`）、确认记录缺失或渠道/引用不符、TTL 过期
+  （`task_confirmation_expired`）、payload 哈希不符（`payload_hash_mismatch`）、重放
+  （`replay_detected`）以及服务层其它拒绝码。服务层对同一尝试已写的状态迁移审计
+  （如 `confirmation.rejected`）与页面拒绝审计语义不同，前者记录任务状态变化，后者
+  记录受信页面请求级拒绝（含 `payload_hash`），不视为重复的成功决定记录。
