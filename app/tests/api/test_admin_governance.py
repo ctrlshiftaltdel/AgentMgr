@@ -892,6 +892,39 @@ def test_positive_confirmation_flow_summary_prompt_and_audit(
     assert page_actions == [AUDIT_IDENTITY_VERIFIED]
 
 
+def test_accountable_owner_can_satisfy_confirmation_bound_to_owner_binding(
+    harness: Harness, world: GovWorld, gov_db: Engine
+) -> None:
+    task_id, confirmation_id = _confirm_task(
+        gov_db, world, key="owner_confirm", bind_to="owner"
+    )
+    _complete_flow(
+        harness,
+        harness.client,
+        world,
+        task_id=task_id,
+        confirmation_id=confirmation_id,
+        actor="owner",
+    )
+    page = harness.client.get(
+        f"/admin/governance/tasks/{task_id}?confirmation_id={confirmation_id}"
+    )
+    assert page.status_code == 200
+    assert "确认执行" in page.text
+    accepted = _post_confirm(
+        harness.client, task_id, confirmation_id, _csrf_token(page.text)
+    )
+    assert accepted.status_code == 303
+    assert _task_state(gov_db, task_id)["state"] == "queued"
+    confirmation = _confirmation_state(gov_db, confirmation_id)
+    assert confirmation["status"] == "satisfied"
+    assert confirmation["confirmed_by"] == world.principals["owner"].principal_id
+    identity_events = _audit_events(gov_db, action=AUDIT_IDENTITY_VERIFIED)
+    assert [event["actor_id"] for event in identity_events] == [world.org.manager.id]
+    satisfied = _audit_events(gov_db, action="task.confirmation.satisfied")
+    assert [event["actor_id"] for event in satisfied] == [world.org.manager.id]
+
+
 # --- 测试：state 不符 / 回调重放 ----------------------------------------------
 
 
