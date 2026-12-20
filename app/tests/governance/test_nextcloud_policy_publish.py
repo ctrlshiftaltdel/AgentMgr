@@ -40,7 +40,7 @@ def _audit(session, action: str, resource_id: str) -> AuditEvent | None:
     )
 
 
-def test_publish_initial_policy_publishes_and_audits(session: None, org: Org) -> None:
+def test_publish_initial_policy_publishes_and_audits(session, org: Org) -> None:
     actor = admin_principal(session, org)
     row = publish_initial_policy(session, actor)
     session.flush()
@@ -61,7 +61,7 @@ def test_publish_initial_policy_publishes_and_audits(session: None, org: Org) ->
     assert row.created_by_employee_id == org.admin.id
 
 
-def test_published_document_is_retrievable_and_parses(session: None, org: Org) -> None:
+def test_published_document_is_retrievable_and_parses(session, org: Org) -> None:
     publish_initial_policy(session, admin_principal(session, org))
     session.flush()
     active = get_active(session, NEXTCLOUD_POLICY_SET_ID)
@@ -81,7 +81,7 @@ def test_published_document_is_retrievable_and_parses(session: None, org: Org) -
 
 
 def test_polset_default_is_untouched_by_the_nextcloud_publish(
-    session: None, org: Org
+    session, org: Org
 ) -> None:
     publish_initial_policy(session, admin_principal(session, org))
     session.flush()
@@ -94,7 +94,7 @@ def test_polset_default_is_untouched_by_the_nextcloud_publish(
     assert versions == []
 
 
-def test_republishing_the_same_version_fails_closed(session: None, org: Org) -> None:
+def test_republishing_the_same_version_fails_closed(session, org: Org) -> None:
     actor = admin_principal(session, org)
     publish_initial_policy(session, actor)
     session.flush()
@@ -106,7 +106,7 @@ def test_republishing_the_same_version_fails_closed(session: None, org: Org) -> 
         )
 
 
-def test_publication_requires_a_management_principal(session: None, org: Org) -> None:
+def test_publication_requires_a_management_principal(session, org: Org) -> None:
     # 只有 identity/manage/company 权限的主体能发布；普通员工主体 fail closed。
     plain = resolve_employee_principal(session, employee_id=org.employee.id)
     assert isinstance(plain, GovernancePrincipal)

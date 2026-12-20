@@ -40,6 +40,7 @@ from app.integrations.nextcloud.normalize import NormalizedTool
 __all__ = [
     "NEXTCLOUD_CONNECTOR_ID",
     "GateClass",
+    "GuideConformanceReport",
     "NextcloudCapability",
     "NextcloudCatalog",
     "NextcloudCatalogError",
@@ -49,7 +50,6 @@ __all__ = [
     "capability_name",
     "check_guide_text",
     "gate_class_for_operation",
-    "guide_conformance_report",
     "mapped_tool_names",
     "resolve_consumed_grant_keys",
     "verify_guide_text",
@@ -296,7 +296,6 @@ def resolve_consumed_grant_keys(tool_name: str, arguments: Mapping[str, Any]) ->
             "nextcloud_tool_unmapped", context={"tool_name_length": len(tool_name)}
         )
     module, operation, grant_any_of = mapped
-    base = module + "." + operation
     if not grant_any_of or len(grant_any_of) == 1:
         alternatives = grant_any_of or (operation,)
         return tuple(sorted(module + "." + alt for alt in alternatives))
