@@ -985,6 +985,12 @@ class NextcloudGateway:
                 self._adapter = build_shared_adapter()
             except NextcloudConfigError:
                 raise ServiceUnavailableError() from None
+            except Exception as exc:  # noqa: BLE001 - fail closed, no details
+                logger.error(
+                    "nextcloud B2 adapter construction failed: %s",
+                    type(exc).__name__,
+                )
+                raise ServiceUnavailableError() from None
         return self._adapter
 
     # -- request fingerprint ----------------------------------------------

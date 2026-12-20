@@ -427,7 +427,11 @@ async def test_b2_initialize_list_and_read_call_succeeds_with_metadata_only_audi
         assert task_audits
         assert all(row.details["boundary"] == "b2_pep" for row in task_audits)
 
-    audits = _audit_rows(engine, "nextcloud.tool_call")
+    audits = [
+        row
+        for row in _audit_rows(engine, "nextcloud.tool_call")
+        if (row.details or {}).get("task_id") == task.task_id
+    ]
     assert len(audits) == 1
     details = audits[0].details
     assert details["tool_name"] == "files_list"
