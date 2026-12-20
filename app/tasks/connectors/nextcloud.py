@@ -330,7 +330,9 @@ def _open_gate_code(task: Task, session: Session) -> str:
     return "policy_denied"
 
 
-def _matched_rule(policy: PolicyDocument | None, capability: str) -> PolicyRule:
+def _matched_rule(
+    policy: PolicyDocument | None, capability: str, config: B2ConnectorConfig
+) -> PolicyRule:
     if policy is None:
         raise ConnectorRejected("policy_unavailable")
     rule = policy.rule_for(capability)
@@ -340,6 +342,19 @@ def _matched_rule(policy: PolicyDocument | None, capability: str) -> PolicyRule:
         raise ConnectorRejected(rule.reason_code or "policy_denied")
     if B2_EXECUTION_MODE not in rule.allowed_execution_modes:
         raise ConnectorRejected("policy_denied")
+    # The scope is constructed server-side; it must still stay inside what the
+    # matched policy rule allows (connector-level scope, ADR-011 §3.2 item 5).
+    if "connector" not in rule.allowed_scope_types:
+        raise ConnectorRejected("resource_scope_denied")
+    if (
+        rule.allowed_connector_ids is not None
+        and B2_CONNECTOR_ID not in rule.allowed_connector_ids
+    ):
+        raise ConnectorRejected("resource_scope_denied")
+    if not set(config.data_classifications).issubset(
+        rule.allowed_data_classifications
+    ):
+        raise ConnectorRejected("resource_scope_denied")
     return rule
 
 
@@ -363,7 +378,7 @@ def prepare_read_call(
     """
     timestamp = now or datetime.now(UTC)
     policy = _active_policy(session)
-    rule = _matched_rule(policy, capability)
+    rule = _matched_rule(policy, capability, config)
     max_calls = int(rule.max_calls)
     max_runtime_seconds = int(rule.max_runtime_seconds or 60)
     scope = {
@@ -577,7 +592,7 @@ async def execute_read_call(
             actor=actor,
             config=config,
             arguments=arguments,
-            error_code=f"upstream_config_{exc.code}",
+            error_code="upstream_config_invalid",
             upstream_status=None,
             www_authenticate=None,
             timed_out=False,

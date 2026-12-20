@@ -87,7 +87,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -97,7 +97,6 @@ from mcp_types import (
     CallToolResult,
     ContentBlock,
     ListToolsResult,
-    TextContent,
     Tool as MCPTool,
     ToolAnnotations,
 )
@@ -106,6 +105,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
+from app.api.deps import _configured_token, _extract_bearer
 from app.api.errors import (
     ApiError,
     AuthError,
@@ -123,7 +123,11 @@ from app.api.rest.models import (
     ResourceScope,
     SubmitTaskRequest,
 )
-from app.api.rest.principal import TrustedActor, resolve_actor_from_nextcloud
+from app.api.rest.principal import (
+    NEXTCLOUD_CHANNEL_TYPE,
+    TrustedActor,
+    resolve_actor_from_nextcloud,
+)
 from app.audit.service import record_event
 from app.db.session import SessionLocal
 from app.governance.errors import GovernanceError
@@ -993,6 +997,25 @@ class NextcloudGateway:
             hashlib.sha256,
         ).hexdigest()[:32]
 
+    def _is_internal_token(self, authorization: str | None) -> bool:
+        """Whether the header carries AgentMgr's own B1 shared token.
+
+        The internal token is never a Nextcloud credential: it must not be
+        forwarded to the third-party upstream as a credential (cross-boundary
+        shared-secret leak, TH-15) and must not reach the catalog/execution
+        path.  Comparing it here is purely a refusal check; B1 authentication
+        itself is not reused.
+        """
+        configured = _configured_token()
+        if not configured:
+            return False
+        candidate = _extract_bearer(authorization)
+        if candidate is None:
+            return False
+        return hmac.compare_digest(
+            candidate.encode("utf-8"), configured.encode("utf-8")
+        )
+
     def _failure_keys(
         self, client_addr: str | None, authorization: str | None
     ) -> tuple[str, str]:
@@ -1045,6 +1068,13 @@ class NextcloudGateway:
 
         if not authorization or not authorization.strip():
             self._auth_guard.record_failure(source_keys, config)
+            await _respond_unauthorized(scope, receive, send, config, CODE_UNAUTHORIZED)
+            return
+
+        if self._is_internal_token(authorization):
+            # Refuse the B1 shared token without sending it to the upstream.
+            self._auth_guard.record_failure(source_keys, config)
+            self._record_identity_refusal()
             await _respond_unauthorized(scope, receive, send, config, CODE_UNAUTHORIZED)
             return
 
@@ -1155,6 +1185,19 @@ class NextcloudGateway:
                     )
                     return
                 except NextcloudConfigError:
+                    await _respond(
+                        scope,
+                        receive,
+                        send,
+                        _ResponseOverride(
+                            503, CODE_SERVICE_UNAVAILABLE, "service unavailable"
+                        ),
+                    )
+                    return
+                except Exception as exc:  # noqa: BLE001 - fail closed, no details
+                    logger.error(
+                        "nextcloud B2 catalog build failed: %s", type(exc).__name__
+                    )
                     await _respond(
                         scope,
                         receive,
@@ -1287,6 +1330,21 @@ class NextcloudGateway:
             )
             return
         await _respond_unauthorized(scope, receive, send, config, CODE_UNAUTHORIZED)
+
+    def _record_identity_refusal(self) -> None:
+        """Audit a local credential refusal with the #110 rejection shape."""
+        try:
+            with SessionLocal() as session:
+                record_rejection_audit(
+                    session,
+                    channel_type=NEXTCLOUD_CHANNEL_TYPE,
+                    external_user_id="",
+                    reason="credentials_invalid",
+                )
+        except Exception as exc:  # noqa: BLE001 - refusal stays fail closed
+            logger.error(
+                "nextcloud B2 refusal audit failed: %s", type(exc).__name__
+            )
 
     def _send_wrapper(
         self,

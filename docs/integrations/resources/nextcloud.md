@@ -144,3 +144,70 @@ TH-01/TH-02（自动开通会把「未核验绑定」变成攻击面），扩展
 - B2 治理面（#112）：`/apps/mcp/` 同源拦截挂载、目录、门禁与受控转发。
 - 部署与基线配置（#116/#117/#118）：反向代理拓扑、直连阻断证据、试点凭据
   发放在基线配置中的落实。
+
+## 7 客户端接入（B2 只读面，Issue #112）
+
+B2 治理面的客户端可见入口固定为同源路径 `<nextcloud-url>/apps/mcp/`（由宿主
+反向代理原样转发路径与 `Host` 到 AgentMgr；本面不复用 B1 的内部令牌认证）。
+客户端在每个请求上携带**用户自己的 Nextcloud 凭据**（`Authorization: Bearer`
+OAuth 访问令牌，或 `Authorization: Basic` 账号/应用密码）；AgentMgr 不落库、
+不写审计、不写日志该凭据，仅在该请求处理期内透传给上游回验与受控转发。内部
+令牌在该面是无效的 Nextcloud 凭据，返回 401。
+
+### 7.1 会话与工具面
+
+1. 客户端先走 MCP `initialize`：AgentMgr 用回验后的凭据构建会话目录——上游
+   `tools/list` 对该用户发布的工具 ∩ 当前已发布 `polset_nextcloud` 允许的能力；
+   目录与解析出的主体绑定在 MCP `Mcp-Session-Id` 上（本面为有状态
+   Streamable HTTP；每会话一个目录，进程内保存，不落盘）。
+2. 会话内每个请求都重新回验凭据；解析出的员工与会话主体不一致时以 401
+   `unauthorized`（`error.code = session_identity_mismatch`）拒绝，旧目录不会
+   被沿用；会话 id 未知/过期 → 404 `session_not_found`。
+3. `tools/list` 返回 `governance.*` 查询/协作工具（与 B1 同名同实现，经 #110 的
+   可注入主体解析器复用 `app.api.rest.operations`）以及目录中的上游工具
+   （工具名、描述与入参 Schema 保持上游原名/原样）。
+4. **本阶段只开放只读**：只有映射为上游 `read` 的工具可调用；写工具及其预览
+   调用返回稳定工具错误码 `read_only_surface` 且不触达上游（写面由 #113 实现）。
+5. 上游未对该用户发布的工具（含未授权模块，如 `logs`）→ `capability_not_granted`，
+   不创建任务、不调用上游。工具参数中夹带身份/权责字段（`owner`、`approver`、
+   `executor`、`principal_id`、`execution_mode` 等）→ `identity_unverified`；
+   夹带 `resource_scope`/`connector_ids`/`data_classifications` 等范围字段 →
+   `resource_scope_denied`（范围与预算只由服务端构造）。
+6. 每次只读调用创建一个 `governed_resource_access` 任务（`single_use` Grant，
+   `max_calls=1`、`max_runtime_seconds=60`，预算取匹配的已发布策略规则），经
+   `recheck_execution` 后在租约内转发。上游业务拒绝（HTTP 200 + `isError` /
+   JSON-RPC error）按失败映射并带内返回；上游 401/403 的
+   `WWW-Authenticate` 挑战保留在 HTTP 响应上并剥离 `Set-Cookie`。
+
+### 7.2 错误与限流
+
+- 身份拒绝：统一 HTTP 401 + 固定挑战
+  `WWW-Authenticate: Bearer resource_metadata="<配置的 metadata URL>", scope="mcp"`。
+- 上游不可达/超时/上游 503：HTTP 503 `service_unavailable`（带 `Retry-After`）；
+  转发超时映射任务 `timed_out`，其余转发失败映射 `failed`（不自动重试）。
+- 失败计数/退避/封禁（按来源地址与来源+凭据指纹两把键）：超限返回 HTTP 429
+  `rate_limited` 与 `Retry-After`。
+- 会话读调用预算：按已解析身份做滑动窗口限额，超限返回工具错误
+  `rate_limited`。
+- 任务/审计中只记元数据：工具名、能力标识、`call_id`、`task_id` / `grant_id` /
+  `decision_id`、连接器标识 `conn_nextcloud_mcp`、入参加盐哈希、结果稳定码、
+  字节数/内容块计数与 `governed_bypass_possible` 标记；不含凭据、文件名、文件
+  内容或用户数据字段值。
+
+### 7.3 部署配置（非秘密，`AJAIMGR_*`；缺失或非法一律 fail closed）
+
+| 环境变量 | 必填 | 默认值 | 说明 |
+|---|---|---|---|
+| `AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL` | 是 | 无 | 401 合成挑战里的 `resource_metadata` URL（例如 `<nextcloud-url>/apps/mcp/.well-known/oauth-protected-resource`）；缺失 → 本面请求 503 |
+| `AJAIMGR_NEXTCLOUD_B2_GOVERNED_BYPASS_PROVEN` | 否 | `false` | 直连阻断尚未证明时为 `false`，任务与审计记录 `governed_bypass_possible=true`；#117 证据经运维确认后设为 `true` 清除标记 |
+| `AJAIMGR_NEXTCLOUD_B2_DATA_CLASSIFICATIONS` | 否 | `public,internal,confidential` | 连接器级 `resource_scope.data_classifications` 常量（逗号分隔，取值须为已知数据分类；`restricted` 不在初始常量内） |
+| `AJAIMGR_NEXTCLOUD_B2_RATE_LIMIT_CALLS` | 否 | `120` | 每身份每窗口允许的只读调用数（正整数） |
+| `AJAIMGR_NEXTCLOUD_B2_RATE_LIMIT_WINDOW_SECONDS` | 否 | `60` | 只读调用限额窗口（秒） |
+| `AJAIMGR_NEXTCLOUD_B2_AUTH_FAILURE_THRESHOLD` | 否 | `5` | 同一来源/凭据指纹的连续失败次数达到该值即封禁 |
+| `AJAIMGR_NEXTCLOUD_B2_AUTH_BACKOFF_SECONDS` | 否 | `1` | 未达封禁阈值前的指数退避基数（秒，`base * 2^(n-1)`） |
+| `AJAIMGR_NEXTCLOUD_B2_AUTH_BAN_SECONDS` | 否 | `300` | 封禁时长（秒） |
+
+上游 URL、超时、体量上限与回验缓存配置沿用 `AJAIMGR_NEXTCLOUD_*`（见
+`app/integrations/nextcloud/__init__.py`）。`AJAIMGR_MCP_ALLOWED_HOSTS` 同时决定
+B2 传输层允许的 `Host` / 派生 `Origin` 白名单（与 B1 共用同一传输安全配置）。
+本面限流状态为进程内状态（多进程部署需前置共享限流）；重启后计数清零。
