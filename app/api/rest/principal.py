@@ -59,7 +59,7 @@ Nextcloud-specific invariants (ADR-011 §3.1 / §3.10):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import NoReturn, Protocol
 
 from sqlalchemy.orm import Session
 
@@ -233,7 +233,7 @@ def _reject_nextcloud_identity(
     session: Session,
     *,
     reason: str,
-) -> None:
+) -> NoReturn:
     """Record ``channel_identity.rejected`` (no uid exists yet), then raise 401.
 
     Used for failures that happen **before** a uid is known (invalid
