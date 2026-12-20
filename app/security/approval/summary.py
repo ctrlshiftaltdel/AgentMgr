@@ -1,0 +1,183 @@
+"""待决定任务的「操作摘要」投影（受信页面展示用；不展示凭据）。
+
+数据来源是待决定任务的持久化事实（``Task.requested_capabilities`` 与
+``Task.payload``）——即预览阶段固化进任务、被 payload 哈希覆盖的调用载荷；
+页面不重新调用上游、不读取任何与任务无关的数据。
+
+展示字段
+--------
+
+* **工具名**：载荷中的上游工具名（``tool`` / ``tool_name`` / ``upstream_tool``，
+  或嵌套 ``upstream_call`` / ``call`` / ``mcp_call`` / ``gate_preview`` 映射内的
+  ``tool`` 等）；
+* **操作类别**：载荷中的 ``operation``，否则从能力标识推导（取 ``@`` 前最后一段，
+  如 ``nextcloud.files.delete@1.4.0`` → ``delete``）；
+* **参数摘要**：载荷中的 ``arguments`` / ``args`` / ``params`` / ``parameters``
+  （或嵌套调用映射内同名键）逐项摘要；`#113` 如需自定义，可放
+  ``payload["gate_preview"] = {"tool": ..., "operation": ..., "parameters": {...}}``。
+
+脱敏与上限（页面绝不展示凭据或无限内容）
+----------------------------------------
+
+* 键名命中敏感词（token / secret / password / credential / auth / cookie /
+  session / signature / verifier / private / key / ``plan_state`` 等）时，
+  值一律显示为占位符（``plan_state`` 显示「（已提供，不展示）」）；
+* 字符串值压成单行并截断到 80 字符；列表 / 映射只展示条目数与少量标量或键名；
+* 最多展示 12 个参数，其余只计数；键名截断到 48 字符；
+* 模板侧仍启用 Jinja 自动转义，本模块不生成 HTML。
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from app.tasks.models import Task
+
+__all__ = ["MAX_PARAMETERS_SHOWN", "OperationSummary", "build_operation_summary"]
+
+#: 页面最多展示的参数条数。
+MAX_PARAMETERS_SHOWN = 12
+
+_MAX_KEY_LENGTH = 48
+_MAX_VALUE_LENGTH = 80
+_SENSITIVE_KEY = re.compile(
+    r"(?i)(token|secret|passw|pwd|credential|auth|cookie|session|signature|"
+    r"verifier|private|plan_state|(?:^|[_-])keys?(?:$|[_-]))"
+)
+_NESTED_CALL_KEYS = ("upstream_call", "call", "mcp_call", "gate_preview", "preview")
+_TOOL_KEYS = ("tool", "tool_name", "upstream_tool", "name")
+_ARGUMENT_KEYS = ("arguments", "args", "params", "parameters")
+_OPERATION_KEYS = ("operation", "operation_category", "category")
+
+
+@dataclass(frozen=True)
+class OperationSummary:
+    """脱敏后的操作摘要（直接交给模板渲染）。"""
+
+    tool_name: str | None
+    operation_category: str | None
+    capability: str | None
+    parameters: tuple[tuple[str, str], ...]
+    omitted_parameters: int
+
+
+def _text(value: str, limit: int) -> str:
+    cleaned = " ".join(value.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 1] + "…"
+
+
+def _mapping_sources(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    sources: list[Mapping[str, Any]] = [payload]
+    for key in _NESTED_CALL_KEYS:
+        nested = payload.get(key)
+        if isinstance(nested, Mapping):
+            sources.append(nested)
+    return sources
+
+
+def _first_text(sources: list[Mapping[str, Any]], keys: tuple[str, ...]) -> str | None:
+    for source in sources:
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return _text(value, _MAX_VALUE_LENGTH)
+    return None
+
+
+def _first_mapping(
+    sources: list[Mapping[str, Any]], keys: tuple[str, ...]
+) -> Mapping[str, Any] | None:
+    for source in sources:
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, Mapping):
+                return value
+    return None
+
+
+def _operation_from_capability(capability: str | None) -> str | None:
+    if not capability:
+        return None
+    name = capability.split("@", 1)[0].strip()
+    if not name:
+        return None
+    parts = [part for part in name.split(".") if part]
+    if not parts:
+        return None
+    return _text(parts[-1], _MAX_KEY_LENGTH)
+
+
+def _summarize_value(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _text(str(value), _MAX_VALUE_LENGTH)
+    if isinstance(value, str):
+        return _text(value, _MAX_VALUE_LENGTH) if value.strip() else "（空）"
+    if isinstance(value, (list, tuple)):
+        count = len(value)
+        scalars = [
+            item
+            for item in value[:3]
+            if isinstance(item, (str, int, float, bool)) or item is None
+        ]
+        if len(scalars) == count and count > 0:
+            rendered = ", ".join(_summarize_value(item) for item in scalars)
+            return _text(f"[共 {count} 项: {rendered}]", _MAX_VALUE_LENGTH * 2)
+        return f"[共 {count} 项]"
+    if isinstance(value, Mapping):
+        keys = list(value.keys())[:5]
+        rendered_keys = ", ".join(_text(str(key), 24) for key in keys)
+        suffix = "…" if len(value) > len(keys) else ""
+        return f"{{共 {len(value)} 个字段: {rendered_keys}{suffix}}}"
+    return f"<{type(value).__name__}>"
+
+
+def _parameter_rows(parameters: Mapping[str, Any]) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    for raw_key, value in parameters.items():
+        key = _text(str(raw_key), _MAX_KEY_LENGTH)
+        if _SENSITIVE_KEY.search(str(raw_key)):
+            placeholder = "（已提供，不展示）" if "plan_state" in str(raw_key) else "（已隐藏）"
+            rows.append((key, placeholder))
+        else:
+            rows.append((key, _summarize_value(value)))
+    return rows
+
+
+def build_operation_summary(task: Task) -> OperationSummary:
+    """从任务事实构造页面展示用的 :class:`OperationSummary`。"""
+    payload = task.payload if isinstance(task.payload, Mapping) else {}
+    sources = _mapping_sources(payload)
+    capabilities = list(task.requested_capabilities or [])
+    capability = capabilities[0] if capabilities else None
+
+    tool_name = _first_text(sources, _TOOL_KEYS)
+    operation = _first_text(sources, _OPERATION_KEYS) or _operation_from_capability(
+        capability
+    )
+
+    parameters = _first_mapping(sources, _ARGUMENT_KEYS)
+    if parameters is not None:
+        rows = _parameter_rows(parameters)
+    else:
+        summary_text = _first_text(
+            sources, ("parameter_summary", "parameters_summary")
+        )
+        rows = [("摘要", summary_text)] if summary_text else []
+
+    omitted = max(0, len(rows) - MAX_PARAMETERS_SHOWN)
+    return OperationSummary(
+        tool_name=tool_name,
+        operation_category=operation,
+        capability=_text(capability, _MAX_VALUE_LENGTH) if capability else None,
+        parameters=tuple(rows[:MAX_PARAMETERS_SHOWN]),
+        omitted_parameters=omitted,
+    )

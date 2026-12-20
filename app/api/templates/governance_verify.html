@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card" style="max-width:600px;margin:60px auto">
+  <h1>受信治理决策页面</h1>
+  <p>查看任务摘要或提交确认 / 审批决定前，必须先完成 Nextcloud 身份核验（OAuth 授权码 + PKCE，方案 B）。</p>
+  <p class="muted">仅凭现有管理后台登录或直接打开链接，都不能查看任务详情或提交决定。</p>
+  {% if error %}<div class="err">{{ error }}</div>{% endif %}
+  {% if verify_url %}<p><a class="btn" href="{{ verify_url }}">使用 Nextcloud 核验身份</a></p>{% endif %}
+</div>
+{% endblock %}

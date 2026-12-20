@@ -69,6 +69,7 @@ from app.api.admin_auth import (
     session_cookie_kwargs,
     verify_login,
 )
+from app.api.admin_governance import router as governance_router
 from app.api.deps import get_request_id
 from app.audit.models import AuditEvent
 from app.audit.service import record_event
@@ -97,6 +98,9 @@ from app.identity.models import EmployeeChannelBinding, EmployeeRole, Role
 __all__ = ["register_admin_exception_handlers", "router"]
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+# 受信治理决策页面（Issue #114）：挂在既有后台路由下（/admin/governance/...），
+# 使用独立签名会话与 Nextcloud OAuth 核验，不依赖后台登录态。
+router.include_router(governance_router)
 
 #: 读取范围由宽到窄的优先级（与 ``app.api.claims`` 一致，最宽者胜出）。
 _READ_SCOPES_WIDEST_FIRST: tuple[str, ...] = ("company", "team", "authorized", "own")
