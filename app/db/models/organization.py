@@ -1,6 +1,6 @@
 """Organization core tables: companies, departments, employees.
 
-Design fixed by the task (W1-1) and the project charter (templates/PLAN.md §8):
+Design fixed by the task (W1-1) and the project charter (docs/archive/LEGACY_EXPENSE_PLAN.md §8):
 BIGINT identity primary keys, ``created_at``/``updated_at`` as ``timestamptz NOT
 NULL DEFAULT now()``, and explicit CHECK/UNIQUE constraints.
 """

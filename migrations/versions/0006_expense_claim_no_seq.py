@@ -11,7 +11,7 @@ Why a sequence and not ``MAX(claim_no) + 1`` or a UUID:
 
 * ``expense_claims.claim_no`` is globally unique (see migration
   ``0005_expense_core``); a database sequence gives a single, atomic source of
-  the next number so concurrent backends never collide (``templates/PLAN.md``
+  the next number so concurrent backends never collide (``docs/archive/LEGACY_EXPENSE_PLAN.md``
   §8「关键业务号...设唯一约束」and §5.2 reimbursement numbers);
 * the number itself is *not* a business decision -- the deterministic backend
   owns it (``docs/PROJECT-CHARTER.md`` 强制原则 6), never the model.

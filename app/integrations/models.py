@@ -1,6 +1,6 @@
 """外部集成域数据模型：发票查验记录 ``invoice_verifications``。
 
-列结构对齐 ``templates/PLAN.md`` §8「外部集成」表清单——
+列结构对齐 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8「外部集成」表清单——
 ``invoice_verifications(id, source_file_id, provider_type, provider_ref, status,
 verified_at, verified_by, evidence_ref)``——并**补齐** §7.2 要求保存的全部字段
 （发票代码/号码、开票日期、销售方与购买方税号、金额、税额、价税合计、币种、票据

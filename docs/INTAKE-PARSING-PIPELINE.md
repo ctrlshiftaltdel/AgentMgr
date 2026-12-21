@@ -1,7 +1,7 @@
 # 受理解析流水线：可替换接口与人工录入兜底（W1-26）
 
 > 关联 Issue：W1-26（受理解析流水线）、#45（百度票据 OCR 装配与端到端）。
-> 实现依据：`../templates/PLAN.md` §4.1/§4.2、`PROJECT-CHARTER.md`、
+> 实现依据：`archive/LEGACY_EXPENSE_PLAN.md` §4.1/§4.2、`PROJECT-CHARTER.md`、
 > `research/W0-5-security-compliance.md` §3/§4.3、
 > `research/W0-1-weixin-ilink.md` §6.3。
 > 代码：`../app/intake/parsing.py`（纯逻辑）、`../app/intake/pipeline.py`（落库）、

@@ -3,7 +3,7 @@
 本模块是报销域（``app.expense.service``）的**薄 HTTP 适配层**：它只负责
 「解析请求 → 调用服务层 → 序列化响应」，**绝不自行重写授权或状态迁移逻辑**。
 所有授权判定与状态迁移都由服务层 / ``app.identity.authorization`` 执行
-（``templates/PLAN.md`` §9「后端对每次调用执行授权」）。
+（``docs/archive/LEGACY_EXPENSE_PLAN.md`` §9「后端对每次调用执行授权」）。
 
 关键约束：
 

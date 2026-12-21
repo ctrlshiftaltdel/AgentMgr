@@ -3,7 +3,7 @@
 本模块是 ``app.intake.parsing`` 的持久化层：把一次 ``ParseResult`` 的裁决结果写进
 ``extraction_drafts``（草稿区）并推进 ``intake_jobs.status``，同时用既有
 ``app.audit`` 记录**解析器版本与确认人**，使每项提取值可追溯到来源文件、解析器
-版本与确认人（``templates/PLAN.md`` §4.2）。
+版本与确认人（``docs/archive/LEGACY_EXPENSE_PLAN.md`` §4.2）。
 
 硬边界（对齐 PLAN §4.2/§11）：
 

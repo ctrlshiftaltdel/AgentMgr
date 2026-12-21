@@ -1,6 +1,6 @@
 """审计事件模型：``audit_events``（只增不改）。
 
-列定义由 Master 统一固定，对齐 ``templates/PLAN.md`` §8 与 §9：
+列定义由 Master 统一固定，对齐 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8 与 §9：
 
 * ``id`` BIGINT 自增主键；
 * ``actor_id`` 是**普通 ``BIGINT NULL``，不带外键**。审计是一本独立的追加式账本，

@@ -1,6 +1,6 @@
 """发票查验服务层：授权、状态机、幂等、当日限次与审计。
 
-本模块把 ``templates/PLAN.md`` §7.1/§7.2、§8 与
+本模块把 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §7.1/§7.2、§8 与
 ``docs/research/W0-4-invoice-verification.md``（W0-4）§8 的**硬性业务规则**落成
 确定性的后端服务：
 

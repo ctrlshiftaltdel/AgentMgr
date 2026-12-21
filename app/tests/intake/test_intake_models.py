@@ -1,6 +1,6 @@
 """W1-9 受理/源文件/解析草稿模型测试（跑在专用测试库 ``ajaimgr_test`` 上）。
 
-覆盖任务第五步第 6–7 项，对齐 ``templates/PLAN.md`` §4.2/§8 与
+覆盖任务第五步第 6–7 项，对齐 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §4.2/§8 与
 ``docs/research/W0-5-security-compliance.md`` §4.3：
 
 6. ``intake_job`` + ``source_file`` + ``extraction_draft`` 关联可写入，``draft``

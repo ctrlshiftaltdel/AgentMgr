@@ -4,7 +4,7 @@ Revision ID: 0011_expense_invoices
 Revises: 0010_invoice_verifications
 Create Date: 2026-10-16
 
-Creates ``expense_invoices`` — the linkage required by ``templates/PLAN.md`` §8
+Creates ``expense_invoices`` — the linkage required by ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8
 (``expense_invoices(id, claim_id, source_file_id, invoice_fields_json,
 verification_status, duplicate_key)``) so that invoice-verification records
 (``invoice_verifications``, revision ``0010``) can be attached to an expense

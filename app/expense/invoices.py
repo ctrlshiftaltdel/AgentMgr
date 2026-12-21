@@ -1,7 +1,7 @@
 """报销单与发票的关联（挂账）服务：attach / sync / list / 提交前校验。
 
 本模块把发票查验域（``app.integrations``）的七状态结果接进报销流程（任务
-W1-23），对齐 ``templates/PLAN.md`` §7.2/§8 与 ``docs/PROJECT-CHARTER.md`` 强制
+W1-23），对齐 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §7.2/§8 与 ``docs/PROJECT-CHARTER.md`` 强制
 原则 5/6：
 
 * :func:`attach_invoice` 把一张发票（票面要素快照）挂到报销单草稿上。仅限报销人

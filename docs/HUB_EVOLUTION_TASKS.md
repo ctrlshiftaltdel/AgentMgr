@@ -2,7 +2,7 @@
 
 - 设计基线：[HUB_EVOLUTION_DESIGN.md](HUB_EVOLUTION_DESIGN.md)（版本 2.2 · 2026-12-21）
 - 适用范围：从工程基线清理到可选自然语言入口的全周期拆解与依赖排期
-- 状态：待启动 Phase 0（任务执行前须以最新 `origin/main` 与实际开放 PR/Issue 复核）
+- 状态：Phase 0 执行中——P0-1 至 P0-3 已完成（P0-2 已由 PR #137 合并；P0-3 Ruleset 已移除 `kit-validate` 必需检查，`app-tests` 与 `privacy-scan` 保留），P0-4 以 PR #B（Issue #138）收口；收口报告见 Issue #138。Phase 1–5 待启动（执行前须以最新 `origin/main` 与实际开放 PR/Issue 复核）
 
 ## 通用执行纪律（适用于全部阶段）
 

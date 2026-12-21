@@ -2,8 +2,8 @@
 
 列结构由 Master 在任务 W1-6 中统一固定，并对齐：
 
-* ``templates/PLAN.md`` §5.2「报销模块（第一期）」与 §8「报销」表清单；
-* ``templates/PLAN.md`` §8「数据完整性要求」——
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §5.2「报销模块（第一期）」与 §8「报销」表清单；
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8「数据完整性要求」——
   **「金额采用固定精度 decimal，不用浮点数保存财务金额」**；
 * ``docs/PROJECT-CHARTER.md`` 强制原则 6——
   金额计算必须由确定性程序驱动。

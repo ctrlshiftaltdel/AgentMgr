@@ -2,13 +2,13 @@
 
 列结构由 Master 在任务 W1-8 中统一固定，并对齐：
 
-* ``templates/PLAN.md`` §8「工作流、收件和文件」表清单——
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8「工作流、收件和文件」表清单——
   ``workflow_instances`` / ``approval_steps`` / ``outbox_events`` /
   ``notifications``；
-* ``templates/PLAN.md`` §8「数据完整性要求」——
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8「数据完整性要求」——
   **「关键业务号、外部映射和幂等键设唯一约束」**、**「审批、财务同步和通知通过
   事务及 Outbox 保证状态一致性」**；
-* ``templates/PLAN.md`` §12 全局发布验收清单——
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §12 全局发布验收清单——
   **「重复事件、断线和重试不会重复创建业务记录」**；
 * ``docs/PROJECT-CHARTER.md`` D5——**事务性 Outbox 与 Worker 处理通知和外部
   同步（替代：直接同步调用 —— 会丢事件或产生重复）**。

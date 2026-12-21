@@ -1,7 +1,7 @@
 """受验证主体依赖：内部令牌 + 员工标识头 → ``Principal``（fail closed）。
 
 本模块是 ``docs/research/W0-2-profile-isolation.md`` §4「身份路由协议草案」在
-API 层的落点，把 ``templates/PLAN.md`` §2.1「Agent 工具请求由代理附加经过验证的
+API 层的落点，把 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §2.1「Agent 工具请求由代理附加经过验证的
 操作主体和请求上下文；不能依靠模型自行填入的 ``employee_id``」与 §9「后端对每次
 调用执行授权」编码为**每次请求都要执行**的确定性校验。
 

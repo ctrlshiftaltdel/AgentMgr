@@ -5,7 +5,7 @@ Revises: 0004_audit_events
 Create Date: 2026-10-16
 
 Creates the reimbursement-domain tables fixed by the task (Master-defined
-columns, aligned with ``templates/PLAN.md`` §5.2/§8 and
+columns, aligned with ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §5.2/§8 and
 ``docs/PROJECT-CHARTER.md`` principle 6).
 
 Key invariants enforced here:

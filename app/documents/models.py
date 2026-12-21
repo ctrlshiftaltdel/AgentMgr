@@ -2,10 +2,10 @@
 
 列结构由 Master 在任务 W1-9 中统一固定，并对齐：
 
-* ``templates/PLAN.md`` §8「工作流、收件和文件」表清单——
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8「工作流、收件和文件」表清单——
   ``source_files(id, owner_id, storage_key, sha256, mime_type, size_bytes,
   scan_status)``；
-* ``templates/PLAN.md`` §8「数据完整性要求」——
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8「数据完整性要求」——
   **「文件路径不能由用户输入直接拼接；外部 API 返回内容必须视为不可信数据」**、
   **「对附件实施文件类型/大小限制、恶意文件扫描、授权下载和散列校验」**；
 * ``docs/research/W0-5-security-compliance.md`` §5.4（附件存储与下载授权）与

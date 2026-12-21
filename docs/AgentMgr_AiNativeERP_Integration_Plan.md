@@ -9,7 +9,7 @@
 
 ## v0.2 变更摘要
 
-1. 阶段编号改为 **Track A/B/C/D**，避免与 `templates/PLAN.md` 既有的阶段 1（Agent 底座 + 报销 MVP）/ 阶段 2（进销存）/ 阶段 3（金蝶连接）冲突。
+1. 阶段编号改为 **Track A/B/C/D**，避免与 `docs/archive/LEGACY_EXPENSE_PLAN.md` 既有的阶段 1（Agent 底座 + 报销 MVP）/ 阶段 2（进销存）/ 阶段 3（金蝶连接）冲突。
 2. 工具契约补齐 `version`、`scope`、逐字段 `source: model | server`、错误码映射与具名 handler。
 3. 新增两个待所有者决策块：谁负责选工具（B-1）、确认请求如何持久化（B-2）。
 4. 验收标准改为可机器判定：静态闸门、每个工具 1 正向 + 4 负向、审计行断言。
@@ -48,7 +48,7 @@
 | 文档 | 状态 |
 |---|---|
 | `docs/PROJECT-CHARTER.md` | 已按本节修订为 v1.1（非目标、A1、R2、R5、D6、O2、O4） |
-| `templates/PLAN.md` | **未改**（受保护路径）；其中 35 处金蝶引用与 §5.4「第三期：金蝶连接」需单独 Issue 处理 |
+| `docs/archive/LEGACY_EXPENSE_PLAN.md` | **未改**（受保护路径）；其中 35 处金蝶引用与 §5.4「第三期：金蝶连接」需单独 Issue 处理 |
 | `README.md`、`HANDOVER.md`、`ORCHESTRATION-PROJECT.md` | **未改**（受保护路径）；一句话定位与 BLOCKED 队列需单独 Issue 处理 |
 | `docs/research/W0-5-security-compliance.md` | 仅 O2 引用一行，随章程变更失效，无需改正文 |
 
@@ -375,8 +375,8 @@ AgentMgr 已有独立的业务后端与相关基础能力：身份与权限、�
 ## 8 跨 Track 门槛
 
 1. Issue 写明目标、允许路径、禁止路径、依赖、测试命令与可观察验收条件。
-2. 派发前按 Agent-Orchestration 规则登记活动任务与路径锁。
-3. Execution Agent 只提交实现与证据；Reviewer 独立审查；只有 Master 按门禁批准与合并。
+2. 任务按仓库现行协作规则（`AGENTS.md`）规划、执行与交付。
+3. 实现与证据由执行者提交；审查独立进行；由项目所有者或其授权的维护者按门禁批准与合并。
 4. 审查与 CI 证据必须对应待合并 PR 的当前 head SHA。
 5. 测试结果须提供真实命令、退出码与可核验输出。
 6. 不删除或削弱既有断言。
@@ -420,7 +420,7 @@ Issue 2 与 4 仅在有明确路径隔离时并行；按当前并发上限（4 �
 
 Track B 是整合核心：让后端拥有稳定、框架无关的工具接口与治理能力。Track D 是当前唯一确定的对外账务口径，必须先做到「可校验、可复现、不改账」。远期的自研财务/ERP 通过同一契约接替实现，而不是另起一套系统。
 
-本文件是待审的规划文档，不表示上述 Issue 已建立、代码已实现或任何 Track 已通过验收。所有实施必须按 AgentMgr 当前 Agent-Orchestration（GitHub 版）规则执行。
+本文件是待审的规划文档，不表示上述 Issue 已建立、代码已实现或任何 Track 已通过验收。所有实施必须按仓库现行协作规则（`AGENTS.md`）执行。
 
 ## 12 参考资料
 
@@ -432,5 +432,5 @@ Track B 是整合核心：让后端拥有稳定、框架无关的工具接口与
 - [AiNativeERP LICENSE](https://github.com/Edison0621/AiNativeERP/blob/master/LICENSE)
 - [AgentMgr README](https://github.com/ctrlshiftaltdel/AgentMgr/blob/main/README.md)
 - [AgentMgr 项目章程](https://github.com/ctrlshiftaltdel/AgentMgr/blob/main/docs/PROJECT-CHARTER.md)
-- [AgentMgr 实施方案](https://github.com/ctrlshiftaltdel/AgentMgr/blob/main/templates/PLAN.md)
-- [AgentMgr 会话交接](https://github.com/ctrlshiftaltdel/AgentMgr/blob/main/HANDOVER.md)
+- [AgentMgr 实施方案](archive/LEGACY_EXPENSE_PLAN.md)
+- [AgentMgr 会话交接](archive/HANDOVER_SUMMARY.md)

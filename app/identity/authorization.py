@@ -1,6 +1,6 @@
 """授权判定服务与数据范围解析（任务 W1-4）。
 
-本模块把 ``templates/PLAN.md`` §9「权限模型」的强制规则编码成后端**每次调用**
+本模块把 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §9「权限模型」的强制规则编码成后端**每次调用**
 都要执行的确定性判定：默认拒绝、最小权限、员工不能审批自己的报销、数据范围
 （own/team/company/authorized）解析。
 

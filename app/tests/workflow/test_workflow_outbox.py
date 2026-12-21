@@ -1,6 +1,6 @@
 """W1-8 流程审批与事务性 Outbox 测试（跑在专用测试库 ``ajaimgr_test`` 上）。
 
-覆盖任务第四步要求的八项（对齐 ``templates/PLAN.md`` §8/§12 与
+覆盖任务第四步要求的八项（对齐 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8/§12 与
 ``docs/PROJECT-CHARTER.md`` D5）：
 
 1. **幂等发起**：``start_approval`` 建实例 + 第 1 步 + 恰 1 条事件；同一业务重复
