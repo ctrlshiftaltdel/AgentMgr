@@ -1,58 +1,64 @@
 # AgentMgr
 
-面向企业的 **独立 Agent 治理与企业决策服务**。AgentMgr 管理任务必要性、优先级、责任归属、职权、可执行/禁止能力、确认与审批、执行边界及审计；WorkBuddy、Hermes、Rakazo、Codex、OpenCode 等已有 Agent 工具链由各自运行时提供，AgentMgr 不重复造轮子。项目继续承载现有企业业务模块（首期业务为报销），当前通过 REST 对外提供受控接口；MCP 为 Phase 3 目标（未验证）；Hermes 是现有兼容实现与首个候选 Runtime Adapter；完整适配能力待 Phase 4 真实验证，不再是产品硬依赖。
+**企业级 MCP 治理与任务分发中枢**。AgentMgr 接收企业用户的需求，把每个动作交给有权执行、且已通过验证与审批的服务模块，并向用户说明哪些动作已经完成、哪些仍在等待、谁需要作决定。一次需求可以跨越多个系统：计划负责协调，每项实际调用单独授权，业务结果有证据才能确认。
+
+目标架构与阶段路线见 [docs/HUB_EVOLUTION_DESIGN.md](docs/HUB_EVOLUTION_DESIGN.md) 与 [docs/HUB_EVOLUTION_TASKS.md](docs/HUB_EVOLUTION_TASKS.md)；协作规则见 [AGENTS.md](AGENTS.md)。
 
 ## 现状
 
-- **Wave 1 已完成**：后端底座与迁移、身份与权限（RBAC + 越权矩阵）、报销域与状态机、工作流与事务性 Outbox、受理与文件服务、PDF/XLSX 导出、API 层、最小管理后台、端到端负面测试。
-- **发票查验链条已完成**：渠道 Provider（腾讯云、百度为首选渠道）+ 人工辅助录入 + 报销单与发票挂账（`expense_invoices`）。
-- 历史测试基线以 HANDOVER.md 和当前 head 对应的 CI / 真实运行结果为准；README 中的历史数字不得作为当前验收证据。
-- 阶段 1 尚缺：微信消息路由、OCR/ASR 解析流水线、备份异地存储与恢复演练收口。
+- **客户端治理入口（B1）**：MCP 工具（`/mcp/`）与对等的 REST 接口（`/governance/...`）共享同一应用服务、PDP/PEP 与授权规则。现有 8 个 `governance.*` 工具：`evaluate_task`、`submit_task`、`get_task`、`list_my_tasks`、`request_confirmation`、`request_approval`、`cancel_task`、`get_result`。
+- **Nextcloud 受治理资源接入（B2）在途**：写操作门禁（Issue #113 / PR #133）尚未合并，真实验收尚未完成；已有能力与边界以 [docs/architecture/](docs/architecture/) 与 [docs/contracts/](docs/contracts/) 为准。
+- **既有业务模块**：报销等现有业务代码继续维护兼容性、安全修复与数据可读性；设计已冻结其新增业务范围，逐步通过内部适配器接入。
+- 未经验证的能力不在本文档中作为已交付能力陈述。
 
-## 新产品定位与架构基线
+## 启动
 
-- 完整可独立启动的目标与实施规格： [docs/AGENTMGR_STANDALONE_PLATFORM_PLAN.md](docs/AGENTMGR_STANDALONE_PLATFORM_PLAN.md)。
-- AgentMgr 是策略、任务、职权、责任、审批、执行边界与审计层；不要复制已有 Agent 的 CLI、文件、浏览器或通用连接器。
-- 旧文档中把 Hermes Profile、会话或内部 API 规定为永久强制前提的内容，应按新计划逐步迁移。现有 Hermes Profile 与业务模块属于兼容实现/已有资产，不要求立即废弃。
-- 强制治理必须在策略执行点（PEP）或受控运行环境落地。远程 AgentMgr 无法拦截客户端 Agent 在本地任意使用的 Shell、文件、浏览器或用户自有凭据。
-- 当前阶段为架构切换与契约冻结；未经过真实测试的客户端和运行时能力一律标记为“未验证”。
+前置条件：Python 3.13（仓库根 `.python-version`）、`uv`，依赖按 `pyproject.toml` / `uv.lock` 管理，不使用 `pip`。以下命令只把服务绑定在回环地址上，健康检查 `/health` 不访问数据库。
 
-## 文档索引
-
-- 目标架构与独立执行蓝图：`docs/AGENTMGR_STANDALONE_PLATFORM_PLAN.md`
-- 项目章程：`docs/PROJECT-CHARTER.md`；既有业务模块实施方案（Hermes 兼容/迁移背景）：`templates/PLAN.md`；部署要求：`docs/DEPLOYMENT-REQUIREMENTS.md`
-- 调研报告：`docs/research/`（微信、Profile 隔离、发票查验、数据合规、多 Profile 实测）
-- 会话交接：`HANDOVER.md`
-
-## 目录结构
-
-```
-app/        领域代码（identity/intake/expense/workflow/documents/inventory/
-            integrations/audit/api/db/core/runtime）
-app/tests/  pytest 测试套件
-migrations/ Alembic 迁移
-ops/        备份与恢复工具
-docs/       文档与调研报告
+```bash
+AJAIMGR_INTERNAL_TOKEN=placeholder-token uv run --no-sync uvicorn app.api.main:app --host 127.0.0.1 --port 8000
 ```
 
-## 开发与协作（Agent-Orchestration — GitHub Edition）
+另开终端确认响应：
 
-本仓库由 AI Agent（Master / Execution / Reviewer 角色）按 **Agent-Orchestration GitHub 版规则**开发协作：
+```bash
+curl -s http://127.0.0.1:8000/health
+# {"status":"ok"}
+```
 
-- **GitHub Issues** 是任务需求与验收标准的权威记录；**PR** 是实现与评审载体；当前 head SHA 对应的 CI 与本地验证才是当前证据。
-- 角色授权与协作契约：`AGENTS.md`；状态机、活动任务锁、合并门禁 G1–G6：`AGENT-ORCHESTRATION.md`；Master 手册：`MASTER.md`；项目适配配置：`ORCHESTRATION-PROJECT.md`。
-- 启动提示词：`prompts/`；Issue / PR 模板：`.github/`。
-- 只允许 Master 合并；head 任何变化使既有批准与 CI 证据失效；派发前必须在 Issue 写活动任务登记评论。
+`AJAIMGR_INTERNAL_TOKEN` 是受保护端点使用的内部共享令牌环境变量；未配置时受保护端点返回 503。上面的值是占位示例，实际部署由环境注入。
 
 ## 自检
 
 ```bash
-python3 scripts/validate_kit.py                 # 规则包静态检查
-python3 scripts/validate_kit.py --project-ready # 项目配置已填写
-python3 scripts/github_preflight.py             # git/gh 只读预检
-python3 scripts/check_privacy.py --ci           # 隐私/凭据扫描
-python3 -m unittest discover -s tests -v        # 规则包单元测试
-uv run pytest app/tests -q -o addopts=""        # 全量测试（需要本地 PostgreSQL 17）
+uv run --no-sync python -m unittest discover -s tests -p 'test_check_privacy.py' -v   # 隐私扫描器单元测试
+uv run --no-sync python scripts/check_privacy.py --ci                                 # 隐私与凭据扫描（文件与历史）
+uv run --no-sync pytest app/tests -q -o addopts=""                                    # 全量应用测试（隔离测试库）
+```
+
+全量应用测试必须在隔离测试库上经 `flock` 串行执行，并通过 `AJAIMGR_TEST_DB_URL` 指定测试库，不得触碰开发或生产库；本地环境细节只记录在不入库的 `local_info.md`。完整工程硬红线见 [AGENTS.md](AGENTS.md)。
+
+## 文档索引
+
+- [docs/HUB_EVOLUTION_DESIGN.md](docs/HUB_EVOLUTION_DESIGN.md) — 目标架构与演进设计
+- [docs/HUB_EVOLUTION_TASKS.md](docs/HUB_EVOLUTION_TASKS.md) — 分阶段任务与验收
+- [docs/PROJECT-CHARTER.md](docs/PROJECT-CHARTER.md) — 项目章程
+- [docs/DEPLOYMENT-REQUIREMENTS.md](docs/DEPLOYMENT-REQUIREMENTS.md) — 部署要求
+- [docs/architecture/](docs/architecture/) — 架构决策、状态机与契约
+- [docs/contracts/](docs/contracts/) — 契约 Schema 与 fixtures
+- [docs/archive/](docs/archive/) — 历史归档（含实施历史、交接摘要）
+- [docs/research/](docs/research/) — 调研与历史证据
+
+## 目录结构
+
+```
+app/        领域代码（api/identity/tasks/governance/intake/expense/workflow/
+            documents/integrations/audit/runtime/security/export/db/core 等）
+app/tests/  pytest 测试套件
+migrations/ Alembic 迁移
+ops/        备份与恢复等运维工具
+docs/       架构、契约、部署要求与历史归档
+scripts/    隐私检查等辅助脚本
 ```
 
 ## 隐私与本地信息
@@ -61,4 +67,4 @@ uv run pytest app/tests -q -o addopts=""        # 全量测试（需要本地 Po
 
 ## 许可
 
-规则包文本、模板与辅助脚本按 `LICENSE.txt`（MIT）提供；产品代码的许可与使用范围由项目所有者另行决定。
+规则包的规则文本、模板与辅助脚本已从本仓库移除；其原始材料及仍留存的部分按 [LICENSE.txt](LICENSE.txt)（MIT）提供。产品代码的授权范围由项目所有者另行明确。
