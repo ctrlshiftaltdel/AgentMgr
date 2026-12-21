@@ -27,7 +27,7 @@ AgentMgr 管理必要性、优先级、责任人、权限、计划、审批、�
 | B1 客户端入口 | [MCP 工具](../app/api/mcp/server.py)与 [REST 提交模型](../app/api/rest/models.py)共用应用服务。现有八个工具中，提交固定为单能力、`advisory` | 保持既有参数、错误码和权限语义。另增 `hub.*` 工具及对等 REST 操作 |
 | 渠道与身份 | [Task Intake](../app/tasks/intake.py)已有动作注册表、渠道绑定和事件去重。微信 B1 的自由文本尚不能直接建单。[现有认证](../app/api/deps.py)仍使用过渡性的共享内部令牌 | 复用可信受理入口，保留 `app/intake/` 的报销解析职责。Hub 入口另行使用数据库托管的 Opaque Token（见 §4.2） |
 | 治理与执行 | [PDP](../app/governance/pdp.py)评估单项能力，[PEP](../app/governance/pep.py)复核授权，[任务服务](../app/tasks/service.py)绑定审批与 Grant。[RuntimeDispatcher](../app/tasks/execution.py)及 `app/runtime/` 仅服务于原 `managed_execution` 路线 | **废止** `managed_execution`（Hermes/Rakazo Runtime Adapter）路线，冻结既有代码待后续清理。统一改为服务目录 + 统一受控派发器驱动；修复下方 4 项现存债务 |
-| Nextcloud B2 | 远端已有[只读治理执行器](https://github.com/ctrlshiftaltdel/AgentMgr/blob/main/app/tasks/connectors/nextcloud.py)、[受信决策页面](https://github.com/ctrlshiftaltdel/AgentMgr/issues/114)和[能力契约](https://github.com/ctrlshiftaltdel/AgentMgr/blob/main/docs/contracts/nextcloud-governed-resource.md) | 作为首个可插拔在线同源服务模块复用其逐调用治理与受信页面。[PR #133](https://github.com/ctrlshiftaltdel/AgentMgr/pull/133)（[Issue #113](https://github.com/ctrlshiftaltdel/AgentMgr/issues/113)）写门禁仍在评审，真实验收见 [Issue #119](https://github.com/ctrlshiftaltdel/AgentMgr/issues/119) |
+| Nextcloud B2 | 远端已有[只读治理执行器](../app/tasks/connectors/nextcloud.py)、[受信决策页面](https://github.com/ctrlshiftaltdel/AgentMgr/issues/114)和[能力契约](contracts/nextcloud-governed-resource.md) | 作为首个可插拔在线同源服务模块复用其逐调用治理与受信页面。[PR #133](https://github.com/ctrlshiftaltdel/AgentMgr/pull/133)（[Issue #113](https://github.com/ctrlshiftaltdel/AgentMgr/issues/113)）写门禁仍在评审，真实验收见 [Issue #119](https://github.com/ctrlshiftaltdel/AgentMgr/issues/119) |
 | 工作流与审计 | [Outbox 模型](../app/workflow/models.py)、[服务](../app/workflow/service.py)和[追加式审计](../app/audit/models.py)可复用，但 Outbox 缺乏处理租约崩溃回收且审计保护依赖数据库角色分离 | 增补 `locked_by` / `lease_expires_at` 租约回收、分层事件路由、多渠道去重与证据关联。按[部署要求](DEPLOYMENT-REQUIREMENTS.md)验证应用角色权限 |
 
 **Phase 1 内必须解决的四项核心问题**（位置和数量按本地设计起点统计，实施按实际调用路径验收）：
@@ -39,7 +39,7 @@ AgentMgr 管理必要性、优先级、责任人、权限、计划、审批、�
 
 目标架构取代[平台计划](AGENTMGR_STANDALONE_PLATFORM_PLAN.md)与 [ADR-001](architecture/ADR-001-product-boundary.md)的固定三模式划分。实施时修订对应 ADR 和[章程](PROJECT-CHARTER.md) D8，明确后端仅可生成受约束的意图提案。
 
-**Nextcloud 切换点。** [ADR-011 §3.5](https://github.com/ctrlshiftaltdel/AgentMgr/blob/main/docs/architecture/ADR-011-nextcloud-governed-resource-access.md#L122) 和 PR #133（Issue #113）当前采用先确认后审批。Phase 2 复用该基线。Phase 3 同步修订 ADR-011、策略版本、PDP、任务状态机、受信页面、通知与契约测试，验收通过后对新任务启用先审批后确认。过渡期间按任务绑定的策略版本执行，详见 §3.4。
+**Nextcloud 切换点。** [ADR-011 §3.5](architecture/ADR-011-nextcloud-governed-resource-access.md) 和 PR #133（Issue #113）当前采用先确认后审批。Phase 2 复用该基线。Phase 3 同步修订 ADR-011、策略版本、PDP、任务状态机、受信页面、通知与契约测试，验收通过后对新任务启用先审批后确认。过渡期间按任务绑定的策略版本执行，详见 §3.4。
 
 ## 2. 从需求到执行
 
@@ -188,7 +188,7 @@ MCP 和 REST 共享处理逻辑、授权和幂等规则。保留 `governance.req
 2. **建单和审查。** 建立后台任务或复用在线绑定的单能力 Task，按当前组织、主体权限、契约和策略进行 PDP 评估。资源未确定不得签发 Grant。待审批期间不持有数据库锁、执行租约或用户凭据。
 3. **人工决定。** 按 §3.4 展示已解析的真实写入对象、金额、服务、摘要和后果，记录所需决定。每次决定后对原任务重新评估。
 4. **授权入队。** 全部适用门禁满足后，任务服务签发有期限、有范围且绑定 `tool_contract_id`、`tool_contract_version`、`tool_contract_hash` 的 Grant，再进入 `queued`。执行器无权自行续签。
-5. **领取租约。** 后台执行器只领取标记为后台派发的队列任务。在线执行器在当前请求重新认证后，按 [B2 现有协议](https://github.com/ctrlshiftaltdel/AgentMgr/blob/main/docs/architecture/ADR-011-nextcloud-governed-resource-access.md#L112)用 `claim_specific_task(task_id)` 领取指定任务的短租约。后台轮询不得领取在线任务。两条路径共用 TaskLease 和单调递增的 fencing token。
+5. **领取租约。** 后台执行器只领取标记为后台派发的队列任务。在线执行器在当前请求重新认证后，按 [B2 现有协议](architecture/ADR-011-nextcloud-governed-resource-access.md)（ADR-011 §3.4 第 5 条）用 `claim_specific_task(task_id)` 领取指定任务的短租约。后台轮询不得领取在线任务。两条路径共用 TaskLease 和单调递增的 fencing token。
 6. **执行前复核。** 持锁复核计划与任务版本、取消标记、授权来源、当前主体、组织、资源、业务键与摘要、模块发布状态、预算和当前策略。通过 `start_attempt` 进入 `dispatched`，以实际待发送参数重算载荷摘要，调用 `recheck_execution`。PEP 校验通过、一次性确认与额度消费、写入调用意图必须在同一事务提交。失败即回滚，禁止发包。后台在取得开始或发送证据后再 `mark_running`，B2 沿用已批准的受理时序。
 7. **调用与验证。** 提交后发送一次业务请求，网络等待期间不持有数据库事务。另起事务核对写入资格，记录结果和证据。只有通过独立验证并完成任务后，才能原子写入 `StepOutput`、推进计划和产生通知事件。失联或结果无法证明时走 §5.2。
 
@@ -260,7 +260,7 @@ evaluated ──T08──▶ queued
 当步骤依赖在线同源服务时，Hub 先记录业务意图。部分 Nextcloud 工具必须预览之后才有 `plan_state`，因此分两个阶段绑定。
 
 1. **发起待办。** 创建短时、一次性的 `handoff_id`。将请求、计划版本、步骤、组织、员工、目标服务、契约摘要、动作、对象版本及允许的资源范围规范化为 `intent_hash`。待办为 `PENDING`。绑定前检查短时有效期，绑定后按任务期限等待审批，最终发包另行校验短时确认与在线凭据。该编号只能定位待办，不能代替身份验证、审批或写入授权。
-2. **预览后绑定。** 用户在同源入口重新认证，预览作为独立的只读调用受治理。核对预览结果符合原意图、组织、主体、版本、权限、期限与资源范围。由 B2 按[完整调用契约](https://github.com/ctrlshiftaltdel/AgentMgr/blob/main/docs/architecture/ADR-011-nextcloud-governed-resource-access.md#L123)生成含工具名、全部参数、`confirm`、适用的 `plan_state` 与任务执行载荷的最终 `payload_hash`。在同一事务中建单或复用对应写任务，将任务与最终摘要唯一绑定到待办和步骤，转为 `BOUND`。Hub 引用该摘要，不另造一份与 B2 不可比的摘要。
+2. **预览后绑定。** 用户在同源入口重新认证，预览作为独立的只读调用受治理。核对预览结果符合原意图、组织、主体、版本、权限、期限与资源范围。由 B2 按[完整调用契约](architecture/ADR-011-nextcloud-governed-resource-access.md)（ADR-011 §3.5 第 3 条）生成含工具名、全部参数、`confirm`、适用的 `plan_state` 与任务执行载荷的最终 `payload_hash`。在同一事务中建单或复用对应写任务，将任务与最终摘要唯一绑定到待办和步骤，转为 `BOUND`。Hub 引用该摘要，不另造一份与 B2 不可比的摘要。
 
 | 状态转换 | 约束 |
 | --- | --- |
