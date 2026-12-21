@@ -4,7 +4,7 @@ Revision ID: 0009_perm_alignment
 Revises: 0008_intake_files
 Create Date: 2026-10-16
 
-Aligns the permission catalog with ``templates/PLAN.md`` §9: the 审计日志
+Aligns the permission catalog with ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §9: the 审计日志
 ("audit log") row grants the finance lead (财务主管) read access, so the catalog
 gains permission number 20 ``(audit, read, company)`` and ``finance_lead`` is
 granted it.  The catalog size constants move from 19/31 to 20/32 in

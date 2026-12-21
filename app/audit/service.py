@@ -45,7 +45,7 @@ def record_event(
 ) -> AuditEvent:
     """追加写入一条审计事件并返回它（不 commit）。
 
-    参数约束（对齐 ``templates/PLAN.md`` §8/§9 与
+    参数约束（对齐 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8/§9 与
     ``docs/research/W0-5-security-compliance.md`` §3.1/§3.2）：
 
     * ``actor_id`` 必须是**已验证的实际人员**的内部员工 ID。严禁填入模型名字、

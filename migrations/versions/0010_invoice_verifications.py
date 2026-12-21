@@ -5,7 +5,7 @@ Revises: 0009_perm_alignment
 Create Date: 2026-10-16
 
 Creates ``invoice_verifications`` — the persisted invoice-verification record
-required by ``templates/PLAN.md`` §7.2 (fields and the seven result states) and
+required by ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §7.2 (fields and the seven result states) and
 §8 (``invoice_verifications(id, source_file_id, provider_type, provider_ref,
 status, verified_at, verified_by, evidence_ref)`` plus every §7.2 field).  Field
 provenance is documented in ``docs/research/W0-4-invoice-verification.md`` §8.

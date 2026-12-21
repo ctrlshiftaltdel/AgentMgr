@@ -2,7 +2,7 @@
 
 职责
 ====
-本模块把 ``templates/PLAN.md`` §2.2「每位员工的隔离边界」与 §5.1「平台公共模块
+本模块把 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §2.2「每位员工的隔离边界」与 §5.1「平台公共模块
 （Hermes Profile 生命周期及状态监控）」编码为一组**纯函数**，供平台后续部署任务
 复用：
 

@@ -7,9 +7,9 @@
 
 设计依据：
 
-* ``templates/PLAN.md`` §9「后端对每次调用执行授权」——授权失败必须是明确的
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §9「后端对每次调用执行授权」——授权失败必须是明确的
   403，而不是静默放行或 500；
-* ``templates/PLAN.md`` §2.1 / ``docs/research/W0-2-profile-isolation.md`` §4
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §2.1 / ``docs/research/W0-2-profile-isolation.md`` §4
   ——身份校验失败必须 fail closed（401/403/503），不得降级为放行；
 * ``docs/DEPLOYMENT-REQUIREMENTS.md`` §7「日志禁止项」与
   ``docs/research/W0-5-security-compliance.md`` §3.2——**错误响应不得泄露内部

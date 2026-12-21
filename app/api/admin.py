@@ -1,6 +1,6 @@
 """最小化 Web 管理后台：服务端渲染（FastAPI + Jinja2）。
 
-本模块是 ``templates/PLAN.md`` §3「Web 管理界面：主要用于审核、查询、权限、配置
+本模块是 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §3「Web 管理界面：主要用于审核、查询、权限、配置
 和审计」与 §10 阶段 1「最小化 Web 管理后台」在 API 层的落点。它**只做**三件事：
 
 1. **认证编排**：登录 / 登出（凭据校验与会话签发委托给 ``app.api.admin_auth``）；

@@ -5,7 +5,7 @@ Revises: 0006_expense_claim_no_seq
 Create Date: 2026-10-16
 
 Creates the workflow / outbox / notification tables fixed by the task W1-8
-(Master-defined columns, aligned with ``templates/PLAN.md`` §8 and
+(Master-defined columns, aligned with ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8 and
 ``docs/PROJECT-CHARTER.md`` D5).
 
 Key invariants enforced here:

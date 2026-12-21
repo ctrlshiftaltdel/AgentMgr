@@ -1,6 +1,6 @@
 """发票查验可替换接口（provider contract）与七种结果状态。
 
-本模块把 ``templates/PLAN.md`` §7.1（先做可替换的查验接口）与 §7.2（发票数据
+本模块把 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §7.1（先做可替换的查验接口）与 §7.2（发票数据
 字段与状态）落成**与渠道无关**的契约层，并严格对齐
 ``docs/research/W0-4-invoice-verification.md``（W0-4）§8 的「字段与状态对应」：
 

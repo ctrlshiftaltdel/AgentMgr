@@ -9,17 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  kit-validate:
-    name: kit-validate
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - name: Validate kit (project-ready)
-        run: python3 scripts/validate_kit.py --project-ready
-      - name: Kit unit tests
-        run: python3 -m unittest discover -s tests -v
-
   privacy-scan:
     name: privacy-scan
     runs-on: ubuntu-latest

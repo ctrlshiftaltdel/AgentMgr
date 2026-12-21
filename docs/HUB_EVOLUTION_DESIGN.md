@@ -339,7 +339,7 @@ HTTP 成功响应、模型总结或下游的一句“已完成”都不足以证
 | --- | --- |
 | `AGENTS.md`、`ORCHESTRATION-PROJECT.md` | 保留精简的 `AGENTS.md` 并固化 **5 条工程硬红线**（见下），再移除框架配置 |
 | `AGENT-ORCHESTRATION.md`、`AGENT-ORCHESTRATION-ACCEPTANCE.md`、`MASTER.md`、`prompts/` | 核对仍在执行的任务、责任人、分支与阻塞，完成交接后移除框架专属内容 |
-| `HANDOVER.md`、`templates/PLAN.md` | 前者摘要归档至 `docs/archive/`。`templates/PLAN.md` 当前存在 40+ 处引用且 [validate_kit.py](../scripts/validate_kit.py) 会扫描全仓相对链接，**须在 §6.2 第 3 步移除 `kit-validate` 之后（或同 PR 全量修链）再移至 `docs/archive/LEGACY_EXPENSE_PLAN.md`** 并更新章程 O7（注：`REQUIRED` 清单本身已不依赖该路径） |
+| `HANDOVER.md`、`templates/PLAN.md` | 前者摘要归档至 `docs/archive/`。`templates/PLAN.md` 当前存在 40+ 处引用且 `validate_kit.py`（已随规则包移除）会扫描全仓相对链接，**须在 §6.2 第 3 步移除 `kit-validate` 之后（或同 PR 全量修链）再移至 `docs/archive/LEGACY_EXPENSE_PLAN.md`** 并更新章程 O7（注：`REQUIRED` 清单本身已不依赖该路径） |
 | 规则包模板和脚本 | 移除 `templates/ACTIVE-TASK-REGISTRY.md`、`templates/PROJECT-CHARTER.md`、`scripts/validate_kit.py`、`scripts/github_preflight.py` 和 `tests/test_validate.py`。改写 GitHub Issue 与 PR 模板，保留测试证据、风险和回退说明 |
 | `README.md`、`VERSION.txt`、`LICENSE.txt` | 更新产品定位、启动与测试说明。区分 Starter Kit 版本和产品版本。保留适用的许可声明，产品代码授权范围由所有者另行明确 |
 | 隐私与应用测试 | 保留 `scripts/check_privacy.py`、`tests/test_check_privacy.py`、`privacy-audit.yml`、`privacy-scan` 和 `app-tests` |

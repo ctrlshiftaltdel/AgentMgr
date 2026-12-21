@@ -2,16 +2,16 @@
 
 列结构由 Master 在任务 W1-9 中统一固定，并对齐：
 
-* ``templates/PLAN.md`` §4.2「统一资料接收流水线」——接收原始资料 → 身份/权限
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §4.2「统一资料接收流水线」——接收原始资料 → 身份/权限
   验证 → 文件类型/大小/安全扫描与去重 → 解析 → **形成结构化草稿 + 字段置信度 +
   原件引用** → 追问/确认 → 后端校验 → 提交/审批 → 写入正式业务表。该节同时
   强制：**「原始文件不得被解析结果覆盖」**、**「低置信度或关键字段缺失时，应
   要求人工确认」**；
-* ``templates/PLAN.md`` §8「工作流、收件和文件」表清单——
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8「工作流、收件和文件」表清单——
   ``intake_jobs(id, submitted_by, channel_type, input_type, status, received_at)``
   与 ``extraction_drafts(id, intake_job_id, business_type, extracted_json,
   confidence_json, review_status)``；
-* ``templates/PLAN.md`` §8「数据完整性要求」——
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8「数据完整性要求」——
   **「外部 API 返回内容必须视为不可信数据」**；
 * ``docs/research/W0-5-security-compliance.md`` §4.3（恶意文件上传）；
 * ``docs/research/W0-1-weixin-ilink.md`` §6.3（**附件一律视为不可信输入**）。

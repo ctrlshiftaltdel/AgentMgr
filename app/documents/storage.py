@@ -2,7 +2,7 @@
 
 设计依据：
 
-* ``templates/PLAN.md`` §8「数据完整性要求」——**「文件路径不能由用户输入直接
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8「数据完整性要求」——**「文件路径不能由用户输入直接
   拼接；外部 API 返回内容必须视为不可信数据」**、**「对附件实施文件类型/大小
   限制、恶意文件扫描、授权下载和散列校验」**；
 * ``docs/research/W0-5-security-compliance.md`` §4.3（恶意文件上传：类型伪装、

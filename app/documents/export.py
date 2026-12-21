@@ -2,7 +2,7 @@
 
 设计依据：
 
-* ``templates/PLAN.md`` §3「文档生成：DOCX/XLSX/PDF 模板服务」（模板版本可追踪）、
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §3「文档生成：DOCX/XLSX/PDF 模板服务」（模板版本可追踪）、
   §5.2「财务复核、付款状态记录、报销单 PDF 与明细 XLSX」、§8「金额采用固定精度
   decimal，不用浮点数保存财务金额」；
 * ``docs/PROJECT-CHARTER.md`` 强制原则 6——金额计算必须由确定性程序驱动。
