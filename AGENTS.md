@@ -45,7 +45,7 @@
 ```bash
 uv run --no-sync python -m unittest discover -s tests -p 'test_check_privacy.py' -v   # 隐私扫描器单元测试
 uv run --no-sync python scripts/check_privacy.py --ci                                 # 隐私与凭据扫描（文件与历史）
-uv run --no-sync pytest app/tests -q -o addopts=""                                    # 全量应用测试（隔离测试库，经 flock 串行）
+uv run --no-sync pytest app/tests -q -o addopts="" --continue-on-collection-errors   # 全量应用测试（隔离测试库，经 flock 串行）
 ```
 
 全量应用测试须通过 `AJAIMGR_TEST_DB_URL` 指向隔离测试库，不触碰开发/生产库；本地环境细节只记录在本地 `local_info.md`（不入库）。
