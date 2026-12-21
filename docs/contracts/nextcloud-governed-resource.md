@@ -319,3 +319,23 @@ MCP 客户端                 同源反向代理/AgentMgr B2                上�
   （`replay_detected`）以及服务层其它拒绝码。服务层对同一尝试已写的状态迁移审计
   （如 `confirmation.rejected`）与页面拒绝审计语义不同，前者记录任务状态变化，后者
   记录受信页面请求级拒绝（含 `payload_hash`），不视为重复的成功决定记录。
+
+### 6.3 §6.1 的 #113 实现说明（铸造与消费路径，全部经真实 PostgreSQL 测试验证）
+
+- **自动铸造**：任务评估进入 `needs_confirmation` 时，
+  `app/tasks/service.py::_after_evaluated` 以 `channel_binding=web_channel_binding_for_task(...)`
+  调用 `_open_confirmation`——仅当任务 `sla.confirmation_channel == "web"` 时，按 requester
+  在 `employee_channel_bindings` 中**唯一**一条 `nextcloud`/`active`/已核验绑定生成
+  `{"channel": "web", "channel_identity_ref": "chan_nc_<id>"}`（§6.1 形态）；绑定不唯一或
+  缺失即抛 `task_confirmation_channel_mismatch`（fail closed，任务无法确认）。非 web 渠道
+  任务保持既有无绑定行为（`channel_binding=None`），语义不变。
+- **续铸**：门禁等待期内的重新调用经
+  `app/tasks/connectors/nextcloud.py::_ensure_gate_confirmation` 复用未过期的绑定确认；
+  过期后以 `create_confirmation(..., channel_binding=<同一绑定>)` 重铸同一 payload 哈希的
+  新确认（旧确认保持过期状态，仍不可满足）。
+- **消费**：B2 执行器在 `recheck_execution(..., channel="web")` 内一次性消费（服务层
+  `consume_confirmation(channel="web")`）；`wechat`/`mcp`/省略渠道满足或消费 web 绑定确认
+  → `task_confirmation_channel_mismatch`（既有服务层行为，测试钉住：ADR §5.1 ㉒）。
+- **实测**：`app/tests/mcp/test_nextcloud_write_gates.py` 以真实 PostgreSQL + 进程内假上游
+  验证铸造形态（`chan_nc_<requester 绑定 id>`）、受信页面满足（服务层同入口
+  `confirm_task(channel="web")`）、一次性消费与渠道不匹配拒绝。
