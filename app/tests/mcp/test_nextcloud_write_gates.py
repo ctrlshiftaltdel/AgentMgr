@@ -1,0 +1,1522 @@
+"""Issue #113 B2 写操作门禁验收测试（真实 PostgreSQL + 进程内假上游）。
+
+覆盖（ADR-011 §3.4/§3.5/§3.6/§3.8/§3.10 与 Issue #113 验收标准）：
+预览调用无人工门禁并按 `*.preview` 能力建任务；带 `confirm` 的调用建立独立
+`governed_resource_access` 任务并经发布版 `polset_nextcloud` 判门禁；门禁未满足
+时零转发并带内返回 `awaiting_confirmation` / `awaiting_approval`、`task_id`、
+`confirmation_id`、门禁类型、payload 哈希、受信页面链接与 TTL；确认铸造带
+`channel_binding = {"channel": "web", "channel_identity_ref": "chan_nc_<id>"}`；
+门禁满足后 `recheck_execution` 一次性消费并只转发一次；重放 / 过期 / 参数变化 /
+审批人不可解析 / 非配置审批人 → 稳定拒绝且无上游副作用；上游返回新计划
+（`PlanChanged`）→ 旧任务终止、新计划新任务待确认；Outbox 门禁事件；
+`governance.get_task` / `governance.get_result` 带内门禁；审计元数据白名单与
+凭据不落库。
+
+ADR §5.1 归属本 Issue 的负向用例映射：⑯ `test_adr_5_1_16_*`、⑰
+`test_adr_5_1_17_*`、⑱ `test_adr_5_1_18_*`、⑲ `test_adr_5_1_19_*`、㉒
+`test_adr_5_1_22_*`、㉜ `test_adr_5_1_32_*`（㉛ 由 `app/tests/integrations/
+nextcloud/test_recheck_cache.py` 覆盖并真实运行；⑭⑮⑳㉑㉚ 由 `app/tests/api/
+test_admin_governance.py` 覆盖并真实运行）。
+"""
+
+from __future__ import annotations
+
+import json
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx2
+import pytest
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.api.mcp import nextcloud_gateway
+from app.audit.models import AuditEvent
+from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
+from app.governance.nextcloud_policy import publish_initial_policy
+from app.governance.pdp import EvaluationRequest, evaluate
+from app.governance.policies import payload_hash
+from app.governance.principal import resolve_employee_principal
+from app.identity.models import EmployeeChannelBinding
+from app.identity.seed import seed_permission_catalog
+from app.tasks.connectors import nextcloud as connector
+from app.tasks.errors import ConfirmationError, TaskError
+from app.tasks.models import Task, TaskConfirmation, TaskEvent
+from app.tasks.service import (
+    TaskEvidenceVerifier,
+    confirm_task,
+    consume_confirmation,
+    record_approval,
+    satisfy_confirmation,
+)
+from app.tests.governance.helpers import Org, make_org
+from app.tests.integrations.nextcloud.fake_upstream import (
+    SECRET_FRAGMENTS,
+    SYNTHETIC_BASIC,
+    SYNTHETIC_UID,
+    FakeUpstream,
+)
+from app.tests.integrations.nextcloud.helpers import make_adapter
+from app.tests.tasks.conftest import reset_task_state
+from app.workflow.models import Notification, WorkflowInstance
+from app.workflow.service import enqueue_event, process_event
+
+RESOURCE_METADATA_URL = (
+    "https://nextcloud.example.com/apps/mcp/.well-known/oauth-protected-resource"
+)
+TRUSTED_PAGE_REDIRECT_URI = (
+    "https://agentmgr.example/admin/governance/oauth/callback"
+)
+TRUSTED_PAGE_BASE = "https://agentmgr.example"
+B2_BASIC = {"Authorization": SYNTHETIC_BASIC}
+SECOND_UID = "synthetic-second"
+PLAN_OLD = "SYNTHETIC-OLD-PLAN-STATE-0001"
+PLAN_NEW = "SYNTHETIC-NEW-PLAN-STATE-0002"
+
+INIT_BODY = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "pytest", "version": "1.0.0"},
+    },
+}
+
+
+@dataclass(frozen=True)
+class WriteWorld:
+    org: Org
+    employee_principal_id: str
+    manager_principal_id: str
+    finance_principal_id: str
+    requester_binding_id: int
+    employee_id: int
+    admin_id: int
+    manager_id: int
+    finance_id: int
+
+
+class PlanChangeUpstream(FakeUpstream):
+    """Fake upstream that answers a stale confirm call with a fresh plan."""
+
+    def __init__(self, *, stale_plan_state: str = PLAN_OLD, **kwargs: Any) -> None:
+        self.stale_plan_state = stale_plan_state
+        super().__init__(**kwargs)
+
+    def _tools_call(self, request, response_headers):
+        params = request.get("params") or {}
+        arguments = params.get("arguments") or {}
+        if (
+            params.get("name") == "files_share"
+            and arguments.get("confirm") is True
+            and arguments.get("plan_state") == self.stale_plan_state
+        ):
+            result = {
+                "isError": False,
+                "content": [{"type": "text", "text": "synthetic new plan"}],
+                "structuredContent": {
+                    "requiresConfirmation": True,
+                    "recoverable": True,
+                    "newPlan": True,
+                    "plan_state": PLAN_NEW,
+                },
+            }
+            return self._result_response(request.get("id"), result, response_headers)
+        return super()._tools_call(request, response_headers)
+
+
+class ChallengeOnCallUpstream(FakeUpstream):
+    """Fake upstream whose ``tools/call`` fails with a 403 challenge."""
+
+    def _route(self, method, headers, body):
+        try:
+            rpc_method = json.loads(body).get("method")
+        except Exception:  # noqa: BLE001
+            rpc_method = None
+        if (
+            method == "POST"
+            and headers.get("authorization") == self.accepted_authorization
+            and rpc_method == "tools/call"
+        ):
+            return (
+                403,
+                [
+                    ("www-authenticate", 'Bearer error="insufficient_scope"'),
+                    ("set-cookie", "ocsynthetic=synthetic-cookie-value; Path=/"),
+                ],
+                b"",
+            )
+        return super()._route(method, headers, body)
+
+
+def _base_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL", RESOURCE_METADATA_URL)
+    monkeypatch.setenv("AJAIMGR_TRUSTED_PAGE_OAUTH_REDIRECT_URI", TRUSTED_PAGE_REDIRECT_URI)
+    monkeypatch.setenv("AJAIMGR_IDENTITY_HASH_SALT", "synthetic-write-gate-salt-0001")
+    for name in (
+        "AJAIMGR_NEXTCLOUD_B2_GOVERNED_BYPASS_PROVEN",
+        "AJAIMGR_NEXTCLOUD_B2_DATA_CLASSIFICATIONS",
+        "AJAIMGR_NEXTCLOUD_B2_RATE_LIMIT_CALLS",
+        "AJAIMGR_NEXTCLOUD_B2_RATE_LIMIT_WINDOW_SECONDS",
+        "AJAIMGR_NEXTCLOUD_B2_AUTH_FAILURE_THRESHOLD",
+        "AJAIMGR_NEXTCLOUD_B2_AUTH_BACKOFF_SECONDS",
+        "AJAIMGR_NEXTCLOUD_B2_AUTH_BAN_SECONDS",
+        "AJAIMGR_NEXTCLOUD_B2_TRUSTED_PAGE_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AJAIMGR_NEXTCLOUD_B2_AUTH_BACKOFF_SECONDS", "0")
+
+
+@pytest.fixture()
+def write_world(engine):
+    reset_task_state(engine)
+    with Session(engine) as session:
+        seed_permission_catalog(session)
+        org = make_org(session)
+        admin = resolve_employee_principal(session, employee_id=org.admin.id)
+        publish_initial_policy(session, admin, version="1.0.0")
+        requester_binding = EmployeeChannelBinding(
+            employee_id=org.employee.id,
+            channel_type="nextcloud",
+            external_user_id=SYNTHETIC_UID,
+            verified_at=datetime.now(UTC),
+            status="active",
+        )
+        session.add_all(
+            [
+                requester_binding,
+                EmployeeChannelBinding(
+                    employee_id=org.manager.id,
+                    channel_type="nextcloud",
+                    external_user_id=SECOND_UID,
+                    verified_at=datetime.now(UTC),
+                    status="active",
+                ),
+            ]
+        )
+        session.commit()
+        employee = resolve_employee_principal(session, employee_id=org.employee.id)
+        manager = resolve_employee_principal(session, employee_id=org.manager.id)
+        finance = resolve_employee_principal(session, employee_id=org.finance.id)
+        world = WriteWorld(
+            org=org,
+            employee_principal_id=employee.principal_id,
+            manager_principal_id=manager.principal_id,
+            finance_principal_id=finance.principal_id,
+            requester_binding_id=requester_binding.id,
+            employee_id=org.employee.id,
+            admin_id=org.admin.id,
+            manager_id=org.manager.id,
+            finance_id=org.finance.id,
+        )
+    try:
+        yield world
+    finally:
+        reset_task_state(engine)
+
+
+@asynccontextmanager
+async def open_b2_session(app, headers=None, *, base_url="http://127.0.0.1:8000"):
+    async with app.router.lifespan_context(app):
+        transport = httpx2.ASGITransport(app=app, client=("127.0.0.1", 43210))
+        async with httpx2.AsyncClient(
+            transport=transport, base_url=base_url, headers=headers or {}
+        ) as http_client:
+            async with streamable_http_client(
+                base_url.rstrip("/") + "/apps/mcp/", http_client=http_client
+            ) as streams:
+                async with ClientSession(streams[0], streams[1]) as session:
+                    await session.initialize()
+                    yield session
+
+
+def _app(monkeypatch: pytest.MonkeyPatch, adapter) -> Any:
+    monkeypatch.setattr(nextcloud_gateway, "build_shared_adapter", lambda: adapter)
+    from app.api.app import create_app
+
+    return create_app()
+
+
+def _tool_text(result: Any) -> str:
+    return result.content[0].text
+
+
+def _tool_json(result: Any) -> dict[str, Any]:
+    return json.loads(_tool_text(result))
+
+
+def _tool_error_code(result: Any) -> str:
+    text = _tool_text(result)
+    marker = '{"error"'
+    start = text.find(marker)
+    if start < 0:
+        return ""
+    return json.loads(text[start:])["error"]["code"]
+
+
+def _audit_rows(engine, action: str) -> list[AuditEvent]:
+    with Session(engine) as session:
+        rows = list(
+            session.scalars(
+                select(AuditEvent).where(AuditEvent.action == action).order_by(AuditEvent.id)
+            )
+        )
+        for row in rows:
+            session.expunge(row)
+        return rows
+
+
+def _task(engine, task_id: str) -> Task:
+    with Session(engine) as session:
+        task = session.scalar(select(Task).where(Task.task_id == task_id))
+        assert task is not None
+        session.expunge(task)
+        return task
+
+
+def _single_task(engine) -> Task:
+    with Session(engine) as session:
+        tasks = list(session.scalars(select(Task)))
+        assert len(tasks) == 1, [t.task_id for t in tasks]
+        session.expunge(tasks[0])
+        return tasks[0]
+
+
+def _confirmation(engine, confirmation_id: str) -> TaskConfirmation:
+    with Session(engine) as session:
+        row = session.scalar(
+            select(TaskConfirmation).where(
+                TaskConfirmation.confirmation_id == confirmation_id
+            )
+        )
+        assert row is not None
+        session.expunge(row)
+        return row
+
+
+def _outbox(engine, event_type: str | None = None):
+    from app.workflow.models import OutboxEvent
+
+    with Session(engine) as session:
+        stmt = select(OutboxEvent).order_by(OutboxEvent.id)
+        if event_type is not None:
+            stmt = stmt.where(OutboxEvent.event_type == event_type)
+        rows = list(session.scalars(stmt))
+        for row in rows:
+            session.expunge(row)
+        return rows
+
+
+def _gate_events(engine, event_type: str | None = None):
+    """Gate Outbox events written by #113 (they carry a ``gate`` payload key)."""
+    return [
+        row
+        for row in _outbox(engine, event_type)
+        if isinstance(row.payload, dict) and "gate" in row.payload
+    ]
+
+
+def _confirm_on_trusted_page(engine, task_id: str, confirmation_id: str, *, employee_id: int) -> Task:
+    """Call the same service entry the trusted decision page uses (channel="web")."""
+    with Session(engine) as session:
+        actor = resolve_employee_principal(session, employee_id=employee_id)
+        task = confirm_task(
+            session,
+            task_id=task_id,
+            actor=actor,
+            confirmation_id=confirmation_id,
+            channel="web",
+        )
+        session.commit()
+        session.expunge(task)
+        return task
+
+
+def _approve_on_trusted_page(engine, task_id: str, *, employee_id: int, decision: str = "approve") -> Task:
+    with Session(engine) as session:
+        actor = resolve_employee_principal(session, employee_id=employee_id)
+        task = record_approval(
+            session, task_id=task_id, actor=actor, decision=decision
+        )
+        session.commit()
+        session.expunge(task)
+        return task
+
+
+def _forwarded_calls(fake: FakeUpstream) -> list[dict[str, Any]]:
+    return [item for item in fake.received if item["rpc_method"] == "tools/call"]
+
+
+# ---------------------------------------------------------------------------
+# 预览调用
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_write_preview_is_gateless_and_returns_plan(write_world, engine, monkeypatch):
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-preview-dir"}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        result = await session.call_tool("files_mkdir", args)
+    assert result.is_error is False, _tool_text(result)
+    assert _tool_text(result) == "synthetic ok"
+
+    task = _single_task(engine)
+    assert task.state == "succeeded"
+    assert task.execution_mode == "governed_resource_access"
+    assert task.requested_capabilities == ["nextcloud.files.create.preview@1.4.0"]
+    assert task.policy_set_id == "polset_nextcloud"
+    assert task.confirmation_ref is None and task.approval_ref is None
+    assert task.result["governed_bypass_possible"] is True
+    assert task.max_calls == 1
+    assert task.max_runtime_seconds == 60
+
+    with Session(engine) as db:
+        assert list(db.scalars(select(TaskConfirmation))) == []
+        assert list(db.scalars(select(WorkflowInstance))) == []
+        grant = db.scalar(select(ExecutionGrant))
+        assert grant is not None
+        assert grant.consumption_mode == "single_use"
+        assert grant.budget["max_calls"] == 1
+        assert grant.budget["max_runtime_seconds"] == 60
+        assert 299 <= (grant.expires_at - grant.issued_at).total_seconds() <= 300
+    assert _gate_events(engine) == []
+    forwarded = _forwarded_calls(fake)
+    assert len(forwarded) == 1
+    call_body = json.loads(forwarded[0]["body"])
+    # Preview: the upstream call is forwarded verbatim, without adding confirm.
+    assert call_body["params"]["arguments"] == args
+    audit = _audit_rows(engine, "nextcloud.tool_call")[-1]
+    assert audit.details["capability"] == "nextcloud.files.create.preview@1.4.0"
+    assert audit.details["outcome_code"] == "ok"
+    assert "confirmation_id" not in audit.details
+    assert "approval_id" not in audit.details
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_preview_capability_must_be_policy_allowed(write_world, engine, monkeypatch):
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        result = await session.call_tool("files_mkdir", {"path": "/x", "confirm": "yes"})
+        assert result.is_error is True
+        assert _tool_error_code(result) == "confirm_flag_invalid"
+        unpublished = await session.call_tool("files_read", {"path": "/x"})
+        assert _tool_error_code(unpublished) == "capability_not_granted"
+    assert _forwarded_calls(fake) == []
+    with Session(engine) as db:
+        assert list(db.scalars(select(Task))) == []
+    await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 确认调用：带内门禁（不转发）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_confirm_call_returns_in_band_confirmation_gate_without_forwarding(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-write-target", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        result = await session.call_tool("files_mkdir", args)
+        assert result.is_error is False, _tool_text(result)
+        gate = _tool_json(result)
+        repeated = await session.call_tool("files_mkdir", args)
+        assert repeated.is_error is False
+        repeated_doc = _tool_json(repeated)
+        for key in (
+            "status",
+            "gate",
+            "task_id",
+            "confirmation_id",
+            "payload_hash",
+            "decision_path",
+            "decision_url",
+        ):
+            assert repeated_doc[key] == gate[key]
+        assert 0 < repeated_doc["ttl_seconds"] <= gate["ttl_seconds"] <= 900
+
+    assert _forwarded_calls(fake) == []
+    assert gate["status"] == "awaiting_confirmation"
+    assert gate["gate"] == "confirmation"
+    assert gate["capability"] == "nextcloud.files.create@1.4.0"
+    assert gate["tool_name"] == "files_mkdir"
+    task = _single_task(engine)
+    assert gate["task_id"] == task.task_id
+    assert task.state == "awaiting_confirmation"
+    assert task.execution_mode == "governed_resource_access"
+    assert task.requested_capabilities == ["nextcloud.files.create@1.4.0"]
+    assert task.sla == {"confirmation_channel": "web"}
+    assert task.grant_id is None
+    assert task.result["governed_bypass_possible"] is True
+    assert task.result["boundary"] == "b2_pep"
+
+    confirmation = _confirmation(engine, gate["confirmation_id"])
+    assert confirmation.task_id == task.task_id
+    assert confirmation.status == "pending"
+    assert confirmation.single_use is True
+    assert confirmation.payload_hash == task.payload_hash == gate["payload_hash"]
+    assert confirmation.channel_binding == {
+        "channel": "web",
+        "channel_identity_ref": f"chan_nc_{write_world.requester_binding_id}",
+    }
+    assert gate["payload_hash"].startswith("sha256:")
+    assert gate["decision_path"] == (
+        f"/admin/governance/tasks/{task.task_id}"
+        f"?confirmation_id={confirmation.confirmation_id}"
+    )
+    assert gate["decision_url"] == TRUSTED_PAGE_BASE + gate["decision_path"]
+    assert 0 < gate["ttl_seconds"] <= 900
+    assert gate["expires_at"].endswith("Z")
+
+    events = _gate_events(engine, "governance.confirmation_required")
+    assert len(events) == 1
+    event = events[0]
+    assert event.aggregate_type == "task" and event.aggregate_id == task.task_id
+    assert event.idempotency_key == (
+        f"{task.task_id}:confirmation:{confirmation.confirmation_id}"
+    )
+    payload = dict(event.payload)
+    assert payload["task_id"] == task.task_id
+    assert payload["gate"] == "confirmation"
+    assert payload["confirmation_id"] == confirmation.confirmation_id
+    assert payload["decision_path"] == gate["decision_path"]
+    assert payload["ttl_seconds"] == gate["ttl_seconds"]
+    # Whitelist: never the arguments, file names or any credential.
+    blob = json.dumps(payload)
+    assert "/synthetic-write-target" not in blob
+    for fragment in SECRET_FRAGMENTS:
+        assert fragment not in blob
+    # Repeated identical call must not duplicate the gate event.
+    with Session(engine) as db:
+        again = enqueue_event(
+            db,
+            event_type=event.event_type,
+            aggregate_type=event.aggregate_type,
+            aggregate_id=event.aggregate_id,
+            idempotency_key=event.idempotency_key,
+            payload={"probe": True},
+        )
+        assert again.id == event.id
+        db.rollback()
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_payload_hash_covers_full_call_and_task_payload(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {
+        "path": "/Team/Reports/synthetic.pdf",
+        "with": "user:synthetic-recipient",
+        "plan_state": PLAN_OLD,
+        "confirm": True,
+    }
+    changed_args = {**args, "plan_state": PLAN_NEW}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        first = _tool_json(await session.call_tool("files_share", args))
+        second = _tool_json(await session.call_tool("files_share", changed_args))
+    assert first["payload_hash"] != second["payload_hash"]
+    assert first["task_id"] != second["task_id"]
+    assert first["confirmation_id"] != second["confirmation_id"]
+    assert _forwarded_calls(fake) == []
+
+    task = _task(engine, first["task_id"])
+    assert task.payload_hash == first["payload_hash"] == payload_hash(task.payload)
+    payload = dict(task.payload)
+    assert payload["tool_name"] == "files_share"
+    assert payload["capability"] == "nextcloud.files.share@1.4.0"
+    assert payload["confirm"] is True
+    assert payload["plan_state"] == PLAN_OLD
+    assert payload["arguments"] == args
+    assert payload["requested_capabilities"] == ["nextcloud.files.share@1.4.0"]
+    assert payload["execution_mode"] == "governed_resource_access"
+    assert payload["goal"]["summary"] == "Nextcloud write call files_share"
+    assert payload["resource_scope"] == {
+        "scope_type": "connector",
+        "connector_ids": ["conn_nextcloud_mcp"],
+        "data_classifications": ["public", "internal", "confidential"],
+    }
+    # Canonical hash of the complete execution payload is the task payload hash.
+    assert payload_hash(payload) == task.payload_hash
+    confirmation = _confirmation(engine, first["confirmation_id"])
+    assert confirmation.payload_hash == task.payload_hash
+    # Changing one argument in the plan changes the hash (including plan_state).
+    altered = dict(payload)
+    altered["arguments"] = {**args, "path": "/Team/Reports/other.pdf"}
+    assert payload_hash(altered) != task.payload_hash
+    await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 门禁满足后执行（确认一次、一次性消费、重放拒绝）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_confirm_gate_satisfied_on_web_then_executes_once_and_replay_rejected(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = FakeUpstream(send_set_cookie=True)
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/Team/Reports/synthetic.txt", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        assert _forwarded_calls(fake) == []
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        queued = _task(engine, gate["task_id"])
+        assert queued.state == "queued"
+        assert queued.confirmation_ref["status"] == "satisfied"
+        assert queued.confirmation_ref["confirmation_id"] == gate["confirmation_id"]
+        with Session(engine) as db:
+            grant = db.scalar(select(ExecutionGrant))
+            assert grant is not None
+            assert grant.consumption_mode == "single_use"
+            assert grant.budget["max_calls"] == 1
+            assert 290 <= (grant.expires_at - grant.issued_at).total_seconds() <= 900
+            assert grant.confirmation_ref["confirmation_id"] == gate["confirmation_id"]
+
+        result = await session.call_tool("files_mkdir", args)
+        assert result.is_error is False, _tool_text(result)
+        assert _tool_text(result) == "synthetic ok"
+
+        # Replaying the same confirmed call must not forward again.
+        replay = await session.call_tool("files_mkdir", args)
+        assert replay.is_error is True
+        assert _tool_error_code(replay) == "replay_detected"
+
+        result_view = _tool_json(
+            await session.call_tool("governance.get_result", {"task_id": gate["task_id"]})
+        )
+        assert result_view["state"] == "succeeded"
+        assert result_view["result"]["outcome"] == "passed"
+        assert "pending_gate" not in result_view
+
+    forwarded = _forwarded_calls(fake)
+    assert len(forwarded) == 1
+    body = json.loads(forwarded[0]["body"])
+    assert body["params"]["name"] == "files_mkdir"
+    assert body["params"]["arguments"] == args
+
+    task = _task(engine, gate["task_id"])
+    assert task.state == "succeeded"
+    assert task.result["verification"]["result"] == "passed"
+    assert task.result["governed_bypass_possible"] is True
+    confirmation = _confirmation(engine, gate["confirmation_id"])
+    assert confirmation.status == "consumed"
+    assert confirmation.consumed_by_call_id.startswith("call_")
+    assert confirmation.consumed_at is not None
+    with Session(engine) as db:
+        grant = db.scalar(select(ExecutionGrant))
+        assert grant.status in {"consumed", "revoked"}
+        assert grant.consumption_mode == "single_use"
+        events = list(db.scalars(select(TaskEvent).order_by(TaskEvent.id)))
+        by_type = {event.event_type: event for event in events}
+        for event_type in ("dispatch.accepted", "execution.started", "execution.completed"):
+            assert by_type[event_type].payload["boundary"] == "b2_pep"
+
+    audits = [row for row in _audit_rows(engine, "nextcloud.tool_call") if row.details.get("task_id") == task.task_id]
+    assert len(audits) == 1
+    details = audits[0].details
+    assert details["tool_name"] == "files_mkdir"
+    assert details["capability"] == "nextcloud.files.create@1.4.0"
+    assert details["outcome_code"] == "ok"
+    assert details["confirmation_id"] == gate["confirmation_id"]
+    assert "approval_id" not in details
+    assert details["consumed_grant_keys"] == ["files.create"]
+    assert details["arguments_hash"]
+    assert details["decision_id"] and details["grant_id"]
+    serialized = json.dumps(details)
+    assert "/Team/Reports" not in serialized
+    assert "synthetic.txt" not in serialized
+    for fragment in SECRET_FRAGMENTS:
+        assert fragment not in serialized
+
+    decided = _outbox(engine, "governance.gate_decided")
+    assert len(decided) == 1
+    assert decided[0].idempotency_key == (
+        f"{task.task_id}:confirmation:{gate['confirmation_id']}"
+    )
+    assert decided[0].payload["gate"] == "confirmation"
+    assert decided[0].payload["result"] == "decided"
+    assert decided[0].payload["confirmation_id"] == gate["confirmation_id"]
+    assert decided[0].payload["approval_id"] is None
+    assert f"{decided[0].event_type}:{decided[0].idempotency_key}".startswith(
+        "governance.gate_decided:"
+    )
+    assert "/Team/Reports" not in json.dumps(decided[0].payload)
+    # Delivery is #115; the notification dedup key material is stable here.
+    with Session(engine) as db:
+        assert process_event(db, decided[0]) is None
+    denial_rows = [
+        row
+        for row in _audit_rows(engine, "nextcloud.tool_call.denied")
+        if row.details.get("outcome_code") == "replay_detected"
+    ]
+    assert len(denial_rows) == 1
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_adr_5_1_16_payload_change_after_confirmation_is_denied(
+    write_world, engine, monkeypatch
+):
+    """⑯ 确认后改参数 / ``plan_state`` → ``payload_hash_mismatch`` + ``confirmation.rejected``。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        task = _task(engine, gate["task_id"])
+        changed = {**dict(task.payload), "arguments": {"path": "/changed", "confirm": True}}
+        with Session(engine) as db:
+            requester = resolve_employee_principal(
+                db, employee_id=write_world.org.employee.id
+            )
+            with pytest.raises(ConfirmationError) as excinfo:
+                confirm_task(
+                    db,
+                    task_id=task.task_id,
+                    actor=requester,
+                    confirmation_id=gate["confirmation_id"],
+                    payload=changed,
+                    channel="web",
+                )
+            assert excinfo.value.reason_code == "payload_hash_mismatch"
+            db.commit()
+        denied = _task(engine, task.task_id)
+        assert denied.state == "denied"
+        assert denied.stop_confirmed is True
+        with Session(engine) as db:
+            rejected_events = list(
+                db.scalars(
+                    select(TaskEvent).where(
+                        TaskEvent.task_id == task.task_id,
+                        TaskEvent.event_type == "confirmation.rejected",
+                    )
+                )
+            )
+            assert len(rejected_events) == 1
+            assert rejected_events[0].payload["reason_code"] == "payload_hash_mismatch"
+
+        after = await session.call_tool("files_mkdir", args)
+        assert after.is_error is True
+        assert _tool_error_code(after) == "payload_hash_mismatch"
+    assert _forwarded_calls(fake) == []
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_adr_5_1_17_replay_of_consumed_confirmation_is_rejected(
+    write_world, engine, monkeypatch
+):
+    """⑰ 重放已消费确认 → ``replay_detected``（服务层与网关两层）。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        ok = await session.call_tool("files_mkdir", args)
+        assert ok.is_error is False
+        replay = await session.call_tool("files_mkdir", args)
+        assert _tool_error_code(replay) == "replay_detected"
+
+    with Session(engine) as session:
+        requester = resolve_employee_principal(
+            session, employee_id=write_world.org.employee.id
+        )
+        with pytest.raises(ConfirmationError) as excinfo:
+            satisfy_confirmation(
+                session,
+                task_id=gate["task_id"],
+                actor=requester,
+                confirmation_id=gate["confirmation_id"],
+                channel="web",
+            )
+        assert excinfo.value.reason_code == "replay_detected"
+        with pytest.raises(ConfirmationError) as excinfo:
+            consume_confirmation(
+                session,
+                task_id=gate["task_id"],
+                actor=requester,
+                confirmation_id=gate["confirmation_id"],
+                call_id="call_synthetic_replay_0001",
+                channel="web",
+            )
+        assert excinfo.value.reason_code == "replay_detected"
+        session.rollback()
+    assert len(_forwarded_calls(fake)) == 1
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_confirmation_ttl_expiry_is_rejected_and_task_denied(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        # Expire the pending confirmation in place (TTL elapsed).
+        with Session(engine) as db:
+            row = db.scalar(
+                select(TaskConfirmation).where(
+                    TaskConfirmation.confirmation_id == gate["confirmation_id"]
+                )
+            )
+            assert row is not None
+            row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            db.commit()
+        # Retrying the call re-mints a fresh bound confirmation for the same task.
+        refreshed = _tool_json(await session.call_tool("files_mkdir", args))
+        assert refreshed["task_id"] == gate["task_id"]
+        assert refreshed["confirmation_id"] != gate["confirmation_id"]
+        assert refreshed["status"] == "awaiting_confirmation"
+        fresh_row = _confirmation(engine, refreshed["confirmation_id"])
+        assert fresh_row.channel_binding == {
+            "channel": "web",
+            "channel_identity_ref": f"chan_nc_{write_world.requester_binding_id}",
+        }
+        # The expired confirmation cannot be satisfied: T16 denies the task.
+        with Session(engine) as db:
+            requester = resolve_employee_principal(
+                db, employee_id=write_world.org.employee.id
+            )
+            with pytest.raises(ConfirmationError) as excinfo:
+                confirm_task(
+                    db,
+                    task_id=gate["task_id"],
+                    actor=requester,
+                    confirmation_id=gate["confirmation_id"],
+                    channel="web",
+                )
+            assert excinfo.value.reason_code == "task_confirmation_expired"
+            db.commit()
+        assert _task(engine, gate["task_id"]).state == "denied"
+        after = await session.call_tool("files_mkdir", args)
+        assert after.is_error is True
+        assert _tool_error_code(after) == "task_confirmation_expired"
+    assert _forwarded_calls(fake) == []
+    await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 双门禁：先确认，后独立审批，再执行
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("with_value", "expected_key"),
+    [
+        ("user:synthetic-recipient", "files.share"),
+        ("link", "files.link"),
+    ],
+)
+async def test_dual_gate_confirm_then_independent_approval_then_execute(
+    write_world, engine, monkeypatch, with_value, expected_key
+):
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {
+        "path": "/Team/Reports/synthetic.pdf",
+        "with": with_value,
+        "plan_state": PLAN_OLD,
+        "confirm": True,
+    }
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        confirmation_gate = _tool_json(await session.call_tool("files_share", args))
+        assert confirmation_gate["gate"] == "confirmation"
+        assert _forwarded_calls(fake) == []
+        _confirm_on_trusted_page(
+            engine,
+            confirmation_gate["task_id"],
+            confirmation_gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        waiting = _task(engine, confirmation_gate["task_id"])
+        assert waiting.state == "awaiting_approval"
+        assert waiting.grant_id is None
+        assert waiting.approver_employee_id == write_world.org.manager.id
+        assert waiting.approver_principal_id == write_world.manager_principal_id
+        assert waiting.workflow_instance_id is not None
+
+        approval_gate = _tool_json(await session.call_tool("files_share", args))
+        assert approval_gate["status"] == "awaiting_approval"
+        assert approval_gate["gate"] == "approval"
+        assert approval_gate["task_id"] == confirmation_gate["task_id"]
+        assert approval_gate["confirmation_id"] is None
+        assert approval_gate["decision_path"] == f"/admin/governance/tasks/{waiting.task_id}"
+        assert approval_gate["decision_url"] == TRUSTED_PAGE_BASE + approval_gate["decision_path"]
+        assert 0 < approval_gate["ttl_seconds"] <= 3600
+        assert _forwarded_calls(fake) == []
+        approval_events = _gate_events(engine, "governance.approval_required")
+        assert len(approval_events) == 1
+        assert approval_events[0].payload["gate"] == "approval"
+        assert approval_events[0].payload["confirmation_id"] is None
+        assert "/Team/Reports" not in json.dumps(approval_events[0].payload)
+
+        # An approver that is not the configured independent approver is refused.
+        with Session(engine) as db:
+            finance = resolve_employee_principal(
+                db, employee_id=write_world.org.finance.id
+            )
+            with pytest.raises(TaskError) as excinfo:
+                record_approval(
+                    db, task_id=waiting.task_id, actor=finance, decision="approve"
+                )
+            assert excinfo.value.reason_code == "separation_of_duties_violation"
+            db.rollback()
+        still_waiting = await session.call_tool("files_share", args)
+        assert _tool_json(still_waiting)["status"] == "awaiting_approval"
+        assert _forwarded_calls(fake) == []
+
+        _approve_on_trusted_page(
+            engine, waiting.task_id, employee_id=write_world.org.manager.id
+        )
+        queued = _task(engine, waiting.task_id)
+        assert queued.state == "queued"
+        assert queued.approval_ref["decision"] == "approved"
+        assert queued.approval_ref["approver_principal_id"] == write_world.manager_principal_id
+        with Session(engine) as db:
+            grants = list(db.scalars(select(ExecutionGrant)))
+            assert len(grants) == 1  # a fresh grant issued after approval
+            grant = grants[0]
+            assert grant.consumption_mode == "single_use"
+            assert grant.budget["max_calls"] == 1
+            assert grant.approval_ref["approval_id"] == queued.approval_ref["approval_id"]
+            assert (
+                grant.confirmation_ref["confirmation_id"]
+                == confirmation_gate["confirmation_id"]
+            )
+            assert 3500 <= (grant.expires_at - grant.issued_at).total_seconds() <= 3600
+
+        result = await session.call_tool("files_share", args)
+        assert result.is_error is False, _tool_text(result)
+        assert _tool_text(result) == "synthetic ok"
+        task_view = _tool_json(
+            await session.call_tool("governance.get_task", {"task_id": waiting.task_id})
+        )
+        assert task_view["state"] == "succeeded"
+
+    assert len(_forwarded_calls(fake)) == 1
+    task = _task(engine, waiting.task_id)
+    assert task.state == "succeeded"
+    confirmation = _confirmation(engine, confirmation_gate["confirmation_id"])
+    assert confirmation.status == "consumed"
+    audit = _audit_rows(engine, "nextcloud.tool_call")[-1]
+    assert audit.details["confirmation_id"] == confirmation_gate["confirmation_id"]
+    assert audit.details["approval_id"] == task.approval_ref["approval_id"]
+    assert audit.details["consumed_grant_keys"] == [expected_key]
+    decided = _outbox(engine, "governance.gate_decided")
+    assert {row.payload["gate"] for row in decided} == {"confirmation", "approval"}
+    assert {row.payload["result"] for row in decided} == {"decided"}
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_adr_5_1_18_awaiting_approval_cannot_be_forwarded(
+    write_world, engine, monkeypatch
+):
+    """⑱ ``awaiting_approval`` 任务请求转发 → 不转发；缺审批的授权判定为 ``approval_missing``。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "with": "user:synthetic", "plan_state": PLAN_OLD, "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_share", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        for _ in range(2):
+            waiting = await session.call_tool("files_share", args)
+            assert waiting.is_error is False
+            doc = _tool_json(waiting)
+            assert doc["status"] == "awaiting_approval"
+            assert doc["confirmation_id"] is None
+        assert _forwarded_calls(fake) == []
+
+    task = _task(engine, gate["task_id"])
+    assert task.state == "awaiting_approval" and task.grant_id is None
+    with Session(engine) as db:
+        executor = resolve_employee_principal(
+            db, employee_id=write_world.org.employee.id
+        )
+        decision = evaluate(
+            db,
+            EvaluationRequest(
+                principal=executor,
+                capability="nextcloud.files.share@1.4.0",
+                task_id=task.task_id,
+                task_revision=task.state_revision + 1,
+                task_idempotency_key=task.idempotency_key,
+                resource_scope=task.resource_scope,
+                priority=task.priority,
+                execution_mode=task.execution_mode,
+                risk="low",
+                confirmation_ref=task.confirmation_ref,
+                approval_ref=None,
+                payload_hash=task.payload_hash,
+                policy_set_id=task.policy_set_id,
+                policy_version=task.policy_version,
+                correlation_id=task.correlation_id,
+            ),
+            evidence_verifier=TaskEvidenceVerifier(db, task_id=task.task_id),
+        )
+        assert decision.decision_type == "needs_approval"
+        assert "approval_required" in decision.reason_codes
+        # An approval reference that is not a completed independent approval
+        # is refused with approval_missing.
+        bogus = evaluate(
+            db,
+            EvaluationRequest(
+                principal=executor,
+                capability="nextcloud.files.share@1.4.0",
+                task_id=task.task_id,
+                task_revision=task.state_revision + 1,
+                task_idempotency_key=task.idempotency_key,
+                resource_scope=task.resource_scope,
+                priority=task.priority,
+                execution_mode=task.execution_mode,
+                risk="low",
+                confirmation_ref=task.confirmation_ref,
+                approval_ref={"approval_id": "appr_synthetic_incomplete"},
+                payload_hash=task.payload_hash,
+                policy_set_id=task.policy_set_id,
+                policy_version=task.policy_version,
+                correlation_id=task.correlation_id,
+            ),
+            evidence_verifier=TaskEvidenceVerifier(db, task_id=task.task_id),
+        )
+        assert bogus.decision_type == "deny"
+        assert "approval_missing" in bogus.reason_codes
+        db.rollback()
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_self_approval_is_refused_at_the_service_boundary(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "with": "link", "plan_state": PLAN_OLD, "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_share", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        with Session(engine) as db:
+            requester = resolve_employee_principal(
+                db, employee_id=write_world.org.employee.id
+            )
+            with pytest.raises(TaskError) as excinfo:
+                record_approval(
+                    db, task_id=gate["task_id"], actor=requester, decision="approve"
+                )
+            assert excinfo.value.reason_code == "self_approval_forbidden"
+            db.rollback()
+        still = _tool_json(await session.call_tool("files_share", args))
+        assert still["status"] == "awaiting_approval"
+    assert _forwarded_calls(fake) == []
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_unresolvable_approver_fails_closed(write_world, engine, monkeypatch):
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    # The requester is the sysadmin employee (no manager); every other
+    # approval-eligible employee is deactivated, so no approver resolves.
+    with Session(engine) as db:
+        binding = EmployeeChannelBinding(
+            employee_id=write_world.admin_id,
+            channel_type="nextcloud",
+            external_user_id="synthetic-admin",
+            verified_at=datetime.now(UTC),
+            status="active",
+        )
+        db.add(binding)
+        from app.db.models.organization import Employee
+
+        manager = db.get(Employee, write_world.manager_id)
+        finance = db.get(Employee, write_world.finance_id)
+        assert manager is not None and finance is not None
+        manager.status = "inactive"
+        finance.status = "inactive"
+        db.commit()
+    fake.user_id = "synthetic-admin"
+    args = {"path": "/x", "with": "link", "plan_state": PLAN_OLD, "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        result = await session.call_tool("files_share", args)
+    assert result.is_error is True
+    assert _tool_error_code(result) == "accountable_owner_unresolved"
+    assert _forwarded_calls(fake) == []
+    with Session(engine) as db:
+        assert list(db.scalars(select(Task))) == []
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_adr_5_1_22_confirmation_consumption_channel_mismatch(
+    write_world, engine, monkeypatch
+):
+    """㉒ 消费渠道不符（``wechat`` / 省略 / ``mcp``）→ ``task_confirmation_channel_mismatch``。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+    _confirm_on_trusted_page(
+        engine,
+        gate["task_id"],
+        gate["confirmation_id"],
+        employee_id=write_world.org.employee.id,
+    )
+    with Session(engine) as db:
+        requester = resolve_employee_principal(
+            db, employee_id=write_world.org.employee.id
+        )
+        for kwargs in ({"channel": "wechat"}, {"channel": "mcp"}, {}):
+            with pytest.raises(ConfirmationError) as excinfo:
+                consume_confirmation(
+                    db,
+                    task_id=gate["task_id"],
+                    actor=requester,
+                    confirmation_id=gate["confirmation_id"],
+                    call_id="call_synthetic_wrong_channel",
+                    **kwargs,
+                )
+            assert excinfo.value.reason_code == "task_confirmation_channel_mismatch"
+        db.rollback()
+    assert _confirmation(engine, gate["confirmation_id"]).status == "satisfied"
+    assert _task(engine, gate["task_id"]).state == "queued"
+    assert _forwarded_calls(fake) == []
+    await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 上游返回新计划（PlanChanged）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_upstream_new_plan_reopens_confirmation_with_new_payload_hash(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = PlanChangeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    old_args = {
+        "path": "/x",
+        "with": "user:synthetic",
+        "plan_state": PLAN_OLD,
+        "confirm": True,
+    }
+    new_args = {**old_args, "plan_state": PLAN_NEW}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        first_gate = _tool_json(await session.call_tool("files_share", old_args))
+        _confirm_on_trusted_page(
+            engine,
+            first_gate["task_id"],
+            first_gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        _approve_on_trusted_page(
+            engine, first_gate["task_id"], employee_id=write_world.org.manager.id
+        )
+
+        changed = await session.call_tool("files_share", old_args)
+        assert changed.is_error is False, _tool_text(changed)
+        doc = _tool_json(changed)
+        assert doc["plan_changed"] is True
+        assert doc["plan_state"] == PLAN_NEW
+        assert doc["status"] == "awaiting_confirmation"
+        assert doc["task_id"] != first_gate["task_id"]
+        assert doc["confirmation_id"] != first_gate["confirmation_id"]
+        assert doc["payload_hash"] != first_gate["payload_hash"]
+        assert doc["decision_path"] == (
+            f"/admin/governance/tasks/{doc['task_id']}"
+            f"?confirmation_id={doc['confirmation_id']}"
+        )
+        assert doc["new_plan"]["structured_content"]["plan_state"] == PLAN_NEW
+        assert 0 < doc["ttl_seconds"] <= 900
+
+        old_task = _task(engine, first_gate["task_id"])
+        assert old_task.state == "failed"
+        assert old_task.result["error_code"] == "upstream_plan_changed"
+        assert old_task.result["plan_changed"] is True
+        assert old_task.result["new_plan_state"] == PLAN_NEW
+        assert _confirmation(engine, first_gate["confirmation_id"]).status == "consumed"
+        # Only the stale confirm attempt reached the upstream; nothing was written.
+        assert len(_forwarded_calls(fake)) == 1
+
+        new_task = _task(engine, doc["task_id"])
+        assert new_task.state == "awaiting_confirmation"
+        assert new_task.payload["plan_state"] == PLAN_NEW
+        assert new_task.payload["arguments"] == new_args
+        assert new_task.payload_hash == doc["payload_hash"]
+        assert new_task.sla == {"confirmation_channel": "web"}
+        new_confirmation = _confirmation(engine, doc["confirmation_id"])
+        assert new_confirmation.task_id == new_task.task_id
+        assert new_confirmation.channel_binding == {
+            "channel": "web",
+            "channel_identity_ref": f"chan_nc_{write_world.requester_binding_id}",
+        }
+        assert new_confirmation.payload_hash == new_task.payload_hash
+
+        # The old confirmation is consumed and can never be replayed.
+        with Session(engine) as db:
+            requester = resolve_employee_principal(
+                db, employee_id=write_world.org.employee.id
+            )
+            with pytest.raises(ConfirmationError) as excinfo:
+                satisfy_confirmation(
+                    db,
+                    task_id=first_gate["task_id"],
+                    actor=requester,
+                    confirmation_id=first_gate["confirmation_id"],
+                    channel="web",
+                )
+            assert excinfo.value.reason_code == "replay_detected"
+            db.rollback()
+
+        # Retrying with the old plan_state returns the new task's gate (no forward).
+        reopened = _tool_json(await session.call_tool("files_share", old_args))
+        assert reopened["status"] == "awaiting_confirmation"
+        assert reopened["task_id"] == new_task.task_id
+        assert reopened["confirmation_id"] == new_confirmation.confirmation_id
+        assert "plan_changed" not in reopened
+        assert len(_forwarded_calls(fake)) == 1
+
+        # Confirm + approve the new plan, then repeat the call with the new plan_state.
+        _confirm_on_trusted_page(
+            engine,
+            new_task.task_id,
+            new_confirmation.confirmation_id,
+            employee_id=write_world.org.employee.id,
+        )
+        _approve_on_trusted_page(
+            engine, new_task.task_id, employee_id=write_world.org.manager.id
+        )
+        applied = await session.call_tool("files_share", new_args)
+        assert applied.is_error is False, _tool_text(applied)
+        assert _tool_text(applied) == "synthetic ok"
+        assert len(_forwarded_calls(fake)) == 2
+        forwarded = json.loads(_forwarded_calls(fake)[1]["body"])
+        assert forwarded["params"]["arguments"] == new_args
+
+        view = _tool_json(
+            await session.call_tool("governance.get_task", {"task_id": new_task.task_id})
+        )
+        assert view["state"] == "succeeded"
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_plan_envelope_on_tool_without_plan_state_fails_closed(
+    write_world, engine, monkeypatch
+):
+    class AlwaysPlanUpstream(FakeUpstream):
+        def _tools_call(self, request, response_headers):
+            params = request.get("params") or {}
+            if (params.get("arguments") or {}).get("confirm") is True:
+                result = {
+                    "isError": False,
+                    "content": [{"type": "text", "text": "synthetic unexpected plan"}],
+                    "structuredContent": {"requiresConfirmation": True},
+                }
+                return self._result_response(request.get("id"), result, response_headers)
+            return super()._tools_call(request, response_headers)
+
+    _base_env(monkeypatch)
+    fake = AlwaysPlanUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        result = await session.call_tool("files_mkdir", args)
+    assert result.is_error is True
+    assert _tool_error_code(result) == "upstream_plan_changed"
+    task = _task(engine, gate["task_id"])
+    assert task.state == "failed"
+    assert len(_forwarded_calls(fake)) == 1
+    with Session(engine) as db:
+        assert len(list(db.scalars(select(Task)))) == 1
+    await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 带内必达：governance.get_task / governance.get_result
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_get_task_and_get_result_report_pending_gate_in_band(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        task_view = _tool_json(
+            await session.call_tool("governance.get_task", {"task_id": gate["task_id"]})
+        )
+        assert task_view["state"] == "awaiting_confirmation"
+        pending = task_view["pending_gate"]
+        assert pending["status"] == "awaiting_confirmation"
+        assert pending["gate"] == "confirmation"
+        assert pending["confirmation_id"] == gate["confirmation_id"]
+        assert pending["payload_hash"] == gate["payload_hash"]
+        assert pending["decision_url"] == gate["decision_url"]
+        assert 0 < pending["ttl_seconds"] <= 900
+
+        result_view = _tool_json(
+            await session.call_tool("governance.get_result", {"task_id": gate["task_id"]})
+        )
+        assert result_view["result"] is None
+        assert result_view["pending_gate"]["confirmation_id"] == gate["confirmation_id"]
+
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        done = await session.call_tool("files_mkdir", args)
+        assert done.is_error is False
+        after = _tool_json(
+            await session.call_tool("governance.get_task", {"task_id": gate["task_id"]})
+        )
+        assert after["state"] == "succeeded"
+        assert "pending_gate" not in after
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_get_task_reports_pending_approval_gate_in_band(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "with": "link", "plan_state": PLAN_OLD, "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_share", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        view = _tool_json(
+            await session.call_tool("governance.get_task", {"task_id": gate["task_id"]})
+        )
+        assert view["state"] == "awaiting_approval"
+        pending = view["pending_gate"]
+        assert pending["gate"] == "approval"
+        assert pending["status"] == "awaiting_approval"
+        assert pending["confirmation_id"] is None
+        assert pending["decision_url"] == (
+            f"{TRUSTED_PAGE_BASE}/admin/governance/tasks/{gate['task_id']}"
+        )
+        assert 0 < pending["ttl_seconds"] <= 3600
+    await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 审计 / 凭据卫生
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_adr_5_1_32_audit_and_outbox_never_contain_names_or_content(
+    write_world, engine, monkeypatch
+):
+    """㉜ 审计 / Outbox / 任务结果不含文件名、文件内容或凭据。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream(send_set_cookie=True)
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    name_sentinel = "SYNTHETIC-FILENAME-SENTINEL-QX9"
+    content_sentinel = "SYNTHETIC-FILE-CONTENT-SENTINEL-QX9"
+    args = {
+        "path": f"/Team/{name_sentinel}/report.pdf",
+        "note": content_sentinel,
+        "confirm": True,
+    }
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        ok = await session.call_tool("files_mkdir", args)
+        assert ok.is_error is False
+
+    with Session(engine) as db:
+        audit_blobs = [json.dumps(row.details) for row in db.scalars(select(AuditEvent))]
+        outbox_blobs = [json.dumps(row.payload) for row in _outbox(engine)]
+        task = db.scalar(select(Task))
+        assert task is not None
+        task_result_blob = json.dumps(task.result)
+        task_event_blobs = [
+            json.dumps(row.payload)
+            for row in db.scalars(select(TaskEvent))
+        ]
+    for blob in audit_blobs + outbox_blobs + task_event_blobs:
+        assert name_sentinel not in blob
+        assert content_sentinel not in blob
+        for fragment in SECRET_FRAGMENTS:
+            assert fragment not in blob
+    assert name_sentinel not in task_result_blob
+    assert content_sentinel not in task_result_blob
+    for fragment in SECRET_FRAGMENTS:
+        assert fragment not in task_result_blob
+    # The governed plan itself lives in task.payload (not audit), proving the
+    # sentinels above were really part of the call.
+    assert name_sentinel in json.dumps(task.payload)
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_upstream_forbidden_after_gate_maps_task_and_preserves_headers(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = ChallengeOnCallUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "confirm": True}
+    async with app.router.lifespan_context(app):
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app, client=("203.0.113.21", 4321)),
+            base_url="http://127.0.0.1:8000",
+        ) as http_client:
+            init = await http_client.post(
+                "/apps/mcp/",
+                json=INIT_BODY,
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    **B2_BASIC,
+                },
+            )
+            assert init.status_code == 200, init.text
+            session_id = init.headers["mcp-session-id"]
+            headers = {
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+                **B2_BASIC,
+                "mcp-session-id": session_id,
+            }
+            await http_client.post(
+                "/apps/mcp/",
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                headers=headers,
+            )
+
+            async def call(arguments: dict[str, Any]):
+                return await http_client.post(
+                    "/apps/mcp/",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {"name": "files_mkdir", "arguments": arguments},
+                    },
+                    headers=headers,
+                )
+
+            gated = await call(args)
+            assert gated.status_code == 200, gated.text
+            gate = json.loads(gated.json()["result"]["content"][0]["text"])
+            _confirm_on_trusted_page(
+                engine,
+                gate["task_id"],
+                gate["confirmation_id"],
+                employee_id=write_world.org.employee.id,
+            )
+            forwarded = await call(args)
+    assert forwarded.status_code == 403
+    assert forwarded.headers["www-authenticate"] == 'Bearer error="insufficient_scope"'
+    assert "set-cookie" not in forwarded.headers
+    assert forwarded.json()["error"]["code"] == "forbidden"
+    task = _task(engine, gate["task_id"])
+    assert task.state == "failed"
+    audit = _audit_rows(engine, "nextcloud.tool_call")[-1]
+    assert audit.details["outcome_code"] == "upstream_forbidden"
+    assert audit.details["confirmation_id"] == gate["confirmation_id"]
+    assert len(_forwarded_calls(fake)) == 1
+    await adapter.aclose()

@@ -1,4 +1,4 @@
-"""B2 Nextcloud governed-resource surface (read-only tool face, Issue #112).
+"""B2 Nextcloud governed-resource surface (read/write gates, Issues #112/#113).
 
 Trust boundary (ADR-011 §2, §3.1, §3.9)
 --------------------------------------
@@ -40,18 +40,28 @@ Request lifecycle
   the request is rejected (``session_identity_mismatch``) and the old catalog
   is not used.
 * **``tools/list``**: the eight ``governance.*`` tools (registered through
-  #110's injectable principal-resolver seam, reusing ``app.api.rest.operations``
-  unchanged) plus the session's published ∩ policy-allowed upstream tools
-  (upstream ``name`` and schemas preserved).  Non-``read`` tools are listed when
-  policy-matched but calls to them are refused here (read-only surface).
+  #110's injectable principal-resolver seam, reusing
+  ``app.api.rest.operations`` unchanged) plus the session's published ∩
+  policy-allowed upstream tools (upstream ``name`` and schemas preserved).
 * **``tools/call``** (upstream tool): request-side rejects client-asserted
-  identity/scope fields, unpublished capabilities, non-``read`` operations and
-  per-identity read-call quota; a per-call ``governed_resource_access`` task is
-  then created and executed by :mod:`app.tasks.connectors.nextcloud` through
-  ``claim_specific_task`` -> ``start_attempt`` -> ``mark_running`` ->
-  ``recheck_execution`` -> adapter ``call_tool`` -> result/audit.  Forwarding
-  401/403 preserves upstream's ``WWW-Authenticate`` challenge on the HTTP
-  response; ``Set-Cookie`` is always stripped from responses.
+  identity/scope fields and unpublished capabilities; read tools (and the
+  preview form of a write tool, called without ``confirm``) run as a
+  per-call governed task with the per-identity call quota and no manual gate.
+  A call carrying ``confirm: true`` is a governed write (Issue #113): the
+  published ``polset_nextcloud`` policy alone decides its gates
+  (``required_confirmation`` / ``required_approval``; the upstream ``confirm``
+  attribute is only a catalog input, TH-35).  While a gate is pending nothing
+  is forwarded: the in-band response carries ``awaiting_confirmation`` /
+  ``awaiting_approval``, the task id, ``confirmation_id``, gate kind, payload
+  hash, trusted decision page link and TTL, and the gate event is written to
+  the Outbox.  Once the trusted page recorded the decision the same call
+  claims the queued task, ``recheck_execution`` verifies Grant/payload/TTL/SoD
+  and consumes the web-bound confirmation once, and only then forwards with
+  ``readonly=False`` (never auto-retried).  Forwarding 401/403 preserves
+  upstream's ``WWW-Authenticate`` challenge on the HTTP response;
+  ``Set-Cookie`` is always stripped from responses.  ``governance.get_task`` /
+  ``governance.get_result`` include the pending gate document for a task
+  waiting on a gate.
 
 Non-secret deployment configuration (``AJAIMGR_*``; documented in
 ``docs/integrations/resources/nextcloud.md``)
@@ -68,10 +78,18 @@ Environment variable                              Required   Missing / invalid b
 ``AJAIMGR_NEXTCLOUD_B2_AUTH_FAILURE_THRESHOLD``    no (5)     invalid → 503
 ``AJAIMGR_NEXTCLOUD_B2_AUTH_BACKOFF_SECONDS``      no (1)     invalid → 503
 ``AJAIMGR_NEXTCLOUD_B2_AUTH_BAN_SECONDS``          no (300)   invalid → 503
+``AJAIMGR_NEXTCLOUD_B2_TRUSTED_PAGE_BASE_URL``     no         optional explicit ``<agentmgr-host>`` base for
+                                                              in-band decision links; when unset it is derived
+                                                              from ``AJAIMGR_TRUSTED_PAGE_OAUTH_REDIRECT_URI``
+                                                              (the callback path stripped); when neither is
+                                                              configured the gate document carries the relative
+                                                              ``decision_path`` only (#113)
 ================================================  =========  ==========================================
 
 The upstream URL/transport/timeout/recheck-cache settings belong to #109
 (``AJAIMGR_NEXTCLOUD_*``); see ``app/integrations/nextcloud/__init__.py``.
+Trusted-page OAuth/session settings belong to #114
+(``AJAIMGR_TRUSTED_PAGE_*``); see ``app/security/approval/config.py``.
 """
 
 from __future__ import annotations
@@ -90,6 +108,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
@@ -97,10 +116,12 @@ from mcp_types import (
     CallToolResult,
     ContentBlock,
     ListToolsResult,
+    TextContent,
     Tool as MCPTool,
     ToolAnnotations,
 )
 from pydantic import Field, TypeAdapter
+from sqlalchemy import select
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
@@ -159,8 +180,10 @@ from app.integrations.nextcloud import (
     config_from_env as nextcloud_config_from_env,
     recheck_cache_from_env,
 )
+from app.security.approval.links import trusted_callback_path
 from app.tasks.connectors import nextcloud as connector
 from app.tasks.errors import TaskError
+from app.tasks.models import Task
 
 __all__ = [
     "NEXTCLOUD_B2_PATH",
@@ -188,6 +211,10 @@ ENV_RATE_LIMIT_WINDOW = "AJAIMGR_NEXTCLOUD_B2_RATE_LIMIT_WINDOW_SECONDS"
 ENV_AUTH_FAILURE_THRESHOLD = "AJAIMGR_NEXTCLOUD_B2_AUTH_FAILURE_THRESHOLD"
 ENV_AUTH_BACKOFF = "AJAIMGR_NEXTCLOUD_B2_AUTH_BACKOFF_SECONDS"
 ENV_AUTH_BAN = "AJAIMGR_NEXTCLOUD_B2_AUTH_BAN_SECONDS"
+#: Optional explicit ``<agentmgr-host>`` base for in-band decision links (#113).
+ENV_TRUSTED_PAGE_BASE_URL = "AJAIMGR_NEXTCLOUD_B2_TRUSTED_PAGE_BASE_URL"
+#: Trusted-page OAuth redirect URI (#114); its origin is the fallback base.
+ENV_TRUSTED_PAGE_REDIRECT_URI = "AJAIMGR_TRUSTED_PAGE_OAUTH_REDIRECT_URI"
 
 DEFAULT_RATE_LIMIT_CALLS = 120
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60.0
@@ -203,7 +230,10 @@ MAX_FAILURE_ENTRIES = 4096
 #: Stable gateway error codes that are not frozen governance reason codes.
 CODE_SESSION_IDENTITY_MISMATCH = "session_identity_mismatch"
 CODE_SESSION_NOT_FOUND = "session_not_found"
+#: Legacy read-only surface code (#112); writes are gated on this surface since
+#: #113, so it is no longer emitted.
 CODE_READ_ONLY_SURFACE = "read_only_surface"
+CODE_CONFIRM_FLAG_INVALID = "confirm_flag_invalid"
 CODE_CAPABILITY_NOT_GRANTED = "capability_not_granted"
 CODE_RESOURCE_SCOPE_DENIED = "resource_scope_denied"
 CODE_IDENTITY_UNVERIFIED = "identity_unverified"
@@ -374,6 +404,47 @@ def gateway_config_from_env(
             code="b2_auth_ban_invalid",
         ),
     )
+
+
+def _trusted_page_base_url(environ: Mapping[str, str] | None = None) -> str | None:
+    """Return the configured ``<agentmgr-host>`` base for decision links.
+
+    Preference: ``AJAIMGR_NEXTCLOUD_B2_TRUSTED_PAGE_BASE_URL`` when set, else
+    the origin of the trusted page's OAuth redirect URI
+    (``AJAIMGR_TRUSTED_PAGE_OAUTH_REDIRECT_URI``, callback path stripped).
+    Invalid or missing configuration yields ``None``: the gate document then
+    carries only the relative ``decision_path`` (non-secret, no guess).
+    """
+    env = os.environ if environ is None else environ
+    candidate = (env.get(ENV_TRUSTED_PAGE_BASE_URL) or "").strip()
+    if not candidate:
+        redirect = (env.get(ENV_TRUSTED_PAGE_REDIRECT_URI) or "").strip()
+        if redirect:
+            parts = urlsplit(redirect)
+            callback = trusted_callback_path()
+            if (
+                parts.scheme in {"http", "https"}
+                and parts.netloc
+                and parts.username is None
+                and parts.password is None
+                and not parts.query
+                and not parts.fragment
+                and parts.path.endswith(callback)
+            ):
+                candidate = f"{parts.scheme}://{parts.netloc}"
+    if not candidate:
+        return None
+    parts = urlsplit(candidate)
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.netloc
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        return None
+    return candidate.rstrip("/")
 
 
 def _synthetic_challenge(config: B2GatewayConfig) -> str:
@@ -665,6 +736,54 @@ def _find_keys(value: Any, keys: frozenset[str], found: set[str]) -> None:
             _find_keys(item, keys, found)
 
 
+def _confirm_form(args: Mapping[str, Any]) -> bool | None:
+    """Classify a non-read tool call: ``True`` = confirm, ``False`` = preview.
+
+    Upstream ``confirm`` is a boolean, never required (W3-38 §3.3): absent,
+    ``false`` or ``null`` is the preview form; only ``true`` is the confirm
+    form; anything else is refused (``None``) rather than guessed.
+    """
+    if "confirm" not in args:
+        return False
+    value = args["confirm"]
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    return None
+
+
+def _preview_capability(
+    catalog: NextcloudCatalog, tool_name: str
+) -> NextcloudCapability | None:
+    """Return the published ``*.preview`` capability of one write tool."""
+    for entry in catalog.capabilities:
+        if entry.tool_name == tool_name and entry.is_preview:
+            return entry
+    return None
+
+
+def _gate_result(document: Mapping[str, Any]) -> CallToolResult:
+    """In-band gate document as a successful MCP tool result (never an error)."""
+    body = dict(document)
+    text = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content=body,
+        is_error=False,
+    )
+
+
+def _outcome_document(outcome: ToolCallOutcome) -> dict[str, Any]:
+    structured = outcome.structured_content
+    return {
+        "content": [dict(block) for block in outcome.content],
+        "structured_content": (
+            dict(structured) if isinstance(structured, Mapping) else structured
+        ),
+    }
+
+
 def _client_addr_from_scope(scope: Scope) -> str | None:
     client = scope.get("client")
     if isinstance(client, (tuple, list)) and client and isinstance(client[0], str):
@@ -771,6 +890,37 @@ def _run_with_actor(ctx: Context, operation: str, call):
     return b1_mcp._run(ctx, operation, call, actor_resolver=_resolver)
 
 
+def _attach_pending_gate(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Add the pending gate document to B2 ``governance.get_task/get_result``.
+
+    In-band delivery is the one promised channel (ADR-011 §3.8 第 1 条): a task
+    waiting on a confirmation / approval gate reports the gate kind, task id,
+    ``confirmation_id``, payload hash, trusted-page link and TTL here even if
+    any push notification is delayed or lost.  Read-only: never mints,
+    satisfies or consumes anything.
+    """
+    document = dict(payload) if isinstance(payload, Mapping) else {}
+    state = document.get("state")
+    task_id = document.get("task_id")
+    if state not in {"awaiting_confirmation", "awaiting_approval"} or not isinstance(
+        task_id, str
+    ):
+        return document
+    with SessionLocal() as session:
+        task = session.scalar(select(Task).where(Task.task_id == task_id))
+        if task is None:
+            return document
+        gate = connector.describe_write_gate(
+            task,
+            session=session,
+            now=datetime.now(UTC),
+            base_url=_trusted_page_base_url(),
+        )
+    if gate is not None:
+        document["pending_gate"] = gate
+    return document
+
+
 def b2_evaluate_task(
     ctx: Context,
     capability: Annotated[str, Field(pattern=b1_mcp._CAPABILITY)],
@@ -838,10 +988,12 @@ def b2_get_task(
     ctx: Context,
     task_id: Annotated[str, Field(pattern=b1_mcp._TASK_ID)],
 ) -> dict[str, Any]:
-    return _run_with_actor(
-        ctx,
-        operations.OPERATION_GET,
-        lambda session, actor: operations.get_task(session, actor, task_id),
+    return _attach_pending_gate(
+        _run_with_actor(
+            ctx,
+            operations.OPERATION_GET,
+            lambda session, actor: operations.get_task(session, actor, task_id),
+        )
     )
 
 
@@ -901,10 +1053,12 @@ def b2_get_result(
     ctx: Context,
     task_id: Annotated[str, Field(pattern=b1_mcp._TASK_ID)],
 ) -> dict[str, Any]:
-    return _run_with_actor(
-        ctx,
-        operations.OPERATION_RESULT,
-        lambda session, actor: operations.get_result(session, actor, task_id),
+    return _attach_pending_gate(
+        _run_with_actor(
+            ctx,
+            operations.OPERATION_RESULT,
+            lambda session, actor: operations.get_result(session, actor, task_id),
+        )
     )
 
 
@@ -951,8 +1105,11 @@ class NextcloudGateway:
             instructions=(
                 "Governed Nextcloud resource access. Every request carries the "
                 "caller's own Nextcloud credential. tools/list is the upstream "
-                "published tools intersect the active policy; only read "
-                "operations are enabled on this surface."
+                "published tools intersect the active policy. Read tools and "
+                "preview calls (a write tool without confirm) run without a "
+                "manual gate; a write tool called with confirm=true requires "
+                "the confirmation / independent approval decided on the "
+                "trusted AgentMgr decision page."
             ),
         )
         _register_governance_tools(self.server)
@@ -1574,20 +1731,48 @@ class NextcloudGateway:
         # 2. Catalog lookup: only tools published upstream to this subject and
         #    policy-matched at session establishment are callable.
         catalog_capability: NextcloudCapability | None = entry.catalog.capability_for_tool(name)
-        capability = catalog_capability.capability if catalog_capability is not None else None
-        if (
-            catalog_capability is None
-            or name not in entry.tools_by_name
-            or catalog_capability.capability not in entry.allowed_capabilities
-        ):
+        if catalog_capability is None or name not in entry.tools_by_name:
+            capability = (
+                catalog_capability.capability if catalog_capability is not None else None
+            )
             raise deny(CODE_CAPABILITY_NOT_GRANTED, "capability is not granted")
 
-        # 3. Read-only surface (Issue #112): non-read tools and their preview
-        #    form are refused before any task/upstream call.
-        if catalog_capability.operation != "read":
-            raise deny(CODE_READ_ONLY_SURFACE, "write operations are not enabled on this surface")
+        # 3. Call form (Issue #113, ADR-011 §3.4 第 2 条 / §3.5):
+        #    * read tools -> read call (read-only retry policy);
+        #    * non-read tools without `confirm: true` -> preview call, mapped
+        #      to the published `*.preview` capability (read-shaped task, no
+        #      manual gate, no side effects);
+        #    * non-read tools with `confirm: true` -> governed write (gates
+        #      come only from the published polset_nextcloud policy).
+        is_read = catalog_capability.operation == "read"
+        confirm_call = False
+        if is_read:
+            capability = catalog_capability.capability
+            if capability not in entry.allowed_capabilities:
+                raise deny(CODE_CAPABILITY_NOT_GRANTED, "capability is not granted")
+        else:
+            form = _confirm_form(args)
+            if form is None:
+                capability = catalog_capability.capability
+                raise deny(
+                    CODE_CONFIRM_FLAG_INVALID,
+                    "the confirm argument must be a boolean",
+                )
+            confirm_call = form
+            if confirm_call:
+                capability = catalog_capability.capability
+            else:
+                preview = _preview_capability(entry.catalog, name)
+                if preview is None:
+                    capability = catalog_capability.capability
+                    raise deny(
+                        CODE_CAPABILITY_NOT_GRANTED, "capability is not granted"
+                    )
+                capability = preview.capability
+            if capability not in entry.allowed_capabilities:
+                raise deny(CODE_CAPABILITY_NOT_GRANTED, "capability is not granted")
 
-        # 4. Per-identity read-call quota ("session budget").
+        # 4. Per-identity call quota ("session budget"; TH-36).
         retry_after = self._call_quota.reserve(
             governance_actor.principal_id,
             limit=config.rate_limit_calls,
@@ -1623,7 +1808,7 @@ class NextcloudGateway:
             governed_bypass_possible=config.governed_bypass_possible,
         )
 
-        async def forward() -> ToolCallOutcome:
+        async def forward_read() -> ToolCallOutcome:
             return await adapter.call_tool(
                 name,
                 args,
@@ -1633,16 +1818,59 @@ class NextcloudGateway:
                 forwarded_for=forwarded_for,
             )
 
+        async def forward_write() -> ToolCallOutcome:
+            # Write-tool calls (confirm or preview) are never auto-retried and
+            # only run after the PEP recheck committed (ADR-011 §3.10 第 3 条).
+            return await adapter.call_tool(
+                name,
+                args,
+                credentials,
+                readonly=False,
+                client_addr=client_addr,
+                forwarded_for=forwarded_for,
+            )
+
+        if is_read or not confirm_call:
+            try:
+                result = await connector.execute_read_call(
+                    actor=governance_actor,
+                    capability=capability,
+                    tool_name=name,
+                    arguments=args,
+                    call_id=call_id,
+                    config=connector_config,
+                    forward=forward_read if is_read else forward_write,
+                    upstream_version=entry.upstream_version,
+                )
+            except connector.ConnectorRejected as exc:
+                raise _tool_error(exc.code, exc.message) from None
+            except NextcloudConfigError:
+                raise _tool_error(CODE_SERVICE_UNAVAILABLE, "service unavailable") from None
+            except NextcloudUpstreamError as exc:
+                raise _tool_error(exc.code, "upstream request failed") from None
+            except (TaskError, GovernanceError) as exc:
+                mapped = to_api_error(exc)
+                raise _tool_error(mapped.code, mapped.message) from None
+            except Exception as exc:  # noqa: BLE001 - never leak details
+                logger.error(
+                    "nextcloud B2 governed call failed: %s", type(exc).__name__
+                )
+                raise _tool_error("internal_error", "internal server error") from None
+
+            return self._call_result(state, result)
+
+        # 6. Governed write confirm call (Issue #113): gated, then forwarded
+        #    once after recheck_execution consumed the bound confirmation.
         try:
-            result = await connector.execute_read_call(
+            outcome = await connector.execute_write_call(
                 actor=governance_actor,
-                capability=catalog_capability.capability,
+                capability=capability,
                 tool_name=name,
                 arguments=args,
-                call_id=call_id,
                 config=connector_config,
-                forward=forward,
+                forward=forward_write,
                 upstream_version=entry.upstream_version,
+                base_url=_trusted_page_base_url(),
             )
         except connector.ConnectorRejected as exc:
             raise _tool_error(exc.code, exc.message) from None
@@ -1655,11 +1883,44 @@ class NextcloudGateway:
             raise _tool_error(mapped.code, mapped.message) from None
         except Exception as exc:  # noqa: BLE001 - never leak details
             logger.error(
-                "nextcloud B2 governed call failed: %s", type(exc).__name__
+                "nextcloud B2 governed write call failed: %s", type(exc).__name__
             )
             raise _tool_error("internal_error", "internal server error") from None
 
-        return self._call_result(state, result)
+        return self._write_call_result(state, outcome)
+
+    def _write_call_result(
+        self, state: _RequestState, outcome: connector.WriteCallOutcome
+    ) -> CallToolResult:
+        if outcome.kind == "terminal":
+            connector_outcome = outcome.connector
+            assert connector_outcome is not None
+            return self._call_result(state, connector_outcome)
+        if outcome.kind == "gate":
+            gate = outcome.gate
+            assert gate is not None
+            return _gate_result(gate.as_document())
+        if outcome.kind == "plan_changed":
+            new_plan = outcome.new_plan
+            assert new_plan is not None
+            document: dict[str, Any]
+            if outcome.gate is not None:
+                document = outcome.gate.as_document()
+            else:
+                document = {
+                    "status": "awaiting_confirmation",
+                    "gate": connector.GATE_CONFIRMATION,
+                }
+            document["plan_changed"] = True
+            document["plan_state"] = outcome.new_plan_state
+            document["new_plan"] = _outcome_document(new_plan)
+            document["note"] = (
+                "The upstream state changed, so nothing was written and a new "
+                "plan was returned. Confirm the new plan on the trusted "
+                "decision page, then repeat the call with the new plan_state."
+            )
+            return _gate_result(document)
+        raise _tool_error("internal_error", "internal server error")
 
     def _call_result(self, state: _RequestState, result: connector.ConnectorOutcome) -> CallToolResult:
         kind = result.kind
