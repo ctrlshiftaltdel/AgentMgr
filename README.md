@@ -33,7 +33,7 @@ curl -s http://127.0.0.1:8000/health
 ```bash
 uv run --no-sync python -m unittest discover -s tests -p 'test_check_privacy.py' -v   # 隐私扫描器单元测试
 uv run --no-sync python scripts/check_privacy.py --ci                                 # 隐私与凭据扫描（文件与历史）
-uv run --no-sync pytest app/tests -q -o addopts="" --continue-on-collection-errors   # 全量应用测试（隔离测试库）
+uv run --no-sync pytest app/tests -q -o addopts=""                                    # 全量应用测试（隔离测试库）
 ```
 
 全量应用测试必须在隔离测试库上经 `flock` 串行执行，并通过 `AJAIMGR_TEST_DB_URL` 指定测试库，不得触碰开发或生产库；本地环境细节只记录在不入库的 `local_info.md`。完整工程硬红线见 [AGENTS.md](AGENTS.md)。
@@ -55,6 +55,7 @@ uv run --no-sync pytest app/tests -q -o addopts="" --continue-on-collection-erro
 app/        领域代码（api/identity/tasks/governance/intake/expense/workflow/
             documents/integrations/audit/runtime/security/export/db/core 等）
 app/tests/  pytest 测试套件
+tests/      隐私扫描器单元测试
 migrations/ Alembic 迁移
 ops/        备份与恢复等运维工具
 docs/       架构、契约、部署要求与历史归档

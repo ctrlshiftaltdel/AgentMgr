@@ -31,7 +31,7 @@
 
 - 结论必须由真实命令和当前提交支持；不得伪造测试、审查或产物，不得通过删测试、弱化断言或跳过用例取得通过。
 - 测试、迁移与集成验证命令连同退出码写入 PR 与交付说明；未运行的验证不得声称通过。
-- 新增数据库迁移须与功能代码同 PR 交付，并验证可回滚（见 §2 硬红线 3）。
+- 新增数据库迁移须与功能代码同 PR 交付，并验证可回滚（见 §2 硬红线 3）。已发布迁移的语义不得被后续对活动代码的编辑追溯改写。
 - 文档中写出的命令须按原文实际运行过；未验证或跑不通的命令不要写。
 
 ## 5. 交付与合并
@@ -45,7 +45,7 @@
 ```bash
 uv run --no-sync python -m unittest discover -s tests -p 'test_check_privacy.py' -v   # 隐私扫描器单元测试
 uv run --no-sync python scripts/check_privacy.py --ci                                 # 隐私与凭据扫描（文件与历史）
-uv run --no-sync pytest app/tests -q -o addopts="" --continue-on-collection-errors   # 全量应用测试（隔离测试库，经 flock 串行）
+uv run --no-sync pytest app/tests -q -o addopts=""   # 全量应用测试（隔离测试库，经 flock 串行）
 ```
 
 全量应用测试须通过 `AJAIMGR_TEST_DB_URL` 指向隔离测试库，不触碰开发/生产库；本地环境细节只记录在本地 `local_info.md`（不入库）。

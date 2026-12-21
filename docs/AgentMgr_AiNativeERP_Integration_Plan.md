@@ -48,7 +48,7 @@
 | 文档 | 状态 |
 |---|---|
 | `docs/PROJECT-CHARTER.md` | 已按本节修订为 v1.1（非目标、A1、R2、R5、D6、O2、O4） |
-| `docs/archive/LEGACY_EXPENSE_PLAN.md` | **未改**（受保护路径）；其中 35 处金蝶引用与 §5.4「第三期：金蝶连接」需单独 Issue 处理 |
+| `templates/PLAN.md` | **未改**（受保护路径）；其中 35 处金蝶引用与 §5.4「第三期：金蝶连接」需单独 Issue 处理 |
 | `README.md`、`HANDOVER.md`、`ORCHESTRATION-PROJECT.md` | **未改**（受保护路径）；一句话定位与 BLOCKED 队列需单独 Issue 处理 |
 | `docs/research/W0-5-security-compliance.md` | 仅 O2 引用一行，随章程变更失效，无需改正文 |
 
