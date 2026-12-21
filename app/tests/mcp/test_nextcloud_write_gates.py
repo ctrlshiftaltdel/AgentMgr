@@ -13,14 +13,20 @@
 凭据不落库。
 
 ADR §5.1 归属本 Issue 的负向用例映射：⑯ `test_adr_5_1_16_*`、⑰
-`test_adr_5_1_17_*`、⑱ `test_adr_5_1_18_*`、⑲ `test_adr_5_1_19_*`、㉒
-`test_adr_5_1_22_*`、㉜ `test_adr_5_1_32_*`（㉛ 由 `app/tests/integrations/
-nextcloud/test_recheck_cache.py` 覆盖并真实运行；⑭⑮⑳㉑㉚ 由 `app/tests/api/
+`test_adr_5_1_17_*`（服务层 satisfy/consume 与 PDP 授权判定两层）、⑱
+`test_adr_5_1_18_*`、⑲ `test_adr_5_1_19_*`、㉒ `test_adr_5_1_22_*`、㉜
+`test_adr_5_1_32_*`（㉛ 由 `app/tests/integrations/nextcloud/
+test_recheck_cache.py` 覆盖并真实运行；⑭⑮⑳㉑㉚ 由 `app/tests/api/
 test_admin_governance.py` 覆盖并真实运行）。
+
+M1（同一调用不因终态任务被永久阻塞）：终态同名任务的同参重试开全新 governed
+任务与全新门禁（`test_terminal_attempt_*`），在途任务拒绝重复
+（`task_in_flight`），并发首调落到稳定结果（`test_concurrent_first_calls_*`）。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -43,6 +49,7 @@ from app.governance.policies import payload_hash
 from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeChannelBinding
 from app.identity.seed import seed_permission_catalog
+from app.tasks import worker
 from app.tasks.connectors import nextcloud as connector
 from app.tasks.errors import ConfirmationError, TaskError
 from app.tasks.models import Task, TaskConfirmation, TaskEvent
@@ -52,7 +59,10 @@ from app.tasks.service import (
     consume_confirmation,
     record_approval,
     satisfy_confirmation,
+    start_attempt,
+    submit_task,
 )
+from app.tasks.verification import validate_goal
 from app.tests.governance.helpers import Org, make_org
 from app.tests.integrations.nextcloud.fake_upstream import (
     SECRET_FRAGMENTS,
@@ -491,7 +501,10 @@ async def test_confirm_call_returns_in_band_confirmation_gate_without_forwarding
     assert len(events) == 1
     event = events[0]
     assert event.aggregate_type == "task" and event.aggregate_id == task.task_id
+    # Dedup key = f"{event_type}:{idempotency_key}" (Issue #113; unique per
+    # event type so the same occurrence can later also be decided).
     assert event.idempotency_key == (
+        f"governance.confirmation_required:"
         f"{task.task_id}:confirmation:{confirmation.confirmation_id}"
     )
     payload = dict(event.payload)
@@ -609,10 +622,20 @@ async def test_confirm_gate_satisfied_on_web_then_executes_once_and_replay_rejec
         assert result.is_error is False, _tool_text(result)
         assert _tool_text(result) == "synthetic ok"
 
-        # Replaying the same confirmed call must not forward again.
+        # Replaying the same confirmed call must not forward again: the
+        # succeeded task is terminal, so a fresh governed attempt opens its
+        # own gate (nothing is forwarded without a new web-bound decision).
         replay = await session.call_tool("files_mkdir", args)
-        assert replay.is_error is True
-        assert _tool_error_code(replay) == "replay_detected"
+        assert replay.is_error is False, _tool_text(replay)
+        replay_doc = _tool_json(replay)
+        assert replay_doc["status"] == "awaiting_confirmation"
+        assert replay_doc["task_id"] != gate["task_id"]
+        assert replay_doc["confirmation_id"] != gate["confirmation_id"]
+        assert replay_doc["payload_hash"] != gate["payload_hash"]
+        assert replay_doc["previous_attempt"] == {
+            "task_id": gate["task_id"],
+            "state": "succeeded",
+        }
 
         result_view = _tool_json(
             await session.call_tool("governance.get_result", {"task_id": gate["task_id"]})
@@ -664,25 +687,30 @@ async def test_confirm_gate_satisfied_on_web_then_executes_once_and_replay_rejec
     decided = _outbox(engine, "governance.gate_decided")
     assert len(decided) == 1
     assert decided[0].idempotency_key == (
-        f"{task.task_id}:confirmation:{gate['confirmation_id']}"
+        f"governance.gate_decided:{task.task_id}:confirmation:{gate['confirmation_id']}"
     )
     assert decided[0].payload["gate"] == "confirmation"
     assert decided[0].payload["result"] == "decided"
     assert decided[0].payload["confirmation_id"] == gate["confirmation_id"]
     assert decided[0].payload["approval_id"] is None
-    assert f"{decided[0].event_type}:{decided[0].idempotency_key}".startswith(
-        "governance.gate_decided:"
-    )
+    assert decided[0].idempotency_key.startswith("governance.gate_decided:")
     assert "/Team/Reports" not in json.dumps(decided[0].payload)
     # Delivery is #115; the notification dedup key material is stable here.
     with Session(engine) as db:
         assert process_event(db, decided[0]) is None
-    denial_rows = [
+    replay_denials = [
         row
         for row in _audit_rows(engine, "nextcloud.tool_call.denied")
         if row.details.get("outcome_code") == "replay_detected"
     ]
-    assert len(denial_rows) == 1
+    assert replay_denials == []  # a terminal attempt never blocks the same call
+    # The fresh replay attempt opened exactly one more confirmation gate event.
+    confirmation_required = _gate_events(engine, "governance.confirmation_required")
+    assert len(confirmation_required) == 2
+    assert {row.aggregate_id for row in confirmation_required} == {
+        gate["task_id"],
+        replay_doc["task_id"],
+    }
     await adapter.aclose()
 
 
@@ -730,9 +758,19 @@ async def test_adr_5_1_16_payload_change_after_confirmation_is_denied(
             assert len(rejected_events) == 1
             assert rejected_events[0].payload["reason_code"] == "payload_hash_mismatch"
 
+        # Retrying the original call after the denial: the denied task is
+        # terminal, so a fresh governed attempt opens a fresh gate (M1) —
+        # still nothing forwarded.
         after = await session.call_tool("files_mkdir", args)
-        assert after.is_error is True
-        assert _tool_error_code(after) == "payload_hash_mismatch"
+        assert after.is_error is False, _tool_text(after)
+        after_doc = _tool_json(after)
+        assert after_doc["status"] == "awaiting_confirmation"
+        assert after_doc["task_id"] != task.task_id
+        assert after_doc["confirmation_id"] != gate["confirmation_id"]
+        assert after_doc["previous_attempt"] == {
+            "task_id": task.task_id,
+            "state": "denied",
+        }
     assert _forwarded_calls(fake) == []
     await adapter.aclose()
 
@@ -741,7 +779,12 @@ async def test_adr_5_1_16_payload_change_after_confirmation_is_denied(
 async def test_adr_5_1_17_replay_of_consumed_confirmation_is_rejected(
     write_world, engine, monkeypatch
 ):
-    """⑰ 重放已消费确认 → ``replay_detected``（服务层与网关两层）。"""
+    """⑰ 重放已消费确认 → ``replay_detected``。
+
+    网关层：已成功任务的同一调用按 M1 开全新任务（不转发、不重放旧确认）；
+    检测层钉住：``satisfy_confirmation`` / ``consume_confirmation``（服务层）与
+    PDP 授权判定（``grants`` 确认引用校验）都拒绝已消费确认。
+    """
     _base_env(monkeypatch)
     fake = FakeUpstream()
     adapter = make_adapter(fake)
@@ -757,34 +800,64 @@ async def test_adr_5_1_17_replay_of_consumed_confirmation_is_rejected(
         )
         ok = await session.call_tool("files_mkdir", args)
         assert ok.is_error is False
+        task = _task(engine, gate["task_id"])
         replay = await session.call_tool("files_mkdir", args)
-        assert _tool_error_code(replay) == "replay_detected"
+        assert replay.is_error is False, _tool_text(replay)
+        replay_doc = _tool_json(replay)
+        assert replay_doc["task_id"] != gate["task_id"]
+        assert replay_doc["previous_attempt"]["state"] == "succeeded"
+        assert len(_forwarded_calls(fake)) == 1
 
-    with Session(engine) as session:
-        requester = resolve_employee_principal(
-            session, employee_id=write_world.org.employee.id
-        )
-        with pytest.raises(ConfirmationError) as excinfo:
-            satisfy_confirmation(
-                session,
-                task_id=gate["task_id"],
-                actor=requester,
-                confirmation_id=gate["confirmation_id"],
-                channel="web",
+        with Session(engine) as db:
+            requester = resolve_employee_principal(
+                db, employee_id=write_world.org.employee.id
             )
-        assert excinfo.value.reason_code == "replay_detected"
-        with pytest.raises(ConfirmationError) as excinfo:
-            consume_confirmation(
-                session,
-                task_id=gate["task_id"],
-                actor=requester,
-                confirmation_id=gate["confirmation_id"],
-                call_id="call_synthetic_replay_0001",
-                channel="web",
+            with pytest.raises(ConfirmationError) as excinfo:
+                satisfy_confirmation(
+                    db,
+                    task_id=gate["task_id"],
+                    actor=requester,
+                    confirmation_id=gate["confirmation_id"],
+                    channel="web",
+                )
+            assert excinfo.value.reason_code == "replay_detected"
+            with pytest.raises(ConfirmationError) as excinfo:
+                consume_confirmation(
+                    db,
+                    task_id=gate["task_id"],
+                    actor=requester,
+                    confirmation_id=gate["confirmation_id"],
+                    call_id="call_synthetic_replay_0001",
+                    channel="web",
+                )
+            assert excinfo.value.reason_code == "replay_detected"
+            # The consumed confirmation is also refused at the PDP/Grant layer:
+            # a task whose confirmation_ref says "consumed" cannot authorize a
+            # new execution (app/governance/pdp.py / grants.py).
+            decision = evaluate(
+                db,
+                EvaluationRequest(
+                    principal=requester,
+                    capability="nextcloud.files.create@1.4.0",
+                    task_id=gate["task_id"],
+                    task_revision=task.state_revision + 1,
+                    task_idempotency_key=task.idempotency_key,
+                    resource_scope=task.resource_scope,
+                    priority=task.priority,
+                    execution_mode=task.execution_mode,
+                    risk="low",
+                    confirmation_ref=task.confirmation_ref,
+                    approval_ref=None,
+                    payload_hash=task.payload_hash,
+                    policy_set_id=task.policy_set_id,
+                    policy_version=task.policy_version,
+                    correlation_id=task.correlation_id,
+                ),
+                evidence_verifier=TaskEvidenceVerifier(db, task_id=gate["task_id"]),
             )
-        assert excinfo.value.reason_code == "replay_detected"
-        session.rollback()
-    assert len(_forwarded_calls(fake)) == 1
+            assert decision.decision_type == "deny"
+            assert "replay_detected" in decision.reason_codes
+            db.rollback()
     await adapter.aclose()
 
 
@@ -799,7 +872,8 @@ async def test_confirmation_ttl_expiry_is_rejected_and_task_denied(
     args = {"path": "/x", "confirm": True}
     async with open_b2_session(app, headers=B2_BASIC) as session:
         gate = _tool_json(await session.call_tool("files_mkdir", args))
-        # Expire the pending confirmation in place (TTL elapsed).
+        # Expire the pending confirmation in place (TTL elapsed); move the
+        # issue time back too so the row keeps satisfies its check constraint.
         with Session(engine) as db:
             row = db.scalar(
                 select(TaskConfirmation).where(
@@ -807,6 +881,7 @@ async def test_confirmation_ttl_expiry_is_rejected_and_task_denied(
                 )
             )
             assert row is not None
+            row.issued_at = datetime.now(UTC) - timedelta(seconds=120)
             row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
             db.commit()
         # Retrying the call re-mints a fresh bound confirmation for the same task.
@@ -835,9 +910,17 @@ async def test_confirmation_ttl_expiry_is_rejected_and_task_denied(
             assert excinfo.value.reason_code == "task_confirmation_expired"
             db.commit()
         assert _task(engine, gate["task_id"]).state == "denied"
+        # Retrying after the denial: the denied task is terminal (M1), so a
+        # fresh governed attempt opens a fresh gate; nothing is forwarded.
         after = await session.call_tool("files_mkdir", args)
-        assert after.is_error is True
-        assert _tool_error_code(after) == "task_confirmation_expired"
+        assert after.is_error is False, _tool_text(after)
+        after_doc = _tool_json(after)
+        assert after_doc["status"] == "awaiting_confirmation"
+        assert after_doc["task_id"] != gate["task_id"]
+        assert after_doc["previous_attempt"] == {
+            "task_id": gate["task_id"],
+            "state": "denied",
+        }
     assert _forwarded_calls(fake) == []
     await adapter.aclose()
 
@@ -1105,7 +1188,7 @@ async def test_unresolvable_approver_fails_closed(write_world, engine, monkeypat
     async with open_b2_session(app, headers=B2_BASIC) as session:
         result = await session.call_tool("files_share", args)
     assert result.is_error is True
-    assert _tool_error_code(result) == "accountable_owner_unresolved"
+    assert _tool_error_code(result) == "task_approver_unresolved"
     assert _forwarded_calls(fake) == []
     with Session(engine) as db:
         assert list(db.scalars(select(Task))) == []
@@ -1520,3 +1603,232 @@ async def test_upstream_forbidden_after_gate_maps_task_and_preserves_headers(
     assert audit.details["confirmation_id"] == gate["confirmation_id"]
     assert len(_forwarded_calls(fake)) == 1
     await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# M1：终态任务不阻塞同一调用（新任务、新门禁）；在途任务拒绝重复
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_executes(
+    write_world, engine, monkeypatch
+):
+    """M1(a)：上游瞬时失败后，同样参数重试 → 新任务 + 新门禁，确认后可执行。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream(force_status_by_method={"tools/call": [500]})
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-retry-target", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        failed = await session.call_tool("files_mkdir", args)
+        assert failed.is_error is True
+        assert _tool_error_code(failed) == "upstream_unexpected_status"
+        first_task = _task(engine, gate["task_id"])
+        assert first_task.state == "failed"
+        assert len(_forwarded_calls(fake)) == 1
+
+        # Retry with the identical arguments: the failed task is terminal, so
+        # a fresh governed attempt opens its own gate (not a replay error).
+        retry_gate = _tool_json(await session.call_tool("files_mkdir", args))
+        assert retry_gate["status"] == "awaiting_confirmation"
+        assert retry_gate["task_id"] != gate["task_id"]
+        assert retry_gate["confirmation_id"] != gate["confirmation_id"]
+        assert retry_gate["payload_hash"] != gate["payload_hash"]
+        assert retry_gate["previous_attempt"] == {
+            "task_id": gate["task_id"],
+            "state": "failed",
+        }
+        assert len(_forwarded_calls(fake)) == 1
+        _confirm_on_trusted_page(
+            engine,
+            retry_gate["task_id"],
+            retry_gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        ok = await session.call_tool("files_mkdir", args)
+        assert ok.is_error is False, _tool_text(ok)
+        assert _tool_text(ok) == "synthetic ok"
+
+    assert len(_forwarded_calls(fake)) == 2
+    second = json.loads(_forwarded_calls(fake)[1]["body"])
+    assert second["params"]["arguments"] == args
+    retry_task = _task(engine, retry_gate["task_id"])
+    assert retry_task.state == "succeeded"
+    assert retry_task.idempotency_key != first_task.idempotency_key
+    assert retry_task.idempotency_key.startswith("idem_nc_w_")
+    assert retry_task.client_task_ref == first_task.client_task_ref
+    assert retry_task.correlation_id == first_task.correlation_id
+    consumed = _confirmation(engine, retry_gate["confirmation_id"])
+    assert consumed.status == "consumed"
+    audits = [
+        row
+        for row in _audit_rows(engine, "nextcloud.tool_call")
+        if row.details.get("task_id") == retry_task.task_id
+    ]
+    assert len(audits) == 1
+    assert audits[0].details["outcome_code"] == "ok"
+    assert audits[0].details["confirmation_id"] == retry_gate["confirmation_id"]
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_in_flight_attempt_refuses_duplicate_call(
+    write_world, engine, monkeypatch
+):
+    """M1：dispatched/running 中的同名任务拒绝重复调用（不另开任务）。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/x", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        # Drive the queued task into a real in-flight state (dispatched, lease
+        # held) through the same claim/dispatch protocol the PEP uses.
+        with Session(engine) as db:
+            actor = resolve_employee_principal(
+                db, employee_id=write_world.org.employee.id
+            )
+            claim = worker.claim_specific_task(
+                db,
+                task_id=gate["task_id"],
+                worker_id="b2pep-synthetic-hold-01",
+                execution_mode="governed_resource_access",
+            )
+            start_attempt(
+                db,
+                task_id=gate["task_id"],
+                actor=actor,
+                worker_id="b2pep-synthetic-hold-01",
+                fencing_token=int(claim.lease.fencing_token),
+                execution_ref="exec_synthetic_hold_0001",
+                boundary="b2_pep",
+            )
+            db.commit()
+        assert _task(engine, gate["task_id"]).state == "dispatched"
+        blocked = await session.call_tool("files_mkdir", args)
+        assert blocked.is_error is True
+        assert _tool_error_code(blocked) == "task_in_flight"
+        with Session(engine) as db:
+            tasks = list(db.scalars(select(Task)))
+            assert len(tasks) == 1  # no second task was opened
+    assert _forwarded_calls(fake) == []
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_concurrent_first_calls_settle_on_one_task(
+    write_world, engine, monkeypatch
+):
+    """M1(e)：并发两次相同首调不产生未处理异常，落成同一任务的稳定门禁。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-concurrent-target", "confirm": True}
+    async with app.router.lifespan_context(app):
+        transport = httpx2.ASGITransport(app=app, client=("127.0.0.1", 43210))
+        async with httpx2.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8000", headers=B2_BASIC
+        ) as http_client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8000/apps/mcp/", http_client=http_client
+            ) as streams_one:
+                async with ClientSession(streams_one[0], streams_one[1]) as one:
+                    await one.initialize()
+                    async with streamable_http_client(
+                        "http://127.0.0.1:8000/apps/mcp/", http_client=http_client
+                    ) as streams_two:
+                        async with ClientSession(streams_two[0], streams_two[1]) as two:
+                            await two.initialize()
+                            first, second = await asyncio.gather(
+                                one.call_tool("files_mkdir", args),
+                                two.call_tool("files_mkdir", args),
+                            )
+                            docs = []
+                            for result in (first, second):
+                                assert result.is_error is False, _tool_text(result)
+                                docs.append(_tool_json(result))
+    assert docs[0]["status"] == "awaiting_confirmation"
+    assert docs[1]["status"] == "awaiting_confirmation"
+    assert docs[0]["task_id"] == docs[1]["task_id"]
+    assert docs[0]["payload_hash"] == docs[1]["payload_hash"]
+    assert _forwarded_calls(fake) == []
+    with Session(engine) as db:
+        tasks = list(db.scalars(select(Task)))
+        assert len(tasks) == 1
+        confirmations = list(db.scalars(select(TaskConfirmation)))
+        assert len(confirmations) == 1
+    await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# N2：pending_gate 只属于本连接器的受信写任务
+# ---------------------------------------------------------------------------
+
+
+def test_describe_write_gate_ignores_tasks_without_connector_marker(
+    write_world, engine
+):
+    """N2：非本连接器创建的任务（无 b2_pep 标记）不获得 Nextcloud 门禁文档。"""
+    with Session(engine) as session:
+        requester = resolve_employee_principal(
+            session, employee_id=write_world.org.employee.id
+        )
+        task = submit_task(
+            session,
+            requester=requester,
+            idempotency_key="idem_synthetic_b2_scope_0001",
+            goal=validate_goal(
+                {
+                    "summary": "Synthetic non-connector governed task",
+                    "completion_criteria": [
+                        {
+                            "criterion_id": "crit_synthetic_scope",
+                            "type": "verifier_result",
+                            "verifier": {
+                                "verifier_id": "ver_synthetic_scope_0001",
+                                "version": "1.0.0",
+                            },
+                            "expected": "passed",
+                            "evidence_ref": "evidence:synthetic:scope",
+                        }
+                    ],
+                    "out_of_scope": [],
+                }
+            ),
+            owner=requester,
+            executor=requester,
+            assignee=requester,
+            summary="Synthetic non-connector governed task",
+            priority="normal",
+            sla={"confirmation_channel": "web"},
+            execution_mode="governed_resource_access",
+            resource_scope={
+                "scope_type": "connector",
+                "connector_ids": ["conn_nextcloud_mcp"],
+                "data_classifications": ["internal"],
+            },
+            requested_capabilities=("nextcloud.files.create@1.4.0",),
+            policy_set_id="polset_nextcloud",
+            max_calls=1,
+            max_runtime_seconds=300,
+        )
+        session.flush()
+        assert task.state == "awaiting_confirmation"
+        assert connector.describe_write_gate(task, session=session) is None
+        session.rollback()

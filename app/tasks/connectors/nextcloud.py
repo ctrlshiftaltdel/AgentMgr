@@ -76,7 +76,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
@@ -108,7 +109,7 @@ from app.integrations.nextcloud import (
 from app.security.approval.links import trusted_decision_path
 from app.tasks import worker
 from app.tasks.errors import TaskError
-from app.tasks.models import Task, TaskConfirmation, TaskEvent
+from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskConfirmation, TaskEvent
 from app.tasks.service import (
     APPROVAL_TTL_SECONDS,
     complete_task,
@@ -252,18 +253,23 @@ class WriteCallPlan:
 
     ``execution_payload`` is the task payload: the complete upstream call
     (tool name, every argument including ``confirm``/``plan_state``) plus the
-    task execution payload (goal, connector-level scope, capabilities, mode).
-    ``payload_hash`` is its JCS SHA-256; the confirmation/approval gates and
-    the PEP bind to exactly this value.
+    task execution payload (goal, connector-level scope, capabilities, mode
+    and the 1-based ``attempt``).  ``payload_hash`` is its JCS SHA-256; the
+    confirmation/approval gates and the PEP bind to exactly this value.
+    ``content_digest`` is the attempt-independent identity of the call itself
+    (tool, arguments, capability, scope): every attempt of the same call
+    shares ``client_task_ref`` / ``correlation_id`` through it.
     """
 
     tool_name: str
     capability: str
     arguments: dict[str, Any]
+    attempt: int
     goal: dict[str, Any]
     resource_scope: dict[str, Any]
     execution_payload: dict[str, Any]
     payload_hash: str
+    content_digest: str
     idempotency_key: str
     client_task_ref: str
     correlation_id: str
@@ -286,6 +292,10 @@ class WriteGate:
     ttl_seconds: int
     decision_path: str
     decision_url: str | None
+    #: Most recent terminal predecessor of the same call, as
+    #: ``(task_id, state)`` — so a person is not asked to blind-repeat a write
+    #: that already succeeded or failed once (Issue #113 M1 optional hint).
+    previous_attempt: tuple[str, str] | None = None
 
     def as_document(self) -> dict[str, Any]:
         document: dict[str, Any] = {
@@ -312,6 +322,11 @@ class WriteGate:
         }
         if self.decision_url is not None:
             document["decision_url"] = self.decision_url
+        if self.previous_attempt is not None:
+            document["previous_attempt"] = {
+                "task_id": self.previous_attempt[0],
+                "state": self.previous_attempt[1],
+            }
         return document
 
 
@@ -1047,15 +1062,21 @@ def build_write_call_plan(
     tool_name: str,
     arguments: Mapping[str, Any],
     config: B2ConnectorConfig,
+    attempt: int = 1,
 ) -> WriteCallPlan:
     """Build the deterministic payload/hash/key of one governed write call.
 
     The JCS SHA-256 covers the complete upstream call (tool name, every
     argument, the ``confirm`` flag and the ``plan_state`` value) *and* the
     task execution payload (goal, connector-level scope, requested
-    capabilities, execution mode).  No random identifier enters the hash: an
-    identical confirm call always addresses the same task, while any changed
-    argument (including ``plan_state``) addresses a different one.
+    capabilities, execution mode).  No random identifier enters the hash: any
+    changed argument (including ``plan_state``) addresses a different call.
+
+    ``attempt`` (1-based) is part of the goal summary and therefore of the
+    payload hash, but the *call identity* (``client_task_ref`` /
+    ``correlation_id``, derived from the attempt-independent ``content_digest``)
+    is shared by every attempt of the same call: a terminal predecessor never
+    blocks a fresh governed attempt (M1), while an in-flight one is reused.
     """
     args = dict(arguments)
     scope = {
@@ -1064,7 +1085,7 @@ def build_write_call_plan(
         "data_classifications": list(config.data_classifications),
     }
     try:
-        core_digest = payload_hash(
+        content_digest = payload_hash(
             {
                 "tool_name": tool_name,
                 "arguments": args,
@@ -1076,11 +1097,15 @@ def build_write_call_plan(
         raise ConnectorRejected(
             "invalid_arguments", message="arguments are not canonical JSON"
         ) from None
-    evidence_ref = f"evidence:nextcloud:write:{core_digest[:32]}"
-    result_ref = f"result_{core_digest[:32]}"
+    evidence_ref = f"evidence:nextcloud:write:{content_digest[:32]}-{attempt}"
+    result_ref = f"result_{content_digest[:32]}-{attempt}"
     goal = validate_goal(
         {
-            "summary": f"Nextcloud write call {tool_name}",
+            "summary": (
+                f"Nextcloud write call {tool_name} (attempt {attempt})"
+                if attempt > 1
+                else f"Nextcloud write call {tool_name}"
+            ),
             "completion_criteria": [
                 {
                     "criterion_id": B2_WRITE_CRITERION_ID,
@@ -1106,6 +1131,7 @@ def build_write_call_plan(
         "resource_scope": scope,
         "requested_capabilities": [capability],
         "execution_mode": B2_EXECUTION_MODE,
+        "attempt": attempt,
     }
     try:
         payload_hash_value = payload_hash(execution_payload)
@@ -1113,20 +1139,91 @@ def build_write_call_plan(
         raise ConnectorRejected(
             "invalid_arguments", message="arguments are not canonical JSON"
         ) from None
-    digest = payload_hash_value.split(":", 1)[1]
     return WriteCallPlan(
         tool_name=tool_name,
         capability=capability,
         arguments=args,
+        attempt=attempt,
         goal=goal,
         resource_scope=scope,
         execution_payload=execution_payload,
         payload_hash=payload_hash_value,
-        idempotency_key=f"idem_nc_w_{digest[:48]}",
-        client_task_ref=f"ncw_{digest[:24]}",
-        correlation_id=f"corr_{digest[:24]}",
+        content_digest=content_digest,
+        idempotency_key=f"idem_nc_w_{content_digest[:44]}_{attempt}",
+        client_task_ref=f"ncw_{content_digest[:24]}",
+        correlation_id=f"corr_{content_digest[:24]}",
         evidence_ref=evidence_ref,
         result_ref=result_ref,
+    )
+
+
+#: States of the most recent same-call task that the call can still advance
+#: (reuse); anything dispatched/running/verifying is in flight and refused;
+#: every terminal state opens a fresh governed attempt (Issue #113 M1).
+_B2_ADVANCEABLE_STATES = frozenset(
+    {"awaiting_confirmation", "awaiting_approval", "queued"}
+)
+_B2_IN_FLIGHT_STATES = frozenset({"dispatched", "running", "verifying"})
+
+
+def _latest_call_task(
+    session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan
+) -> Task | None:
+    """Most recent task of this requester's identical confirm call."""
+    return session.scalar(
+        select(Task)
+        .where(
+            Task.requester_principal_id == actor.principal_id,
+            Task.client_task_ref == plan.client_task_ref,
+        )
+        .order_by(Task.id.desc())
+        .limit(1)
+    )
+
+
+def _call_attempt_count(
+    session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan
+) -> int:
+    """How many governed tasks this requester already has for this call."""
+    return int(
+        session.scalar(
+            select(func.count())
+            .select_from(Task)
+            .where(
+                Task.requester_principal_id == actor.principal_id,
+                Task.client_task_ref == plan.client_task_ref,
+            )
+        )
+        or 0
+    )
+
+
+def _plan_for_task(
+    task: Task, *, config: B2ConnectorConfig
+) -> WriteCallPlan:
+    """Rebuild the exact plan a governed task was created under."""
+    payload = dict(task.payload or {})
+    attempt = payload.get("attempt")
+    tool_name = str(payload.get("tool_name") or "")
+    capability = str(payload.get("capability") or "")
+    arguments = payload.get("arguments")
+    if (
+        not isinstance(attempt, int)
+        or attempt < 1
+        or not tool_name
+        or not capability
+        or not isinstance(arguments, Mapping)
+    ):
+        raise ConnectorRejected(
+            "payload_hash_mismatch",
+            message="the governed task payload is not a write call plan",
+        )
+    return build_write_call_plan(
+        capability=capability,
+        tool_name=tool_name,
+        arguments=arguments,
+        config=config,
+        attempt=attempt,
     )
 
 
@@ -1137,86 +1234,176 @@ def open_write_task(
     plan: WriteCallPlan,
     config: B2ConnectorConfig,
     now: datetime | None = None,
-) -> tuple[Task, bool]:
-    """Return the governed write task for ``plan`` (creating it once).
+    base_url: str | None = None,
+) -> tuple[Task, WriteCallPlan, bool]:
+    """Return the governed write task to act on for ``plan`` and its plan.
 
-    The task is keyed by ``(requester, plan.idempotency_key)`` so repeating the
-    same confirm call returns the existing task unchanged.  On creation the
-    task runs through ``submit_task`` / the PDP against the published
-    ``polset_nextcloud`` policy only: the matched rule's explicit budget and
-    gates decide what happens (no gate -> queued, confirmation -> bound
-    confirmation + ``awaiting_confirmation``, approval -> resolved independent
-    approver + ``awaiting_approval``).
+    Lifecycle rules (Issue #113 M1: a terminal attempt never blocks the same
+    call again, and nothing is ever forwarded without a fresh, unconsumed,
+    web-bound decision matching the exact payload hash):
+
+    * the **most recent** task of this requester's identical call (same
+      ``client_task_ref``, i.e. same tool/arguments/capability/scope) is
+      **reused** while it can still advance (``awaiting_confirmation`` /
+      ``awaiting_approval`` / ``queued``);
+    * an in-flight attempt (``dispatched`` / ``running`` / ``verifying``)
+      refuses the duplicate call (``task_in_flight``) instead of opening a
+      second task;
+    * any **terminal** state (``succeeded`` / ``failed`` / ``denied`` /
+      ``cancelled`` / ``timed_out`` / ``partial_success``) opens a **fresh**
+      governed task with a new unique idempotency key and runs the full gates
+      again -- except a ``failed`` task that recorded ``plan_changed``, whose
+      recorded new plan is reopened instead;
+    * on creation the task runs through ``submit_task`` / the PDP against the
+      published ``polset_nextcloud`` policy only: the matched rule's explicit
+      budget and gates decide what happens (no gate -> queued, confirmation ->
+      bound confirmation + ``awaiting_confirmation``, approval -> resolved
+      independent approver + ``awaiting_approval``, deny -> ``denied``).
+
+    The returned plan always reproduces the returned task's payload hash
+    (rebuild from the stored payload when the latest task is not attempt 1).
+    A concurrent identical first call loses the unique-key race gracefully:
+    the constraint violation is caught and the winner's advanceable task is
+    returned (never an unhandled error).
     """
     timestamp = now or datetime.now(UTC)
-    existing = session.scalar(
-        select(Task).where(
-            Task.requester_principal_id == actor.principal_id,
-            Task.idempotency_key == plan.idempotency_key,
-        )
-    )
-    if existing is not None:
-        if existing.payload_hash != plan.payload_hash:
+    latest = _latest_call_task(session, actor=actor, plan=plan)
+    if latest is not None:
+        effective = _plan_for_task(latest, config=config)
+        if effective.payload_hash != latest.payload_hash:
             raise ConnectorRejected(
                 "payload_hash_mismatch",
                 message="the call payload does not match the governed task",
             )
-        return existing, False
-
-    policy = _active_policy(session)
-    rule = _matched_rule(policy, plan.capability, config)
-    approver: GovernancePrincipal | None = None
-    if rule.required_approval:
-        approver = resolve_approver(
-            session,
-            employee_id=actor.employee_id,
-            company_id=actor.company_id,
-        )
-        if approver is None:
+        if latest.state in _B2_ADVANCEABLE_STATES:
+            return latest, effective, False
+        if latest.state in _B2_IN_FLIGHT_STATES:
             raise ConnectorRejected(
-                "accountable_owner_unresolved",
-                message="an independent approver could not be resolved",
+                "task_in_flight",
+                message="an attempt of this call is already executing; retry later",
             )
-    # A confirmation bound to the trusted page requires the task SLA to name
-    # the web channel (app/tasks/service.py::_base_context; 契约 §6.1).
-    sla = {"confirmation_channel": "web"} if rule.required_confirmation else {}
-    task = submit_task(
-        session,
-        requester=actor,
-        idempotency_key=plan.idempotency_key,
-        goal=plan.goal,
-        owner=actor,
-        executor=actor,
-        assignee=actor,
-        approver=approver,
-        summary=plan.goal["summary"],
-        priority="normal",
-        sla=sla,
-        execution_mode=B2_EXECUTION_MODE,
-        resource_scope=plan.resource_scope,
-        requested_capabilities=(plan.capability,),
-        policy_set_id=NEXTCLOUD_POLICY_SET_ID,
-        payload=plan.execution_payload,
-        max_attempts=1,
-        retry_budget=0,
-        retry_safe=False,
-        max_calls=int(rule.max_calls),
-        max_runtime_seconds=int(rule.max_runtime_seconds or 300),
-        client_task_ref=plan.client_task_ref,
-        correlation_id=plan.correlation_id,
-        now=timestamp,
+        if latest.state == "failed" and bool(
+            (latest.result or {}).get("plan_changed")
+        ):
+            # The upstream answered this confirm call with a fresh plan: the
+            # stale plan can never be applied, so the retry surfaces the
+            # recorded new plan's gate (never a re-confirmation of stale data).
+            reopened = _reopen_for_new_plan(
+                session,
+                actor=actor,
+                plan=effective,
+                new_plan_state=(latest.result or {}).get("new_plan_state"),
+                config=config,
+                base_url=base_url,
+                now=timestamp,
+            )
+            if reopened is not None:
+                new_task, _new_gate, new_plan = reopened
+                return new_task, new_plan, True
+            raise ConnectorRejected(
+                PLAN_CHANGED_CODE,
+                message="the upstream plan changed; this call was not applied",
+            )
+        if latest.state == "denied":
+            # Make the recorded refusal visible once more (idempotent) before
+            # the fresh attempt opens its own gates.
+            _enqueue_gate_rejected(
+                session,
+                task=latest,
+                reason_code=_denied_code(session, latest),
+                base_url=base_url,
+            )
+        # Any other terminal state: fall through to a fresh attempt.
+
+    attempt = _call_attempt_count(session, actor=actor, plan=plan) + 1
+    for _remaining in (2, 1, 0):
+        effective = (
+            plan
+            if attempt == plan.attempt
+            else build_write_call_plan(
+                capability=plan.capability,
+                tool_name=plan.tool_name,
+                arguments=plan.arguments,
+                config=config,
+                attempt=attempt,
+            )
+        )
+        policy = _active_policy(session)
+        rule = _matched_rule(policy, effective.capability, config)
+        approver: GovernancePrincipal | None = None
+        if rule.required_approval:
+            approver = resolve_approver(
+                session,
+                employee_id=actor.employee_id,
+                company_id=actor.company_id,
+            )
+            if approver is None:
+                # Frozen task error code (app/tasks/errors.py): the independent
+                # approver could not be resolved from the directory -- fail closed.
+                raise ConnectorRejected(
+                    "task_approver_unresolved",
+                    message="an independent approver could not be resolved",
+                )
+        # A confirmation bound to the trusted page requires the task SLA to
+        # name the web channel (app/tasks/service.py::_base_context; 契约 §6.1).
+        sla = {"confirmation_channel": "web"} if rule.required_confirmation else {}
+        try:
+            with session.begin_nested():
+                task = submit_task(
+                    session,
+                    requester=actor,
+                    idempotency_key=effective.idempotency_key,
+                    goal=effective.goal,
+                    owner=actor,
+                    executor=actor,
+                    assignee=actor,
+                    approver=approver,
+                    summary=effective.goal["summary"],
+                    priority="normal",
+                    sla=sla,
+                    execution_mode=B2_EXECUTION_MODE,
+                    resource_scope=effective.resource_scope,
+                    requested_capabilities=(effective.capability,),
+                    policy_set_id=NEXTCLOUD_POLICY_SET_ID,
+                    payload=effective.execution_payload,
+                    max_attempts=1,
+                    retry_budget=0,
+                    retry_safe=False,
+                    max_calls=int(rule.max_calls),
+                    max_runtime_seconds=int(rule.max_runtime_seconds or 300),
+                    client_task_ref=effective.client_task_ref,
+                    correlation_id=effective.correlation_id,
+                    now=timestamp,
+                )
+        except IntegrityError:
+            # Concurrent identical first call: the winner's task now exists.
+            winner = _latest_call_task(session, actor=actor, plan=plan)
+            if winner is not None and winner.state in _B2_ADVANCEABLE_STATES:
+                return winner, _plan_for_task(winner, config=config), False
+            if _remaining:
+                attempt = _call_attempt_count(
+                    session, actor=actor, plan=plan
+                ) + 1
+                continue
+            raise ConnectorRejected(
+                "task_create_conflict",
+                message="the governed call could not be recorded; retry",
+            ) from None
+        task.result = {
+            **dict(task.result or {}),
+            "governed_bypass_possible": bool(config.governed_bypass_possible),
+            "boundary": B2_BOUNDARY,
+            "tool_name": effective.tool_name,
+            "capability": effective.capability,
+            "evidence_ref": effective.evidence_ref,
+            "result_ref": effective.result_ref,
+        }
+        session.flush()
+        return task, effective, True
+    raise ConnectorRejected(
+        "task_create_conflict",
+        message="the governed call could not be recorded; retry",
     )
-    task.result = {
-        **dict(task.result or {}),
-        "governed_bypass_possible": bool(config.governed_bypass_possible),
-        "boundary": B2_BOUNDARY,
-        "tool_name": plan.tool_name,
-        "capability": plan.capability,
-        "evidence_ref": plan.evidence_ref,
-        "result_ref": plan.result_ref,
-    }
-    session.flush()
-    return task, True
 
 
 def _latest_pending_confirmation(
@@ -1278,6 +1465,42 @@ def _task_write_facts(task: Task) -> tuple[str, str]:
     return str(capability), str(tool_name)
 
 
+def _is_b2_write_task(task: Task) -> bool:
+    """Whether ``task`` is a governed write task of THIS connector (Issue #113 N2).
+
+    Only such tasks carry a Nextcloud trusted-page gate: the connector marker
+    stamped at creation (``result.boundary == "b2_pep"``), the governed
+    execution mode and the Nextcloud policy set.  B1 tasks waiting on a gate
+    (or any other connector's tasks) report no ``pending_gate`` through B2.
+    """
+    if task.execution_mode != B2_EXECUTION_MODE:
+        return False
+    if task.policy_set_id != NEXTCLOUD_POLICY_SET_ID:
+        return False
+    result = task.result if isinstance(task.result, Mapping) else {}
+    return result.get("boundary") == B2_BOUNDARY
+
+
+def _previous_terminal_attempt(
+    session: Session, *, task: Task
+) -> tuple[str, str] | None:
+    """Most recent terminal predecessor of this call's attempt family (M1 hint)."""
+    predecessor = session.scalar(
+        select(Task)
+        .where(
+            Task.requester_principal_id == task.requester_principal_id,
+            Task.client_task_ref == task.client_task_ref,
+            Task.task_id != task.task_id,
+            Task.state.in_(TASK_TERMINAL_STATES | {"failed"}),
+        )
+        .order_by(Task.id.desc())
+        .limit(1)
+    )
+    if predecessor is None:
+        return None
+    return predecessor.task_id, predecessor.state
+
+
 def _gate_for_task(
     session: Session,
     *,
@@ -1288,7 +1511,10 @@ def _gate_for_task(
     mint: bool,
 ) -> WriteGate | None:
     """Describe the pending gate of ``task`` (or ``None`` when it has none)."""
+    if not _is_b2_write_task(task):
+        return None
     capability, tool_name = _task_write_facts(task)
+    previous = _previous_terminal_attempt(session, task=task)
     if task.state == "awaiting_confirmation":
         if mint:
             if actor is None:
@@ -1316,6 +1542,7 @@ def _gate_for_task(
             ttl_seconds=max(0, int((expires - now).total_seconds())),
             decision_path=path,
             decision_url=_join_decision_url(base_url, path),
+            previous_attempt=previous,
         )
     if task.state == "awaiting_approval":
         record = _decision_record(session, task)
@@ -1337,6 +1564,7 @@ def _gate_for_task(
             ttl_seconds=max(0, int((expires - now).total_seconds())),
             decision_path=path,
             decision_url=_join_decision_url(base_url, path),
+            previous_attempt=previous,
         )
     return None
 
@@ -1351,10 +1579,13 @@ def describe_write_gate(
     """Read-only pending-gate document for B2 ``governance.get_task/get_result``.
 
     Never mints, satisfies or consumes anything; returns ``None`` for a task
-    that is not waiting on a gate.
+    that is not waiting on a gate or that is not a B2 Nextcloud write task
+    (a B1 task awaiting a decision never gains a Nextcloud gate here).
     """
     timestamp = now or datetime.now(UTC)
     if task.state not in {"awaiting_confirmation", "awaiting_approval"}:
+        return None
+    if not _is_b2_write_task(task):
         return None
     if session is not None:
         gate = _gate_for_task(
@@ -1409,16 +1640,22 @@ def _enqueue_gate_event(
     payload: Mapping[str, Any],
     idempotency_key: str,
 ) -> None:
-    import sys
-    ev = enqueue_event(
+    """Enqueue one gate Outbox event (Issue #113, ADR-011 §3.8 第 2 条).
+
+    The Outbox ``idempotency_key`` column is globally unique, so the Issue's
+    dedup key ``f"{event_type}:{idempotency_key}"`` is what is stored there:
+    the same gate occurrence may legitimately surface as
+    ``governance.confirmation_required`` *and* later as
+    ``governance.gate_decided`` without one swallowing the other.
+    """
+    enqueue_event(
         session,
         event_type=event_type,
         aggregate_type="task",
         aggregate_id=task.task_id,
-        idempotency_key=idempotency_key,
+        idempotency_key=f"{event_type}:{idempotency_key}",
         payload=dict(payload),
     )
-    print("DEBUG-ENQUEUE", event_type, idempotency_key, ev.id, ev.status, file=sys.stderr)
 
 
 def _enqueue_gate_surfaced(
@@ -1446,8 +1683,6 @@ def _enqueue_gate_decided(
     prepared: PreparedReadCall,
     base_url: str | None,
 ) -> None:
-    import sys
-    print("DEBUG-GATE-DECIDED", prepared.confirmation_id, prepared.approval_id, task.confirmation_ref, file=sys.stderr)
     capability, _tool_name = _task_write_facts(task)
     summary = task.summary or ""
     for gate, ref in (
@@ -1702,7 +1937,7 @@ def _reopen_for_new_plan(
         arguments=new_args,
         config=config,
     )
-    task, _created = open_write_task(
+    task, effective, _created = open_write_task(
         session, actor=actor, plan=new_plan, config=config, now=now
     )
     if task.state != "awaiting_confirmation":
@@ -1718,7 +1953,7 @@ def _reopen_for_new_plan(
     if gate is None:
         return None
     _enqueue_gate_surfaced(session, task=task, gate=gate)
-    return task, gate, new_plan
+    return task, gate, effective
 
 
 def _is_new_plan_outcome(outcome: ToolCallOutcome) -> bool:
@@ -1934,8 +2169,13 @@ async def execute_write_call(
 
     try:
         with factory() as session:
-            task, _created = open_write_task(
-                session, actor=actor, plan=plan, config=config, now=timestamp
+            task, effective, _created = open_write_task(
+                session,
+                actor=actor,
+                plan=plan,
+                config=config,
+                now=timestamp,
+                base_url=base_url,
             )
             current_task_id = task.task_id
             state = task.state
@@ -1959,7 +2199,7 @@ async def execute_write_call(
                     kind="gate",
                     gate=gate,
                     task_id=task.task_id,
-                    payload_hash=plan.payload_hash,
+                    payload_hash=effective.payload_hash,
                 )
             elif state == "awaiting_approval":
                 gate = _gate_for_task(
@@ -1981,7 +2221,7 @@ async def execute_write_call(
                     kind="gate",
                     gate=gate,
                     task_id=task.task_id,
-                    payload_hash=plan.payload_hash,
+                    payload_hash=effective.payload_hash,
                 )
             elif state == "queued":
                 call_id = new_call_id()
@@ -1990,7 +2230,7 @@ async def execute_write_call(
                     session,
                     task=task,
                     actor=actor,
-                    plan=plan,
+                    plan=effective,
                     call_id=call_id,
                     now=timestamp,
                 )
@@ -2001,37 +2241,6 @@ async def execute_write_call(
                     base_url=base_url,
                 )
                 session.commit()
-            elif state == "succeeded":
-                raise ConnectorRejected(
-                    "replay_detected",
-                    message=(
-                        "this confirmed call was already executed; "
-                        "read governance.get_result for its outcome"
-                    ),
-                )
-            elif state == "failed" and bool((task.result or {}).get("plan_changed")):
-                reopened = _reopen_for_new_plan(
-                    session,
-                    actor=actor,
-                    plan=plan,
-                    new_plan_state=(task.result or {}).get("new_plan_state"),
-                    config=config,
-                    base_url=base_url,
-                    now=timestamp,
-                )
-                if reopened is None:
-                    raise ConnectorRejected(
-                        PLAN_CHANGED_CODE,
-                        message="the upstream plan changed; this call was not applied",
-                    )
-                new_task, new_gate, new_plan = reopened
-                session.commit()
-                gate_outcome = WriteCallOutcome(
-                    kind="gate",
-                    gate=new_gate,
-                    task_id=new_task.task_id,
-                    payload_hash=new_plan.payload_hash,
-                )
             elif state == "denied":
                 code = _denied_code(session, task)
                 _enqueue_gate_rejected(
