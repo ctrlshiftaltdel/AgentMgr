@@ -142,7 +142,7 @@
 - D4 领域目录所有权：app/{identity,intake,expense,workflow,documents,inventory,integrations,audit,api,db,core}，一个任务只锁自己的领域目录（已由 TASK-0001 落地）。
 - D5 事务性 Outbox 与 Worker 处理通知和外部同步（替代：直接同步调用 —— 会丢事件或产生重复）。
 - D6 对外账务交接采用模板驱动的 Excel 导出，内部系统负责对话入口、原始资料、审批与协同（替代：金蝶 API 对接 —— 所有者 2026-10-17 取消；远期替代：自研财务模块，须在单一权威源前提下演进）。
-- D7 交付证据链：Git 分支 + head SHA + 真实命令输出，经独立复核后合并。
+- D7 交付证据链：Git 分支 + head SHA + 真实命令输出，经独立复核后以 --no-ff 合并。
 - D8 工具层由 Agent 侧选择工具（协议与运行时无关）；AgentMgr 确定性控制任务必要性、优先级、责任归属、允许/禁止能力、执行 Grant、审批门禁与实际 PEP；不建自由形式的后端域或意图路由（2026-10-17 所有者决定；配套约束见 `docs/AgentMgr_AiNativeERP_Integration_Plan.md` §5.6）。后端可以生成受约束的意图提案，提案只能进入确定性校验与策略检查，不能直接触发下游调用，见 `docs/HUB_EVOLUTION_DESIGN.md` §2.2（2026-12-21 补充）。
 
 ## 开放决策（需所有者输入）
