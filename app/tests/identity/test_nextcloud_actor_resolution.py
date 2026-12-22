@@ -40,7 +40,7 @@ from typing import Any
 
 import pytest
 from alembic import command
-from sqlalchemy import create_engine, delete, select, text
+from sqlalchemy import create_engine, delete, func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -232,13 +232,29 @@ def _resolve(engine: Engine, *, authorization: str, stub: StubVerifier, **kwargs
         return actor
 
 
-def _rejection_audits(engine: Engine, **match: Any) -> list[AuditEvent]:
-    """按 details 键值过滤 ``channel_identity.rejected`` 审计行（默认限 nextcloud）。"""
+def _latest_audit_id(engine: Engine) -> int:
+    """返回当前审计表最大 id（空表返回 0），用于只断言本用例新增的审计行。"""
+    with Session(engine) as session:
+        value = session.scalar(select(func.max(AuditEvent.id)))
+    return int(value or 0)
+
+
+def _rejection_audits(
+    engine: Engine, *, after_id: int | None = None, **match: Any
+) -> list[AuditEvent]:
+    """按 details 键值过滤 ``channel_identity.rejected`` 审计行（默认限 nextcloud）。
+
+    ``after_id`` 非空时只返回该 id 之后新增的行：``audit_events`` 是只增表，
+    其他测试（如 mcp 目录的网关用例）写入的拒绝审计会跨测试留存，本用例只对
+    自己产生的行做断言。
+    """
     match = {"channel_type": NEXTCLOUD_CHANNEL_TYPE, **match}
     stmt = select(AuditEvent).where(
         AuditEvent.action == "channel_identity.rejected",
         AuditEvent.resource_type == "channel_identity",
     )
+    if after_id is not None:
+        stmt = stmt.where(AuditEvent.id > after_id)
     with Session(engine) as session:
         rows = session.scalars(stmt.order_by(AuditEvent.id)).all()
     out = []
@@ -520,11 +536,13 @@ def test_upstream_availability_failures_are_503_not_401(
 
 
 def test_availability_rejections_have_distinct_audit_reason_and_dedupe(
-    engine: Engine, org: Org, monkeypatch: pytest.MonkeyPatch
+    engine: Engine, org: Org, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     """可用性失败记独立原因码 ``upstream_unavailable``，走去重窗口、不记上游 detail。"""
-    monkeypatch.setenv(SALT_ENV, TEST_SALT)
-    before = len(_rejection_audits(engine, reason="upstream_unavailable"))
+    # 每个用例使用独立盐：既隔离其它用例留下的同原因审计（它们可能用不同盐或
+    # 无盐），又让本用例的首次失败必然落一条新审计，后续调用在去重窗口内合并。
+    monkeypatch.setenv(SALT_ENV, f"{TEST_SALT}:{request.node.name}")
+    watermark = _latest_audit_id(engine)
     errors = (
         NextcloudUpstreamError("upstream_timeout", detail="ReadTimeout"),
         NextcloudUpstreamError("upstream_connection_error", detail="ConnectError"),
@@ -534,9 +552,11 @@ def test_availability_rejections_have_distinct_audit_reason_and_dedupe(
     for error in errors:
         with pytest.raises(ServiceUnavailableError):
             _resolve(engine, authorization=SYNTHETIC_BASIC, stub=StubVerifier(error=error))
-    rows = _rejection_audits(engine, reason="upstream_unavailable")
+    rows = _rejection_audits(
+        engine, after_id=watermark, reason="upstream_unavailable"
+    )
     assert rows, "availability failures must be audited under their own reason"
-    assert len(rows) <= before + 1, "60 s dedupe window must bound audit write amplification"
+    assert len(rows) <= 1, "60 s dedupe window must bound audit write amplification"
 
     expected_hash = hash_channel_identity(NEXTCLOUD_CHANNEL_TYPE, "")
     for row in rows:
