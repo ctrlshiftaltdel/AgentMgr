@@ -76,7 +76,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1169,33 +1169,37 @@ _B2_IN_FLIGHT_STATES = frozenset({"dispatched", "running", "verifying"})
 def _latest_call_task(
     session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan
 ) -> Task | None:
-    """Most recent task of this requester's identical confirm call."""
-    return session.scalar(
+    """Most recent B2 write task of this requester's identical confirm call.
+
+    Only tasks created by this connector count (``_is_b2_write_task``): a B1
+    task whose client-chosen ``client_task_ref`` happens to collide must never
+    be treated as this call's governed attempt (Issue #113 N5).
+    """
+    rows = session.scalars(
         select(Task)
         .where(
             Task.requester_principal_id == actor.principal_id,
             Task.client_task_ref == plan.client_task_ref,
         )
         .order_by(Task.id.desc())
-        .limit(1)
     )
+    for task in rows:
+        if _is_b2_write_task(task):
+            return task
+    return None
 
 
 def _call_attempt_count(
     session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan
 ) -> int:
-    """How many governed tasks this requester already has for this call."""
-    return int(
-        session.scalar(
-            select(func.count())
-            .select_from(Task)
-            .where(
-                Task.requester_principal_id == actor.principal_id,
-                Task.client_task_ref == plan.client_task_ref,
-            )
+    """How many B2 write tasks this requester already has for this call."""
+    rows = session.scalars(
+        select(Task).where(
+            Task.requester_principal_id == actor.principal_id,
+            Task.client_task_ref == plan.client_task_ref,
         )
-        or 0
     )
+    return sum(1 for task in rows if _is_b2_write_task(task))
 
 
 def _plan_for_task(

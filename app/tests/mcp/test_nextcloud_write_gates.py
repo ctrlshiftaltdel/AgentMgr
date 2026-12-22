@@ -2360,3 +2360,52 @@ async def test_other_requesters_plan_state_is_isolated_and_stale_plan_is_zero_wr
                         engine, employee_gate["confirmation_id"]
                     ).status == "pending"
     await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# N5：同名任务查找只看本连接器创建的写任务
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_same_named_b1_task_does_not_shadow_write_call_lookup(
+    write_world, engine, monkeypatch
+):
+    """N5：B1 客户端自报同名 client_task_ref 不影响写调用的查找与尝试计数。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-same-ref-target", "confirm": True}
+    plan = connector.build_write_call_plan(
+        capability="nextcloud.files.create@1.4.0",
+        tool_name="files_mkdir",
+        arguments=args,
+        config=connector.B2ConnectorConfig(),
+    )
+    b1_task = _submit_nextcloud_task(
+        engine,
+        write_world,
+        key="idem_synthetic_b1_same_ref_0001",
+        capability="nextcloud.files.create.preview@1.4.0",
+        sla={},
+        client_task_ref=plan.client_task_ref,
+        payload={"synthetic": "b1-same-ref"},
+        max_runtime_seconds=60,
+    )
+    assert b1_task.state == "queued"
+    assert b1_task.client_task_ref == plan.client_task_ref
+    assert b1_task.result.get("boundary") != "b2_pep"
+
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+    assert gate["status"] == "awaiting_confirmation"
+    assert gate["task_id"] != b1_task.task_id
+    task = _task(engine, gate["task_id"])
+    assert task.client_task_ref == plan.client_task_ref
+    assert task.payload["attempt"] == 1
+    assert task.payload_hash == plan.payload_hash
+    assert task.result["boundary"] == "b2_pep"
+    assert task.state == "awaiting_confirmation"
+    assert _forwarded_calls(fake) == []
+    await adapter.aclose()
