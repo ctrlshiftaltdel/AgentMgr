@@ -6218,6 +6218,18 @@ def create_confirmation(
             target="awaiting_confirmation",
             message="a terminal task cannot request a confirmation",
         )
+    if (task.sla or {}).get("confirmation_channel") == "web":
+        # A task whose confirmation is bound to the trusted web page must never
+        # be minted an unbound (or non-web) confirmation: channel binding is
+        # enforced here, at the minting primitive, for every caller.
+        if channel_binding is None:
+            channel_binding = web_channel_binding_for_task(session, task)
+        elif dict(channel_binding).get("channel") != "web":
+            raise ConfirmationError(
+                "task_confirmation_channel_mismatch",
+                "a web-channel task requires a web-bound confirmation",
+                context={"task_id": task.task_id},
+            )
     value = dict(payload) if payload is not None else dict(task.payload or {})
     row = TaskConfirmation(
         confirmation_id=_new_id("conf_"),

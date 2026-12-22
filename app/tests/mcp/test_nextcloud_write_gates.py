@@ -42,6 +42,7 @@ from sqlalchemy.orm import Session
 
 from app.api.mcp import nextcloud_gateway
 from app.audit.models import AuditEvent
+from app.governance.grants import revoke_grant
 from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
 from app.governance.nextcloud_policy import publish_initial_policy
 from app.governance.pdp import EvaluationRequest, evaluate
@@ -57,6 +58,7 @@ from app.tasks.service import (
     TaskEvidenceVerifier,
     confirm_task,
     consume_confirmation,
+    create_confirmation,
     record_approval,
     satisfy_confirmation,
     start_attempt,
@@ -1899,3 +1901,249 @@ def test_describe_write_gate_ignores_tasks_without_connector_marker(
         assert task.state == "awaiting_confirmation"
         assert connector.describe_write_gate(task, session=session) is None
         session.rollback()
+
+
+# ---------------------------------------------------------------------------
+# M2：渠道绑定在铸造原语 create_confirmation 处强制
+# ---------------------------------------------------------------------------
+
+
+def _submit_nextcloud_task(
+    engine,
+    world: WriteWorld,
+    *,
+    key: str,
+    capability: str = "nextcloud.files.create@1.4.0",
+    sla: dict[str, Any] | None = None,
+    client_task_ref: str | None = None,
+    payload: dict[str, Any] | None = None,
+    max_runtime_seconds: int = 300,
+) -> Task:
+    """Submit one governed Nextcloud task directly through the service layer."""
+    with Session(engine) as session:
+        requester = resolve_employee_principal(
+            session, employee_id=world.org.employee.id
+        )
+        task = submit_task(
+            session,
+            requester=requester,
+            idempotency_key=key,
+            goal=validate_goal(
+                {
+                    "summary": "Synthetic Nextcloud governed task",
+                    "completion_criteria": [
+                        {
+                            "criterion_id": "crit_synthetic_nc_binding",
+                            "type": "verifier_result",
+                            "verifier": {
+                                "verifier_id": "ver_synthetic_nc_binding",
+                                "version": "1.0.0",
+                            },
+                            "expected": "passed",
+                            "evidence_ref": "evidence:synthetic:nc-binding",
+                        }
+                    ],
+                    "out_of_scope": [],
+                }
+            ),
+            owner=requester,
+            executor=requester,
+            assignee=requester,
+            summary="Synthetic Nextcloud governed task",
+            priority="normal",
+            sla=sla or {},
+            execution_mode="governed_resource_access",
+            resource_scope={
+                "scope_type": "connector",
+                "connector_ids": ["conn_nextcloud_mcp"],
+                "data_classifications": ["internal"],
+            },
+            requested_capabilities=(capability,),
+            policy_set_id="polset_nextcloud",
+            payload=payload or {},
+            max_attempts=1,
+            retry_budget=0,
+            retry_safe=False,
+            max_calls=1,
+            max_runtime_seconds=max_runtime_seconds,
+            client_task_ref=client_task_ref,
+        )
+        session.commit()
+        session.refresh(task)
+        session.expunge(task)
+        return task
+
+
+@pytest.mark.anyio
+async def test_expired_web_gate_confirmation_reminted_via_mcp_is_web_bound(
+    write_world, engine, monkeypatch
+):
+    """M2(1)：确认过期后经 B2 面 MCP 工具重铸的确认必须是 web 绑定的。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-remint-target", "confirm": True}
+    expected_binding = {
+        "channel": "web",
+        "channel_identity_ref": f"chan_nc_{write_world.requester_binding_id}",
+    }
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        assert gate["status"] == "awaiting_confirmation"
+        with Session(engine) as db:
+            original = db.scalar(
+                select(TaskConfirmation).where(
+                    TaskConfirmation.confirmation_id == gate["confirmation_id"]
+                )
+            )
+            assert original is not None
+            original.status = "expired"
+            original.issued_at = datetime.now(UTC) - timedelta(seconds=120)
+            original.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            db.commit()
+
+        reminted_result = await session.call_tool(
+            "governance.request_confirmation", {"task_id": gate["task_id"]}
+        )
+        assert reminted_result.is_error is False, _tool_text(reminted_result)
+        reminted = _tool_json(reminted_result)
+        assert reminted["confirmation_id"] != gate["confirmation_id"]
+        assert reminted["status"] == "pending"
+        row = _confirmation(engine, reminted["confirmation_id"])
+        assert row.task_id == gate["task_id"]
+        assert row.channel_binding == expected_binding
+        assert row.payload_hash == gate["payload_hash"]
+
+        for channel in ("wechat", None, "mcp"):
+            with Session(engine) as db:
+                requester = resolve_employee_principal(
+                    db, employee_id=write_world.org.employee.id
+                )
+                with pytest.raises(ConfirmationError) as excinfo:
+                    satisfy_confirmation(
+                        db,
+                        task_id=gate["task_id"],
+                        actor=requester,
+                        confirmation_id=row.confirmation_id,
+                        channel=channel,
+                    )
+                assert excinfo.value.reason_code == (
+                    "task_confirmation_channel_mismatch"
+                )
+                db.rollback()
+
+        # The trusted-page entry (channel="web") still satisfies the reminted gate.
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            row.confirmation_id,
+            employee_id=write_world.org.employee.id,
+        )
+        assert _task(engine, gate["task_id"]).state == "queued"
+    assert _forwarded_calls(fake) == []
+    await adapter.aclose()
+
+
+def test_create_confirmation_enforces_web_binding_for_web_channel_tasks(
+    write_world, engine
+):
+    """M2(2)：web 渠道任务不传绑定即推导；传入非 web 绑定即拒绝。"""
+    task = _submit_nextcloud_task(
+        engine,
+        write_world,
+        key="idem_synthetic_m2_web_0001",
+        sla={"confirmation_channel": "web"},
+    )
+    assert task.state == "awaiting_confirmation"
+    expected_binding = {
+        "channel": "web",
+        "channel_identity_ref": f"chan_nc_{write_world.requester_binding_id}",
+    }
+    with Session(engine) as db:
+        requester = resolve_employee_principal(
+            db, employee_id=write_world.org.employee.id
+        )
+        derived = create_confirmation(db, task_id=task.task_id, actor=requester)
+        db.commit()
+        db.refresh(derived)
+        assert derived.channel_binding == expected_binding
+
+    with Session(engine) as db:
+        requester = resolve_employee_principal(
+            db, employee_id=write_world.org.employee.id
+        )
+        with pytest.raises(ConfirmationError) as excinfo:
+            create_confirmation(
+                db,
+                task_id=task.task_id,
+                actor=requester,
+                channel_binding={"channel": "mcp", "channel_identity_ref": "chan_task_0002"},
+            )
+        assert excinfo.value.reason_code == "task_confirmation_channel_mismatch"
+        db.rollback()
+
+    with Session(engine) as db:
+        requester = resolve_employee_principal(
+            db, employee_id=write_world.org.employee.id
+        )
+        explicit = create_confirmation(
+            db,
+            task_id=task.task_id,
+            actor=requester,
+            channel_binding=expected_binding,
+        )
+        db.commit()
+        db.refresh(explicit)
+        assert explicit.channel_binding == expected_binding
+
+
+def test_create_confirmation_rejects_web_task_without_unique_verified_binding(
+    write_world, engine
+):
+    """M2(2)：请求人没有唯一已核验 nextcloud 绑定时 web 渠道任务拒绝铸造。"""
+    task = _submit_nextcloud_task(
+        engine,
+        write_world,
+        key="idem_synthetic_m2_web_0002",
+        sla={"confirmation_channel": "web"},
+    )
+    assert task.state == "awaiting_confirmation"
+    with Session(engine) as db:
+        binding = db.scalar(
+            select(EmployeeChannelBinding).where(
+                EmployeeChannelBinding.id == write_world.requester_binding_id
+            )
+        )
+        assert binding is not None
+        binding.status = "revoked"
+        db.commit()
+    with Session(engine) as db:
+        requester = resolve_employee_principal(
+            db, employee_id=write_world.org.employee.id
+        )
+        with pytest.raises(ConfirmationError) as excinfo:
+            create_confirmation(db, task_id=task.task_id, actor=requester)
+        assert excinfo.value.reason_code == "task_confirmation_channel_mismatch"
+        db.rollback()
+
+
+def test_create_confirmation_keeps_unbound_for_non_web_channel_task(
+    write_world, engine
+):
+    """M2(2) 回归：非 web 渠道任务仍然铸造无绑定确认。"""
+    task = _submit_nextcloud_task(
+        engine,
+        write_world,
+        key="idem_synthetic_m2_nonweb_0001",
+        sla={},
+    )
+    assert task.state == "awaiting_confirmation"
+    with Session(engine) as db:
+        requester = resolve_employee_principal(
+            db, employee_id=write_world.org.employee.id
+        )
+        row = create_confirmation(db, task_id=task.task_id, actor=requester)
+        db.commit()
+        db.refresh(row)
+        assert row.channel_binding is None
