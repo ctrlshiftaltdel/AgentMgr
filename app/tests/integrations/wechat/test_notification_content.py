@@ -220,6 +220,23 @@ def test_invalid_whitelisted_field_rejects_whole_notification(
     assert excinfo.value.code == CONTENT_INVALID_CODE
 
 
+def test_trusted_path_value_error_becomes_notification_content_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.integrations.wechat.notification_content as content_module
+
+    def boom(*args: Any, **kwargs: Any) -> str:
+        raise ValueError("invalid task_id")
+
+    monkeypatch.setattr(content_module, "trusted_decision_path", boom)
+    with pytest.raises(NotificationContentError) as excinfo:
+        build_notification_content(
+            GATE_CONFIRMATION_REQUIRED,
+            confirmation_payload(TASK_ID, confirmation_id=CONFIRMATION_ID),
+        )
+    assert excinfo.value.code == CONTENT_INVALID_CODE
+
+
 def test_absolute_decision_path_is_rejected_even_if_path_matches() -> None:
     payload = confirmation_payload(TASK_ID, confirmation_id=CONFIRMATION_ID)
     payload["decision_path"] = LINK_BASE + payload["decision_path"]

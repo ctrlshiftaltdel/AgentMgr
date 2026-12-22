@@ -32,7 +32,7 @@
 页面、进销存写入、公开 HTTP API、内网 token 校验，以及 Bridge 内的任何授权/审批
 /决定逻辑。通知只是提醒：链接只用于打开受信页面，本身不构成授权，决定必须在
 该页面完成 Nextcloud 身份核验；微信回复“同意”等文字不会生效。通知失败不会
-“升级”为带内替代——带内清单本来就在 MCP 响应里。B1 生产动作注册表**没有任何
+“升级”为带内替代——带内通知本来就在 MCP 响应里。B1 生产动作注册表**没有任何
 启用的建任务动作**；除 `/help`、`/whoami` 外的文本统一回复“B1 未开放”。
 
 ## 2 部署前提
@@ -183,6 +183,7 @@ sudo journalctl -u ajaimgr-wechat-bridge.service -n 50 --no-pager
 | `notification_recipient_unresolved` | 任务不存在或无法按事件类型解析员工 | 检查 `tasks` 行及其 requester/owner/approver 员工引用；不会发送 |
 | `notification_content_invalid` | 白名单字段构造断言失败（如 `task_id` / `decision_path` 不匹配受信路径） | 排查事件生产者或事件行是否被篡改；按 Outbox 退避重试至 `failed`，不发送、不清洗后发送 |
 | `notification_delivery_error` | 单事件处理中的意外异常（Worker 只记录异常类型名） | 查看服务日志中的异常类型与事件；按 Outbox 退避重试，故障排除后重试可能成功 |
+| `notification_delivery_failed` | 服务层回退码：失败渠道结果没有可用稳定码（`settle_governance_notification` 的回退） | 与 `notification_delivery_error` 相同：检查渠道实现/日志，按 Outbox 退避重试 |
 | `notify_poll_seconds_invalid` / `notify_batch_size_invalid` | 启动时配置非法 | 修正 §2 环境变量；`serve` 以非零状态退出 |
 
 ## 7 日志与隐私

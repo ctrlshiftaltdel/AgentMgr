@@ -350,6 +350,11 @@ class GovernanceNotificationWorker:
                 event = session.get(OutboxEvent, event_id)
                 if event is None:
                     return
+                if event.status != "processing":
+                    # Phase 3 may already have committed (published/failed)
+                    # before a late exception reached this fallback; never
+                    # rewrite a settled event from here.
+                    return
                 payload = (
                     event.payload if isinstance(event.payload, Mapping) else {}
                 )

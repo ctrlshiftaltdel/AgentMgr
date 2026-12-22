@@ -778,6 +778,47 @@ async def test_adr_5_1_25_invalid_whitelisted_fields_fail_content_and_send_nothi
     assert _audits(engine, AUDIT_SENT_ACTION) == []
 
 
+def test_record_delivery_error_leaves_non_processing_event_untouched(engine):
+    """A settled (non-processing) event must never be rewritten by the fallback."""
+    published_at = datetime.now(UTC)
+    with Session(engine) as db:
+        event = enqueue_event(
+            db,
+            event_type=GATE_CONFIRMATION_REQUIRED,
+            aggregate_type="task",
+            aggregate_id="task_ABC12345",
+            idempotency_key=(
+                "governance.confirmation_required:"
+                "task_ABC12345:confirmation:conf_ALREADY"
+            ),
+            payload={"task_id": "task_ABC12345", "gate": "confirmation"},
+        )
+        event.status = "published"
+        event.attempt_count = 2
+        event.published_at = published_at
+        db.commit()
+        event_id = event.id
+
+    channel = RecordingChannel()
+    worker = GovernanceNotificationWorker(
+        session_factory=lambda: Session(engine),
+        channel=channel,
+        company_id=1,
+        poll_seconds=0.1,
+        batch_size=10,
+    )
+    worker._record_delivery_error(event_id)  # noqa: SLF001 - focused regression
+
+    with Session(engine) as db:
+        row = db.get(OutboxEvent, event_id)
+        assert row.status == "published"
+        assert row.attempt_count == 2
+        assert row.published_at == published_at
+        assert row.last_error is None
+    assert _audits(engine, AUDIT_FAILED_ACTION) == []
+    assert channel.sent == []
+
+
 # ---------------------------------------------------------------------------
 # 未知事件类型保持 pending 不动（与门禁事件同表）
 # ---------------------------------------------------------------------------

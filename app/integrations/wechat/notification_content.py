@@ -98,6 +98,16 @@ def is_valid_task_id(value: object) -> bool:
     return _valid_str(value, _TASK_ID_PATTERN)
 
 
+def _trusted_path(
+    task_id: str, *, confirmation_id: str | None = None
+) -> str:
+    """Call :func:`trusted_decision_path`, mapping its ``ValueError`` fail-closed."""
+    try:
+        return trusted_decision_path(task_id, confirmation_id=confirmation_id)
+    except ValueError:
+        raise NotificationContentError() from None
+
+
 def _expected_trusted_path(
     *,
     event_type: str,
@@ -110,11 +120,11 @@ def _expected_trusted_path(
     if event_type == GATE_CONFIRMATION_REQUIRED:
         if gate != "confirmation" or confirmation_id is None:
             raise NotificationContentError()
-        return trusted_decision_path(task_id, confirmation_id=confirmation_id)
+        return _trusted_path(task_id, confirmation_id=confirmation_id)
     if event_type == GATE_APPROVAL_REQUIRED:
         if gate != "approval" or confirmation_id is not None:
             raise NotificationContentError()
-        return trusted_decision_path(task_id)
+        return _trusted_path(task_id)
     if event_type == GATE_DECIDED:
         if result not in _RESULTS:
             raise NotificationContentError()
@@ -122,15 +132,15 @@ def _expected_trusted_path(
             # The connector's rejection payload always points at the task page
             # without a confirmation query parameter (even when a
             # ``confirmation_id`` is recorded alongside).
-            return trusted_decision_path(task_id)
+            return _trusted_path(task_id)
         if gate == "confirmation":
             if confirmation_id is None:
                 raise NotificationContentError()
-            return trusted_decision_path(task_id, confirmation_id=confirmation_id)
+            return _trusted_path(task_id, confirmation_id=confirmation_id)
         if gate == "approval":
             if confirmation_id is not None:
                 raise NotificationContentError()
-            return trusted_decision_path(task_id)
+            return _trusted_path(task_id)
         raise NotificationContentError()
     raise NotificationContentError()
 
