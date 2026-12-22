@@ -1488,8 +1488,14 @@ def _is_b2_write_task(task: Task) -> bool:
 def _previous_terminal_attempt(
     session: Session, *, task: Task
 ) -> tuple[str, str] | None:
-    """Most recent terminal predecessor of this call's attempt family (M1 hint)."""
-    predecessor = session.scalar(
+    """Most recent terminal B2 write predecessor of this call's attempt family (M1 hint).
+
+    Only tasks created by this connector count (``_is_b2_write_task``), matching
+    ``_latest_call_task`` / ``_call_attempt_count`` (Issue #113 N5, Issue #142
+    optional 1): a B1 task whose client-chosen ``client_task_ref`` collides must
+    never appear as the previous attempt of a governed write gate.
+    """
+    rows = session.scalars(
         select(Task)
         .where(
             Task.requester_principal_id == task.requester_principal_id,
@@ -1498,11 +1504,11 @@ def _previous_terminal_attempt(
             Task.state.in_(TASK_TERMINAL_STATES | {"failed"}),
         )
         .order_by(Task.id.desc())
-        .limit(1)
     )
-    if predecessor is None:
-        return None
-    return predecessor.task_id, predecessor.state
+    for predecessor in rows:
+        if _is_b2_write_task(predecessor):
+            return predecessor.task_id, predecessor.state
+    return None
 
 
 def _gate_for_task(

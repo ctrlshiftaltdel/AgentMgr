@@ -59,6 +59,7 @@ from app.tasks.service import (
     confirm_task,
     consume_confirmation,
     create_confirmation,
+    deny_task,
     record_approval,
     satisfy_confirmation,
     start_attempt,
@@ -2439,4 +2440,76 @@ async def test_same_named_b1_task_does_not_shadow_write_call_lookup(
     assert task.result["boundary"] == "b2_pep"
     assert task.state == "awaiting_confirmation"
     assert _forwarded_calls(fake) == []
+    await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# #142(1)：previous_attempt 只看本连接器的写任务
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_previous_attempt_ignores_same_named_b1_terminal_task(
+    write_world, engine, monkeypatch
+):
+    """#142(1)：同名 B1 终态任务不出现在 previous_attempt；B2 终态前驱仍提示。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream(force_status_by_method={"tools/call": [500]})
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-142-prev-attempt-target", "confirm": True}
+    plan = connector.build_write_call_plan(
+        capability="nextcloud.files.create@1.4.0",
+        tool_name="files_mkdir",
+        arguments=args,
+        config=connector.B2ConnectorConfig(),
+    )
+    b1_task = _submit_nextcloud_task(
+        engine,
+        write_world,
+        key="idem_synthetic_142_b1_prev_0001",
+        capability="nextcloud.files.create.preview@1.4.0",
+        sla={},
+        client_task_ref=plan.client_task_ref,
+        payload={"synthetic": "b1-prev-attempt"},
+        max_runtime_seconds=60,
+    )
+    with Session(engine) as db:
+        requester = resolve_employee_principal(
+            db, employee_id=write_world.org.employee.id
+        )
+        denied = deny_task(
+            db,
+            task_id=b1_task.task_id,
+            actor=requester,
+            reason_code="synthetic_test_denied",
+        )
+        db.commit()
+        assert denied.state == "denied"
+    assert b1_task.client_task_ref == plan.client_task_ref
+    assert b1_task.result.get("boundary") != "b2_pep"
+
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        first_gate = _tool_json(await session.call_tool("files_mkdir", args))
+        assert first_gate["status"] == "awaiting_confirmation"
+        assert first_gate["task_id"] != b1_task.task_id
+        assert "previous_attempt" not in first_gate
+        _confirm_on_trusted_page(
+            engine,
+            first_gate["task_id"],
+            first_gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        failed = await session.call_tool("files_mkdir", args)
+        assert failed.is_error is True
+        assert _task(engine, first_gate["task_id"]).state == "failed"
+
+        # The B2 terminal predecessor is still reported; the B1 task is not.
+        retry_gate = _tool_json(await session.call_tool("files_mkdir", args))
+        assert retry_gate["status"] == "awaiting_confirmation"
+        assert retry_gate["task_id"] != first_gate["task_id"]
+        assert retry_gate["previous_attempt"] == {
+            "task_id": first_gate["task_id"],
+            "state": "failed",
+        }
     await adapter.aclose()
