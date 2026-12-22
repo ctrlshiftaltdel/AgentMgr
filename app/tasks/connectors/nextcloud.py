@@ -1344,6 +1344,12 @@ def open_write_task(
                 session,
                 employee_id=actor.employee_id,
                 company_id=actor.company_id,
+                capability=effective.capability,
+                policy_context={
+                    "capability": effective.capability,
+                    "rule": rule,
+                    "policy": policy,
+                },
             )
             if approver is None:
                 # Frozen task error code (app/tasks/errors.py): the independent

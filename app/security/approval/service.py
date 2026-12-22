@@ -1299,7 +1299,12 @@ class TrustedGovernanceService:
             self._commit_quietly(session)
             status_code = (
                 403
-                if reason in {"self_approval_forbidden", "separation_of_duties_violation"}
+                if reason
+                in {
+                    "self_approval_forbidden",
+                    "separation_of_duties_violation",
+                    "task_approver_unresolved",
+                }
                 else 409
             )
             return reject(reason, status_code)

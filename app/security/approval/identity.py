@@ -35,6 +35,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.rest.principal import TrustedActor
+from app.identity.authorization import has_business_approval_authority
 from app.identity.models import EmployeeChannelBinding
 from app.tasks.models import Task, TaskConfirmation
 
@@ -175,6 +176,18 @@ def approval_eligibility(actor: TrustedActor, task: Task) -> str | None:
         and actor.principal_id != task.approver_principal_id
     ):
         return "separation_of_duties_violation"
+    if not actor.governance.is_active:
+        return "task_approver_unresolved"
+    capability = (
+        (task.requested_capabilities or [None])[0]
+        if task.requested_capabilities
+        else None
+    )
+    if not has_business_approval_authority(
+        actor.governance.effective_permissions,
+        capability=capability,
+    ):
+        return "task_approver_unresolved"
     return None
 
 

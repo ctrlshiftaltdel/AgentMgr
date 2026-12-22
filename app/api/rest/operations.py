@@ -196,20 +196,26 @@ def _policy_requires_approval(
 
 
 def _resolve_approver(
-    session: Session, actor: TrustedActor
+    session: Session,
+    actor: TrustedActor,
+    *,
+    capability: str | None = None,
 ) -> GovernancePrincipal | None:
-    """Resolve an independent approver from the directory, never from input.
+    """Resolve an independent, qualified approver, never from input.
 
     The rule lives in the shared module :mod:`app.identity.approver_resolution`
     so the B1 surface and the B2 Nextcloud execution boundary (Issue #113) use
-    one copy: the actor's same-company manager, then any active employee in the
-    same company holding an existing management/finance/administration role,
-    always excluding the actor.  ``None`` fails closed.
+    one copy: the actor's same-company manager only when qualified, then any
+    active same-company employee with an effective business approval/review
+    permission for the capability's domain, always excluding the actor.
+    ``None`` fails closed.
     """
     return resolve_approver(
         session,
         employee_id=actor.employee_id,
         company_id=actor.governance.company_id,
+        capability=capability,
+        policy_context={"capability": capability},
     )
 
 
@@ -337,7 +343,7 @@ def submit_task(
     _rate_limit(OPERATION_SUBMIT, actor)
     capability = request.requested_capabilities[0]
     approver = (
-        _resolve_approver(session, actor)
+        _resolve_approver(session, actor, capability=capability)
         if actor.governance.company_id is not None
         and _policy_requires_approval(
             session, capability, company_id=actor.governance.company_id

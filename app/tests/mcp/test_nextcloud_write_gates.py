@@ -1265,8 +1265,10 @@ async def test_unresolvable_approver_fails_closed(write_world, engine, monkeypat
     fake = FakeUpstream()
     adapter = make_adapter(fake)
     app = _app(monkeypatch, adapter)
-    # The requester is the sysadmin employee (no manager); every other
-    # approval-eligible employee is deactivated, so no approver resolves.
+    # The requester is a sysadmin-only employee whose direct manager is also
+    # sysadmin-only (no business approval authority).  Every other
+    # approval-capable employee is deactivated, so no approver resolves; the
+    # sysadmin role must never act as a fallback.
     with Session(engine) as db:
         binding = EmployeeChannelBinding(
             employee_id=write_world.admin_id,
@@ -1277,10 +1279,27 @@ async def test_unresolvable_approver_fails_closed(write_world, engine, monkeypat
         )
         db.add(binding)
         from app.db.models.organization import Employee
+        from app.identity.models import EmployeeRole, Role
 
+        requester = db.get(Employee, write_world.admin_id)
         manager = db.get(Employee, write_world.manager_id)
         finance = db.get(Employee, write_world.finance_id)
-        assert manager is not None and finance is not None
+        assert requester is not None and manager is not None and finance is not None
+        sysadmin_role = db.scalar(select(Role).where(Role.name == "sysadmin"))
+        assert sysadmin_role is not None
+        spare_sysadmin = Employee(
+            company_id=requester.company_id,
+            employee_no="E-spare-sysadmin",
+        )
+        db.add(spare_sysadmin)
+        db.flush()
+        db.add(
+            EmployeeRole(
+                employee_id=spare_sysadmin.id,
+                role_id=sysadmin_role.id,
+            )
+        )
+        requester.manager_id = spare_sysadmin.id
         manager.status = "inactive"
         finance.status = "inactive"
         db.commit()
