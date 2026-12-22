@@ -7,7 +7,7 @@
 ## 现状
 
 - **客户端治理入口（B1）**：MCP 工具（`/mcp/`）与对等的 REST 接口（`/governance/...`）共享同一应用服务、PDP/PEP 与授权规则。现有 8 个 `governance.*` 工具：`evaluate_task`、`submit_task`、`get_task`、`list_my_tasks`、`request_confirmation`、`request_approval`、`cancel_task`、`get_result`。
-- **Nextcloud 受治理资源接入（B2）在途**：写操作门禁（Issue #113 / PR #133）尚未合并，真实验收尚未完成；已有能力与边界以 [docs/architecture/](docs/architecture/) 与 [docs/contracts/](docs/contracts/) 为准。
+- **Nextcloud 受治理资源接入（B2）代码已合入主干**：写操作门禁（Issue #113 / PR #133 及加固 PR #144、#145）已合入；通知（#115）、部署与同源反向代理上线（#116–#118）及真实环境端到端验收（#119）尚未完成，不将其表述为已上线生产能力；已有能力与边界以 [docs/architecture/](docs/architecture/) 与 [docs/contracts/](docs/contracts/) 为准。
 - **既有业务模块**：报销等现有业务代码继续维护兼容性、安全修复与数据可读性；设计已冻结其新增业务范围，逐步通过内部适配器接入。
 - 未经验证的能力不在本文档中作为已交付能力陈述。
 

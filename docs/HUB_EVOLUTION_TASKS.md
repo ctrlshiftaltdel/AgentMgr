@@ -101,7 +101,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | `P1A-1` | 为 `tasks`、`execution_grants`、`governance_decisions`、`governance_policy_versions` 及关联表补齐 `company_id` 与索引；历史归属不明记录隔离待核实 | `app/tasks/models.py`、`app/governance/models.py`、`migrations/` | Phase 0 | `upgrade/downgrade/upgrade` 通过；历史记录隔离策略可核查 |
 | `P1A-2` | 强约束跨组织隔离：修复 `_is_privileged()`、`_actor_authorized()` 与执行事实写入入口；服务/运行时主体必须绑定获准组织、任务与执行边界 | `app/tasks/service.py`、`app/governance/` | `P1A-1` | 同组织正例通过；跨组织读写、越权服务写入全部拒绝 |
-| `P1A-3` | 重构审批人解析器：替换 `_resolve_approver()`，移除 `sysadmin` 兜底，主管及候选人均须通过业务审批资格与职责分离检查；**同步核对既有 B1 审批测试夹具** | `app/api/rest/operations.py`、`app/identity/`、`app/tests/` | `P1A-2` | 主管无权、仅有系统管理权、自审及无合格审批人全部阻断 |
+| `P1A-3` | 重构共享审批人解析器（`app/identity/approver_resolution.py`）与 B1/B2/任务服务审批路径，移除 `sysadmin` 兜底，主管及候选人均须通过业务审批资格与职责分离检查；**同步核对既有 B1/B2 审批测试夹具**（含 `app/tests/mcp/test_nextcloud_write_gates.py`、`app/tests/rest/`、`app/tests/mcp/`） | `app/identity/approver_resolution.py`、`app/identity/authorization.py`、`app/api/rest/operations.py`、`app/tasks/connectors/nextcloud.py`、`app/tasks/service.py`、`app/tests/` | `P1A-2` | 主管无权、仅有系统管理权、自审、跨组织及无合格审批人全部阻断；审批落库前复核资格 |
 
 ### Phase 1B · 服务目录与策略
 
@@ -150,3 +150,4 @@ flowchart LR
 1. **防令牌撤销与派发死锁（Phase 1C / 2）**：现有 `start_attempt` / `recheck_execution` 先锁 `Task`。发包复核必须**先无锁读取**关联的 `plan_id` / `step_id` / `operation_id` / `token_id`，再严格按 `Plan → Step → 业务操作记录 → 授权来源 → Task → TaskLease` 顺序加锁，禁止持有 `Task` 锁反向申请上层或授权来源锁。
 2. **确认重签转换联动（Phase 3）**：新增 `queued → awaiting_confirmation` 时，同步升级状态机次版本、通过 Alembic 更新 `task_events.event_type` 的 `CHECK` 约束、回退时显式置 `task.grant_status = 'revoked'`；守卫按“无未关闭 attempt 且当前确认未消费”判定（不要写死 `attempt == 0`），以兼容 T65 重试后再入队场景。
 3. **10 步上限提示口径（Phase 4）**：错误文案与界面提示明确为“**展开后的受控调用步数上限**”（含需独立授权的预览、写入与读回），避免用户误解为业务动作数。
+4. **Web 确认渠道绑定抽象（Phase 3 / P3-2）**：`app/tasks/service.py::web_channel_binding_for_task()` 当前对所有 `sla.confirmation_channel == "web"` 的任务硬编码要求唯一 `nextcloud` 活跃且已核验的绑定。扩展 Hub 受信交互页面前，须将其从 Nextcloud 专属绑定抽象为按服务/认证来源分发，避免拒收非 Nextcloud 服务的 Web 确认，同时保留既有 Nextcloud B2 精确匹配契约（该耦合点随 PR #133/#144/#145 合入主干而引入）。
