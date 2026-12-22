@@ -1,0 +1,377 @@
+"""Pure contract normalization and hashing tests (no database, no network)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+
+import pytest
+
+from app.dispatch.catalog.contract import (
+    CANONICALIZATION_VERSION,
+    CONTRACT_HASH_ALGORITHM,
+    build_service_contract_document,
+    canonical_json_bytes,
+    contract_hash,
+    hash_capability_contract,
+    hash_service_contract,
+    normalize_capability_declaration,
+    normalize_service_declaration,
+)
+from app.dispatch.catalog.errors import CatalogError
+from app.tests.dispatch.helpers import (
+    FakeResolver,
+    capability_declaration,
+    copy_declaration,
+    service_declaration,
+)
+
+_HEX64 = re.compile(r"^[a-f0-9]{64}$")
+
+
+class _AcceptAllResolver(FakeResolver):
+    """Resolves every whitelisted test host to one constructed global address."""
+
+
+def _service_contract(**overrides):
+    resolver = _AcceptAllResolver()
+    normalized = normalize_service_declaration(
+        service_declaration(**overrides), resolver=resolver
+    )
+    return normalized
+
+
+def test_canonical_json_ignores_key_order_and_whitespace() -> None:
+    first = json.loads('{"b": 2, "a": {"y": [3, 4], "x": "值"}}')
+    second = json.loads(
+        '{\n  "a": {"x": "值", "y": [3, 4]},\n  "b": 2\n}'
+    )
+    assert canonical_json_bytes(first) == canonical_json_bytes(second)
+    assert canonical_json_bytes(first) == '{"a":{"x":"值","y":[3,4]},"b":2}'.encode(
+        "utf-8"
+    )
+    assert contract_hash(first) == contract_hash(second)
+
+
+def test_service_hash_is_64_lowercase_hex_and_order_insensitive() -> None:
+    resolver = FakeResolver()
+    first = normalize_service_declaration(
+        service_declaration(), resolver=resolver
+    )
+    reordered = service_declaration()
+    reordered = dict(reversed(list(reordered.items())))
+    omitted_nulls = service_declaration()
+    omitted_nulls.pop("oauth_discovery_url")
+    omitted_nulls.pop("callback_url")
+    omitted_nulls.pop("webhook_url")
+    second = normalize_service_declaration(omitted_nulls, resolver=resolver)
+    third = normalize_service_declaration(reordered, resolver=resolver)
+    assert first == second == third
+    digest = hash_service_contract(first)
+    assert _HEX64.fullmatch(digest)
+    assert digest == digest.lower()
+    assert CONTRACT_HASH_ALGORITHM == "sha256"
+    assert CANONICALIZATION_VERSION == "dispatch-contract-v1"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"service_key": "other_service"},
+        {"name": "Other Name"},
+        {"transport_protocol": "mcp_streamable_http"},
+        {"endpoint_url": "https://docs.example.com/v2"},
+        {"oauth_discovery_url": "https://api.example.com/.well-known"},
+        {"callback_url": "https://api.example.com/callback"},
+        {"webhook_url": "https://api.example.com/webhook"},
+        {"auth_mode": "api_key_header"},
+        {"driver_kind": "mcp_streamable_http"},
+        {
+            "egress_policy": {
+                **service_declaration()["egress_policy"],
+                "allowed_ports": [8443],
+            }
+        },
+    ],
+)
+def test_service_contract_hash_changes_for_every_field(overrides) -> None:
+    baseline = _service_contract()
+    changed = _service_contract(**overrides)
+    assert hash_service_contract(baseline) != hash_service_contract(changed)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "endpoint_url": "https://docs.example.com/v2",
+        },
+        {"transport_protocol": "mcp_streamable_http"},
+        {"auth_mode": "api_key_header"},
+        {"driver_kind": "mcp_streamable_http"},
+        {
+            "egress_policy": {
+                **service_declaration()["egress_policy"],
+                "allow_redirects": True,
+            }
+        },
+    ],
+)
+def test_capability_hash_changes_when_service_contract_field_changes(overrides) -> None:
+    service = _service_contract()
+    changed_service = _service_contract(**overrides)
+    capability = normalize_capability_declaration(capability_declaration())
+    base = hash_capability_contract(
+        service_contract=service,
+        tool_contract_id="expense.read",
+        tool_contract_version="1.0.0",
+        declaration=capability,
+    )
+    changed = hash_capability_contract(
+        service_contract=changed_service,
+        tool_contract_id="expense.read",
+        tool_contract_version="1.0.0",
+        declaration=capability,
+    )
+    assert _HEX64.fullmatch(base)
+    assert base != changed
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda d: d["input_schema"]["properties"]["claim_id"].update(
+            {"type": "integer"}
+        ),
+        lambda d: d["output_schema"]["properties"]["status"].update(
+            {"description": "changed"}
+        ),
+        lambda d: d["request_template"].update({"method": "POST"}),
+        lambda d: d["request_template"].update({"path": "/expenses/v2"}),
+        lambda d: d["response_size_limit"].update({"max_bytes": 131072}),
+        lambda d: d["risk"].update({"level": "high"}),
+        lambda d: d["risk"].update({"side_effects": ["read_only", "write"]}),
+        lambda d: d["required_permissions"].append("expense.write"),
+        lambda d: d.update({"confirmation_policy": "confirm"}),
+        lambda d: d["timeout"].update({"seconds": 60}),
+        lambda d: d["budget"].update({"max_calls": 2}),
+        lambda d: d["hooks"]["verification"].update(
+            {"strategy": "semantic_compare"}
+        ),
+        lambda d: d.update(
+            {
+                "compensation": {
+                    "tool_contract_id": "expense.refund",
+                    "tool_contract_version": "1.0.0",
+                }
+            }
+        ),
+        lambda d: d["direct_bypass_risk"].update(
+            {"description": "other bypass description"}
+        ),
+    ],
+    ids=[
+        "input_schema",
+        "output_schema",
+        "request_method",
+        "request_path",
+        "response_limit",
+        "risk_level",
+        "risk_side_effects",
+        "required_permissions",
+        "confirmation_policy",
+        "timeout",
+        "budget",
+        "hooks",
+        "compensation",
+        "direct_bypass_risk",
+    ],
+)
+def test_capability_hash_changes_for_every_declaration_field(mutator) -> None:
+    service = _service_contract()
+    baseline_declaration = normalize_capability_declaration(capability_declaration())
+    changed_raw = copy_declaration(capability_declaration())
+    mutator(changed_raw)
+    changed_declaration = normalize_capability_declaration(changed_raw)
+    base = hash_capability_contract(
+        service_contract=service,
+        tool_contract_id="expense.read",
+        tool_contract_version="1.0.0",
+        declaration=baseline_declaration,
+    )
+    changed = hash_capability_contract(
+        service_contract=service,
+        tool_contract_id="expense.read",
+        tool_contract_version="1.0.0",
+        declaration=changed_declaration,
+    )
+    assert base != changed
+
+
+def test_capability_hash_changes_for_identifier_and_version() -> None:
+    service = _service_contract()
+    declaration = normalize_capability_declaration(capability_declaration())
+    base = hash_capability_contract(
+        service_contract=service,
+        tool_contract_id="expense.read",
+        tool_contract_version="1.0.0",
+        declaration=declaration,
+    )
+    other_id = hash_capability_contract(
+        service_contract=service,
+        tool_contract_id="expense.submit",
+        tool_contract_version="1.0.0",
+        declaration=declaration,
+    )
+    other_version = hash_capability_contract(
+        service_contract=service,
+        tool_contract_id="expense.read",
+        tool_contract_version="1.0.1",
+        declaration=declaration,
+    )
+    assert len({base, other_id, other_version}) == 3
+
+
+def test_service_contract_document_includes_egress_and_endpoints() -> None:
+    normalized = _service_contract(
+        oauth_discovery_url="https://api.example.com/discovery"
+    )
+    document = build_service_contract_document(normalized)
+    assert document["endpoints"]["endpoint_url"] == "https://api.example.com/v1"
+    assert document["endpoints"]["oauth_discovery_url"] == (
+        "https://api.example.com/discovery"
+    )
+    assert document["auth"] == {
+        "auth_mode": "oauth2_client_credentials",
+        "driver_kind": "http_template",
+    }
+    assert document["egress_policy"] == normalized["egress_policy"]
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "service_key",
+        "name",
+        "transport_protocol",
+        "endpoint_url",
+        "auth_mode",
+        "driver_kind",
+        "egress_policy",
+    ],
+)
+def test_service_declaration_missing_field_is_rejected(missing_field) -> None:
+    raw = service_declaration()
+    raw.pop(missing_field)
+    with pytest.raises(CatalogError) as excinfo:
+        normalize_service_declaration(raw, resolver=FakeResolver())
+    assert excinfo.value.code == "invalid_declaration"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "code"),
+    [
+        ({"transport_protocol": "grpc"}, "unsupported_transport_protocol"),
+        ({"auth_mode": "magic_token"}, "unsupported_auth_mode"),
+        ({"driver_kind": "shell"}, "unsupported_driver_kind"),
+        ({"service_key": "BadKey"}, "invalid_declaration"),
+        ({"unknown_field": "x"}, "invalid_declaration"),
+    ],
+)
+def test_service_declaration_invalid_values_are_rejected(overrides, code) -> None:
+    with pytest.raises(CatalogError) as excinfo:
+        normalize_service_declaration(service_declaration(**overrides), resolver=FakeResolver())
+    assert excinfo.value.code == code
+
+
+@pytest.mark.parametrize(
+    "url_field",
+    ["endpoint_url", "oauth_discovery_url", "callback_url", "webhook_url"],
+)
+def test_every_service_url_field_is_validated(url_field) -> None:
+    overrides = {url_field: "https://forbidden.example.net/hook"}
+    with pytest.raises(CatalogError) as excinfo:
+        normalize_service_declaration(
+            service_declaration(**overrides), resolver=FakeResolver()
+        )
+    assert excinfo.value.code == "egress_host_denied"
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "input_schema",
+        "output_schema",
+        "request_template",
+        "response_size_limit",
+        "risk",
+        "required_permissions",
+        "confirmation_policy",
+        "timeout",
+        "budget",
+        "hooks",
+        "direct_bypass_risk",
+    ],
+)
+def test_capability_declaration_missing_field_is_rejected(missing_field) -> None:
+    raw = capability_declaration()
+    raw.pop(missing_field)
+    with pytest.raises(CatalogError) as excinfo:
+        normalize_capability_declaration(raw)
+    assert excinfo.value.code == "invalid_declaration"
+
+
+def test_capability_compensation_is_optional_and_normalized() -> None:
+    raw = capability_declaration()
+    raw.pop("compensation")
+    normalized = normalize_capability_declaration(raw)
+    assert normalized["compensation"] is None
+    explicit = capability_declaration(compensation=None)
+    assert normalize_capability_declaration(explicit) == normalized
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda d: d["input_schema"].pop("type"),
+        lambda d: d["input_schema"].update({"type": "banana"}),
+        lambda d: d["input_schema"].update({"required": ["missing_prop"]}),
+        lambda d: d["input_schema"].update({"properties": "not-a-map"}),
+        lambda d: d["input_schema"].update({"unknown_keyword": True}),
+        lambda d: d["output_schema"].update({"items": {"type": "string"}}),
+        lambda d: d["request_template"].update({"method": "TRACE"}),
+        lambda d: d["request_template"].update({"path": "https://evil.example.net"}),
+        lambda d: d["request_template"].update({"path": "//evil.example.net"}),
+        lambda d: d["request_template"].update({"path": "/../secret"}),
+        lambda d: d["response_size_limit"].update({"max_bytes": 0}),
+        lambda d: d["response_size_limit"].update({"max_bytes": 1.5}),
+        lambda d: d["risk"].update({"level": "extreme"}),
+        lambda d: d["risk"].update({"side_effects": [""]}),
+        lambda d: d.update({"required_permissions": ["Expense Read"]}),
+        lambda d: d.update({"required_permissions": ["a", "a"]}),
+        lambda d: d.update({"confirmation_policy": "auto"}),
+        lambda d: d["timeout"].update({"seconds": 0}),
+        lambda d: d["timeout"].update({"seconds": 1000000}),
+        lambda d: d["budget"].update({"max_calls": 0}),
+        lambda d: d["hooks"].pop("verification"),
+        lambda d: d.update({"hooks": {"verification": {}, "idempotency": {"a": 1}, "reconciliation": {"b": 2}}}),
+        lambda d: d.update(
+            {
+                "compensation": {
+                    "tool_contract_id": "expense.refund",
+                    "tool_contract_version": "v1",
+                }
+            }
+        ),
+        lambda d: d["direct_bypass_risk"].pop("declared"),
+        lambda d: d["direct_bypass_risk"].update({"description": ""}),
+        lambda d: d.update({"unexpected": True}),
+    ],
+)
+def test_capability_declaration_invalid_structures_are_rejected(mutator) -> None:
+    raw = copy_declaration(capability_declaration())
+    mutator(raw)
+    with pytest.raises(CatalogError) as excinfo:
+        normalize_capability_declaration(raw)
+    assert excinfo.value.code == "invalid_declaration"
