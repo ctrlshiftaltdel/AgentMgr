@@ -38,7 +38,6 @@ from app.api.rest.models import (
     SubmitTaskRequest,
 )
 from app.api.rest.principal import TrustedActor
-from app.db.models.organization import Employee
 from app.governance import service as governance_service
 from app.governance.pdp import DENY_ALL_EVIDENCE, EvaluationRequest
 from app.governance.policies import (
@@ -49,9 +48,8 @@ from app.governance.policies import (
 from app.governance.principal import (
     GovernancePrincipal,
     audit_actor_id,
-    resolve_employee_principal,
 )
-from app.identity.models import EmployeeRole, Role
+from app.identity.approver_resolution import resolve_approver
 from app.tasks import service as task_service
 from app.tasks.errors import TaskError
 from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskConfirmation
@@ -198,47 +196,17 @@ def _resolve_approver(
 ) -> GovernancePrincipal | None:
     """Resolve an independent approver from the directory, never from input.
 
-    Preference order: the actor's manager, then any active employee in the same
-    company holding an existing management/finance/administration role.  The
-    actor is always excluded, so self-approval cannot be constructed by the
-    client, and the manager shortcut is company-scoped so a cross-company
-    manager can never become the approver.  ``None`` is honest: a policy that
-    requires approval then fails closed instead of inventing an approver.
+    The rule lives in the shared module :mod:`app.identity.approver_resolution`
+    so the B1 surface and the B2 Nextcloud execution boundary (Issue #113) use
+    one copy: the actor's same-company manager, then any active employee in the
+    same company holding an existing management/finance/administration role,
+    always excluding the actor.  ``None`` fails closed.
     """
-    employee = session.get(Employee, actor.employee_id)
-    if employee is not None and employee.manager_id is not None:
-        manager = session.get(Employee, employee.manager_id)
-        if (
-            manager is not None
-            and manager.status == "active"
-            and manager.id != actor.employee_id
-            and manager.company_id == actor.governance.company_id
-        ):
-            try:
-                return resolve_employee_principal(session, manager.id)
-            except GovernanceError:
-                pass
-
-    if actor.governance.company_id is None:
-        return None
-    rows = session.scalars(
-        select(Employee.id)
-        .join(EmployeeRole, EmployeeRole.employee_id == Employee.id)
-        .join(Role, Role.id == EmployeeRole.role_id)
-        .where(
-            Employee.company_id == actor.governance.company_id,
-            Employee.status == "active",
-            Employee.id != actor.employee_id,
-            Role.name.in_(("manager", "finance_lead", "sysadmin")),
-        )
-        .order_by(Employee.id)
-    ).all()
-    for employee_id in rows:
-        try:
-            return resolve_employee_principal(session, employee_id)
-        except GovernanceError:
-            continue
-    return None
+    return resolve_approver(
+        session,
+        employee_id=actor.employee_id,
+        company_id=actor.governance.company_id,
+    )
 
 
 def _record_submission_rejection(

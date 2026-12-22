@@ -509,38 +509,35 @@ async def test_b2_internal_token_and_missing_credentials_are_rejected_with_synth
 
 
 @pytest.mark.anyio
-async def test_b2_write_tools_and_preview_are_rejected_without_reaching_upstream(
+async def test_b2_unmatched_capabilities_are_rejected_without_reaching_upstream(
     b2_world, engine, monkeypatch
 ):
+    """Issue #113: writes are gated (not refused at the surface); still refused
+    pre-task, without any upstream call: unpublished tools, capabilities
+    outside the session's allowed set, and a non-boolean confirm flag."""
     _base_env(monkeypatch)
     fake = FakeUpstream()
     adapter = make_adapter(fake)
     app = _app(monkeypatch, adapter)
     async with open_b2_session(app, headers=B2_BASIC) as session:
-        confirmed = await session.call_tool(
-            "files_mkdir", {"path": "/synthetic", "confirm": True}
-        )
-        assert confirmed.is_error is True
-        assert _tool_error_code(confirmed) == "read_only_surface"
-        preview = await session.call_tool("files_mkdir", {"path": "/synthetic"})
-        assert preview.is_error is True
-        assert _tool_error_code(preview) == "read_only_surface"
-        share = await session.call_tool("files_share", {"path": "/synthetic"})
-        assert share.is_error is True
-        assert _tool_error_code(share) == "read_only_surface"
         unpublished = await session.call_tool("files_read", {"path": "/synthetic"})
         assert unpublished.is_error is True
         assert _tool_error_code(unpublished) == "capability_not_granted"
         unauthorized_module = await session.call_tool("logs_list", {})
         assert unauthorized_module.is_error is True
         assert _tool_error_code(unauthorized_module) == "capability_not_granted"
+        bad_confirm = await session.call_tool(
+            "files_mkdir", {"path": "/synthetic", "confirm": "yes"}
+        )
+        assert bad_confirm.is_error is True
+        assert _tool_error_code(bad_confirm) == "confirm_flag_invalid"
     assert not any(item["rpc_method"] == "tools/call" for item in fake.received)
     with Session(engine) as db:
         assert list(db.scalars(select(Task))) == []
     denial_audits = _audit_rows(engine, "nextcloud.tool_call.denied")
     assert {row.details["outcome_code"] for row in denial_audits} == {
-        "read_only_surface",
         "capability_not_granted",
+        "confirm_flag_invalid",
     }
     await adapter.aclose()
 
