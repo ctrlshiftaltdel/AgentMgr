@@ -29,10 +29,18 @@ __all__ = [
     "REPLY_NOT_READY",
     "REPLY_OK",
     "REPLY_SEND_FAILED",
+    "SEND_FAILED",
+    "SEND_NO_CONTEXT",
+    "SEND_NOT_LOGGED_IN",
+    "SEND_NOT_READY",
+    "SEND_OK",
+    "SEND_SESSION_EXPIRED",
     "ReplyResult",
+    "SendResult",
     "WeChatBotAdapter",
     "WeChatSdk",
     "WeChatSdkError",
+    "WeChatSender",
 ]
 
 #: 回复成功。
@@ -43,6 +51,19 @@ REPLY_NO_CONTEXT = "reply_no_context"
 REPLY_SEND_FAILED = "reply_send_failed"
 #: 适配器尚未登录 / 尚未构建 bot。
 REPLY_NOT_READY = "reply_not_ready"
+
+#: 主动发送成功（治理通知渠道稳定码）。
+SEND_OK = "wechat_ok"
+#: 尚未构建 bot / 尚未登录。
+SEND_NOT_READY = "wechat_not_ready"
+#: 冷用户：SDK 没有该用户的 context_token。
+SEND_NO_CONTEXT = "wechat_no_context"
+#: 未登录（``_require_creds`` 的 ``RuntimeError``）或 ``AuthError``。
+SEND_NOT_LOGGED_IN = "wechat_not_logged_in"
+#: ``ApiError.is_session_expired``（errcode ``-14``）。
+SEND_SESSION_EXPIRED = "wechat_session_expired"
+#: 其它一切发送失败（含 SDK 导入失败）。
+SEND_FAILED = "wechat_send_failed"
 
 MessageHandler = Callable[[Any], Awaitable[str | None] | str | None]
 
@@ -63,6 +84,14 @@ class ReplyResult:
     code: str
 
 
+@dataclass(frozen=True)
+class SendResult:
+    """一次主动发送尝试的结果；``code`` 是稳定码，不含消息正文或用户标识。"""
+
+    ok: bool
+    code: str
+
+
 @runtime_checkable
 class WeChatSdk(Protocol):
     """Bridge 需要的 SDK 能力（假实现只需这四个方法）。"""
@@ -78,6 +107,21 @@ class WeChatSdk(Protocol):
 
     def stop(self) -> None:
         ...
+
+
+@runtime_checkable
+class WeChatSender(Protocol):
+    """主动发送能力（治理通知渠道使用；假实现只需 ``send_text``）。"""
+
+    async def send_text(self, user_id: str, text: str) -> SendResult:
+        ...
+
+
+def _import_send_errors() -> tuple[type[Exception], type[Exception], type[Exception]]:
+    """延迟导入主动发送的错误类型（保持 SDK 运行时导入纪律）。"""
+    from wechatbot.errors import ApiError, AuthError, NoContextError
+
+    return NoContextError, ApiError, AuthError
 
 
 def _import_sdk() -> tuple[Any, type[Exception], type[Exception]]:
@@ -182,6 +226,53 @@ class WeChatBotAdapter:
         except Exception:  # noqa: BLE001 - 发送边界统一稳定失败
             return ReplyResult(False, REPLY_SEND_FAILED)
         return ReplyResult(True, REPLY_OK)
+
+    async def send_text(self, user_id: str, text: str) -> SendResult:
+        """主动向已存在 context 的用户发送文本，失败一律映射为稳定码。
+
+        ``NoContextError``（冷用户）的异常文本含渠道用户标识，``RuntimeError`` /
+        ``AuthError`` / ``ApiError`` 等也可能携带内部细节：本方法只记录稳定码与
+        异常类型名，绝不记录异常文本、消息正文或用户标识。
+        """
+        if self._bot is None:
+            return SendResult(False, SEND_NOT_READY)
+        try:
+            no_context_error, api_error, auth_error = _import_send_errors()
+        except Exception:  # noqa: BLE001 - 导入失败也只是稳定失败
+            return SendResult(False, SEND_FAILED)
+        try:
+            await self._bot.send(user_id, text)
+        except no_context_error as exc:
+            self._log_send_failure(SEND_NO_CONTEXT, exc)
+            return SendResult(False, SEND_NO_CONTEXT)
+        except api_error as exc:
+            code = (
+                SEND_SESSION_EXPIRED
+                if getattr(exc, "is_session_expired", False)
+                else SEND_FAILED
+            )
+            self._log_send_failure(code, exc)
+            return SendResult(False, code)
+        except auth_error as exc:
+            self._log_send_failure(SEND_NOT_LOGGED_IN, exc)
+            return SendResult(False, SEND_NOT_LOGGED_IN)
+        except RuntimeError as exc:
+            # SDK ``_require_creds`` raises RuntimeError("Not logged in ...").
+            self._log_send_failure(SEND_NOT_LOGGED_IN, exc)
+            return SendResult(False, SEND_NOT_LOGGED_IN)
+        except Exception as exc:  # noqa: BLE001 - 发送边界统一稳定失败
+            self._log_send_failure(SEND_FAILED, exc)
+            return SendResult(False, SEND_FAILED)
+        return SendResult(True, SEND_OK)
+
+    @staticmethod
+    def _log_send_failure(code: str, exc: BaseException) -> None:
+        # Stable code + exception type only: exception text carries user ids.
+        logger.warning(
+            "wechat_send_failed code=%s exception=%s",
+            code,
+            type(exc).__name__,
+        )
 
     async def login(self) -> None:
         """执行/复用 QR 登录（仅交互式 owner 会话应调用）。"""

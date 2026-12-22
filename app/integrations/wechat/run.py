@@ -1,8 +1,10 @@
-"""``python -m app.integrations.wechat`` 本地入口（B1）。
+"""``python -m app.integrations.wechat`` 本地入口（B1 + 治理通知投递）。
 
 两种模式：
 
-* ``serve``（默认）：读取受限凭据、注册只读消息处理器、进入长轮询；
+* ``serve``（默认）：读取受限凭据、注册只读消息处理器、登录、启动治理通知投递
+  Worker（与长轮询共享同一个 ``WeChatBotAdapter`` 进程内 context token 表），
+  然后进入长轮询；
 * ``login``：由所有者在本机交互式终端完成 QR 登录并写入凭据。
 
 失败关闭：配置缺失、凭据文件缺失或权限过宽、非交互式终端环境下的 QR 需求，都会
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import os
 import stat
@@ -26,6 +29,8 @@ from app.integrations.wechat.config import (
     WeChatConfigError,
     config_from_env,
 )
+from app.integrations.wechat.notification_channel import build_channel
+from app.integrations.wechat.notification_worker import GovernanceNotificationWorker
 from app.integrations.wechat.sdk import WeChatBotAdapter, WeChatSdkError
 
 __all__ = ["main"]
@@ -86,8 +91,29 @@ def _serve(config: WeChatBridgeConfig) -> int:
         sdk=sdk,
     )
     bridge.install()
+    channel = build_channel("weixin", sdk=sdk)
+    worker = GovernanceNotificationWorker(
+        session_factory=SessionLocal,
+        channel=channel,
+        company_id=config.company_id,
+        poll_seconds=config.notify_poll_seconds,
+        batch_size=config.notify_batch_size,
+    )
+
+    async def _run_service() -> None:
+        # The delivery loop must share this process's single bot instance:
+        # SDK context tokens live only in process memory (cold users have none).
+        await sdk.login()
+        delivery_task = asyncio.create_task(worker.run())
+        try:
+            await sdk.start()
+        finally:
+            delivery_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await delivery_task
+
     try:
-        asyncio.run(sdk.start())
+        asyncio.run(_run_service())
     except KeyboardInterrupt:
         sdk.stop()
         return 0
@@ -119,14 +145,20 @@ def _login(config: WeChatBridgeConfig) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m app.integrations.wechat",
-        description="WeChat B1 local bridge (messages/identity/dedupe only)",
+        description=(
+            "WeChat B1 local bridge (messages/identity/dedupe) with "
+            "governance notification delivery (best effort)"
+        ),
     )
     parser.add_argument(
         "command",
         nargs="?",
         choices=("serve", "login"),
         default="serve",
-        help="serve (default) or interactive QR login",
+        help=(
+            "serve (default: long poll + notification delivery) or "
+            "interactive QR login"
+        ),
     )
     args = parser.parse_args(argv)
 
