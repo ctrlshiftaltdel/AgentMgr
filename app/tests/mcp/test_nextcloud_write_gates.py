@@ -2215,3 +2215,148 @@ async def test_revoked_grant_on_queued_write_call_denies_without_forwarding(
         }
     assert _forwarded_calls(fake) == []
     await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# E2：plan_state 属于别人 / 别的任务
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_other_requesters_plan_state_is_isolated_and_stale_plan_is_zero_write(
+    write_world, engine, monkeypatch
+):
+    """E2：另一名有绑定的员工拿着别人的 plan_state 只能得到自己的新门禁与零写入结果。"""
+    _base_env(monkeypatch)
+    fake = PlanChangeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {
+        "path": "/x",
+        "with": "user:synthetic-recipient",
+        "plan_state": PLAN_OLD,
+        "confirm": True,
+    }
+    with Session(engine) as db:
+        manager_binding = db.scalar(
+            select(EmployeeChannelBinding).where(
+                EmployeeChannelBinding.employee_id == write_world.org.manager.id,
+                EmployeeChannelBinding.channel_type == "nextcloud",
+            )
+        )
+        assert manager_binding is not None
+        manager_binding_id = manager_binding.id
+    manager_headers = {"Authorization": "Bearer synthetic-second-token"}
+    async with open_b2_session(app, headers=B2_BASIC) as employee_session:
+        employee_gate = _tool_json(
+            await employee_session.call_tool("files_share", args)
+        )
+        employee_task = _task(engine, employee_gate["task_id"])
+        assert employee_task.state == "awaiting_confirmation"
+        employee_revision = employee_task.state_revision
+        assert _confirmation(engine, employee_gate["confirmation_id"]).channel_binding == {
+            "channel": "web",
+            "channel_identity_ref": f"chan_nc_{write_world.requester_binding_id}",
+        }
+
+        # Switch the upstream identity to a second employee who also has a
+        # verified Nextcloud binding and replays the exact same confirm call.
+        fake.accepted_authorization = "Bearer synthetic-second-token"
+        fake.user_id = SECOND_UID
+        transport = httpx2.ASGITransport(app=app, client=("127.0.0.1", 43210))
+        async with httpx2.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8000",
+            headers=manager_headers,
+        ) as manager_http:
+            async with streamable_http_client(
+                "http://127.0.0.1:8000/apps/mcp/", http_client=manager_http
+            ) as streams:
+                async with ClientSession(streams[0], streams[1]) as manager_session:
+                    await manager_session.initialize()
+                    manager_gate = _tool_json(
+                        await manager_session.call_tool("files_share", args)
+                    )
+                    assert manager_gate["status"] == "awaiting_confirmation"
+                    assert manager_gate["gate"] == "confirmation"
+                    assert manager_gate["task_id"] != employee_gate["task_id"]
+                    assert (
+                        manager_gate["confirmation_id"]
+                        != employee_gate["confirmation_id"]
+                    )
+                    manager_task = _task(engine, manager_gate["task_id"])
+                    assert manager_task.requester_employee_id == (
+                        write_world.org.manager.id
+                    )
+                    manager_confirmation = _confirmation(
+                        engine, manager_gate["confirmation_id"]
+                    )
+                    assert manager_confirmation.task_id == manager_task.task_id
+                    assert manager_confirmation.channel_binding == {
+                        "channel": "web",
+                        "channel_identity_ref": f"chan_nc_{manager_binding_id}",
+                    }
+                    # The first requester's task and confirmation are untouched.
+                    assert _task(engine, employee_gate["task_id"]).state == (
+                        "awaiting_confirmation"
+                    )
+                    assert _confirmation(
+                        engine, employee_gate["confirmation_id"]
+                    ).status == "pending"
+                    assert _forwarded_calls(fake) == []
+
+                    # The second employee satisfies their own gates (trusted
+                    # page confirmation + independent approval), then forwards.
+                    _confirm_on_trusted_page(
+                        engine,
+                        manager_task.task_id,
+                        manager_gate["confirmation_id"],
+                        employee_id=write_world.org.manager.id,
+                    )
+                    waiting = _task(engine, manager_task.task_id)
+                    assert waiting.state == "awaiting_approval"
+                    assert waiting.approver_employee_id == write_world.finance_id
+                    _approve_on_trusted_page(
+                        engine,
+                        manager_task.task_id,
+                        employee_id=write_world.finance_id,
+                    )
+                    assert _task(engine, manager_task.task_id).state == "queued"
+
+                    result = await manager_session.call_tool("files_share", args)
+                    assert result.is_error is False, _tool_text(result)
+                    doc = _tool_json(result)
+                    assert doc["plan_changed"] is True
+                    assert doc["plan_state"] == PLAN_NEW
+                    assert doc["status"] == "awaiting_confirmation"
+                    assert doc["task_id"] != manager_task.task_id
+                    failed = _task(engine, manager_task.task_id)
+                    assert failed.state == "failed"
+                    assert failed.result["error_code"] == "upstream_plan_changed"
+                    assert failed.result["plan_changed"] is True
+
+                    # Zero write: only the second employee's stale confirm
+                    # reached the upstream; it returned a new plan envelope.
+                    forwarded = _forwarded_calls(fake)
+                    assert len(forwarded) == 1
+                    forwarded_body = json.loads(forwarded[0]["body"])
+                    assert forwarded_body["params"]["name"] == "files_share"
+                    assert forwarded_body["params"]["arguments"] == args
+                    with Session(engine) as db:
+                        assert (
+                            list(
+                                db.scalars(
+                                    select(Task).where(Task.state == "succeeded")
+                                )
+                            )
+                            == []
+                        )
+                    # The first requester's task is completely unaffected.
+                    original_after = _task(engine, employee_gate["task_id"])
+                    assert original_after.state == "awaiting_confirmation"
+                    assert original_after.state_revision == employee_revision
+                    assert original_after.payload_hash == employee_task.payload_hash
+                    assert _confirmation(
+                        engine, employee_gate["confirmation_id"]
+                    ).status == "pending"
+    await adapter.aclose()
