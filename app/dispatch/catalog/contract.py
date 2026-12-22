@@ -3,7 +3,18 @@
 The hash is computed over the canonical JSON bytes of a *built contract
 document* (never over JSONB read-back text).  Keys are sorted, separators are
 compact, encoding is UTF-8 with ``ensure_ascii=False`` and the payload is
-domain-separated by the canonicalization version.
+domain-separated by the canonicalization version:
+
+    sha256(b"dispatch-contract-v1\\n" + canonical_json(document))
+
+The canonicalizer deliberately rejects **every floating-point value**
+(including finite decimals such as ``1.5``, plus ``NaN``/``Infinity``):
+numeric contract fields (budgets, timeouts, JSON Schema bounds) must be
+expressed as integers so JSONB read-back and hashing are bit-for-bit
+deterministic.  Only JSON-native values are accepted (``None``, ``bool``,
+``int``, ``str``, ``list``, ``dict`` with string keys); bytes, sets,
+non-string keys and arbitrary objects fail closed with
+``invalid_declaration``.
 """
 
 from __future__ import annotations
@@ -14,6 +25,7 @@ import math
 import re
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.dispatch.catalog.egress import (
     EgressResolver,
@@ -33,6 +45,8 @@ __all__ = [
     "SUPPORTED_DRIVER_KINDS",
     "SUPPORTED_TRANSPORT_PROTOCOLS",
     "TOOL_CONTRACT_ID_PATTERN",
+    "TRANSPORT_DRIVER_COMPATIBILITY",
+    "TRANSPORT_ENDPOINT_SCHEMES",
     "build_capability_contract_document",
     "build_service_contract_document",
     "canonical_json_bytes",
@@ -70,6 +84,25 @@ SUPPORTED_DRIVER_KINDS: frozenset[str] = frozenset(
 )
 #: Backwards-friendly alias used in docs/tests.
 DRIVER_KINDS = SUPPORTED_DRIVER_KINDS
+
+#: Cross-field compatibility matrix for service declarations (also documented
+#: on :func:`normalize_service_declaration`):
+#: ``transport_protocol`` determines which endpoint URL schemes are coherent,
+#: and ``driver_kind`` must be compatible with the transport protocol.
+TRANSPORT_ENDPOINT_SCHEMES: dict[str, frozenset[str]] = {
+    "https": frozenset({"https"}),
+    "http": frozenset({"http"}),
+    "mcp_streamable_http": frozenset({"https", "http"}),
+    "mcp_stdio": frozenset({"https", "http"}),
+}
+TRANSPORT_DRIVER_COMPATIBILITY: dict[str, frozenset[str]] = {
+    "https": frozenset({"http_template", "mcp_streamable_http"}),
+    "http": frozenset({"http_template", "mcp_streamable_http"}),
+    "mcp_streamable_http": frozenset(
+        {"http_template", "mcp_streamable_http"}
+    ),
+    "mcp_stdio": frozenset({"mcp_stdio"}),
+}
 RISK_LEVELS_SET: frozenset[str] = frozenset(RISK_LEVELS)
 CONFIRMATION_POLICIES: frozenset[str] = frozenset({"none", "confirm", "approve"})
 
@@ -226,7 +259,18 @@ def normalize_service_declaration(
     *,
     resolver: EgressResolver | None = None,
 ) -> dict[str, Any]:
-    """Validate and normalize a service-module declaration."""
+    """Validate and normalize a service-module declaration.
+
+    Cross-field consistency uses the module-level compatibility matrix:
+
+    * ``TRANSPORT_ENDPOINT_SCHEMES``: the endpoint URL scheme must be listed
+      for the declared ``transport_protocol`` (``https`` transport requires an
+      ``https`` endpoint; ``http`` transport requires an ``http`` endpoint;
+      MCP transports accept either HTTP(S) scheme).
+    * ``TRANSPORT_DRIVER_COMPATIBILITY``: ``driver_kind`` must be compatible
+      with ``transport_protocol`` (e.g. ``mcp_stdio`` driver only with
+      ``mcp_stdio`` transport).
+    """
 
     declaration = _require_mapping(raw, field="service")
     _reject_unknown(declaration, _SERVICE_KEYS, field="service")
@@ -292,6 +336,24 @@ def normalize_service_declaration(
     for url_key, value in optional_urls.items():
         if value is not None:
             validate_egress_url(value, egress_policy, resolver=resolver)
+
+    endpoint_scheme = urlsplit(endpoint_url).scheme.lower()
+    if endpoint_scheme not in TRANSPORT_ENDPOINT_SCHEMES[transport_protocol]:
+        raise CatalogError(
+            "invalid_declaration",
+            context={
+                "field": "service.endpoint_url",
+                "reason": "transport_protocol_mismatch",
+            },
+        )
+    if driver_kind not in TRANSPORT_DRIVER_COMPATIBILITY[transport_protocol]:
+        raise CatalogError(
+            "invalid_declaration",
+            context={
+                "field": "service.driver_kind",
+                "reason": "transport_protocol_mismatch",
+            },
+        )
 
     return {
         "auth_mode": auth_mode,
@@ -359,10 +421,15 @@ def _validate_schema(value: Any, *, field: str, depth: int = 0) -> Any:
             normalized[optional_key] = _require_str(
                 schema[optional_key], field=f"{field}.{optional_key}"
             )
-    for int_key in ("minimum", "maximum", "minLength", "maxLength"):
-        if int_key in schema:
-            normalized[int_key] = _ensure_json_value(
-                schema[int_key], field=f"{field}.{int_key}"
+    for bound_key in ("minimum", "maximum"):
+        if bound_key in schema:
+            normalized[bound_key] = _require_int(
+                schema[bound_key], field=f"{field}.{bound_key}"
+            )
+    for length_key in ("minLength", "maxLength"):
+        if length_key in schema:
+            normalized[length_key] = _require_int(
+                schema[length_key], field=f"{field}.{length_key}", minimum=0
             )
     if "enum" in schema:
         enum_values = schema["enum"]
@@ -373,17 +440,31 @@ def _validate_schema(value: Any, *, field: str, depth: int = 0) -> Any:
         ]
 
     if "properties" in schema:
+        if schema_type != "object":
+            raise CatalogError(
+                "invalid_declaration", context={"field": f"{field}.properties"}
+            )
         properties = _require_mapping(
             schema["properties"], field=f"{field}.properties"
         )
-        normalized["properties"] = {
-            key: _validate_schema(item, field=f"{field}.properties.{key}", depth=depth + 1)
-            for key, item in properties.items()
-        }
+        normalized_properties: dict[str, Any] = {}
+        for key, item in properties.items():
+            if not isinstance(key, str) or not key:
+                raise CatalogError(
+                    "invalid_declaration", context={"field": f"{field}.properties"}
+                )
+            normalized_properties[key] = _validate_schema(
+                item, field=f"{field}.properties.{key}", depth=depth + 1
+            )
+        normalized["properties"] = normalized_properties
     else:
         properties = {}
 
     if "required" in schema:
+        if schema_type != "object":
+            raise CatalogError(
+                "invalid_declaration", context={"field": f"{field}.required"}
+            )
         required = schema["required"]
         if not isinstance(required, (list, tuple)) or not all(
             isinstance(item, str) and item for item in required
@@ -395,7 +476,7 @@ def _validate_schema(value: Any, *, field: str, depth: int = 0) -> Any:
             raise CatalogError(
                 "invalid_declaration", context={"field": f"{field}.required"}
             )
-        if schema_type == "object" and not set(required) <= set(properties):
+        if not set(required) <= set(properties):
             raise CatalogError(
                 "invalid_declaration", context={"field": f"{field}.required"}
             )
@@ -455,6 +536,7 @@ def _validate_request_template(value: Any) -> dict[str, Any]:
             template["headers"], field="request_template.headers"
         )
         normalized_headers: dict[str, str] = {}
+        seen_header_names: set[str] = set()
         for key, item in headers.items():
             if not isinstance(key, str) or not key or any(
                 ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in key
@@ -463,12 +545,21 @@ def _validate_request_template(value: Any) -> dict[str, Any]:
                     "invalid_declaration",
                     context={"field": "request_template.headers"},
                 )
-            if not isinstance(item, str):
+            lowered = key.lower()
+            if lowered in seen_header_names:
                 raise CatalogError(
                     "invalid_declaration",
                     context={"field": "request_template.headers"},
                 )
-            normalized_headers[key.lower()] = item
+            seen_header_names.add(lowered)
+            if not isinstance(item, str) or any(
+                ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in item
+            ):
+                raise CatalogError(
+                    "invalid_declaration",
+                    context={"field": "request_template.headers"},
+                )
+            normalized_headers[lowered] = item
         normalized["headers"] = normalized_headers
     if "body_template" in template:
         normalized["body_template"] = _ensure_json_value(

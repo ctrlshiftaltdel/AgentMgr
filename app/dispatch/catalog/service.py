@@ -215,7 +215,14 @@ def update_service_declaration(
                 "lifecycle_status": row.lifecycle_status,
             },
         )
-    if "service_key" in raw and raw["service_key"] != row.service_key:
+    service_key = raw.get("service_key")
+    if not isinstance(service_key, str) or not SERVICE_KEY_PATTERN.fullmatch(
+        service_key
+    ):
+        raise CatalogError(
+            "invalid_declaration", context={"field": "service.service_key"}
+        )
+    if service_key != row.service_key:
         raise CatalogError(
             "service_key_immutable", context={"service_id": service_id}
         )
@@ -271,9 +278,17 @@ def register_capability(
             "invalid_declaration", context={"field": "tool_contract_version"}
         )
     raw = _copy_declaration(declaration, field="capability")
-    service = session.get(DispatchService, service_id)
+    service = session.get(DispatchService, service_id, populate_existing=True)
     if service is None:
         raise CatalogError("not_found", context={"service_id": service_id})
+    if service.lifecycle_status == "REMOVED":
+        raise CatalogError(
+            "service_removed",
+            context={
+                "service_id": service_id,
+                "service_key": service.service_key,
+            },
+        )
     existing = session.scalar(
         select(DispatchCapability.id).where(
             DispatchCapability.service_id == service_id,
@@ -342,6 +357,19 @@ def update_capability_declaration(
     row = session.get(DispatchCapability, capability_id, populate_existing=True)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
+    service = session.get(
+        DispatchService, row.service_id, populate_existing=True
+    )
+    if service is None:
+        raise CatalogError("not_found", context={"service_id": row.service_id})
+    if service.lifecycle_status == "REMOVED":
+        raise CatalogError(
+            "service_removed",
+            context={
+                "service_id": service.id,
+                "service_key": service.service_key,
+            },
+        )
     if row.lifecycle_status != "REGISTERED":
         raise CatalogError(
             "contract_immutable",
@@ -350,7 +378,6 @@ def update_capability_declaration(
                 "lifecycle_status": row.lifecycle_status,
             },
         )
-    service = session.get(DispatchService, row.service_id)
     result = session.execute(
         update(DispatchCapability)
         .where(

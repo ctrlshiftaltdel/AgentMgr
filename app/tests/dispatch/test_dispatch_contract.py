@@ -107,6 +107,13 @@ def test_service_contract_hash_changes_for_every_field(overrides) -> None:
         {
             "endpoint_url": "https://docs.example.com/v2",
         },
+        {
+            "oauth_discovery_url": "https://api.example.com/.well-known",
+        },
+        {"callback_url": "https://api.example.com/callback"},
+        {"webhook_url": "https://api.example.com/webhook"},
+        {"service_key": "other_service"},
+        {"name": "Other Service Name"},
         {"transport_protocol": "mcp_streamable_http"},
         {"auth_mode": "api_key_header"},
         {"driver_kind": "mcp_streamable_http"},
@@ -299,6 +306,79 @@ def test_every_service_url_field_is_validated(url_field) -> None:
 
 
 @pytest.mark.parametrize(
+    ("overrides", "field", "reason"),
+    [
+        (
+            {
+                "transport_protocol": "https",
+                "endpoint_url": "http://api.example.com/v1",
+                "egress_policy": {
+                    "allowed_schemes": ["http", "https"],
+                    "allowed_hosts": ["api.example.com"],
+                },
+            },
+            "service.endpoint_url",
+            "transport_protocol_mismatch",
+        ),
+        (
+            {
+                "transport_protocol": "http",
+                "endpoint_url": "https://api.example.com/v1",
+            },
+            "service.endpoint_url",
+            "transport_protocol_mismatch",
+        ),
+        (
+            {"transport_protocol": "https", "driver_kind": "mcp_stdio"},
+            "service.driver_kind",
+            "transport_protocol_mismatch",
+        ),
+        (
+            {"transport_protocol": "mcp_stdio", "driver_kind": "http_template"},
+            "service.driver_kind",
+            "transport_protocol_mismatch",
+        ),
+    ],
+)
+def test_service_transport_and_driver_consistency_is_enforced(
+    overrides, field, reason
+) -> None:
+    with pytest.raises(CatalogError) as excinfo:
+        normalize_service_declaration(
+            service_declaration(**overrides), resolver=FakeResolver()
+        )
+    assert excinfo.value.code == "invalid_declaration"
+    assert excinfo.value.context.get("field") == field
+    assert excinfo.value.context.get("reason") == reason
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {
+            "transport_protocol": "mcp_streamable_http",
+            "driver_kind": "mcp_streamable_http",
+        },
+        {
+            "transport_protocol": "mcp_stdio",
+            "driver_kind": "mcp_stdio",
+        },
+    ],
+)
+def test_valid_transport_and_driver_combinations_are_accepted(overrides) -> None:
+    normalized = normalize_service_declaration(
+        service_declaration(**overrides), resolver=FakeResolver()
+    )
+    assert normalized["transport_protocol"] == overrides.get(
+        "transport_protocol", "https"
+    )
+    assert normalized["driver_kind"] == overrides.get(
+        "driver_kind", "http_template"
+    )
+
+
+@pytest.mark.parametrize(
     "missing_field",
     [
         "input_schema",
@@ -339,11 +419,61 @@ def test_capability_compensation_is_optional_and_normalized() -> None:
         lambda d: d["input_schema"].update({"required": ["missing_prop"]}),
         lambda d: d["input_schema"].update({"properties": "not-a-map"}),
         lambda d: d["input_schema"].update({"unknown_keyword": True}),
+        lambda d: d["input_schema"].update(
+            {"properties": {1: {"type": "string"}}}
+        ),
+        lambda d: d.update(
+            {
+                "input_schema": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "required": ["x"],
+                }
+            }
+        ),
+        lambda d: d.update(
+            {"input_schema": {"type": "string", "properties": {}}}
+        ),
+        lambda d: d["input_schema"]["properties"]["claim_id"].update(
+            {"maxLength": "oops"}
+        ),
+        lambda d: d["input_schema"]["properties"]["claim_id"].update(
+            {"minLength": -1}
+        ),
+        lambda d: d["input_schema"]["properties"]["claim_id"].update(
+            {"minimum": True}
+        ),
+        lambda d: d["input_schema"]["properties"]["claim_id"].update(
+            {"maximum": "10"}
+        ),
+        lambda d: d["input_schema"]["properties"]["claim_id"].update(
+            {"minimum": 1.5}
+        ),
         lambda d: d["output_schema"].update({"items": {"type": "string"}}),
         lambda d: d["request_template"].update({"method": "TRACE"}),
         lambda d: d["request_template"].update({"path": "https://evil.example.net"}),
         lambda d: d["request_template"].update({"path": "//evil.example.net"}),
         lambda d: d["request_template"].update({"path": "/../secret"}),
+        lambda d: d["request_template"]["headers"].update(
+            {"X-Test": "ok\r\nInjected: yes"}
+        ),
+        lambda d: d["request_template"]["headers"].update({"X-Test": "ok\x00"}),
+        lambda d: d["request_template"]["headers"].update({"X-Test": "ok\t"}),
+        lambda d: d["request_template"]["headers"].update(
+            {"accept": "text/plain"}
+        ),
+        lambda d: d["input_schema"].update({"description": b"bytes"}),
+        lambda d: d["hooks"]["verification"].update({"bad": {1, 2}}),
+        lambda d: d["hooks"]["verification"].update(
+            {"bad": float("nan")}
+        ),
+        lambda d: d["hooks"]["verification"].update(
+            {"bad": float("inf")}
+        ),
+        lambda d: d["hooks"]["verification"].update({"bad": 1.5}),
+        lambda d: d["hooks"]["verification"].update({1: "non-string-key"}),
+        lambda d: d.update({"risk": None}),
+        lambda d: d.update({"input_schema": None}),
         lambda d: d["response_size_limit"].update({"max_bytes": 0}),
         lambda d: d["response_size_limit"].update({"max_bytes": 1.5}),
         lambda d: d["risk"].update({"level": "extreme"}),
@@ -375,3 +505,39 @@ def test_capability_declaration_invalid_structures_are_rejected(mutator) -> None
     with pytest.raises(CatalogError) as excinfo:
         normalize_capability_declaration(raw)
     assert excinfo.value.code == "invalid_declaration"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        b"bytes",
+        {1: "non-string-key"},
+        {1, 2},
+        1.5,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        object(),
+    ],
+    ids=[
+        "bytes",
+        "non-string-key",
+        "set",
+        "finite-float",
+        "nan",
+        "inf",
+        "neg-inf",
+        "object",
+    ],
+)
+def test_canonical_json_bytes_rejects_non_json_values(value) -> None:
+    with pytest.raises(CatalogError) as excinfo:
+        canonical_json_bytes(value)
+    assert excinfo.value.code == "invalid_declaration"
+
+
+def test_canonical_json_bytes_handles_none_and_bools() -> None:
+    assert canonical_json_bytes(None) == b"null"
+    assert canonical_json_bytes({"ok": True, "missing": None}) == (
+        b'{"missing":null,"ok":true}'
+    )

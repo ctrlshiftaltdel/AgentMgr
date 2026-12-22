@@ -15,6 +15,7 @@ from app.dispatch.catalog import (
     SERVICE_STATES,
     CatalogError,
     get_capability,
+    get_service,
     is_legal_transition,
     publish_capability,
     publish_service,
@@ -27,7 +28,8 @@ from app.dispatch.catalog import (
     verify_capability,
     verify_service,
 )
-from app.dispatch.catalog.models import DispatchService
+from app.dispatch.catalog.lifecycle import _atomic_update
+from app.dispatch.catalog.models import DispatchCapability, DispatchService
 from app.tests.dispatch.helpers import (
     FakeResolver,
     published_capability,
@@ -77,10 +79,10 @@ def _service_in_state(session: Session, org, resolver, state: str) -> DispatchSe
         service = published_service(session, org, resolver)
     elif state == "SUSPENDED":
         service = published_service(session, org, resolver)
-        service = suspend_service(session, service.id)
+        service = suspend_service(session, service.id, actor_id=org.approver.id)
     elif state == "REMOVED":
         service = register_service_row(session)
-        service = remove_service(session, service.id)
+        service = remove_service(session, service.id, actor_id=org.approver.id)
     else:  # pragma: no cover - guard for typo
         raise AssertionError(state)
     session.commit()
@@ -137,12 +139,12 @@ def test_registered_to_published_is_rejected(session, org, resolver) -> None:
 
 def test_removed_service_rejects_every_transition(session, org, resolver) -> None:
     service = published_service(session, org, resolver)
-    service = remove_service(session, service.id)
+    service = remove_service(session, service.id, actor_id=org.approver.id)
     session.commit()
     observed = service.contract_hash
 
     attempts = [
-        lambda: verify_service(session, service.id, resolver=resolver),
+        lambda: verify_service(session, service.id, actor_id=org.approver.id, resolver=resolver),
         lambda: publish_service(
             session,
             service.id,
@@ -150,11 +152,11 @@ def test_removed_service_rejects_every_transition(session, org, resolver) -> Non
             company_ids=[org.company.id],
             expected_contract_hash=observed,
         ),
-        lambda: suspend_service(session, service.id, reason="manual"),
+        lambda: suspend_service(session, service.id, actor_id=org.approver.id, reason="manual"),
         lambda: resume_service(
-            session, service.id, observed_contract_hash=observed
+            session, service.id, actor_id=org.approver.id, observed_contract_hash=observed
         ),
-        lambda: remove_service(session, service.id),
+        lambda: remove_service(session, service.id, actor_id=org.approver.id),
     ]
     for attempt in attempts:
         with pytest.raises(CatalogError) as excinfo:
@@ -168,12 +170,12 @@ def test_removed_service_rejects_every_transition(session, org, resolver) -> Non
 
 def test_removed_capability_rejects_every_transition(session, org, resolver) -> None:
     service, capability = published_capability(session, org, resolver)
-    capability = remove_capability(session, capability.id)
+    capability = remove_capability(session, capability.id, actor_id=org.approver.id)
     session.commit()
     lock = capability.tool_contract_hash
 
     attempts = [
-        lambda: verify_capability(session, capability.id),
+        lambda: verify_capability(session, capability.id, actor_id=org.approver.id),
         lambda: publish_capability(
             session,
             capability.id,
@@ -181,11 +183,11 @@ def test_removed_capability_rejects_every_transition(session, org, resolver) -> 
             company_ids=[org.company.id],
             expected_contract_hash=lock,
         ),
-        lambda: suspend_capability(session, capability.id, reason="manual"),
+        lambda: suspend_capability(session, capability.id, actor_id=org.approver.id, reason="manual"),
         lambda: resume_capability(
-            session, capability.id, observed_contract_hash=lock
+            session, capability.id, actor_id=org.approver.id, observed_contract_hash=lock
         ),
-        lambda: remove_capability(session, capability.id),
+        lambda: remove_capability(session, capability.id, actor_id=org.approver.id),
     ]
     for attempt in attempts:
         with pytest.raises(CatalogError) as excinfo:
@@ -203,10 +205,10 @@ def test_api_rejects_examples_of_illegal_transitions(
     verified = verified_service(session, org, resolver)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
-        verify_service(session, verified.id, resolver=resolver)
+        verify_service(session, verified.id, actor_id=org.approver.id, resolver=resolver)
     assert excinfo.value.code == "invalid_transition"
     with pytest.raises(CatalogError) as excinfo:
-        suspend_service(session, verified.id, reason="manual")
+        suspend_service(session, verified.id, actor_id=org.approver.id, reason="manual")
     assert excinfo.value.code == "invalid_transition"
 
     published = published_service(session, org, resolver)
@@ -215,11 +217,12 @@ def test_api_rejects_examples_of_illegal_transitions(
         resume_service(
             session,
             published.id,
+            actor_id=org.approver.id,
             observed_contract_hash=published.contract_hash,
         )
     assert excinfo.value.code == "invalid_transition"
 
-    suspended = suspend_service(session, published.id, reason="manual")
+    suspended = suspend_service(session, published.id, actor_id=org.approver.id, reason="manual")
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
         publish_service(
@@ -235,17 +238,17 @@ def test_api_rejects_examples_of_illegal_transitions(
     assert row.lifecycle_status == "SUSPENDED"
 
 
-def test_stale_verify_is_rejected(session, org, resolver, engine) -> None:
+def test_reloaded_verify_state_is_rejected(session, org, resolver, engine) -> None:
     service = register_service_row(session)
     session.commit()
     with Session(engine) as stale, Session(engine) as fresh:
         stale_row = stale.get(DispatchService, service.id)
         assert stale_row.lifecycle_status == "REGISTERED"
-        verified = verify_service(fresh, service.id, resolver=resolver)
+        verified = verify_service(fresh, service.id, actor_id=org.approver.id, resolver=resolver)
         fresh.commit()
         assert verified.lifecycle_status == "VERIFIED"
         with pytest.raises(CatalogError) as excinfo:
-            verify_service(stale, service.id, resolver=resolver)
+            verify_service(stale, service.id, actor_id=org.approver.id, resolver=resolver)
         assert excinfo.value.code == "invalid_transition"
         stale.rollback()
         row = stale.get(DispatchService, service.id, populate_existing=True)
@@ -268,7 +271,10 @@ def test_concurrent_verify_exactly_one_wins(session, org, engine) -> None:
         with Session(engine) as worker_session:
             try:
                 row = verify_service(
-                    worker_session, service.id, resolver=BarrierResolver()
+                    worker_session,
+                    service.id,
+                    actor_id=org.approver.id,
+                    resolver=BarrierResolver(),
                 )
                 worker_session.commit()
                 outcome = ("ok", row.lifecycle_status)
@@ -297,7 +303,7 @@ def test_concurrent_verify_exactly_one_wins(session, org, engine) -> None:
     assert len(audits) == 1
 
 
-def test_stale_publish_is_rejected(session, org, resolver, engine) -> None:
+def test_reloaded_publish_state_is_rejected(session, org, resolver, engine) -> None:
     service = verified_service(session, org, resolver)
     session.commit()
     with Session(engine) as stale, Session(engine) as fresh:
@@ -324,3 +330,100 @@ def test_stale_publish_is_rejected(session, org, resolver, engine) -> None:
         row = stale.get(DispatchService, service.id, populate_existing=True)
         assert row.lifecycle_status == "PUBLISHED"
         assert row.approver_employee_id == org.approver.id
+
+
+def _capability_in_state(session: Session, org, resolver, state: str):
+    if state == "REGISTERED":
+        service = verified_service(session, org, resolver)
+        capability = register_capability_row(session, service)
+    elif state == "VERIFIED":
+        service = verified_service(session, org, resolver)
+        capability = verified_capability(
+            session, service, actor_id=org.approver.id
+        )
+    elif state == "PUBLISHED":
+        _, capability = published_capability(session, org, resolver)
+    elif state == "SUSPENDED":
+        _, capability = published_capability(session, org, resolver)
+        capability = suspend_capability(
+            session, capability.id, actor_id=org.approver.id
+        )
+    elif state == "REMOVED":
+        service = verified_service(session, org, resolver)
+        capability = register_capability_row(session, service)
+        capability = remove_capability(
+            session, capability.id, actor_id=org.approver.id
+        )
+    else:  # pragma: no cover - guard for typo
+        raise AssertionError(state)
+    session.commit()
+    return capability
+
+
+@pytest.mark.parametrize(
+    ("from_status", "to_status"), _ILLEGAL_DISTINCT_PAIRS
+)
+def test_illegal_capability_transition_rejected_by_database_trigger(
+    from_status, to_status, session, org, resolver, engine
+) -> None:
+    capability = _capability_in_state(session, org, resolver, from_status)
+    with engine.connect() as connection:
+        with pytest.raises(DBAPIError):
+            with connection.begin():
+                connection.execute(
+                    text(
+                        "UPDATE dispatch_capabilities SET lifecycle_status = :target "
+                        "WHERE id = :id"
+                    ),
+                    {"target": to_status, "id": capability.id},
+                )
+    session.expire_all()
+    row = session.get(DispatchCapability, capability.id, populate_existing=True)
+    assert row.lifecycle_status == from_status
+
+
+def test_atomic_update_rowcount_zero_rolls_back_service(
+    session, org, resolver
+) -> None:
+    service = verified_service(session, org, resolver)
+    session.commit()
+    with pytest.raises(CatalogError) as excinfo:
+        _atomic_update(
+            session,
+            DispatchService,
+            service.id,
+            expected_status="REGISTERED",
+            new_status="VERIFIED",
+            values={},
+            entity="service",
+        )
+    assert excinfo.value.code == "invalid_transition"
+    assert excinfo.value.context["reason"] == "stale_or_concurrent_state"
+    session.expire_all()
+    row = get_service(session, service.id)
+    assert row.lifecycle_status == "VERIFIED"
+
+
+def test_atomic_update_rowcount_zero_rolls_back_capability(
+    session, org, resolver
+) -> None:
+    service = verified_service(session, org, resolver)
+    capability = verified_capability(
+        session, service, actor_id=org.approver.id
+    )
+    session.commit()
+    with pytest.raises(CatalogError) as excinfo:
+        _atomic_update(
+            session,
+            DispatchCapability,
+            capability.id,
+            expected_status="REGISTERED",
+            new_status="VERIFIED",
+            values={},
+            entity="capability",
+        )
+    assert excinfo.value.code == "invalid_transition"
+    assert excinfo.value.context["reason"] == "stale_or_concurrent_state"
+    session.expire_all()
+    row = get_capability(session, capability.id)
+    assert row.lifecycle_status == "VERIFIED"

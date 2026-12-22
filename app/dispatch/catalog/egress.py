@@ -3,6 +3,28 @@
 All checks fail closed.  The resolver is injectable so unit tests never touch
 the network; :func:`default_resolver` is the only production entry point that
 performs DNS resolution.
+
+Documented behavior / boundaries:
+
+* **Hostnames are A-label only**: labels must be ASCII ``[a-z0-9-]`` (so
+  punycode ``xn--...`` works by exact/whitelisted match).  No UTS#46 / IDNA
+  conversion is performed; non-ASCII labels are rejected outright.  Hosts
+  containing ``%`` (including IPv6 zone-ids such as ``fe80::1%25eth0``) are
+  rejected in both policy normalization and URL validation.
+* **Hostname normalization**: lowercasing and at most one trailing dot are
+  accepted; multiple trailing dots are rejected.
+* **``allowed_networks`` precedence**: an explicitly declared allowed network
+  is checked *before* the default global-routable rules, so a service can
+  deliberately allow private / loopback / cloud-metadata ranges.  Such a
+  declaration is part of the declaration hashed into ``tool_contract_hash``
+  and therefore requires the approval binding.
+* **DNS rebinding**: address resolution here is a validation-time check only;
+  it cannot prevent DNS rebinding at connect time.  The connector (``P2-1``)
+  must re-resolve and pin the checked addresses when it actually connects.
+* **Redirects**: denied by default.  If a policy explicitly sets
+  ``allow_redirects``, the connector must first resolve a relative
+  ``Location`` header to an absolute URL and then pass every hop to
+  :func:`validate_egress_redirect` / :func:`validate_egress_url`.
 """
 
 from __future__ import annotations
@@ -36,7 +58,7 @@ _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 EgressResolver = Callable[[str], Iterable[_IPAddress | str]]
 
 _DOMAIN_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-_HOST_FORBIDDEN = re.compile(r"[\s/\\@:?#\[\]]")
+_HOST_FORBIDDEN = re.compile(r"[\s/\\@:?#\[\]%]")
 
 
 def default_resolver(host: str) -> list[_IPAddress]:
@@ -63,13 +85,17 @@ def default_resolver(host: str) -> list[_IPAddress]:
     return addresses
 
 
-def _normalize_domain(value: str, *, field: str) -> str:
-    lowered = value.lower().rstrip(".")
-    if not lowered or len(lowered) > 253:
-        raise CatalogError("egress_policy_invalid", context={"field": field})
+def _normalize_domain(
+    value: str, *, field: str, code: str = "egress_policy_invalid"
+) -> str:
+    lowered = value.lower()
+    if lowered.endswith("."):
+        lowered = lowered[:-1]
+    if not lowered or lowered.endswith(".") or len(lowered) > 253:
+        raise CatalogError(code, context={"field": field})
     labels = lowered.split(".")
     if any(not _DOMAIN_LABEL.fullmatch(label) for label in labels):
-        raise CatalogError("egress_policy_invalid", context={"field": field})
+        raise CatalogError(code, context={"field": field})
     return lowered
 
 
@@ -77,7 +103,7 @@ def _normalize_host_entry(entry: Any, *, field: str) -> str:
     if not isinstance(entry, str):
         raise CatalogError("egress_policy_invalid", context={"field": field})
     value = entry.strip()
-    if not value or value != entry:
+    if not value or value != entry or "%" in value:
         raise CatalogError("egress_policy_invalid", context={"field": field})
     if value.startswith("*."):
         suffix = value[2:]
@@ -195,7 +221,7 @@ def _normalize_url_host(host: str) -> str:
     try:
         return str(ipaddress.ip_address(host))
     except ValueError:
-        return _normalize_domain(host, field="host")
+        return _normalize_domain(host, field="host", code="egress_url_invalid")
 
 
 def _host_whitelisted(host: str, allowed_hosts: tuple[str, ...]) -> bool:
@@ -254,24 +280,21 @@ def _resolve_host(host: str, resolver: EgressResolver | None) -> list[_IPAddress
     addresses: list[_IPAddress] = []
     try:
         iterator = iter(raw_addresses)
-    except TypeError as exc:
+        for raw in iterator:
+            if isinstance(raw, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+                addresses.append(raw)
+            elif isinstance(raw, str):
+                addresses.append(ipaddress.ip_address(raw))
+            else:
+                raise CatalogError(
+                    "egress_resolution_failed", context={"host": host}
+                )
+    except CatalogError:
+        raise
+    except Exception as exc:
         raise CatalogError(
             "egress_resolution_failed", context={"host": host}
         ) from exc
-    for raw in iterator:
-        if isinstance(raw, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
-            addresses.append(raw)
-        elif isinstance(raw, str):
-            try:
-                addresses.append(ipaddress.ip_address(raw))
-            except ValueError as exc:
-                raise CatalogError(
-                    "egress_resolution_failed", context={"host": host}
-                ) from exc
-        else:
-            raise CatalogError(
-                "egress_resolution_failed", context={"host": host}
-            )
     if not addresses:
         raise CatalogError("egress_resolution_failed", context={"host": host})
     return addresses
@@ -295,6 +318,11 @@ def _parse_and_validate(
 
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         raise CatalogError("egress_userinfo_denied", context={})
+
+    # Reject percent-encoding in the authority outright (IPv6 zone-ids such as
+    # ``%25eth0`` are stripped by urllib before ``hostname`` is exposed).
+    if "%" in parsed.netloc:
+        raise CatalogError("egress_url_invalid", context={"field": "host"})
 
     scheme = parsed.scheme.lower()
     if not scheme or scheme not in policy["allowed_schemes"]:
@@ -328,7 +356,9 @@ def _parse_and_validate(
         literal = None
         if _HOST_FORBIDDEN.search(host):
             raise CatalogError("egress_url_invalid", context={"field": "host"})
-        normalized_host = _normalize_domain(host, field="host")
+        normalized_host = _normalize_domain(
+            host, field="host", code="egress_url_invalid"
+        )
     else:
         normalized_host = str(literal)
 
@@ -337,10 +367,8 @@ def _parse_and_validate(
 
     if literal is not None:
         candidates: list[_IPAddress] = [literal]
-    elif normalized_host.rstrip(".") == "":
-        raise CatalogError("egress_url_invalid", context={"field": "host"})
     else:
-        candidates = _resolve_host(normalized_host.rstrip("."), resolver)
+        candidates = _resolve_host(normalized_host, resolver)
 
     networks = tuple(
         ipaddress.ip_network(entry) for entry in policy["allowed_networks"]
@@ -359,11 +387,10 @@ def validate_egress_url(
     *,
     resolver: EgressResolver | None = None,
 ) -> None:
-    """Validate one absolute URL against a normalized egress policy."""
+    """Validate one absolute URL against an egress policy (normalized here)."""
 
-    if not isinstance(policy, Mapping):
-        raise CatalogError("egress_policy_invalid", context={"field": "policy"})
-    _parse_and_validate(url, policy, resolver)
+    normalized_policy = normalize_egress_policy(policy)
+    _parse_and_validate(url, normalized_policy, resolver)
 
 
 def validate_egress_redirect(
@@ -373,8 +400,13 @@ def validate_egress_redirect(
     policy: Mapping[str, Any],
     resolver: EgressResolver | None = None,
 ) -> None:
-    """Validate a redirect target; redirects are denied unless explicitly allowed."""
+    """Validate an absolute redirect target; denied unless explicitly allowed.
 
-    if not policy.get("allow_redirects", False):
+    A relative ``Location`` target must first be resolved to an absolute URL by
+    the connector (``P2-1``) before calling this function.
+    """
+
+    normalized_policy = normalize_egress_policy(policy)
+    if not normalized_policy["allow_redirects"]:
         raise CatalogError("egress_redirect_denied", context={"from": url})
-    _parse_and_validate(location, policy, resolver)
+    _parse_and_validate(location, normalized_policy, resolver)

@@ -29,9 +29,16 @@ def _v4(a: int, b: int, c: int, d: int) -> ipaddress.IPv4Address:
 
 
 # Addresses are constructed programmatically so no banned literal is committed.
-GLOBAL_IP = _v4(8, 8, 8, 8)
+# GLOBAL_IP is an arbitrary synthetic placeholder in the IPv6 ORCHIDv2
+# identifier space: it is chosen only because ``ipaddress`` classifies it as
+# globally routable (is_global=True); it does not correspond to any real
+# service or organisation.
+GLOBAL_IP = ipaddress.IPv6Address(
+    bytes.fromhex("20010020000000000000000000000001")
+)
 DOC_IP = "192.0.2.10"  # documentation network (allowed literal by scanner)
 DOC_NETWORK = "192.0.2.0/24"
+PRIVATE_NETWORK = f"{_v4(10, 0, 0, 0)}/8"
 LOOPBACK_IP = _v4(127, 0, 0, 1)
 PRIVATE_IP = _v4(10, 1, 2, 3)
 LINK_LOCAL_IP = _v4(169, 254, 169, 254)
@@ -41,6 +48,28 @@ UNSPECIFIED_IP = _v4(0, 0, 0, 0)
 MAPPED_LOOPBACK = LOOPBACK_IP.ipv6_mapped
 MAPPED_PRIVATE = PRIVATE_IP.ipv6_mapped
 ULA_IP = ipaddress.IPv6Address(b"\xfd" + b"\x00" * 14 + b"\x01")
+# Special embedded / transition formats (constructed from bytes/hex).
+NAT64_LOOPBACK = ipaddress.IPv6Address(
+    bytes.fromhex("0064ff9b0000000000000000007f0001")
+)
+NAT64_PRIVATE = ipaddress.IPv6Address(
+    bytes.fromhex("0064ff9b00000000000000000a010203")
+)
+NAT64_METADATA = ipaddress.IPv6Address(
+    bytes.fromhex("0064ff9b0000000000000000a9fea9fe")
+)
+SIX_TO_FOUR_LOOPBACK = ipaddress.IPv6Address(
+    bytes.fromhex("20027f00000100000000000000000001")
+)
+TEREDO_LOOPBACK = ipaddress.IPv6Address(
+    bytes.fromhex("200100004136e378800063bf3ffffdd2")
+)
+IPV4_COMPATIBLE_LOOPBACK = ipaddress.IPv6Address(
+    bytes.fromhex("0000000000000000000000007f000001")
+)
+LINK_LOCAL_V6 = ipaddress.IPv6Address(
+    bytes([0xFE, 0x80]) + b"\x00" * 13 + b"\x01"
+)
 
 
 class FakeResolver:
@@ -216,7 +245,9 @@ def verified_service(
     commit: bool = False,
 ) -> DispatchService:
     service = register_service_row(session, service_key=service_key)
-    service = verify_service(session, service.id, resolver=resolver)
+    service = verify_service(
+        session, service.id, actor_id=org.approver.id, resolver=resolver
+    )
     if commit:
         session.commit()
     return service
@@ -250,6 +281,7 @@ def verified_capability(
     session: Session,
     service: DispatchService,
     *,
+    actor_id: int,
     tool_contract_id: str = "expense.read",
     tool_contract_version: str = "1.0.0",
     declaration: dict[str, Any] | None = None,
@@ -262,7 +294,9 @@ def verified_capability(
         tool_contract_version=tool_contract_version,
         declaration=declaration,
     )
-    capability = verify_capability(session, capability.id)
+    capability = verify_capability(
+        session, capability.id, actor_id=actor_id
+    )
     if commit:
         session.commit()
     return capability
@@ -291,6 +325,7 @@ def published_capability(
     capability = verified_capability(
         session,
         service,
+        actor_id=org.approver.id,
         tool_contract_id=tool_contract_id,
         tool_contract_version=tool_contract_version,
     )

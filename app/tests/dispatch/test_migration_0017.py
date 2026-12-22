@@ -36,31 +36,37 @@ DISPATCH_TABLES = {
     "dispatch_capability_companies",
 }
 SERVICE_CHECKS = {
-    "ck_dispatch_services_service_key_format",
-    "ck_dispatch_services_lifecycle_status_allowed",
-    "ck_dispatch_services_contract_hash_format",
-    "ck_dispatch_services_observed_contract_hash_format",
     "ck_dispatch_services_approved_contract_hash_format",
-    "ck_dispatch_services_suspension_reason_required",
-    "ck_dispatch_services_suspension_reason_only_when_suspended",
-    "ck_dispatch_services_verified_fields_required",
+    "ck_dispatch_services_auth_mode_allowed",
+    "ck_dispatch_services_contract_hash_format",
+    "ck_dispatch_services_driver_kind_allowed",
+    "ck_dispatch_services_lifecycle_status_allowed",
+    "ck_dispatch_services_observed_contract_hash_format",
     "ck_dispatch_services_published_fields_required",
     "ck_dispatch_services_removed_at_required",
+    "ck_dispatch_services_service_key_format",
+    "ck_dispatch_services_suspended_at_required",
+    "ck_dispatch_services_suspension_reason_only_when_suspended",
+    "ck_dispatch_services_suspension_reason_required",
+    "ck_dispatch_services_transport_protocol_allowed",
+    "ck_dispatch_services_verified_fields_required",
 }
 CAPABILITY_CHECKS = {
-    "ck_dispatch_capabilities_tool_contract_id_format",
-    "ck_dispatch_capabilities_tool_contract_version_format",
-    "ck_dispatch_capabilities_lifecycle_status_allowed",
-    "ck_dispatch_capabilities_risk_level_allowed",
-    "ck_dispatch_capabilities_confirmation_policy_allowed",
-    "ck_dispatch_capabilities_tool_contract_hash_format",
-    "ck_dispatch_capabilities_observed_contract_hash_format",
     "ck_dispatch_capabilities_approved_contract_hash_format",
-    "ck_dispatch_capabilities_suspension_reason_required",
-    "ck_dispatch_capabilities_suspension_reason_only_when_suspended",
-    "ck_dispatch_capabilities_verified_fields_required",
+    "ck_dispatch_capabilities_confirmation_policy_allowed",
+    "ck_dispatch_capabilities_lifecycle_status_allowed",
+    "ck_dispatch_capabilities_observed_contract_hash_format",
     "ck_dispatch_capabilities_published_fields_required",
     "ck_dispatch_capabilities_removed_at_required",
+    "ck_dispatch_capabilities_risk_level_allowed",
+    "ck_dispatch_capabilities_suspended_at_required",
+    "ck_dispatch_capabilities_suspension_reason_only_when_suspended",
+    "ck_dispatch_capabilities_suspension_reason_required",
+    "ck_dispatch_capabilities_timeout_seconds_positive",
+    "ck_dispatch_capabilities_tool_contract_hash_format",
+    "ck_dispatch_capabilities_tool_contract_id_format",
+    "ck_dispatch_capabilities_tool_contract_version_format",
+    "ck_dispatch_capabilities_verified_fields_required",
 }
 INDEXES = {
     "ix_dispatch_services_lifecycle_status",
@@ -74,10 +80,8 @@ INDEXES = {
 TRIGGERS = {
     "trg_dispatch_services_reject_delete",
     "trg_dispatch_services_guard",
-    "trg_dispatch_service_companies_reject_delete",
     "trg_dispatch_capabilities_reject_delete",
     "trg_dispatch_capabilities_guard",
-    "trg_dispatch_capability_companies_reject_delete",
 }
 FUNCTIONS = {
     "dispatch_catalog_reject_delete",
@@ -104,7 +108,7 @@ FOREIGN_KEYS = {
     ),
     (
         "dispatch_capability_companies",
-        "fk_dispatch_capability_companies_capability_id",
+        "fk_dispatch_capability_companies_capability_id_dispatch_f091",
     ),
     (
         "dispatch_capability_companies",
@@ -144,11 +148,11 @@ def _assert_objects_present(engine: Engine) -> None:
     service_checks = {
         row["name"] for row in inspector.get_check_constraints("dispatch_services")
     }
-    assert SERVICE_CHECKS <= service_checks
+    assert service_checks == SERVICE_CHECKS
     capability_checks = {
         row["name"] for row in inspector.get_check_constraints("dispatch_capabilities")
     }
-    assert CAPABILITY_CHECKS <= capability_checks
+    assert capability_checks == CAPABILITY_CHECKS
 
     with engine.connect() as connection:
         lifecycle_def = connection.scalar(
@@ -229,7 +233,9 @@ def _run_catalog_flow(engine: Engine) -> None:
         service = register_service(
             session, service_declaration(service_key=f"migration_service_{token}")
         )
-        service = verify_service(session, service.id, resolver=resolver)
+        service = verify_service(
+            session, service.id, actor_id=approver_id, resolver=resolver
+        )
         service = publish_service(
             session,
             service.id,
@@ -244,7 +250,9 @@ def _run_catalog_flow(engine: Engine) -> None:
             tool_contract_version="1.0.0",
             declaration=capability_declaration(),
         )
-        capability = verify_capability(session, capability.id)
+        capability = verify_capability(
+            session, capability.id, actor_id=approver_id
+        )
         capability = publish_capability(
             session,
             capability.id,

@@ -82,7 +82,7 @@ def _publish_marked_catalog(session, org, resolver, *, service_key=None):
     capability = register_capability_row(
         session, service, declaration=_marked_capability_declaration()
     )
-    capability = verify_capability(session, capability.id)
+    capability = verify_capability(session, capability.id, actor_id=org.approver.id)
     capability = publish_capability(
         session,
         capability.id,
@@ -195,7 +195,7 @@ def test_service_drift_suspends_service_and_blocks_all_capabilities(
 ) -> None:
     service = published_service(session, org, resolver)
     capability_one = verified_capability(
-        session, service, tool_contract_id="expense.read"
+        session, service, actor_id=org.approver.id, tool_contract_id="expense.read"
     )
     capability_one = publish_capability(
         session,
@@ -205,7 +205,7 @@ def test_service_drift_suspends_service_and_blocks_all_capabilities(
         expected_contract_hash=capability_one.tool_contract_hash,
     )
     capability_two = verified_capability(
-        session, service, tool_contract_id="expense.submit"
+        session, service, actor_id=org.approver.id, tool_contract_id="expense.submit"
     )
     capability_two = publish_capability(
         session,
@@ -253,7 +253,7 @@ def test_service_drift_suspends_service_and_blocks_all_capabilities(
         assert decision.reason_code == "service_suspended_contract_drift"
 
     with pytest.raises(CatalogError) as excinfo:
-        resume_service(session, service.id, observed_contract_hash=drift_hash)
+        resume_service(session, service.id, actor_id=org.approver.id, observed_contract_hash=drift_hash)
     assert excinfo.value.code == "contract_mismatch"
     session.rollback()
     assert get_service(session, service.id).lifecycle_status == "SUSPENDED"
@@ -261,6 +261,7 @@ def test_service_drift_suspends_service_and_blocks_all_capabilities(
     resumed_service = resume_service(
         session,
         service.id,
+        actor_id=org.approver.id,
         observed_contract_hash=locked_service_hash,
         resolver=resolver,
     )
@@ -299,7 +300,7 @@ def test_drift_does_not_change_non_published_entities(session, org, resolver) ->
     assert verified_after.observed_contract_hash is None
 
     published = published_service(session, org, resolver)
-    suspended = suspend_service(session, published.id, reason="manual")
+    suspended = suspend_service(session, published.id, actor_id=org.approver.id, reason="manual")
     suspended_after = detect_service_drift(
         session, suspended.id, observed_contract_hash=mismatch
     )
@@ -308,7 +309,7 @@ def test_drift_does_not_change_non_published_entities(session, org, resolver) ->
     assert suspended_after.observed_contract_hash is None
 
     removed = register_service_row(session)
-    removed = remove_service(session, removed.id)
+    removed = remove_service(session, removed.id, actor_id=org.approver.id)
     removed_after = detect_service_drift(
         session, removed.id, observed_contract_hash=mismatch
     )
@@ -316,7 +317,7 @@ def test_drift_does_not_change_non_published_entities(session, org, resolver) ->
     assert removed_after.observed_contract_hash is None
 
     cap_service = verified_service(session, org, resolver)
-    capability = verified_capability(session, cap_service)
+    capability = verified_capability(session, cap_service, actor_id=org.approver.id)
     capability_after = detect_capability_drift(
         session, capability.id, observed_contract_hash=mismatch
     )
@@ -349,7 +350,7 @@ def test_resume_requires_matching_observation_and_revalidation(
 
     with pytest.raises(CatalogError) as excinfo:
         resume_capability(
-            session, capability.id, observed_contract_hash="c" * 64
+            session, capability.id, actor_id=org.approver.id, observed_contract_hash="c" * 64
         )
     assert excinfo.value.code == "contract_mismatch"
     session.rollback()
@@ -367,7 +368,7 @@ def test_resume_requires_matching_observation_and_revalidation(
     )
 
     resumed = resume_capability(
-        session, capability.id, observed_contract_hash=lock
+        session, capability.id, actor_id=org.approver.id, observed_contract_hash=lock
     )
     session.commit()
     assert resumed.lifecycle_status == "PUBLISHED"
@@ -491,7 +492,7 @@ def test_gate_rejects_unpublished_service_and_capability(
     session, org, resolver
 ) -> None:
     service = verified_service(session, org, resolver)
-    capability = verified_capability(session, service)
+    capability = verified_capability(session, service, actor_id=org.approver.id)
     session.commit()
     decision = check_dispatch_gate(
         session,
@@ -507,7 +508,7 @@ def test_gate_rejects_unpublished_service_and_capability(
     )
 
     service = published_service(session, org, resolver)
-    capability = verified_capability(session, service)
+    capability = verified_capability(session, service, actor_id=org.approver.id)
     session.commit()
     decision = check_dispatch_gate(
         session,
@@ -527,7 +528,7 @@ def test_gate_distinguishes_manual_and_drift_suspension(
     session, org, resolver
 ) -> None:
     service, capability = published_capability(session, org, resolver, commit=True)
-    suspend_capability(session, capability.id, reason="operator")
+    suspend_capability(session, capability.id, actor_id=org.approver.id, reason="operator")
     session.commit()
     decision = check_dispatch_gate(
         session,
@@ -543,7 +544,7 @@ def test_gate_distinguishes_manual_and_drift_suspension(
     )
 
     service = published_service(session, org, resolver)
-    capability = verified_capability(session, service)
+    capability = verified_capability(session, service, actor_id=org.approver.id)
     capability = publish_capability(
         session,
         capability.id,
@@ -551,7 +552,7 @@ def test_gate_distinguishes_manual_and_drift_suspension(
         company_ids=[org.company.id],
         expected_contract_hash=capability.tool_contract_hash,
     )
-    suspend_service(session, service.id, reason="operator")
+    suspend_service(session, service.id, actor_id=org.approver.id, reason="operator")
     session.commit()
     decision = check_dispatch_gate(
         session,
@@ -609,7 +610,7 @@ def test_gate_rejects_company_outside_applicable_scope(session, org, resolver) -
         company_ids=[org.other_company.id],
         commit=False,
     )
-    scoped_capability = verified_capability(session, scoped_service)
+    scoped_capability = verified_capability(session, scoped_service, actor_id=org.approver.id)
     scoped_capability = publish_capability(
         session,
         scoped_capability.id,
@@ -659,7 +660,7 @@ def test_retirement_keeps_history_and_gate_always_rejects(
     assert before.capability_declaration == capability.declaration
     assert before.service_contract["endpoint_url"] == "https://api.example.com/v1"
 
-    remove_capability(session, capability.id)
+    remove_capability(session, capability.id, actor_id=org.approver.id)
     session.commit()
     decision = check_dispatch_gate(
         session,
@@ -688,15 +689,6 @@ def test_retirement_keeps_history_and_gate_always_rejects(
                     text("DELETE FROM dispatch_capabilities WHERE id = :id"),
                     {"id": capability.id},
                 )
-        with pytest.raises(DBAPIError):
-            with connection.begin():
-                connection.execute(
-                    text(
-                        "DELETE FROM dispatch_capability_companies "
-                        "WHERE capability_id = :id"
-                    ),
-                    {"id": capability.id},
-                )
     row = get_capability(session, capability.id)
     assert row.lifecycle_status == "REMOVED"
     assert row.tool_contract_hash == locked_hash
@@ -712,7 +704,7 @@ def test_retirement_keeps_history_and_gate_always_rejects(
     assert excinfo.value.code == "duplicate_capability"
     session.rollback()
 
-    remove_service(session, service.id)
+    remove_service(session, service.id, actor_id=org.approver.id)
     session.commit()
     decision = check_dispatch_gate(
         session,
@@ -739,15 +731,6 @@ def test_retirement_keeps_history_and_gate_always_rejects(
             with connection.begin():
                 connection.execute(
                     text("DELETE FROM dispatch_services WHERE id = :id"),
-                    {"id": service.id},
-                )
-        with pytest.raises(DBAPIError):
-            with connection.begin():
-                connection.execute(
-                    text(
-                        "DELETE FROM dispatch_service_companies "
-                        "WHERE service_id = :id"
-                    ),
                     {"id": service.id},
                 )
         with pytest.raises(DBAPIError):
@@ -805,7 +788,7 @@ def test_every_transition_is_audited_without_sensitive_declaration_content(
     capability = register_capability_row(
         session, service, declaration=_marked_capability_declaration()
     )
-    capability = verify_capability(session, capability.id)
+    capability = verify_capability(session, capability.id, actor_id=org.approver.id)
     capability = publish_capability(
         session,
         capability.id,
@@ -875,8 +858,10 @@ def test_every_transition_is_audited_without_sensitive_declaration_content(
             ".drift_suspended"
         ):
             assert event.actor_id is None
-        else:
+        elif event.action.endswith((".registered", ".declaration_updated")):
             assert event.actor_id in {None, org.approver.id}
+        else:
+            assert event.actor_id == org.approver.id
 
     drift_events = _audits(session, resource_id=capability_rid)
     drift = [e for e in drift_events if e.action == "dispatch.capability.drift_suspended"]

@@ -19,10 +19,15 @@ Implements Phase 1B / ``P1B-1`` (Issue #156):
   explicit applicable-company associations (no implicit all-company scope).
 
 All foreign keys use ``ON DELETE RESTRICT``; a trigger rejects row DELETE on
-both catalog tables outright (no delete path, no cascade).  A second trigger
-per table enforces the legal state-transition matrix and rejects in-place
-mutation of the declaration / identity / locked hash once a row has left
-``REGISTERED``.
+both catalog main tables outright (no delete path, no cascade).  Applicable
+company association rows are intentionally mutable so the audited
+``set_*_applicable_companies`` operation can replace scope without deleting
+catalog history.  A second trigger per table enforces the legal
+state-transition matrix, freezes the identity / declaration / all
+contract-derived columns / locked hash once a row has left ``REGISTERED``
+(explicit allow-list of mutable lifecycle/observation/approval/timestamp
+columns), and prevents ``REGISTERED -> REMOVED`` from mutating contract
+columns or writing a locked hash (only ``REGISTERED -> VERIFIED`` may lock it).
 
 ``downgrade`` drops the triggers, functions, association tables, catalog
 tables and indexes in reverse order and leaves the ``0016_company_scope``
@@ -81,24 +86,49 @@ BEFORE DELETE ON public.dispatch_capabilities
 FOR EACH ROW EXECUTE FUNCTION public.dispatch_catalog_reject_delete();
 """
 
-_SERVICE_COMPANY_DELETE_TRIGGER = """
-CREATE TRIGGER trg_dispatch_service_companies_reject_delete
-BEFORE DELETE ON public.dispatch_service_companies
-FOR EACH ROW EXECUTE FUNCTION public.dispatch_catalog_reject_delete();
-"""
-
-_CAPABILITY_COMPANY_DELETE_TRIGGER = """
-CREATE TRIGGER trg_dispatch_capability_companies_reject_delete
-BEFORE DELETE ON public.dispatch_capability_companies
-FOR EACH ROW EXECUTE FUNCTION public.dispatch_catalog_reject_delete();
-"""
+# NOTE: applicable-company association rows are intentionally mutable (and may
+# be deleted/replaced) by the audited ``set_*_applicable_companies`` operation;
+# only the two catalog main tables reject row DELETE outright.
 
 _SERVICE_GUARD_FUNCTION = """
 CREATE OR REPLACE FUNCTION public.dispatch_services_guard()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    contract_changed boolean;
 BEGIN
+    -- Mutable columns once a row leaves REGISTERED (allow-list):
+    --   lifecycle_status, suspension_reason, suspended_at, observed_contract_hash,
+    --   approver_employee_id, approved_at, approved_contract_hash,
+    --   verified_at, published_at, removed_at, updated_at.
+    -- Every other column (service_key, contract-derived declarations/columns,
+    -- locked hash/algorithm/version, created_at, id) is frozen.
+    contract_changed := (
+        NEW.name IS DISTINCT FROM OLD.name
+        OR NEW.transport_protocol IS DISTINCT FROM OLD.transport_protocol
+        OR NEW.endpoint_url IS DISTINCT FROM OLD.endpoint_url
+        OR NEW.oauth_discovery_url IS DISTINCT FROM OLD.oauth_discovery_url
+        OR NEW.callback_url IS DISTINCT FROM OLD.callback_url
+        OR NEW.webhook_url IS DISTINCT FROM OLD.webhook_url
+        OR NEW.auth_mode IS DISTINCT FROM OLD.auth_mode
+        OR NEW.driver_kind IS DISTINCT FROM OLD.driver_kind
+        OR NEW.egress_policy IS DISTINCT FROM OLD.egress_policy
+        OR NEW.declaration IS DISTINCT FROM OLD.declaration
+        OR NEW.contract_hash IS DISTINCT FROM OLD.contract_hash
+        OR NEW.contract_hash_algorithm IS DISTINCT FROM OLD.contract_hash_algorithm
+        OR NEW.canonicalization_version IS DISTINCT FROM OLD.canonicalization_version
+    );
+
+    IF NEW.id IS DISTINCT FROM OLD.id
+       OR NEW.service_key IS DISTINCT FROM OLD.service_key
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at
+    THEN
+        RAISE EXCEPTION
+            'dispatch service identity is immutable'
+            USING ERRCODE = 'restrict_violation';
+    END IF;
+
     IF NEW.lifecycle_status IS DISTINCT FROM OLD.lifecycle_status THEN
         IF NOT (
             (OLD.lifecycle_status = 'REGISTERED' AND NEW.lifecycle_status IN ('VERIFIED', 'REMOVED'))
@@ -113,22 +143,29 @@ BEGIN
         END IF;
     END IF;
 
-    IF OLD.lifecycle_status <> 'REGISTERED' THEN
-        IF NEW.service_key IS DISTINCT FROM OLD.service_key
-           OR NEW.declaration IS DISTINCT FROM OLD.declaration
-           OR NEW.contract_hash IS DISTINCT FROM OLD.contract_hash
-        THEN
+    IF OLD.lifecycle_status = 'REGISTERED' THEN
+        IF NEW.lifecycle_status = 'VERIFIED' THEN
+            NULL;
+        ELSIF NEW.lifecycle_status = 'REGISTERED' THEN
+            IF NEW.contract_hash IS NOT NULL THEN
+                RAISE EXCEPTION
+                    'dispatch service contract hash cannot be locked while REGISTERED'
+                    USING ERRCODE = 'restrict_violation';
+            END IF;
+        ELSE
+            -- REGISTERED -> REMOVED must not mutate contract columns or hash.
+            IF contract_changed THEN
+                RAISE EXCEPTION
+                    'dispatch service contract columns are immutable on REGISTERED -> REMOVED'
+                    USING ERRCODE = 'restrict_violation';
+            END IF;
+        END IF;
+    ELSE
+        IF contract_changed THEN
             RAISE EXCEPTION
-                'dispatch service identity/declaration/locked hash is immutable after REGISTERED'
+                'dispatch service contract columns are immutable after REGISTERED'
                 USING ERRCODE = 'restrict_violation';
         END IF;
-    END IF;
-    IF OLD.contract_hash IS NOT NULL
-       AND NEW.contract_hash IS DISTINCT FROM OLD.contract_hash
-    THEN
-        RAISE EXCEPTION
-            'dispatch service locked contract hash is immutable'
-            USING ERRCODE = 'restrict_violation';
     END IF;
     RETURN NEW;
 END;
@@ -146,7 +183,43 @@ CREATE OR REPLACE FUNCTION public.dispatch_capabilities_guard()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    contract_changed boolean;
 BEGIN
+    -- Mutable columns once a row leaves REGISTERED (allow-list):
+    --   lifecycle_status, suspension_reason, suspended_at, observed_contract_hash,
+    --   approver_employee_id, approved_at, approved_contract_hash,
+    --   verified_at, published_at, removed_at, updated_at.
+    -- Every other column (service_id, tool_contract_id/version, normalized
+    -- declaration, risk/permissions/confirmation/timeout/budget/hooks/
+    -- compensation/bypass-risk columns, locked hash/algorithm/version,
+    -- created_at, id) is frozen.
+    contract_changed := (
+        NEW.declaration IS DISTINCT FROM OLD.declaration
+        OR NEW.risk_level IS DISTINCT FROM OLD.risk_level
+        OR NEW.required_permissions IS DISTINCT FROM OLD.required_permissions
+        OR NEW.confirmation_policy IS DISTINCT FROM OLD.confirmation_policy
+        OR NEW.timeout_seconds IS DISTINCT FROM OLD.timeout_seconds
+        OR NEW.budget IS DISTINCT FROM OLD.budget
+        OR NEW.hooks IS DISTINCT FROM OLD.hooks
+        OR NEW.compensation IS DISTINCT FROM OLD.compensation
+        OR NEW.direct_bypass_risk IS DISTINCT FROM OLD.direct_bypass_risk
+        OR NEW.tool_contract_hash IS DISTINCT FROM OLD.tool_contract_hash
+        OR NEW.contract_hash_algorithm IS DISTINCT FROM OLD.contract_hash_algorithm
+        OR NEW.canonicalization_version IS DISTINCT FROM OLD.canonicalization_version
+    );
+
+    IF NEW.id IS DISTINCT FROM OLD.id
+       OR NEW.service_id IS DISTINCT FROM OLD.service_id
+       OR NEW.tool_contract_id IS DISTINCT FROM OLD.tool_contract_id
+       OR NEW.tool_contract_version IS DISTINCT FROM OLD.tool_contract_version
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at
+    THEN
+        RAISE EXCEPTION
+            'dispatch capability identity is immutable'
+            USING ERRCODE = 'restrict_violation';
+    END IF;
+
     IF NEW.lifecycle_status IS DISTINCT FROM OLD.lifecycle_status THEN
         IF NOT (
             (OLD.lifecycle_status = 'REGISTERED' AND NEW.lifecycle_status IN ('VERIFIED', 'REMOVED'))
@@ -161,24 +234,29 @@ BEGIN
         END IF;
     END IF;
 
-    IF OLD.lifecycle_status <> 'REGISTERED' THEN
-        IF NEW.service_id IS DISTINCT FROM OLD.service_id
-           OR NEW.tool_contract_id IS DISTINCT FROM OLD.tool_contract_id
-           OR NEW.tool_contract_version IS DISTINCT FROM OLD.tool_contract_version
-           OR NEW.declaration IS DISTINCT FROM OLD.declaration
-           OR NEW.tool_contract_hash IS DISTINCT FROM OLD.tool_contract_hash
-        THEN
+    IF OLD.lifecycle_status = 'REGISTERED' THEN
+        IF NEW.lifecycle_status = 'VERIFIED' THEN
+            NULL;
+        ELSIF NEW.lifecycle_status = 'REGISTERED' THEN
+            IF NEW.tool_contract_hash IS NOT NULL THEN
+                RAISE EXCEPTION
+                    'dispatch capability contract hash cannot be locked while REGISTERED'
+                    USING ERRCODE = 'restrict_violation';
+            END IF;
+        ELSE
+            -- REGISTERED -> REMOVED must not mutate contract columns or hash.
+            IF contract_changed THEN
+                RAISE EXCEPTION
+                    'dispatch capability contract columns are immutable on REGISTERED -> REMOVED'
+                    USING ERRCODE = 'restrict_violation';
+            END IF;
+        END IF;
+    ELSE
+        IF contract_changed THEN
             RAISE EXCEPTION
-                'dispatch capability identity/declaration/locked hash is immutable after REGISTERED'
+                'dispatch capability contract columns are immutable after REGISTERED'
                 USING ERRCODE = 'restrict_violation';
         END IF;
-    END IF;
-    IF OLD.tool_contract_hash IS NOT NULL
-       AND NEW.tool_contract_hash IS DISTINCT FROM OLD.tool_contract_hash
-    THEN
-        RAISE EXCEPTION
-            'dispatch capability locked contract hash is immutable'
-            USING ERRCODE = 'restrict_violation';
     END IF;
     RETURN NEW;
 END;
@@ -192,6 +270,8 @@ FOR EACH ROW EXECUTE FUNCTION public.dispatch_capabilities_guard();
 """
 
 _DROP_TRIGGERS_AND_FUNCTIONS = (
+    # Defensive cleanup for pre-release draft databases that still carried the
+    # removed association-row delete triggers (0017 is not yet published).
     "DROP TRIGGER IF EXISTS trg_dispatch_capability_companies_reject_delete "
     "ON public.dispatch_capability_companies;",
     "DROP TRIGGER IF EXISTS trg_dispatch_service_companies_reject_delete "
@@ -517,7 +597,6 @@ def upgrade() -> None:
             ["capability_id"],
             ["dispatch_capabilities.id"],
             ondelete="RESTRICT",
-            name="fk_dispatch_capability_companies_capability_id",
         ),
         sa.ForeignKeyConstraint(
             ["company_id"],
@@ -569,8 +648,6 @@ def upgrade() -> None:
     op.execute(_DELETE_FUNCTION)
     op.execute(_SERVICE_DELETE_TRIGGER)
     op.execute(_CAPABILITY_DELETE_TRIGGER)
-    op.execute(_SERVICE_COMPANY_DELETE_TRIGGER)
-    op.execute(_CAPABILITY_COMPANY_DELETE_TRIGGER)
     op.execute(_SERVICE_GUARD_FUNCTION)
     op.execute(_SERVICE_GUARD_TRIGGER)
     op.execute(_CAPABILITY_GUARD_FUNCTION)

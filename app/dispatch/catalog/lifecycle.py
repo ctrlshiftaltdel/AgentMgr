@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
@@ -54,6 +54,8 @@ __all__ = [
     "remove_service",
     "resume_capability",
     "resume_service",
+    "set_capability_applicable_companies",
+    "set_service_applicable_companies",
     "suspend_capability",
     "suspend_service",
     "verify_capability",
@@ -169,20 +171,44 @@ def _capability_resource_id(
     )
 
 
-def _validate_approver(session: Session, approver_employee_id: Any) -> int:
-    if (
-        approver_employee_id is None
-        or isinstance(approver_employee_id, bool)
-        or not isinstance(approver_employee_id, int)
-    ):
-        raise CatalogError("approver_required", context={})
-    employee = session.get(Employee, approver_employee_id)
+def _validate_actor(
+    session: Session,
+    employee_id: Any,
+    *,
+    missing_code: str,
+    invalid_code: str,
+    field: str,
+) -> int:
+    if employee_id is None:
+        raise CatalogError(missing_code, context={})
+    if isinstance(employee_id, bool) or not isinstance(employee_id, int):
+        raise CatalogError(invalid_code, context={field: employee_id})
+    employee = session.get(Employee, employee_id)
     if employee is None or employee.status != "active":
-        raise CatalogError(
-            "invalid_approver",
-            context={"approver_employee_id": approver_employee_id},
-        )
-    return approver_employee_id
+        raise CatalogError(invalid_code, context={field: employee_id})
+    return employee_id
+
+
+def _validate_approver(session: Session, approver_employee_id: Any) -> int:
+    return _validate_actor(
+        session,
+        approver_employee_id,
+        missing_code="approver_required",
+        invalid_code="invalid_approver",
+        field="approver_employee_id",
+    )
+
+
+def _validate_actor_required(session: Session, actor_id: Any) -> int:
+    """Validate the explicit human actor for manual lifecycle operations."""
+
+    return _validate_actor(
+        session,
+        actor_id,
+        missing_code="actor_required",
+        invalid_code="invalid_actor",
+        field="actor_id",
+    )
 
 
 def _validate_companies(session: Session, company_ids: Any) -> list[int]:
@@ -268,12 +294,13 @@ def verify_service(
     session: Session,
     service_id: int,
     *,
-    actor_id: int | None = None,
+    actor_id: int,
     resolver: EgressResolver | None = None,
 ) -> DispatchService:
     row = get_service(session, service_id)
     if row is None:
         raise CatalogError("not_found", context={"service_id": service_id})
+    _validate_actor_required(session, actor_id)
     _require_legal(row.lifecycle_status, "VERIFIED", entity="service")
     normalized = normalize_service_declaration(row.declaration, resolver=resolver)
     service_hash = hash_service_contract(normalized)
@@ -324,16 +351,17 @@ def verify_capability(
     session: Session,
     capability_id: int,
     *,
-    actor_id: int | None = None,
+    actor_id: int,
     resolver: EgressResolver | None = None,
 ) -> DispatchCapability:
     row = get_capability(session, capability_id)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
+    _validate_actor_required(session, actor_id)
     service = get_service(session, row.service_id)
     if service is None:
         raise CatalogError("not_found", context={"service_id": row.service_id})
-    if service.lifecycle_status not in {"VERIFIED", "PUBLISHED", "SUSPENDED"}:
+    if service.lifecycle_status not in {"VERIFIED", "PUBLISHED"}:
         raise CatalogError(
             "service_not_verified",
             context={
@@ -405,7 +433,6 @@ def publish_service(
     approver_employee_id: int | None,
     company_ids: Any,
     expected_contract_hash: str | None,
-    actor_id: int | None = None,
 ) -> DispatchService:
     row = get_service(session, service_id)
     if row is None:
@@ -430,6 +457,13 @@ def publish_service(
         },
         entity="service",
     )
+    # Replace any scope rows created via set_*_applicable_companies on a
+    # VERIFIED row; the explicit publish company_ids remain authoritative.
+    session.execute(
+        delete(DispatchServiceCompany).where(
+            DispatchServiceCompany.service_id == service_id
+        )
+    )
     session.add_all(
         [
             DispatchServiceCompany(service_id=service_id, company_id=company_id)
@@ -439,7 +473,7 @@ def publish_service(
     session.flush()
     _audit_transition(
         session,
-        actor_id=actor_id,
+        actor_id=approver_id,
         action="dispatch.service.published",
         resource_type="dispatch_service",
         resource_id=row.service_key,
@@ -464,7 +498,6 @@ def publish_capability(
     approver_employee_id: int | None,
     company_ids: Any,
     expected_contract_hash: str | None,
-    actor_id: int | None = None,
 ) -> DispatchCapability:
     row = get_capability(session, capability_id)
     if row is None:
@@ -500,6 +533,13 @@ def publish_capability(
         },
         entity="capability",
     )
+    # Replace any scope rows created via set_*_applicable_companies on a
+    # VERIFIED row; the explicit publish company_ids remain authoritative.
+    session.execute(
+        delete(DispatchCapabilityCompany).where(
+            DispatchCapabilityCompany.capability_id == capability_id
+        )
+    )
     session.add_all(
         [
             DispatchCapabilityCompany(
@@ -511,7 +551,7 @@ def publish_capability(
     session.flush()
     _audit_transition(
         session,
-        actor_id=actor_id,
+        actor_id=approver_id,
         action="dispatch.capability.published",
         resource_type="dispatch_capability",
         resource_id=_capability_resource_id(service, row),
@@ -540,12 +580,13 @@ def suspend_service(
     session: Session,
     service_id: int,
     *,
+    actor_id: int,
     reason: str = "manual",
-    actor_id: int | None = None,
 ) -> DispatchService:
     row = get_service(session, service_id)
     if row is None:
         raise CatalogError("not_found", context={"service_id": service_id})
+    _validate_actor_required(session, actor_id)
     _require_legal(row.lifecycle_status, "SUSPENDED", entity="service")
     checked_reason = _validate_suspension_reason(reason)
     now = _now()
@@ -583,12 +624,13 @@ def suspend_capability(
     session: Session,
     capability_id: int,
     *,
+    actor_id: int,
     reason: str = "manual",
-    actor_id: int | None = None,
 ) -> DispatchCapability:
     row = get_capability(session, capability_id)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
+    _validate_actor_required(session, actor_id)
     service = get_service(session, row.service_id)
     if service is None:
         raise CatalogError("not_found", context={"service_id": row.service_id})
@@ -741,14 +783,15 @@ def resume_service(
     session: Session,
     service_id: int,
     *,
+    actor_id: int,
     observed_contract_hash: str | None = None,
     observed_contract: Mapping[str, Any] | None = None,
-    actor_id: int | None = None,
     resolver: EgressResolver | None = None,
 ) -> DispatchService:
     row = get_service(session, service_id)
     if row is None:
         raise CatalogError("not_found", context={"service_id": service_id})
+    _validate_actor_required(session, actor_id)
     _require_legal(row.lifecycle_status, "PUBLISHED", entity="service")
     observed = _resolve_observed_hash(observed_contract_hash, observed_contract)
     if observed != row.contract_hash:
@@ -806,13 +849,14 @@ def resume_capability(
     session: Session,
     capability_id: int,
     *,
+    actor_id: int,
     observed_contract_hash: str | None = None,
     observed_contract: Mapping[str, Any] | None = None,
-    actor_id: int | None = None,
 ) -> DispatchCapability:
     row = get_capability(session, capability_id)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
+    _validate_actor_required(session, actor_id)
     _require_legal(row.lifecycle_status, "PUBLISHED", entity="capability")
     service = get_service(session, row.service_id)
     if service is None:
@@ -893,18 +937,20 @@ def remove_service(
     session: Session,
     service_id: int,
     *,
-    actor_id: int | None = None,
+    actor_id: int,
 ) -> DispatchService:
     row = get_service(session, service_id)
     if row is None:
         raise CatalogError("not_found", context={"service_id": service_id})
+    _validate_actor_required(session, actor_id)
     _require_legal(row.lifecycle_status, "REMOVED", entity="service")
+    service_status = row.lifecycle_status
     now = _now()
     _atomic_update(
         session,
         DispatchService,
         service_id,
-        expected_status=row.lifecycle_status,
+        expected_status=service_status,
         new_status="REMOVED",
         values={
             "removed_at": now,
@@ -920,7 +966,7 @@ def remove_service(
         action="dispatch.service.removed",
         resource_type="dispatch_service",
         resource_id=row.service_key,
-        from_status=row.lifecycle_status,
+        from_status=service_status,
         to_status="REMOVED",
         details={
             "service_key": row.service_key,
@@ -928,6 +974,54 @@ def remove_service(
             "contract_hash": row.contract_hash,
         },
     )
+    session.flush()
+    # State cascade (not deletion): retiring a service retires every
+    # non-REMOVED capability under it in the same transaction, with its own
+    # audit event attributed to the same operator.
+    capabilities = list(
+        session.scalars(
+            select(DispatchCapability)
+            .where(
+                DispatchCapability.service_id == service_id,
+                DispatchCapability.lifecycle_status != "REMOVED",
+            )
+            .order_by(DispatchCapability.id)
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    for capability in capabilities:
+        previous_status = capability.lifecycle_status
+        _atomic_update(
+            session,
+            DispatchCapability,
+            capability.id,
+            expected_status=previous_status,
+            new_status="REMOVED",
+            values={
+                "removed_at": now,
+                "suspension_reason": None,
+                "suspended_at": None,
+                "updated_at": now,
+            },
+            entity="capability",
+        )
+        _audit_transition(
+            session,
+            actor_id=actor_id,
+            action="dispatch.capability.removed",
+            resource_type="dispatch_capability",
+            resource_id=_capability_resource_id(row, capability),
+            from_status=previous_status,
+            to_status="REMOVED",
+            details={
+                "service_key": row.service_key,
+                "tool_contract_id": capability.tool_contract_id,
+                "tool_contract_version": capability.tool_contract_version,
+                "reason": "retired",
+                "contract_hash": capability.tool_contract_hash,
+                "cascade_from_service": row.service_key,
+            },
+        )
     return get_service(session, service_id)  # type: ignore[return-value]
 
 
@@ -935,11 +1029,12 @@ def remove_capability(
     session: Session,
     capability_id: int,
     *,
-    actor_id: int | None = None,
+    actor_id: int,
 ) -> DispatchCapability:
     row = get_capability(session, capability_id)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
+    _validate_actor_required(session, actor_id)
     service = get_service(session, row.service_id)
     if service is None:
         raise CatalogError("not_found", context={"service_id": row.service_id})
@@ -972,6 +1067,158 @@ def remove_capability(
             "tool_contract_id": row.tool_contract_id,
             "tool_contract_version": row.tool_contract_version,
             "reason": "retired",
+            "contract_hash": row.tool_contract_hash,
+        },
+    )
+    return get_capability(session, capability_id)  # type: ignore[return-value]
+
+
+# ---------------------------------------------------------------------------
+# Audited applicable-company scope changes (VERIFIED / PUBLISHED only)
+# ---------------------------------------------------------------------------
+
+
+def _require_scope_change_allowed(
+    row: DispatchService | DispatchCapability, *, entity: str
+) -> None:
+    if row.lifecycle_status not in {"VERIFIED", "PUBLISHED"}:
+        raise CatalogError(
+            "invalid_transition",
+            context={
+                "entity": entity,
+                "from_status": row.lifecycle_status,
+                "allowed": ["VERIFIED", "PUBLISHED"],
+                "reason": "state_not_allowed",
+            },
+        )
+
+
+def set_service_applicable_companies(
+    session: Session,
+    service_id: int,
+    *,
+    approver_employee_id: int | None,
+    company_ids: Any,
+) -> DispatchService:
+    """Replace a VERIFIED/PUBLISHED service's applicable companies.
+
+    Requires an active approver (also the audit actor), makes no change to the
+    locked contract hash or the original approval record, and records the
+    before/after company identifier lists in the audit event.
+    """
+
+    row = get_service(session, service_id)
+    if row is None:
+        raise CatalogError("not_found", context={"service_id": service_id})
+    _require_scope_change_allowed(row, entity="service")
+    companies = _validate_companies(session, company_ids)
+    approver_id = _validate_approver(session, approver_employee_id)
+    before = sorted(
+        set(
+            session.scalars(
+                select(DispatchServiceCompany.company_id).where(
+                    DispatchServiceCompany.service_id == service_id
+                )
+            ).all()
+        )
+    )
+    session.execute(
+        delete(DispatchServiceCompany).where(
+            DispatchServiceCompany.service_id == service_id
+        )
+    )
+    session.add_all(
+        [
+            DispatchServiceCompany(service_id=service_id, company_id=company_id)
+            for company_id in companies
+        ]
+    )
+    session.flush()
+    _audit_transition(
+        session,
+        actor_id=approver_id,
+        action="dispatch.service.applicable_companies_changed",
+        resource_type="dispatch_service",
+        resource_id=row.service_key,
+        from_status=row.lifecycle_status,
+        to_status=row.lifecycle_status,
+        details={
+            "service_key": row.service_key,
+            "reason": "applicable_companies_updated",
+            "approver_employee_id": approver_id,
+            "before_company_ids": before,
+            "after_company_ids": companies,
+            "contract_hash": row.contract_hash,
+        },
+    )
+    return get_service(session, service_id)  # type: ignore[return-value]
+
+
+def set_capability_applicable_companies(
+    session: Session,
+    capability_id: int,
+    *,
+    approver_employee_id: int | None,
+    company_ids: Any,
+) -> DispatchCapability:
+    """Replace a VERIFIED/PUBLISHED capability's applicable companies."""
+
+    row = get_capability(session, capability_id)
+    if row is None:
+        raise CatalogError("not_found", context={"capability_id": capability_id})
+    service = get_service(session, row.service_id)
+    if service is None:
+        raise CatalogError("not_found", context={"service_id": row.service_id})
+    if service.lifecycle_status == "REMOVED":
+        raise CatalogError(
+            "service_removed",
+            context={
+                "service_id": service.id,
+                "service_key": service.service_key,
+            },
+        )
+    _require_scope_change_allowed(row, entity="capability")
+    companies = _validate_companies(session, company_ids)
+    approver_id = _validate_approver(session, approver_employee_id)
+    before = sorted(
+        set(
+            session.scalars(
+                select(DispatchCapabilityCompany.company_id).where(
+                    DispatchCapabilityCompany.capability_id == capability_id
+                )
+            ).all()
+        )
+    )
+    session.execute(
+        delete(DispatchCapabilityCompany).where(
+            DispatchCapabilityCompany.capability_id == capability_id
+        )
+    )
+    session.add_all(
+        [
+            DispatchCapabilityCompany(
+                capability_id=capability_id, company_id=company_id
+            )
+            for company_id in companies
+        ]
+    )
+    session.flush()
+    _audit_transition(
+        session,
+        actor_id=approver_id,
+        action="dispatch.capability.applicable_companies_changed",
+        resource_type="dispatch_capability",
+        resource_id=_capability_resource_id(service, row),
+        from_status=row.lifecycle_status,
+        to_status=row.lifecycle_status,
+        details={
+            "service_key": service.service_key,
+            "tool_contract_id": row.tool_contract_id,
+            "tool_contract_version": row.tool_contract_version,
+            "reason": "applicable_companies_updated",
+            "approver_employee_id": approver_id,
+            "before_company_ids": before,
+            "after_company_ids": companies,
             "contract_hash": row.tool_contract_hash,
         },
     )

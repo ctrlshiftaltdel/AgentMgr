@@ -389,7 +389,6 @@ class DispatchCapabilityCompany(Base):
         ForeignKey(
             "dispatch_capabilities.id",
             ondelete="RESTRICT",
-            name="fk_dispatch_capability_companies_capability_id",
         ),
         primary_key=True,
     )

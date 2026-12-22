@@ -83,7 +83,7 @@ def test_verify_service_locks_hash_and_audits(session, org, resolver) -> None:
     service = register_service_row(session)
     assert service.lifecycle_status == "REGISTERED"
     assert service.contract_hash is None
-    service = verify_service(session, service.id, resolver=resolver)
+    service = verify_service(session, service.id, actor_id=org.approver.id, resolver=resolver)
     session.commit()
 
     assert service.lifecycle_status == "VERIFIED"
@@ -143,7 +143,7 @@ def test_failed_service_verification_leaves_state_and_hash_unchanged(
     session.commit()
 
     with pytest.raises(CatalogError) as excinfo:
-        verify_service(session, service.id, resolver=resolver)
+        verify_service(session, service.id, actor_id=org.approver.id, resolver=resolver)
     assert excinfo.value.code == code
     session.rollback()
     row = get_service(session, service.id)
@@ -163,7 +163,7 @@ def test_service_verification_blocks_resolved_private_address(
     service = register_service_row(session)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
-        verify_service(session, service.id, resolver=resolver)
+        verify_service(session, service.id, actor_id=org.approver.id, resolver=resolver)
     assert excinfo.value.code == "egress_address_denied"
     session.rollback()
     row = get_service(session, service.id)
@@ -178,13 +178,13 @@ def test_verify_capability_locks_hash_and_requires_verified_service(
     capability = register_capability_row(session, service)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
-        verify_capability(session, capability.id)
+        verify_capability(session, capability.id, actor_id=org.approver.id)
     assert excinfo.value.code == "service_not_verified"
     session.rollback()
     assert get_capability(session, capability.id).lifecycle_status == "REGISTERED"
 
-    service = verify_service(session, service.id, resolver=resolver)
-    capability = verify_capability(session, capability.id)
+    service = verify_service(session, service.id, actor_id=org.approver.id, resolver=resolver)
+    capability = verify_capability(session, capability.id, actor_id=org.approver.id)
     session.commit()
     assert capability.lifecycle_status == "VERIFIED"
     assert _HEX64.fullmatch(capability.tool_contract_hash)
@@ -251,7 +251,7 @@ def test_failed_capability_verification_leaves_state_and_hash_unchanged(
     original = copy_declaration(capability.declaration)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
-        verify_capability(session, capability.id)
+        verify_capability(session, capability.id, actor_id=org.approver.id)
     assert excinfo.value.code == "invalid_declaration"
     session.rollback()
     row = get_capability(session, capability.id)
@@ -398,7 +398,7 @@ def test_publish_service_records_approval_and_companies(session, org, resolver) 
 
 def test_publish_capability_requires_published_service(session, org, resolver) -> None:
     service = verified_service(session, org, resolver)
-    capability = verified_capability(session, service)
+    capability = verified_capability(session, service, actor_id=org.approver.id)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
         publish_capability(
@@ -419,7 +419,7 @@ def test_publish_capability_records_approval_and_companies(
     session, org, resolver
 ) -> None:
     service = published_service(session, org, resolver)
-    capability = verified_capability(session, service)
+    capability = verified_capability(session, service, actor_id=org.approver.id)
     session.commit()
     published = publish_capability(
         session,
@@ -477,7 +477,7 @@ def test_registered_declaration_can_be_updated_but_key_cannot(
         )
     assert excinfo.value.code == "service_key_immutable"
 
-    verified = verify_service(session, service.id, resolver=resolver)
+    verified = verify_service(session, service.id, actor_id=org.approver.id, resolver=resolver)
     session.commit()
     locked = verified.declaration
     with pytest.raises(CatalogError) as excinfo:
@@ -497,7 +497,7 @@ def test_capability_declaration_is_immutable_after_verified(
     session, org, resolver
 ) -> None:
     service = verified_service(session, org, resolver)
-    capability = verified_capability(session, service)
+    capability = verified_capability(session, service, actor_id=org.approver.id)
     session.commit()
     locked_declaration = capability.declaration
     locked_hash = capability.tool_contract_hash
@@ -517,7 +517,7 @@ def test_database_trigger_rejects_in_place_declaration_mutation(
     session, org, resolver, engine
 ) -> None:
     service = verified_service(session, org, resolver)
-    capability = verified_capability(session, service)
+    capability = verified_capability(session, service, actor_id=org.approver.id)
     session.commit()
     service_declaration_before = service.declaration
     capability_declaration_before = capability.declaration
@@ -564,7 +564,7 @@ def test_change_requires_new_capability_version_from_registered(
     session.commit()
     assert new_capability.lifecycle_status == "REGISTERED"
     assert new_capability.tool_contract_hash is None
-    verified_new = verify_capability(session, new_capability.id)
+    verified_new = verify_capability(session, new_capability.id, actor_id=org.approver.id)
     session.commit()
     assert verified_new.tool_contract_hash != old_hash
     old_row = get_capability(session, capability.id)

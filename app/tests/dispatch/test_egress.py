@@ -16,13 +16,21 @@ from app.tests.dispatch.helpers import (
     DOC_IP,
     DOC_NETWORK,
     GLOBAL_IP,
+    IPV4_COMPATIBLE_LOOPBACK,
     LINK_LOCAL_IP,
+    LINK_LOCAL_V6,
     LOOPBACK_IP,
     MAPPED_LOOPBACK,
     MAPPED_PRIVATE,
     MULTICAST_IP,
+    NAT64_LOOPBACK,
+    NAT64_METADATA,
+    NAT64_PRIVATE,
     PRIVATE_IP,
+    PRIVATE_NETWORK,
     RESERVED_IP,
+    SIX_TO_FOUR_LOOPBACK,
+    TEREDO_LOOPBACK,
     ULA_IP,
     UNSPECIFIED_IP,
     FakeResolver,
@@ -117,10 +125,13 @@ def test_http_allowed_only_when_explicitly_listed() -> None:
     )
 
 
-def test_ipv4_mapped_global_address_is_unwrapped_and_allowed() -> None:
-    mapped_global = GLOBAL_IP.ipv6_mapped
-    policy = _policy(allowed_hosts=[str(mapped_global)])
-    validate_egress_url(_url_with_host(str(mapped_global)), policy)
+def test_ipv4_mapped_address_is_unwrapped_before_network_check() -> None:
+    mapped_private = MAPPED_PRIVATE
+    policy = _policy(
+        allowed_hosts=[str(mapped_private)],
+        allowed_networks=[PRIVATE_NETWORK],
+    )
+    validate_egress_url(_url_with_host(str(mapped_private)), policy)
 
 
 def test_allow_redirects_true_validates_target() -> None:
@@ -232,6 +243,12 @@ def test_fragment_denied() -> None:
         ULA_IP,
         MAPPED_LOOPBACK,
         MAPPED_PRIVATE,
+        NAT64_LOOPBACK,
+        NAT64_PRIVATE,
+        NAT64_METADATA,
+        SIX_TO_FOUR_LOOPBACK,
+        TEREDO_LOOPBACK,
+        IPV4_COMPATIBLE_LOOPBACK,
     ],
     ids=[
         "loopback",
@@ -243,6 +260,12 @@ def test_fragment_denied() -> None:
         "ipv6_ula",
         "ipv4_mapped_loopback",
         "ipv4_mapped_private",
+        "nat64_loopback",
+        "nat64_private",
+        "nat64_metadata",
+        "6to4_loopback",
+        "teredo_loopback",
+        "ipv4_compatible_loopback",
     ],
 )
 def test_forbidden_ip_literals_denied(address) -> None:
@@ -254,7 +277,7 @@ def test_forbidden_ip_literals_denied(address) -> None:
 
 @pytest.mark.parametrize(
     "host",
-    ["2130706433", "127.1", "0x7f000001", "0177.0.0.1"],
+    ["2130706433", "127.1", "0x7f.1", "0x7f000001", "0177.0.0.1"],
 )
 def test_non_standard_ip_forms_blocked_by_resolver_result(host) -> None:
     policy = _policy(allowed_hosts=[host])
@@ -377,4 +400,111 @@ def test_policy_defaults_fail_closed_to_https_and_no_redirects() -> None:
 def test_invalid_egress_policy_rejected(raw) -> None:
     with pytest.raises(CatalogError) as excinfo:
         normalize_egress_policy(raw)
+    assert excinfo.value.code == "egress_policy_invalid"
+
+
+def test_resolver_generator_raising_during_iteration_fails_closed() -> None:
+    def broken_generator(host: str):
+        yield GLOBAL_IP
+        raise RuntimeError("iteration failed")
+
+    class GeneratorResolver:
+        def __call__(self, host: str):
+            return broken_generator(host)
+
+    with pytest.raises(CatalogError) as excinfo:
+        validate_egress_url(
+            "https://api.example.com/v1",
+            _policy(),
+            resolver=GeneratorResolver(),
+        )
+    assert excinfo.value.code == "egress_resolution_failed"
+
+
+def test_ipv6_zone_id_rejected_in_url_and_policy() -> None:
+    loopback_v6 = ipaddress.IPv6Address(1)
+    for zone_host in (
+        f"{LINK_LOCAL_V6}%25eth0",
+        f"{loopback_v6}%25eth0",
+        f"{MAPPED_LOOPBACK}%25eth0",
+    ):
+        zone_url = f"https://[{zone_host}]/v1"
+        with pytest.raises(CatalogError) as excinfo:
+            validate_egress_url(zone_url, _policy())
+        assert excinfo.value.code == "egress_url_invalid"
+
+    zone_host = f"{LINK_LOCAL_V6}%eth0"
+    with pytest.raises(CatalogError) as excinfo:
+        _policy(allowed_hosts=[zone_host])
+    assert excinfo.value.code == "egress_policy_invalid"
+
+    zone_mapped = f"{MAPPED_LOOPBACK}%eth0"
+    with pytest.raises(CatalogError) as excinfo:
+        _policy(allowed_hosts=[zone_mapped])
+    assert excinfo.value.code == "egress_policy_invalid"
+
+
+def test_punycode_allowed_but_non_ascii_host_rejected() -> None:
+    policy = _policy(allowed_hosts=["xn--exmple-cua.com"])
+    validate_egress_url(
+        "https://xn--exmple-cua.com/v1", policy, resolver=FakeResolver()
+    )
+    with pytest.raises(CatalogError) as excinfo:
+        validate_egress_url(
+            "https://exämple.com/v1", policy, resolver=FakeResolver()
+        )
+    assert excinfo.value.code == "egress_url_invalid"
+    with pytest.raises(CatalogError) as excinfo:
+        _policy(allowed_hosts=["exämple.com"])
+    assert excinfo.value.code == "egress_policy_invalid"
+
+
+def test_trailing_dot_rules() -> None:
+    validate_egress_url(
+        "https://api.example.com./v1", _policy(), resolver=FakeResolver()
+    )
+    for url in (
+        "https://api.example.com../v1",
+        "https://api.example.com.../v1",
+    ):
+        with pytest.raises(CatalogError) as excinfo:
+            validate_egress_url(url, _policy(), resolver=FakeResolver())
+        assert excinfo.value.code == "egress_url_invalid"
+    with pytest.raises(CatalogError) as excinfo:
+        _policy(allowed_hosts=["api.example.com.."])
+    assert excinfo.value.code == "egress_policy_invalid"
+
+
+@pytest.mark.parametrize(
+    "bad_host_url",
+    [
+        "https://api..example.com/v1",
+        "https://api.example.com%40evil.example.net/v1",
+        "https://api.example.com%2e/v1",
+    ],
+)
+def test_malformed_url_hosts_map_to_url_invalid(bad_host_url) -> None:
+    with pytest.raises(CatalogError) as excinfo:
+        validate_egress_url(bad_host_url, _policy(), resolver=FakeResolver())
+    assert excinfo.value.code == "egress_url_invalid"
+
+
+def test_public_validators_reject_bad_policy_shape_with_catalog_error() -> None:
+    for policy in ({}, "not-a-mapping", {"allowed_hosts": []}):
+        with pytest.raises(CatalogError) as excinfo:
+            validate_egress_url("https://api.example.com/v1", policy)
+        assert excinfo.value.code == "egress_policy_invalid"
+    with pytest.raises(CatalogError) as excinfo:
+        validate_egress_redirect(
+            "https://api.example.com/next",
+            url="https://api.example.com/start",
+            policy="not-a-mapping",
+        )
+    assert excinfo.value.code == "egress_policy_invalid"
+    with pytest.raises(CatalogError) as excinfo:
+        validate_egress_redirect(
+            "https://api.example.com/next",
+            url="https://api.example.com/start",
+            policy={},
+        )
     assert excinfo.value.code == "egress_policy_invalid"
