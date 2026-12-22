@@ -34,14 +34,40 @@ from app.db.models.organization import Employee
 from app.identity.models import EmployeeRole, Permission, RolePermission
 
 __all__ = [
+    "BUSINESS_APPROVAL_ACTIONS_BY_DOMAIN",
+    "BUSINESS_APPROVAL_DEFAULT_ACTIONS",
     "Principal",
     "can_approve",
     "effective_permissions",
     "effective_permissions_for_role_ids",
+    "employee_has_business_approval_authority",
+    "has_business_approval_authority",
     "has_permission",
     "role_ids_for_employee",
     "visible_employee_ids",
 ]
+
+#: Existing frozen permission-catalog actions that carry business approval /
+#: review authority.  Approval qualification is permission-based (never a role
+#: name): ``sysadmin`` and ``auditor`` hold neither, while ``manager`` holds
+#: ``expense_claim/approve`` and ``finance_lead`` holds
+#: ``expense_claim/finance_review``.
+BUSINESS_APPROVAL_DEFAULT_ACTIONS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("expense_claim", "approve"),
+        ("expense_claim", "finance_review"),
+    }
+)
+
+#: Capability-domain refinements.  Domains without a dedicated approval
+#: permission in the frozen 20-entry catalog use the documented default above;
+#: adding a new permission/migration requires an explicit owner decision.
+BUSINESS_APPROVAL_ACTIONS_BY_DOMAIN: dict[str, frozenset[tuple[str, str]]] = {
+    "expense": BUSINESS_APPROVAL_DEFAULT_ACTIONS,
+    "expense_claim": BUSINESS_APPROVAL_DEFAULT_ACTIONS,
+    "invoice": frozenset({("expense_claim", "finance_review")}),
+    "payment": frozenset({("expense_claim", "finance_review")}),
+}
 
 #: 已定义的数据范围档位（与 ``permissions.scope`` 的 CHECK 约束一致）。
 _KNOWN_SCOPES = frozenset({"own", "team", "company", "authorized"})
@@ -134,6 +160,65 @@ def has_permission(
     """
     return (resource, action, scope) in effective_permissions(
         session, principal.employee_id
+    )
+
+
+def _approval_domain(capability: str | None) -> str | None:
+    if not isinstance(capability, str) or not capability.strip():
+        return None
+    head = capability.split("@", 1)[0].strip().lower()
+    return head.split(".", 1)[0] or None
+
+
+def required_business_approval_actions(
+    capability: str | None = None,
+) -> frozenset[tuple[str, str]]:
+    """Return the approval/review ``(resource, action)`` set for a capability.
+
+    Unknown or absent capability contexts fall back to the existing generic
+    business approval/review permissions; this never widens to ``identity`` or
+    read-only audit permissions.
+    """
+    domain = _approval_domain(capability)
+    if domain is None:
+        return BUSINESS_APPROVAL_DEFAULT_ACTIONS
+    return BUSINESS_APPROVAL_ACTIONS_BY_DOMAIN.get(
+        domain, BUSINESS_APPROVAL_DEFAULT_ACTIONS
+    )
+
+
+def has_business_approval_authority(
+    permissions: Iterable[tuple[str, str, str]],
+    *,
+    capability: str | None = None,
+) -> bool:
+    """Whether an effective permission set carries business approval authority."""
+    required = required_business_approval_actions(capability)
+    return any((resource, action) in required for resource, action, _scope in permissions)
+
+
+def employee_has_business_approval_authority(
+    session: Session,
+    employee_id: int | None,
+    *,
+    capability: str | None = None,
+    company_id: int | None = None,
+) -> bool:
+    """Re-read live employee/role facts and check business approval authority.
+
+    The check is fail-closed: missing/inactive employees, cross-company rows,
+    or role revocation after the last resolution all return ``False``.
+    """
+    if isinstance(employee_id, bool) or not isinstance(employee_id, int):
+        return False
+    employee = session.get(Employee, employee_id)
+    if employee is None or employee.status != "active":
+        return False
+    if company_id is not None and employee.company_id != company_id:
+        return False
+    return has_business_approval_authority(
+        effective_permissions(session, employee_id),
+        capability=capability,
     )
 
 

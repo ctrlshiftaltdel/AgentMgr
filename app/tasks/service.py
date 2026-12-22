@@ -54,6 +54,7 @@ from app.governance.principal import (
     resolve_principal,
     verified_service_identity,
 )
+from app.identity.authorization import employee_has_business_approval_authority
 from app.identity.models import EmployeeChannelBinding
 from app.security.approval.identity import channel_identity_ref_for_binding
 from app.tasks import priority as scheduling
@@ -1817,6 +1818,33 @@ def _approver_is_independent(
     }
 
 
+def _approver_has_live_business_authority(
+    session: Session,
+    approver: GovernancePrincipal | None,
+    *,
+    company_id: int | None,
+    capability: str | None,
+) -> bool:
+    """Re-check live directory/role state for business approval authority.
+
+    This is the shared gate for both submit-time configured approvers and
+    record-time independent approvals; a revoked role, inactive employee or
+    cross-company approver fails closed.
+    """
+    if approver is None or approver.principal_type != "person":
+        return False
+    if approver.employee_id is None:
+        return False
+    if company_id is None or approver.company_id != company_id:
+        return False
+    return employee_has_business_approval_authority(
+        session,
+        approver.employee_id,
+        capability=capability,
+        company_id=company_id,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Necessity
 # ---------------------------------------------------------------------------
@@ -2218,6 +2246,21 @@ def submit_task(
                 existing.task_id, idempotency_key=idempotency_key
             )
         return existing
+
+    if approver is not None and not _approver_has_live_business_authority(
+        session,
+        approver,
+        company_id=company_id,
+        capability=capabilities[0],
+    ):
+        raise OwnerError(
+            "task_approver_unresolved",
+            "the configured approver lacks active business approval authority",
+            context={
+                "approver": approver.principal_id,
+                "field": "approver",
+            },
+        )
 
     necessity = classify_necessity(
         session,
@@ -7077,6 +7120,26 @@ def record_approval(
             context={
                 "configured_approver": task.approver_principal_id,
                 "actual_approver": actor.principal_id,
+            },
+        )
+    capability = (
+        (task.requested_capabilities or [None])[0]
+        if task.requested_capabilities
+        else None
+    )
+    if not _approver_has_live_business_authority(
+        session,
+        actor,
+        company_id=task.company_id,
+        capability=capability,
+    ):
+        raise OwnerError(
+            "task_approver_unresolved",
+            "the approver no longer holds active business approval authority",
+            context={
+                "approver": actor.principal_id,
+                "task_id": task.task_id,
+                "field": "approver",
             },
         )
     instance = session.get(WorkflowInstance, task.workflow_instance_id)
