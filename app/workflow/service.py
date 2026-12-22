@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -53,10 +54,12 @@ __all__ = [
     "WorkflowInstanceNotFoundError",
     "claim_batch",
     "enqueue_event",
+    "get_or_create_governance_notification",
     "mark_failed",
     "mark_published",
     "process_event",
     "record_decision",
+    "settle_governance_notification",
     "start_approval",
 ]
 
@@ -160,22 +163,36 @@ def enqueue_event(
     return event
 
 
-def claim_batch(session: Session, *, limit: int = 10) -> list[OutboxEvent]:
+def claim_batch(
+    session: Session,
+    *,
+    limit: int = 10,
+    event_types: Collection[str] | None = None,
+    payload_key: str | None = None,
+) -> list[OutboxEvent]:
     """抢占一批可处理事件：``pending`` 且 ``available_at <= now()``。
 
     用 ``ORDER BY id`` + ``FOR UPDATE SKIP LOCKED`` 选取 ``limit`` 条，并**在同一
     事务内**把它们置为 ``processing`` 后 ``flush``；返回被抢占的事件列表。
 
+    ``event_types`` 给定时只抢占这些 ``event_type`` 的事件；``payload_key`` 给定时
+    只抢占 JSON payload 含该键的事件（用于区分 #113 的门禁事件与任务状态机写入
+    的同名任务生命周期事件）。两者默认均为 ``None``，保持原有行为：不按类型或
+    payload 过滤。
+
     ``SKIP LOCKED`` 让并发的多个 Worker 跳过已被他人锁定的行，互不阻塞、也不会
     重复消费同一条事件。锁在调用方 ``commit``/``rollback`` 时释放。
     """
+    stmt = select(OutboxEvent).where(
+        OutboxEvent.status == "pending",
+        OutboxEvent.available_at <= datetime.now(UTC),
+    )
+    if event_types is not None:
+        stmt = stmt.where(OutboxEvent.event_type.in_(tuple(event_types)))
+    if payload_key is not None:
+        stmt = stmt.where(OutboxEvent.payload.has_key(payload_key))
     stmt = (
-        select(OutboxEvent)
-        .where(
-            OutboxEvent.status == "pending",
-            OutboxEvent.available_at <= datetime.now(UTC),
-        )
-        .order_by(OutboxEvent.id)
+        stmt.order_by(OutboxEvent.id)
         .limit(limit)
         .with_for_update(skip_locked=True)
     )
@@ -247,6 +264,79 @@ def process_event(session: Session, event: OutboxEvent) -> Notification | None:
     session.add(notification)
     session.flush()
     return notification
+
+
+def get_or_create_governance_notification(
+    session: Session,
+    event: OutboxEvent,
+    *,
+    recipient_id: int,
+    payload: Mapping[str, Any],
+) -> tuple[Notification, bool]:
+    """幂等创建治理通知并返回 ``(notification, created)``（不 commit）。
+
+    ``dedup_key = f"{event.event_type}:{event.idempotency_key}"``（ADR-011 §3.8
+    第 2 条）；同一键已存在时**原样返回既有行**，不新建、不覆盖 payload 或
+    ``delivery_status``。
+
+    ``payload`` 必须是调用方已按白名单投影好的内容（**不是** ``event.payload``
+    全文——Outbox 事件可能携带文件名、凭据或其它禁字段）。本函数只负责去重与
+    落库，不解释任何敏感字段。
+    """
+    dedup_key = f"{event.event_type}:{event.idempotency_key}"
+    existing = session.scalar(
+        select(Notification).where(Notification.dedup_key == dedup_key)
+    )
+    if existing is not None:
+        return existing, False
+
+    notification = Notification(
+        recipient_id=recipient_id,
+        channel_type="weixin",
+        event_type=event.event_type,
+        dedup_key=dedup_key,
+        payload=dict(payload),
+        delivery_status="pending",
+    )
+    session.add(notification)
+    session.flush()
+    return notification, True
+
+
+def settle_governance_notification(
+    session: Session,
+    event: OutboxEvent,
+    notification: Notification,
+    *,
+    delivered: bool,
+    code: str | None,
+) -> None:
+    """在一次投递尝试后同步结算通知与 Outbox 事件（不 commit）。
+
+    * 成功（``delivered=True``）：``notification.delivery_status='sent'``、
+      ``last_error=None``，``notification.attempt_count += 1``，并
+      ``mark_published(event)``；
+    * 失败：``notification.attempt_count += 1``、``last_error=code``，
+      ``mark_failed(event, code)`` 应用既有退避；事件在达到 ``MAX_ATTEMPTS``
+      前保持 ``pending``（通知也随之 ``pending``），达上限事件 ``failed`` 时通知
+      置 ``failed``。
+
+    ``code`` 必须是稳定码（不含渠道用户标识、消息正文或异常原文）；缺失时使用
+    稳定回退码 ``notification_delivery_failed``。
+    """
+    notification.attempt_count = notification.attempt_count + 1
+    if delivered:
+        notification.delivery_status = "sent"
+        notification.last_error = None
+        mark_published(session, event)
+    else:
+        error_code = code if code else "notification_delivery_failed"
+        mark_failed(session, event, error_code)
+        notification.last_error = error_code
+        notification.delivery_status = (
+            "failed" if event.status == "failed" else "pending"
+        )
+    session.flush()
 
 
 # --- 审批流程：发起 / 决定 ------------------------------------------------------
