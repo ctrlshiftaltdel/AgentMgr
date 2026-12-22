@@ -251,6 +251,7 @@ def _create_task(
     bind_to: str | None = "requester",
     channel_binding: dict[str, Any] | None = None,
     sla: dict[str, Any] | None = None,
+    drop_binding: bool = False,
 ) -> tuple[str, str | None]:
     payload = {
         "tool": tool,
@@ -299,6 +300,11 @@ def _create_task(
             assert confirmation is not None
             if channel_binding is not None:
                 confirmation.channel_binding = channel_binding
+            elif drop_binding:
+                # Issue #113 auto-binds every web-channel confirmation minted
+                # through the service; an omitted-binding confirmation can now
+                # only be constructed explicitly (defence in depth under test).
+                confirmation.channel_binding = None
             elif bind_to is not None:
                 confirmation.channel_binding = {
                     "channel": "web",
@@ -322,6 +328,7 @@ def _confirm_task(
     bind_to: str | None = "requester",
     channel_binding: dict[str, Any] | None = None,
     arguments: dict[str, Any] | None = None,
+    drop_binding: bool = False,
 ) -> tuple[str, str]:
     task_id, confirmation_id = _create_task(
         engine,
@@ -333,6 +340,7 @@ def _confirm_task(
         bind_to=bind_to,
         channel_binding=channel_binding,
         sla={"confirmation_channel": "web"},
+        drop_binding=drop_binding,
     )
     assert confirmation_id is not None
     return task_id, confirmation_id
@@ -1316,7 +1324,12 @@ def test_adr_5_1_20_channel_binding_rejects_wechat_or_omitted_channel(
     assert _confirmation_state(gov_db, wechat_conf)["status"] == "pending"
 
     omitted_task, omitted_conf = _confirm_task(
-        gov_db, world, key="adr20_omitted", channel_binding=None, bind_to=None
+        gov_db,
+        world,
+        key="adr20_omitted",
+        channel_binding=None,
+        bind_to=None,
+        drop_binding=True,
     )
     other = harness.new_client()
     _, query_two, _ = _start_verify(other, omitted_task, omitted_conf)

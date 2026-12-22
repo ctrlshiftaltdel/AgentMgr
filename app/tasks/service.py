@@ -52,6 +52,8 @@ from app.governance.principal import (
     audit_actor_id,
     resolve_principal,
 )
+from app.identity.models import EmployeeChannelBinding
+from app.security.approval.identity import channel_identity_ref_for_binding
 from app.tasks import priority as scheduling
 from app.tasks import verification
 from app.tasks.errors import (
@@ -140,6 +142,7 @@ __all__ = [
     "start_attempt",
     "submit_task",
     "takeover_task",
+    "web_channel_binding_for_task",
 ]
 
 CONFIRMATION_TTL_SECONDS = 900
@@ -2276,7 +2279,13 @@ def _after_evaluated(
         return
 
     if decision.decision_type == "needs_confirmation":
-        _open_confirmation(session, task, actor, now=now)
+        _open_confirmation(
+            session,
+            task,
+            actor,
+            now=now,
+            channel_binding=web_channel_binding_for_task(session, task),
+        )
         ctx = _base_context(session, task, actor, now=now)
         _perform_transition(
             session,
@@ -2322,6 +2331,42 @@ def _after_evaluated(
     )
 
 
+def web_channel_binding_for_task(
+    session: Session, task: Task
+) -> dict[str, str] | None:
+    """Return the trusted-page binding for a task that names the web channel.
+
+    Only a task whose ``sla.confirmation_channel`` is ``"web"`` carries a bound
+    confirmation (ADR-011 §3.6, 契约 §6.1); any other task keeps the previous
+    unbound behaviour (``None``).  The decision maker of a governed task is its
+    requester (accountable owner and requester are the server-resolved same
+    person, ADR-011 §3.4 第 3 条), so ``channel_identity_ref`` is derived from
+    that employee's single active, verified ``nextcloud`` binding
+    (``chan_nc_<binding_id>``).  Ambiguity fails closed: a task that declares
+    the web channel without exactly one such binding cannot be confirmed.
+    """
+    if (task.sla or {}).get("confirmation_channel") != "web":
+        return None
+    rows = session.scalars(
+        select(EmployeeChannelBinding).where(
+            EmployeeChannelBinding.employee_id == task.requester_employee_id,
+            EmployeeChannelBinding.channel_type == "nextcloud",
+            EmployeeChannelBinding.status == "active",
+            EmployeeChannelBinding.verified_at.is_not(None),
+        )
+    ).all()
+    if len(rows) != 1:
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "the task has no single verified nextcloud binding for the web channel",
+            context={"task_id": task.task_id},
+        )
+    return {
+        "channel": "web",
+        "channel_identity_ref": channel_identity_ref_for_binding(rows[0].id),
+    }
+
+
 def _open_confirmation(
     session: Session,
     task: Task,
@@ -2329,6 +2374,7 @@ def _open_confirmation(
     *,
     now: datetime,
     confirmation: TaskConfirmation | None = None,
+    channel_binding: Mapping[str, Any] | None = None,
 ) -> TaskConfirmation:
     existing = confirmation
     if existing is None:
@@ -2350,6 +2396,7 @@ def _open_confirmation(
         issued_at=now,
         expires_at=now + timedelta(seconds=CONFIRMATION_TTL_SECONDS),
         single_use=True,
+        channel_binding=dict(channel_binding) if channel_binding is not None else None,
     )
     session.add(row)
     session.flush()
@@ -6171,6 +6218,18 @@ def create_confirmation(
             target="awaiting_confirmation",
             message="a terminal task cannot request a confirmation",
         )
+    if (task.sla or {}).get("confirmation_channel") == "web":
+        # A task whose confirmation is bound to the trusted web page must never
+        # be minted an unbound (or non-web) confirmation: channel binding is
+        # enforced here, at the minting primitive, for every caller.
+        if channel_binding is None:
+            channel_binding = web_channel_binding_for_task(session, task)
+        elif dict(channel_binding).get("channel") != "web":
+            raise ConfirmationError(
+                "task_confirmation_channel_mismatch",
+                "a web-channel task requires a web-bound confirmation",
+                context={"task_id": task.task_id},
+            )
     value = dict(payload) if payload is not None else dict(task.payload or {})
     row = TaskConfirmation(
         confirmation_id=_new_id("conf_"),
