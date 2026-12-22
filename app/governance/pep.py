@@ -193,6 +193,10 @@ def _verify_decision_binding(
     """Re-read the decision and verify every grant binding against it."""
     decision = _load_decision(session, grant.decision_id)
     document = decision.document
+    if decision.company_id is None or decision.company_id != grant.company_id:
+        raise GovernanceError(
+            "grant_scope_mismatch", context={"field": "decision_company_id"}
+        )
     if decision.decision_type not in {"allow", "managed_execution_required"}:
         raise GovernanceError("policy_denied", context={"field": "decision_type"})
     if (
@@ -220,7 +224,10 @@ def _verify_decision_binding(
             "policy_version_invalid", context={"reason": "policy_content_hash"}
         )
     if _current_revision(
-        session, task_id=grant.task_id, principal_id=grant.subject_id
+        session,
+        task_id=grant.task_id,
+        principal_id=grant.subject_id,
+        company_id=grant.company_id,
     ) > grant.decision_revision:
         raise GovernanceError(
             "decision_revision_stale",

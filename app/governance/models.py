@@ -396,6 +396,7 @@ class GovernanceDecisionRecord(Base):
         ),
         CheckConstraint("decision_revision >= 1", name="revision_positive"),
         UniqueConstraint(
+            "company_id",
             "task_id",
             "principal_id",
             "decision_revision",

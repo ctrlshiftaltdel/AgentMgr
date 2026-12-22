@@ -34,6 +34,12 @@ down_revision = "0015_task_lifecycle"
 branch_labels = None
 depends_on = None
 
+#: Task states excluded from the live-goal duplicate guard (mirrors 0015).
+_NON_LIVE_STATES = (
+    "'succeeded', 'partial_success', 'denied', 'cancelled', 'timed_out', "
+    "'failed'"
+)
+
 
 def _principal_company(
     principal_id: object,
@@ -401,6 +407,16 @@ def upgrade() -> None:
         "governance_decisions",
         ["company_id", "task_id"],
     )
+    op.drop_constraint(
+        "uq_governance_decisions_task_principal_revision",
+        "governance_decisions",
+        type_="unique",
+    )
+    op.create_unique_constraint(
+        "uq_governance_decisions_task_principal_revision",
+        "governance_decisions",
+        ["company_id", "task_id", "principal_id", "decision_revision"],
+    )
 
     op.create_index("ix_execution_grants_company_id", "execution_grants", ["company_id"])
     op.create_index(
@@ -420,9 +436,33 @@ def upgrade() -> None:
         "tasks",
         ["company_id", "state", "priority", "due_at"],
     )
+    # Scope the live-goal de-duplication index to normal company-owned rows so
+    # an isolated legacy task (company_id IS NULL) cannot block a new company
+    # submission with the same requester and goal.
+    op.drop_index("uq_tasks_live_requester_goal", table_name="tasks")
+    op.create_index(
+        "uq_tasks_live_requester_goal",
+        "tasks",
+        ["company_id", "requester_principal_id", "goal_hash"],
+        unique=True,
+        postgresql_where=sa.text(
+            "company_id IS NOT NULL AND goal_hash IS NOT NULL AND "
+            f"state NOT IN ({_NON_LIVE_STATES})"
+        ),
+    )
 
 
 def downgrade() -> None:
+    op.drop_index("uq_tasks_live_requester_goal", table_name="tasks")
+    op.create_index(
+        "uq_tasks_live_requester_goal",
+        "tasks",
+        ["requester_principal_id", "goal_hash"],
+        unique=True,
+        postgresql_where=sa.text(
+            f"goal_hash IS NOT NULL AND state NOT IN ({_NON_LIVE_STATES})"
+        ),
+    )
     op.drop_index(
         "ix_tasks_company_state_priority_due", table_name="tasks"
     )
@@ -432,6 +472,16 @@ def downgrade() -> None:
     op.drop_index("ix_execution_grants_company_status", table_name="execution_grants")
     op.drop_index("ix_execution_grants_company_id", table_name="execution_grants")
 
+    op.drop_constraint(
+        "uq_governance_decisions_task_principal_revision",
+        "governance_decisions",
+        type_="unique",
+    )
+    op.create_unique_constraint(
+        "uq_governance_decisions_task_principal_revision",
+        "governance_decisions",
+        ["task_id", "principal_id", "decision_revision"],
+    )
     op.drop_index(
         "ix_governance_decisions_company_task_id", table_name="governance_decisions"
     )

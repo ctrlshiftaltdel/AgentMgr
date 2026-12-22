@@ -717,16 +717,23 @@ def _hash_value(value: Any) -> Any:
 
 
 def _next_revision(
-    session: Session, *, task_id: str | None, principal_id: str
+    session: Session,
+    *,
+    task_id: str | None,
+    principal_id: str,
+    company_id: int | None = None,
 ) -> int:
     if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
         return 1
-    current = session.scalar(
-        select(func.max(GovernanceDecisionRecord.decision_revision)).where(
-            GovernanceDecisionRecord.task_id == task_id,
-            GovernanceDecisionRecord.principal_id == principal_id,
-        )
+    stmt = select(func.max(GovernanceDecisionRecord.decision_revision)).where(
+        GovernanceDecisionRecord.task_id == task_id,
+        GovernanceDecisionRecord.principal_id == principal_id,
     )
+    if company_id is not None:
+        stmt = stmt.where(GovernanceDecisionRecord.company_id == company_id)
+    else:
+        stmt = stmt.where(GovernanceDecisionRecord.company_id.is_not(None))
+    current = session.scalar(stmt)
     return int(current or 0) + 1
 
 
@@ -775,6 +782,7 @@ def _build_decision(
         session,
         task_id=request.task_id,
         principal_id=request.principal.principal_id,
+        company_id=request.principal.company_id,
     )
 
     policy_version = _policy_version_document(
@@ -802,6 +810,8 @@ def _build_decision(
                 GovernanceDecisionRecord.task_id == safe_task_id,
                 GovernanceDecisionRecord.principal_id
                 == request.principal.principal_id,
+                GovernanceDecisionRecord.company_id
+                == request.principal.company_id,
             )
             .order_by(GovernanceDecisionRecord.decision_revision.desc())
             .limit(1)
@@ -1437,6 +1447,8 @@ def evaluate(
                 GovernanceDecisionRecord.task_id == request.task_id,
                 GovernanceDecisionRecord.principal_id
                 == request.principal.principal_id,
+                GovernanceDecisionRecord.company_id
+                == request.principal.company_id,
             )
             .order_by(GovernanceDecisionRecord.decision_revision.desc())
             .limit(1)
@@ -1450,7 +1462,9 @@ def evaluate(
         if supersedes is not None:
             superseded = session.scalar(
                 select(GovernanceDecisionRecord).where(
-                    GovernanceDecisionRecord.decision_id == supersedes
+                    GovernanceDecisionRecord.decision_id == supersedes,
+                    GovernanceDecisionRecord.company_id
+                    == request.principal.company_id,
                 )
             )
             if (

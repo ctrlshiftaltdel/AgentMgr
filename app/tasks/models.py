@@ -608,13 +608,18 @@ class Task(TimestampMixin, Base):
         # C8: two concurrent equivalent submissions with different
         # idempotency keys cannot both create a live task.  The database
         # serialises them; the service resolves the loser to ``task_duplicate``.
+        # The index is company-scoped and excludes isolated legacy rows
+        # (``company_id IS NULL``) so they cannot block a normal organisation's
+        # new submission with the same requester/goal.
         Index(
             "uq_tasks_live_requester_goal",
+            "company_id",
             "requester_principal_id",
             "goal_hash",
             unique=True,
             postgresql_where=text(
-                f"goal_hash IS NOT NULL AND state NOT IN ({_NON_LIVE_STATE_SQL})"
+                "company_id IS NOT NULL AND goal_hash IS NOT NULL AND "
+                f"state NOT IN ({_NON_LIVE_STATE_SQL})"
             ),
         ),
         Index("ix_tasks_created_at", "created_at"),

@@ -1604,6 +1604,8 @@ def classify_necessity(
         select(Task.task_id)
         .where(
             Task.requester_principal_id == requester.principal_id,
+            Task.company_id.is_not(None),
+            Task.company_id == requester.company_id,
             Task.goal_hash == fingerprint,
             Task.state == "succeeded",
         )
@@ -1619,6 +1621,8 @@ def classify_necessity(
         select(Task.task_id)
         .where(
             Task.requester_principal_id == requester.principal_id,
+            Task.company_id.is_not(None),
+            Task.company_id == requester.company_id,
             Task.goal_hash == fingerprint,
             Task.state.notin_(tuple(TASK_TERMINAL_STATES) + ("failed",)),
         )
@@ -1927,6 +1931,15 @@ def submit_task(
         )
     )
     if existing is not None:
+        if existing.company_id is None or existing.company_id != company_id:
+            raise TaskError(
+                "identity_unverified",
+                "the idempotency key is bound to a different company scope",
+                context={
+                    "field": "company_id",
+                    "reason": "idempotent_replay_company_mismatch",
+                },
+            )
         if existing.request_hash != request_hash:
             raise IdempotencyConflict(
                 existing.task_id, idempotency_key=idempotency_key
@@ -2031,6 +2044,15 @@ def submit_task(
             )
         )
         if existing is not None:
+            if existing.company_id is None or existing.company_id != company_id:
+                raise TaskError(
+                    "identity_unverified",
+                    "the idempotency key is bound to a different company scope",
+                    context={
+                        "field": "company_id",
+                        "reason": "idempotent_replay_company_mismatch",
+                    },
+                ) from None
             if existing.request_hash != request_hash:
                 raise IdempotencyConflict(
                     existing.task_id, idempotency_key=idempotency_key
@@ -2043,6 +2065,8 @@ def submit_task(
             select(Task.task_id)
             .where(
                 Task.requester_principal_id == requester.principal_id,
+                Task.company_id.is_not(None),
+                Task.company_id == company_id,
                 Task.goal_hash == goal_hash,
                 Task.state.notin_(tuple(TASK_TERMINAL_STATES) + ("failed",)),
             )

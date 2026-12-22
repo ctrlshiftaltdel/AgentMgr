@@ -404,6 +404,8 @@ def _arguments_hash(arguments: Mapping[str, Any]) -> str | None:
 
 
 def _active_policy(session: Session, *, company_id: int | None) -> PolicyDocument | None:
+    if company_id is None:
+        return None
     try:
         row = get_active(
             session, NEXTCLOUD_POLICY_SET_ID, company_id=company_id

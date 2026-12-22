@@ -169,17 +169,24 @@ def _resolve_decision(
 
 
 def _current_revision(
-    session: Session, *, task_id: str | None, principal_id: str
+    session: Session,
+    *,
+    task_id: str | None,
+    principal_id: str,
+    company_id: int | None = None,
 ) -> int:
     if not task_id:
         return 0
+    stmt = select(func.max(GovernanceDecisionRecord.decision_revision)).where(
+        GovernanceDecisionRecord.task_id == task_id,
+        GovernanceDecisionRecord.principal_id == principal_id,
+    )
+    if company_id is not None:
+        stmt = stmt.where(GovernanceDecisionRecord.company_id == company_id)
+    else:
+        stmt = stmt.where(GovernanceDecisionRecord.company_id.is_not(None))
     with session.no_autoflush:
-        current = session.scalar(
-            select(func.max(GovernanceDecisionRecord.decision_revision)).where(
-                GovernanceDecisionRecord.task_id == task_id,
-                GovernanceDecisionRecord.principal_id == principal_id,
-            )
-        )
+        current = session.scalar(stmt)
     return int(current or 0)
 
 
@@ -440,7 +447,10 @@ def issue_grant(
 
     # A newer decision for the same task/principal supersedes this one.
     if record.decision_revision < _current_revision(
-        session, task_id=record.task_id, principal_id=record.principal_id
+        session,
+        task_id=record.task_id,
+        principal_id=record.principal_id,
+        company_id=principal.company_id,
     ):
         raise GovernanceError(
             "decision_revision_stale",

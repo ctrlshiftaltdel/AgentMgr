@@ -1018,6 +1018,8 @@ def get_version(
     )
     if company_id is not None:
         stmt = stmt.where(GovernancePolicyVersion.company_id == company_id)
+    else:
+        stmt = stmt.where(GovernancePolicyVersion.company_id.is_not(None))
     rows = session.scalars(stmt).all()
     if len(rows) > 1:
         raise PolicyError(
@@ -1056,6 +1058,8 @@ def get_active(
     )
     if company_id is not None:
         stmt = stmt.where(GovernancePolicyVersion.company_id == company_id)
+    else:
+        stmt = stmt.where(GovernancePolicyVersion.company_id.is_not(None))
     if version is not None:
         stmt = stmt.where(GovernancePolicyVersion.version == version)
     rows = session.scalars(stmt).all()
@@ -1079,6 +1083,8 @@ def list_versions(
     )
     if company_id is not None:
         stmt = stmt.where(GovernancePolicyVersion.company_id == company_id)
+    else:
+        stmt = stmt.where(GovernancePolicyVersion.company_id.is_not(None))
     rows = list(session.scalars(stmt))
 
     def _key(row: GovernancePolicyVersion) -> tuple[int, int, int]:

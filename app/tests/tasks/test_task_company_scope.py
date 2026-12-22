@@ -60,3 +60,37 @@ def test_submit_task_rejects_missing_or_conflicting_company(
         session.scalar(select(func.count()).select_from(GovernanceDecisionRecord)) == 0
     )
     assert session.scalar(select(func.count()).select_from(ExecutionGrant)) == 0
+
+
+def test_isolated_task_replay_is_rejected_not_returned(
+    session: Session, world: TaskWorld
+) -> None:
+    isolated = submit_read(session, world)
+    isolated.company_id = None
+    session.flush()
+
+    with pytest.raises(TaskError) as excinfo:
+        submit_read(session, world)
+    assert excinfo.value.reason_code == "identity_unverified"
+    assert excinfo.value.context.get("reason") == "idempotent_replay_company_mismatch"
+    assert (
+        session.scalar(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.company_id == world.org.company.id)
+        )
+        == 0
+    )
+
+
+def test_isolated_live_task_does_not_block_new_company_submission(
+    session: Session, world: TaskWorld
+) -> None:
+    isolated = submit_read(session, world)
+    isolated.company_id = None
+    session.flush()
+
+    new_task = submit_read(session, world, key="idem_after_isolated_0001")
+    assert new_task.task_id != isolated.task_id
+    assert new_task.company_id == world.org.company.id
+    assert new_task.state == "queued"

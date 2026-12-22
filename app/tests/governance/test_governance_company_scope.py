@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.governance.errors import GovernanceError, PolicyError
 from app.governance.grants import issue_grant
+from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
 from app.governance.models import (
     ExecutionGrant,
     GovernanceDecisionRecord,
@@ -17,19 +18,24 @@ from app.governance.models import (
 )
 from app.governance.pdp import EvaluationRequest, evaluate
 from app.governance.policies import (
+    content_hash,
     create_draft,
     get_active,
+    get_version,
     list_versions,
     publish,
     rollback,
 )
 from app.governance.principal import resolve_employee_principal
+from app.tasks.connectors.nextcloud import _active_policy
 from app.tests.governance.helpers import (
+    PolicyContext,
     admin_principal,
     make_delegation,
     make_org,
     make_service_identity,
     policy_document,
+    scope,
     unique_policy_set,
 )
 
@@ -183,3 +189,114 @@ def test_directory_links_persist_company_scope(session: Session) -> None:
     )
     assert service_identity.company_id == org.company.id
     assert delegation.company_id == org.company.id
+
+
+def test_isolated_null_company_policy_is_never_returned(session: Session) -> None:
+    org = make_org(session)
+    admin = admin_principal(session, org)
+    policy_set_id = NEXTCLOUD_POLICY_SET_ID
+    document = policy_document(policy_set_id)
+    session.add(
+        GovernancePolicyVersion(
+            company_id=None,
+            policy_set_id=policy_set_id,
+            version="1.0.0",
+            status="published",
+            document=document,
+            content_hash=content_hash(document),
+            created_by_employee_id=None,
+        )
+    )
+    session.flush()
+
+    assert get_active(session, policy_set_id) is None
+    assert get_active(session, policy_set_id, company_id=org.company.id) is None
+    assert get_version(session, policy_set_id, "1.0.0") is None
+    assert (
+        get_version(session, policy_set_id, "1.0.0", company_id=org.company.id)
+        is None
+    )
+    assert list_versions(session, policy_set_id) == []
+    assert list_versions(session, policy_set_id, company_id=org.company.id) == []
+    assert _active_policy(session, company_id=None) is None
+    assert _active_policy(session, company_id=org.company.id) is None
+
+    draft = create_draft(
+        session,
+        document=policy_document(policy_set_id),
+        principal=admin,
+    )
+    published = publish(session, policy_version_id=draft.id, principal=admin)
+    # The isolated NULL-company row must neither masquerade as the active
+    # policy nor make the legacy unscoped lookup ambiguous.
+    assert get_active(session, policy_set_id).id == published.id
+    assert (
+        get_active(session, policy_set_id, company_id=org.company.id).id
+        == published.id
+    )
+    assert get_version(session, policy_set_id, "1.0.0").id == published.id
+    assert [row.id for row in list_versions(session, policy_set_id)] == [
+        published.id
+    ]
+    assert _active_policy(session, company_id=org.company.id) is not None
+
+
+def test_pdp_retry_ignores_isolated_or_other_company_decisions(
+    session: Session, org, policy: PolicyContext
+) -> None:
+    principal = resolve_employee_principal(session, employee_id=org.employee.id)
+    normal = evaluate(
+        session,
+        EvaluationRequest(
+            principal=principal,
+            capability="expense.read@1.0.0",
+            task_id="task_retry_scope_0001",
+            task_revision=1,
+            resource_scope=scope(),
+            policy_set_id=policy.policy_set_id,
+        ),
+    )
+    record = session.scalar(
+        select(GovernanceDecisionRecord).where(
+            GovernanceDecisionRecord.decision_id == normal.decision_id
+        )
+    )
+    assert record is not None
+
+    isolated = GovernanceDecisionRecord(
+        **{
+            column.name: getattr(record, column.name)
+            for column in GovernanceDecisionRecord.__table__.columns
+            if column.name != "id"
+        }
+    )
+    isolated.decision_id = "gdec_retry_isolated_0001"
+    isolated.decision_revision = record.decision_revision + 1
+    isolated.company_id = None
+    session.add(isolated)
+    session.flush()
+
+    denied = evaluate(
+        session,
+        EvaluationRequest(
+            principal=principal,
+            capability="expense.read@1.0.0",
+            task_id=record.task_id,
+            task_revision=2,
+            resource_scope=scope(),
+            policy_set_id=policy.policy_set_id,
+            decision_purpose="retry",
+            supersedes_decision_id=isolated.decision_id,
+        ),
+    )
+    assert denied.decision_type == "deny"
+    assert "decision_revision_stale" in denied.reason_codes
+    assert denied.supersedes_decision_id == normal.decision_id
+    assert denied.decision_revision == 2
+    persisted = session.scalar(
+        select(GovernanceDecisionRecord).where(
+            GovernanceDecisionRecord.decision_id == denied.decision_id
+        )
+    )
+    assert persisted is not None
+    assert persisted.company_id == org.company.id
