@@ -145,7 +145,7 @@ TH-01/TH-02（自动开通会把「未核验绑定」变成攻击面），扩展
 - 部署与基线配置（#116/#117/#118）：反向代理拓扑、直连阻断证据、试点凭据
   发放在基线配置中的落实。
 
-## 7 客户端接入（B2 只读面，Issue #112）
+## 7 客户端接入（B2 治理面，Issue #112 / #113）
 
 B2 治理面的客户端可见入口固定为同源路径 `<nextcloud-url>/apps/mcp/`（由宿主
 反向代理原样转发路径与 `Host` 到 AgentMgr；本面不复用 B1 的内部令牌认证）。
@@ -166,18 +166,60 @@ OAuth 访问令牌，或 `Authorization: Basic` 账号/应用密码）；AgentMg
 3. `tools/list` 返回 `governance.*` 查询/协作工具（与 B1 同名同实现，经 #110 的
    可注入主体解析器复用 `app.api.rest.operations`）以及目录中的上游工具
    （工具名、描述与入参 Schema 保持上游原名/原样）。
-4. **本阶段只开放只读**：只有映射为上游 `read` 的工具可调用；写工具及其预览
-   调用返回稳定工具错误码 `read_only_surface` 且不触达上游（写面由 #113 实现）。
+4. **读、预览与写确认（Issue #113）**：
+   - 映射为上游 `read` 的工具按读调用执行（无人工门禁，见第 6 条）。
+   - 写工具（非 `read` 工具）按入参 `confirm` 严格判定布尔值：缺省、`false`、
+     `null` 为预览；`true` 为确认；其余取值 → 稳定工具错误 `confirm_flag_invalid`。
+     - **预览调用**：映射为 `*.preview` 能力，按读形态逐调用建任务、**无人工门禁**，
+       参数原样转发给上游（不自动重试）。
+     - **确认调用（`confirm: true`）**：建立独立的 `governed_resource_access` 写
+       任务；门禁只由已发布 `polset_nextcloud` 决定（`required_confirmation` /
+       `required_approval`；上游 `confirm` 属性只是目录输入，不作为运行时门禁
+       依据）。门禁未满足时**不转发任何内容**，返回 `isError=false` 的带内门禁
+       文档（成功工具结果）：`status`（`awaiting_confirmation` /
+       `awaiting_approval`）、`gate`（`confirmation` / `approval`）、`task_id`、
+       `capability`、`tool_name`、`payload_hash`（`sha256:` 开头的 JCS SHA-256，
+       覆盖工具名、全部参数含 `confirm`/`plan_state` 与任务执行载荷）、
+       `confirmation_id`（审批门禁为 `null`）、`decision_path`（形如
+       `/admin/governance/tasks/<task_id>`，确认门禁带
+       `?confirmation_id=<confirmation_id>`）、`ttl_seconds`（剩余秒数）、
+       `expires_at`（RFC 3339）、`next_step`；配置受信页面基址时另带
+       `decision_url` 完整链接；存在同参终态前驱时带 `previous_attempt`
+       （`task_id` / `state`）提示。确认须由请求人在受信页面经 Nextcloud 身份
+       核验后提交（确认行绑定 web 渠道
+       `{"channel": "web", "channel_identity_ref": "chan_nc_<binding_id>"}`，
+       MCP 调用或其它渠道不能满足）；审批须由目录解析出的独立审批人提交。默认
+       策略下 `delete`/`share`/`link`/`send` 类先确认、后独立审批（双门禁：先返回
+       `awaiting_confirmation`，确认后再次调用返回 `awaiting_approval`；审批人
+       无法解析时 fail closed 为 `task_approver_unresolved`）。
+   - 门禁满足后，重复**同一**调用（工具与全部参数含 `confirm`、`plan_state`
+     不变）才执行：找到对应 `queued` 任务，领取并分发，经 `recheck_execution`
+     校验 Grant、payload 哈希、TTL、职责分离并一次性消费绑定确认后，才以
+     `readonly=False` 转发且**只转发一次**（写调用不自动重试）。参数或
+     `plan_state` 任何变化 → `payload_hash_mismatch`；同参任务在途 →
+     `task_in_flight`；并发创建冲突 → `task_create_conflict`。等待期内重新调用
+     复用未过期的 web 绑定确认（`ttl_seconds` 递减）；过期后为同一 payload 重铸
+     新确认（新 `confirmation_id`），旧确认不可用。确认 TTL 默认 900 秒
+     （`CONFIRMATION_TTL_SECONDS`，默认策略 `nc_write_confirm` 规则 `ttl_seconds`
+     亦为 900），审批 TTL 默认 3600 秒（`APPROVAL_TTL_SECONDS`，审批类规则
+     `ttl_seconds` 为 3600）。
+   - 上游对确认调用返回新计划（`structuredContent.requiresConfirmation: true`，
+     零写入）时：旧任务记为失败 `upstream_plan_changed`，为返回的 `plan_state`
+     开新任务，并在带内结果中附带 `plan_changed: true`、`plan_state`、`new_plan`、
+     `note` 与新门禁文档。
+   - 等待门禁的任务经 `governance.get_task` / `governance.get_result` 查询时，
+     响应附带同形态的 `pending_gate` 文档。
 5. 上游未对该用户发布的工具（含未授权模块，如 `logs`）→ `capability_not_granted`，
    不创建任务、不调用上游。工具参数中夹带身份/权责字段（`owner`、`approver`、
    `executor`、`principal_id`、`execution_mode` 等）→ `identity_unverified`；
    夹带 `resource_scope`/`connector_ids`/`data_classifications` 等范围字段 →
    `resource_scope_denied`（范围与预算只由服务端构造）。
-6. 每次只读调用创建一个 `governed_resource_access` 任务（`single_use` Grant，
-   `max_calls=1`、`max_runtime_seconds=60`，预算取匹配的已发布策略规则），经
-   `recheck_execution` 后在租约内转发。上游业务拒绝（HTTP 200 + `isError` /
-   JSON-RPC error）按失败映射并带内返回；上游 401/403 的
-   `WWW-Authenticate` 挑战保留在 HTTP 响应上并剥离 `Set-Cookie`。
+6. 读调用与写工具预览调用各创建一个 `governed_resource_access` 任务（`single_use`
+   Grant，`max_calls=1`、`max_runtime_seconds=60`，预算取匹配的已发布策略规则），
+   经 `recheck_execution` 后在租约内转发；写确认调用同样逐调用建任务
+   （`max_calls=1`、`max_runtime_seconds=300`，门禁满足后才执行，见第 4 条）。
+   上游业务拒绝（HTTP 200 + `isError` / JSON-RPC error）按失败映射并带内返回；
+   上游 401/403 的 `WWW-Authenticate` 挑战保留在 HTTP 响应上并剥离 `Set-Cookie`。
 
 ### 7.2 错误与限流
 
@@ -187,25 +229,26 @@ OAuth 访问令牌，或 `Authorization: Basic` 账号/应用密码）；AgentMg
   转发超时映射任务 `timed_out`，其余转发失败映射 `failed`（不自动重试）。
 - 失败计数/退避/封禁（按来源地址与来源+凭据指纹两把键）：超限返回 HTTP 429
   `rate_limited` 与 `Retry-After`。
-- 会话读调用预算：按已解析身份做滑动窗口限额，超限返回工具错误
-  `rate_limited`。
+- 调用预算：按已解析身份对上游工具调用做滑动窗口限额（读、预览、确认均计入，
+  含等待门禁的重复调用），超限返回工具错误 `rate_limited`。
 - 任务/审计中只记元数据：工具名、能力标识、`call_id`、`task_id` / `grant_id` /
   `decision_id`、连接器标识 `conn_nextcloud_mcp`、入参加盐哈希、结果稳定码、
   字节数/内容块计数与 `governed_bypass_possible` 标记；不含凭据、文件名、文件
   内容或用户数据字段值。
 
-### 7.3 部署配置（非秘密，`AJAIMGR_*`；缺失或非法一律 fail closed）
+### 7.3 部署配置（非秘密，`AJAIMGR_*`；缺失或非法默认 fail closed，`AJAIMGR_NEXTCLOUD_B2_TRUSTED_PAGE_BASE_URL` 缺失/非法仅降级）
 
 | 环境变量 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
 | `AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL` | 是 | 无 | 401 合成挑战里的 `resource_metadata` URL（例如 `<nextcloud-url>/apps/mcp/.well-known/oauth-protected-resource`）；缺失 → 本面请求 503 |
 | `AJAIMGR_NEXTCLOUD_B2_GOVERNED_BYPASS_PROVEN` | 否 | `false` | 直连阻断尚未证明时为 `false`，任务与审计记录 `governed_bypass_possible=true`；#117 证据经运维确认后设为 `true` 清除标记 |
 | `AJAIMGR_NEXTCLOUD_B2_DATA_CLASSIFICATIONS` | 否 | `public,internal,confidential` | 连接器级 `resource_scope.data_classifications` 常量（逗号分隔，取值须为已知数据分类；`restricted` 不在初始常量内） |
-| `AJAIMGR_NEXTCLOUD_B2_RATE_LIMIT_CALLS` | 否 | `120` | 每身份每窗口允许的只读调用数（正整数） |
-| `AJAIMGR_NEXTCLOUD_B2_RATE_LIMIT_WINDOW_SECONDS` | 否 | `60` | 只读调用限额窗口（秒） |
+| `AJAIMGR_NEXTCLOUD_B2_RATE_LIMIT_CALLS` | 否 | `120` | 每身份每窗口允许的上游工具调用数（读、预览、确认均计入；正整数） |
+| `AJAIMGR_NEXTCLOUD_B2_RATE_LIMIT_WINDOW_SECONDS` | 否 | `60` | 调用限额滑动窗口（秒） |
 | `AJAIMGR_NEXTCLOUD_B2_AUTH_FAILURE_THRESHOLD` | 否 | `5` | 同一来源/凭据指纹的连续失败次数达到该值即封禁 |
 | `AJAIMGR_NEXTCLOUD_B2_AUTH_BACKOFF_SECONDS` | 否 | `1` | 未达封禁阈值前的指数退避基数（秒，`base * 2^(n-1)`） |
 | `AJAIMGR_NEXTCLOUD_B2_AUTH_BAN_SECONDS` | 否 | `300` | 封禁时长（秒） |
+| `AJAIMGR_NEXTCLOUD_B2_TRUSTED_PAGE_BASE_URL` | 否 | 无 | 带内门禁文档中完整受信页面链接（`decision_url`）的显式 `<agentmgr-host>` 基址；未设置时取 `AJAIMGR_TRUSTED_PAGE_OAUTH_REDIRECT_URI` 的源（合法回调路径剥离）；非法或两者皆未配置时仍返回相对 `decision_path`、省略 `decision_url`（不导致请求 503） |
 
 上游 URL、超时、体量上限与回验缓存配置沿用 `AJAIMGR_NEXTCLOUD_*`（见
 `app/integrations/nextcloud/__init__.py`）。`AJAIMGR_MCP_ALLOWED_HOSTS` 同时决定
