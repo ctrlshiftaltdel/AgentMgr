@@ -2147,3 +2147,71 @@ def test_create_confirmation_keeps_unbound_for_non_web_channel_task(
         db.commit()
         db.refresh(row)
         assert row.channel_binding is None
+
+
+# ---------------------------------------------------------------------------
+# E1：Grant 撤销在 B2 写路径上的零转发用例
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_revoked_grant_on_queued_write_call_denies_without_forwarding(
+    write_world, engine, monkeypatch
+):
+    """E1：已确认排队的写任务撤销 Grant 后重复调用被拒且零转发；再调用开新门禁。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-revoked-grant-target", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        queued = _task(engine, gate["task_id"])
+        assert queued.state == "queued"
+        assert queued.grant_id is not None
+
+        with Session(engine) as db:
+            requester = resolve_employee_principal(
+                db, employee_id=write_world.org.employee.id
+            )
+            revoke_grant(
+                db,
+                grant_id=queued.grant_id,
+                reason_code="policy_changed",
+                principal=requester,
+            )
+            db.commit()
+
+        refused = await session.call_tool("files_mkdir", args)
+        assert refused.is_error is True
+        assert _tool_error_code(refused) == "grant_revoked"
+        assert _forwarded_calls(fake) == []
+        denied = _task(engine, gate["task_id"])
+        assert denied.state == "denied"
+        assert denied.result.get("no_side_effects") is True
+
+        # M1: the same call after the denial opens a fresh governed gate.
+        fresh_result = await session.call_tool("files_mkdir", args)
+        assert fresh_result.is_error is False, _tool_text(fresh_result)
+        fresh = _tool_json(fresh_result)
+        assert fresh["status"] == "awaiting_confirmation"
+        assert fresh["task_id"] != gate["task_id"]
+        assert fresh["confirmation_id"] != gate["confirmation_id"]
+        assert fresh["previous_attempt"] == {
+            "task_id": gate["task_id"],
+            "state": "denied",
+        }
+        fresh_task = _task(engine, fresh["task_id"])
+        assert fresh_task.state == "awaiting_confirmation"
+        assert _confirmation(engine, fresh["confirmation_id"]).channel_binding == {
+            "channel": "web",
+            "channel_identity_ref": f"chan_nc_{write_world.requester_binding_id}",
+        }
+    assert _forwarded_calls(fake) == []
+    await adapter.aclose()
