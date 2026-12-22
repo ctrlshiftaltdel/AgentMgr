@@ -49,7 +49,7 @@ TEST_TOKEN = "w1-14-test-internal-token"
 
 TOKEN_ENV = "AJAIMGR_INTERNAL_TOKEN"
 
-#: The seven role names from ``templates/PLAN.md`` §9, in matrix column order.
+#: The seven role names from ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §9, in matrix column order.
 ROLE_NAMES: tuple[str, ...] = (
     "employee",
     "manager",

@@ -1,3 +1,5 @@
-Agent-Orchestration Starter Kit
+AgentMgr product version: 0.1.0 (pyproject.toml [project].version)
+
+Historical: Agent-Orchestration Starter Kit (removed from this repository with the rule pack)
 Edition: github-hosted
 Format version: 1.0

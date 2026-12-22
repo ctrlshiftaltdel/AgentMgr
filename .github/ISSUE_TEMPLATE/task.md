@@ -1,6 +1,6 @@
 ---
-name: Agent Task
-about: A single independently verifiable task for Agent-Orchestration
+name: Task
+about: A single independently verifiable task
 ---
 
 ## Goal
@@ -19,7 +19,7 @@ What single outcome should this Issue deliver?
 - All paths not listed above, unless scope expansion is approved.
 
 ## Dependencies
-- Issue / PR: `#N` — status must be VERIFIED before dispatch.
+- Issue / PR: `#N`
 
 ## Validation
 - Exact commands and expected outcomes:
@@ -28,8 +28,3 @@ What single outcome should this Issue deliver?
 ## Risks / decisions
 - New dependencies, migration, permission, external service, irreversible actions, public behavior changes:
 - Human decision required: yes / no; if yes, describe.
-
-## Dispatch notes
-- Difficulty / capability:
-- Parallel with:
-- Must be serialized with:

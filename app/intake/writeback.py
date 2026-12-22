@@ -3,7 +3,7 @@
 ``app.intake.pipeline`` 只写**草稿区**：``confirm_draft`` 仅把
 ``extraction_drafts.review_status`` 置为 ``confirmed`` 并写审计，**绝不写任何正式
 业务表**（W1-26 的硬边界）。本模块补上那条缺失的最后一跳——把**已人工确认**的草稿
-转成正式报销记录，对齐 ``templates/PLAN.md`` §4.2「人工确认 → 后端校验 → 写入正式
+转成正式报销记录，对齐 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §4.2「人工确认 → 后端校验 → 写入正式
 业务表」。
 
 口径（所有者 2026-10-18 定稿，见 Issue #56 评论）：

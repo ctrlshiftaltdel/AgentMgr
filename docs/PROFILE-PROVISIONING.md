@@ -6,7 +6,7 @@
 
 ## 1 为什么新增 `app/runtime/` 领域目录
 
-`templates/PLAN.md` §5.1「平台公共模块」把 **「Hermes Profile 生命周期及状态监控」**
+`docs/archive/LEGACY_EXPENSE_PLAN.md` §5.1「平台公共模块」把 **「Hermes Profile 生命周期及状态监控」**
 列为平台公共能力之一。在此之前仓库已有 11 个领域目录（`identity` `intake` `expense`
 `workflow` `documents` `inventory` `integrations` `audit` `api` `db` `core`），但没有
 承载 Profile 生命周期与状态监控的归属。W1-15 据此新增 `app/runtime/` 作为第 12 个

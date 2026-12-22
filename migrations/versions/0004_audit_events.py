@@ -5,7 +5,7 @@ Revises: 0003_permission_catalog
 Create Date: 2026-10-16
 
 Creates the append-only audit table fixed by the task (Master-defined columns,
-aligned with ``templates/PLAN.md`` §8/§9 and
+aligned with ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8/§9 and
 ``docs/research/W0-5-security-compliance.md`` §3.2/§7.3).
 
 Key invariants enforced here:

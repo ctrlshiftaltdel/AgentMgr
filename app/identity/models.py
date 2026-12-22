@@ -2,7 +2,7 @@
 
 结构由任务 W1-2 固定，并对齐：
 
-* ``templates/PLAN.md`` §8「身份、Profile 与权限」与 §9「权限模型」；
+* ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8「身份、Profile 与权限」与 §9「权限模型」；
 * ``docs/research/W0-1-weixin-ilink.md`` §6.5（(渠道, 渠道用户 ID) 复合身份键）；
 * ``docs/research/W0-2-profile-isolation.md`` §4（身份路由协议草案）。
 

@@ -5,7 +5,7 @@ Revises: 0007_workflow_outbox
 Create Date: 2026-10-16
 
 Creates the intake / document tables fixed by the task W1-9 (Master-defined
-columns, aligned with ``templates/PLAN.md`` §4.2, §8 and
+columns, aligned with ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §4.2, §8 and
 ``docs/research/W0-5-security-compliance.md`` §4.3/§5.5).
 
 Tables:

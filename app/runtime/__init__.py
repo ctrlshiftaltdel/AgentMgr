@@ -2,7 +2,7 @@
 
 本目录是仓库的第 12 个领域目录（原 11 个：``identity`` ``intake`` ``expense``
 ``workflow`` ``documents`` ``inventory`` ``integrations`` ``audit`` ``api`` ``db``
-``core``）。建立依据是 ``templates/PLAN.md`` §5.1「平台公共模块」把「Hermes Profile
+``core``）。建立依据是 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §5.1「平台公共模块」把「Hermes Profile
 生命周期及状态监控」列为平台公共能力。
 
 当前包含两部分：

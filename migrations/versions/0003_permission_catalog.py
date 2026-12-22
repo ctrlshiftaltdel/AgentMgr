@@ -5,7 +5,7 @@ Revises: 0002_identity_rbac
 Create Date: 2026-10-15
 
 Data migration for task W1-3: writes the fixed permission catalog and the
-role -> permission matrix derived from ``templates/PLAN.md`` §9 and
+role -> permission matrix derived from ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §9 and
 ``docs/PROJECT-CHARTER.md`` (administrators do not automatically gain financial
 approval rights).
 

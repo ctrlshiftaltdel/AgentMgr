@@ -20,7 +20,7 @@ W1-14 负面测试标记为**缺失**的那一环（缺陷 #5）：把渠道侧�
 1. 收到渠道消息后，调用本服务 :func:`resolve_principal` 得到 ``Principal``；
 2. 用解析出的 ``employee_id`` 注入下游 API 请求的 ``X-Employee-Id`` 头；
 3. 模型**不得**自报身份——``employee_id`` 永远来自绑定表解析，而非模型输出、
-   请求体或查询参数（``templates/PLAN.md`` §2.1、§9）。
+   请求体或查询参数（``docs/archive/LEGACY_EXPENSE_PLAN.md`` §2.1、§9）。
 
 ``app/api/deps.py`` 目前仍是**过渡方案**（它信任调用方已注入的头，服务端无法独立
 复核该头来源）；工具代理落地后应改为由代理注入短期调用凭据 / 签名断言，服务端据

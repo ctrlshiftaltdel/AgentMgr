@@ -1,7 +1,7 @@
 """金额工具：用 ``decimal.Decimal`` 做确定性求和，**禁止浮点**。
 
 财务金额必须由确定性程序计算（``docs/PROJECT-CHARTER.md`` 强制原则 6），且
-``templates/PLAN.md`` §8 要求「金额采用固定精度 decimal，不用浮点数保存财务
+``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8 要求「金额采用固定精度 decimal，不用浮点数保存财务
 金额」。因此本模块：
 
 * 只接受 ``Decimal``（或可由 ``Decimal`` 精确构造的 ``int``/``str``），

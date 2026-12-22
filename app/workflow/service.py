@@ -1,6 +1,6 @@
 """流程审批服务层：幂等发起、事务性 Outbox、SKIP LOCKED 抢占、失败退避与事件处理。
 
-本模块把 ``templates/PLAN.md`` §8/§12 与 ``docs/PROJECT-CHARTER.md`` D5
+本模块把 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8/§12 与 ``docs/PROJECT-CHARTER.md`` D5
 （事务性 Outbox + Worker）落成**确定性的后端服务**：
 
 * **事务性 Outbox**：业务变更（发起审批、审批决定）与 Outbox 事件在**同一

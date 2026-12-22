@@ -2,7 +2,7 @@
 
 本模块是 ``app.integrations.invoice_service.record_manual_verification`` 的**薄
 HTTP 适配层**：只负责「解析请求 → 调用服务层 → 序列化响应」，**绝不自行重写授权、
-状态或证据逻辑**（``templates/PLAN.md`` §9「后端对每次调用执行授权」）。授权判定、
+状态或证据逻辑**（``docs/archive/LEGACY_EXPENSE_PLAN.md`` §9「后端对每次调用执行授权」）。授权判定、
 状态合并、证据落库与审计都由服务层执行。
 
 关键约束（与 ``app.api.claims`` 同一约定）：

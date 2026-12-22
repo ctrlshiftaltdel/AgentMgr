@@ -1,6 +1,6 @@
 """W1-5 审计域测试：只增不改 + 人员关联 + 模块无修改/删除入口。
 
-覆盖任务固定的验收点（对齐 ``templates/PLAN.md`` §8/§9/§12 与
+覆盖任务固定的验收点（对齐 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8/§9/§12 与
 ``docs/research/W0-5-security-compliance.md`` §7.3）：
 
 1. ``record_event`` 写入成功，可按 ``(resource_type, resource_id)`` 与

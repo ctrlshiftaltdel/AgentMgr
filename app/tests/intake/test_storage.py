@@ -1,6 +1,6 @@
 """W1-9 文件存储服务测试（纯标准库 + ``tmp_path``，不触碰数据库/仓库目录）。
 
-覆盖任务第五步第 1–5 项，对齐 ``templates/PLAN.md`` §8 与
+覆盖任务第五步第 1–5 项，对齐 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §8 与
 ``docs/research/W0-5-security-compliance.md`` §4.3（恶意文件上传）与 §5.5
 （路径拼接禁止规则）：
 

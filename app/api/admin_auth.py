@@ -1,6 +1,6 @@
 """管理后台认证：签名会话 cookie 与登录凭据校验（fail closed）。
 
-本模块把 ``templates/PLAN.md`` §3「Web 管理界面：主要用于审核、查询、权限、配置
+本模块把 ``docs/archive/LEGACY_EXPENSE_PLAN.md`` §3「Web 管理界面：主要用于审核、查询、权限、配置
 和审计」、§9「权限模型」与 §10 阶段 1「最小化 Web 管理后台」落成一套**服务端
 渲染、浏览器可用**的认证机制。它只负责「谁登录了」，**不负责**任何业务授权判定
 ——逐页/逐动作的权限校验仍由 ``app.identity.authorization`` 在每个请求里执行
