@@ -39,6 +39,7 @@ from app.governance.pdp import (
     DENY_ALL_EVIDENCE,
     ApprovalEvidenceVerifier,
     GovernanceDecision,
+    _task_company_mismatch,
     _verify_approval_evidence,
     validate_approval_ref,
     validate_confirmation_ref,
@@ -440,6 +441,10 @@ def issue_grant(
         raise GovernanceError("grant_scope_mismatch", context={"field": "subject"})
     if record.company_id is None or record.company_id != principal.company_id:
         raise GovernanceError("grant_scope_mismatch", context={"field": "company_id"})
+    if _task_company_mismatch(session, record.task_id, principal.company_id):
+        raise GovernanceError(
+            "grant_scope_mismatch", context={"field": "task_company_id"}
+        )
     if record.expires_at <= issued_at:
         raise GovernanceError("decision_expired", context={"decision_id": record.decision_id})
     if not record.task_id or record.task_revision is None:
@@ -892,6 +897,12 @@ def _validate_subject_and_binding(
 ) -> dict[str, Any]:
     if grant.subject_id != principal.principal_id or grant.subject_type != principal.principal_type:
         raise GovernanceError("grant_scope_mismatch", context={"field": "subject"})
+    if (
+        grant.company_id is None
+        or principal.company_id is None
+        or grant.company_id != principal.company_id
+    ):
+        raise GovernanceError("grant_scope_mismatch", context={"field": "company_id"})
     if grant.subject_employee_id != principal.employee_id:
         raise GovernanceError(
             "grant_scope_mismatch", context={"field": "requester_identity"}
