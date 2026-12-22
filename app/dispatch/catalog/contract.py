@@ -277,7 +277,9 @@ def normalize_service_declaration(
     * ``TRANSPORT_ENDPOINT_SCHEMES``: the endpoint URL scheme must be listed
       for the declared ``transport_protocol`` (``https`` transport requires an
       ``https`` endpoint; ``http`` transport requires an ``http`` endpoint;
-      MCP transports accept either HTTP(S) scheme).
+      the ``mcp_streamable_http`` transport requires an ``https`` endpoint
+      because MCP streamable HTTP carries OAuth tokens and tool invocations
+      and therefore needs TLS).
     * ``TRANSPORT_DRIVER_COMPATIBILITY``: ``driver_kind`` must be compatible
       with ``transport_protocol`` (e.g. the ``mcp_streamable_http`` driver is
       not compatible with plain ``http`` transport, and both the
@@ -370,6 +372,9 @@ def normalize_service_declaration(
                 "reason": "transport_protocol_mismatch",
             },
         )
+    # Defense in depth: the scheme check above already rejects plaintext
+    # endpoints for the current matrix, so this guard is only reachable if
+    # TRANSPORT_ENDPOINT_SCHEMES is ever relaxed for MCP transport.
     if driver_kind == "mcp_streamable_http" and endpoint_scheme != "https":
         raise CatalogError(
             "invalid_declaration",

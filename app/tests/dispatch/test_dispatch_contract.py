@@ -8,6 +8,7 @@ import re
 
 import pytest
 
+from app.dispatch.catalog import contract
 from app.dispatch.catalog.contract import (
     CANONICALIZATION_VERSION,
     CONTRACT_HASH_ALGORITHM,
@@ -658,6 +659,35 @@ def test_mcp_streamable_http_requires_https_endpoint(overrides, field) -> None:
         )
     assert excinfo.value.code == "invalid_declaration"
     assert excinfo.value.context["field"] == field
+
+
+def test_mcp_streamable_http_defensive_check_rejects_plaintext_when_matrix_relaxed(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        contract,
+        "TRANSPORT_ENDPOINT_SCHEMES",
+        {
+            **TRANSPORT_ENDPOINT_SCHEMES,
+            "mcp_streamable_http": frozenset({"http", "https"}),
+        },
+    )
+    with pytest.raises(CatalogError) as excinfo:
+        normalize_service_declaration(
+            service_declaration(
+                transport_protocol="mcp_streamable_http",
+                driver_kind="mcp_streamable_http",
+                endpoint_url="http://api.example.com/v1",
+                egress_policy={
+                    "allowed_schemes": ["http"],
+                    "allowed_hosts": ["api.example.com"],
+                },
+            ),
+            resolver=FakeResolver(),
+        )
+    assert excinfo.value.code == "invalid_declaration"
+    assert excinfo.value.context["field"] == "service.endpoint_url"
+    assert excinfo.value.context["reason"] == "mcp_streamable_http_requires_https"
 
 
 def test_mcp_streamable_http_with_https_endpoint_and_http_template_valid() -> None:
