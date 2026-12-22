@@ -1,7 +1,7 @@
 [project]
 name = "ajaimgr"
 version = "0.1.0"
-description = "中国大陆企业 Hermes Agent 原生管理系统（首期报销）"
+description = "AgentMgr：企业级 MCP 治理与任务分发中枢"
 requires-python = ">=3.13"
 dependencies = [
     "fastapi",
