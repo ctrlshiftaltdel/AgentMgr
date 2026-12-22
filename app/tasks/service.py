@@ -28,7 +28,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, NoReturn
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -50,7 +50,9 @@ from app.governance.policies import payload_hash, validate_resource_scope
 from app.governance.principal import (
     GovernancePrincipal,
     audit_actor_id,
+    is_system_recovery_principal,
     resolve_principal,
+    verified_service_identity,
 )
 from app.identity.models import EmployeeChannelBinding
 from app.security.approval.identity import channel_identity_ref_for_binding
@@ -269,21 +271,102 @@ def _load_task(
     return task
 
 
-def _is_privileged(actor: GovernancePrincipal) -> bool:
-    return ("identity", "manage", "company") in actor.effective_permissions
+#: Audit action for every company-scope / isolation rejection.
+COMPANY_SCOPE_DENIED_ACTION = "task.company_scope.denied"
+
+
+def _audit_company_denied(
+    session: Session,
+    actor: GovernancePrincipal | None,
+    task: Task,
+    *,
+    operation: str,
+    reason: str,
+) -> None:
+    record_event(
+        session,
+        actor_id=audit_actor_id(actor) if actor is not None else None,
+        action=COMPANY_SCOPE_DENIED_ACTION,
+        resource_type="task",
+        resource_id=task.task_id,
+        details={
+            "operation": operation,
+            "reason_code": reason,
+            "principal_id": getattr(actor, "principal_id", None),
+            "principal_type": getattr(actor, "principal_type", None),
+            "actor_company_id": getattr(actor, "company_id", None),
+            "task_company_id": task.company_id,
+        },
+    )
+
+
+def _deny_company_scope(
+    session: Session,
+    actor: GovernancePrincipal | None,
+    task: Task,
+    *,
+    operation: str,
+    reason: str,
+    message: str = "task company scope check failed",
+) -> NoReturn:
+    _audit_company_denied(session, actor, task, operation=operation, reason=reason)
+    raise TaskError(
+        "task_unauthorized_actor",
+        message,
+        context={
+            "task_id": task.task_id,
+            "reason": reason,
+            "operation": operation,
+        },
+    )
+
+
+def _is_privileged(
+    actor: GovernancePrincipal, task: Task | None = None
+) -> bool:
+    if ("identity", "manage", "company") not in actor.effective_permissions:
+        return False
+    if actor.company_id is None:
+        return False
+    if task is not None:
+        return task.company_id is not None and actor.company_id == task.company_id
+    return True
 
 
 def _is_participant(actor: GovernancePrincipal, task: Task) -> bool:
+    if (
+        actor.company_id is None
+        or task.company_id is None
+        or actor.company_id != task.company_id
+    ):
+        return False
     return any(
         getattr(task, attribute) == actor.principal_id
         for attribute in PARTICIPANT_PRINCIPAL_ATTRIBUTES
     )
 
 
-def _actor_authorized(actor: GovernancePrincipal, task: Task) -> bool:
+def _actor_authorized(
+    session: Session, actor: GovernancePrincipal, task: Task
+) -> bool:
+    if (
+        actor.company_id is None
+        or task.company_id is None
+        or actor.company_id != task.company_id
+    ):
+        return False
     if actor.principal_type in {"service", "runtime"}:
-        return True
-    return _is_privileged(actor) or _is_participant(actor, task)
+        if is_system_recovery_principal(actor, company_id=task.company_id):
+            return True
+        if verified_service_identity(session, actor) is None:
+            return False
+        if _is_participant(actor, task):
+            return True
+        # Managed Execution is bound by the active lease/fencing token (checked
+        # by each write); an active service identity in the same company is
+        # accepted for the dispatcher boundary only on managed tasks.
+        return task.execution_mode == "managed_execution"
+    return _is_privileged(actor, task) or _is_participant(actor, task)
 
 
 def _require_actor(actor: GovernancePrincipal) -> GovernancePrincipal:
@@ -313,17 +396,30 @@ def _owner_status(session: Session, owner: GovernancePrincipal) -> str:
     return "active"
 
 
-def _is_execution_producer(actor: GovernancePrincipal, task: Task) -> bool:
+def _is_execution_producer(
+    session: Session, actor: GovernancePrincipal, task: Task
+) -> bool:
     """Only the bound execution boundary may write execution facts.
 
-    There is no B1/B2/B3 registry in Phase 0 (Issue #78 does not persist a
-    trusted producer identity), so the producer is the task's bound executor
-    (a person/agent for B1, the PEP/connector service for B2, the runtime
-    adapter service for B3) or a verified service/runtime principal.  Anything
-    else fails closed.
+    Every producer must belong to the task's verified company.  Service/runtime
+    principals must resolve to an active ``ServiceIdentity`` in that company (or
+    the controlled system recovery boundary) and bind to the task's executor or
+    managed-execution lease; there is no principal-type wildcard.
     """
+    if (
+        actor.company_id is None
+        or task.company_id is None
+        or actor.company_id != task.company_id
+    ):
+        return False
     if actor.principal_type in {"service", "runtime"}:
-        return True
+        if is_system_recovery_principal(actor, company_id=task.company_id):
+            return True
+        if verified_service_identity(session, actor) is None:
+            return False
+        if task.execution_mode == "managed_execution":
+            return True
+        return actor.principal_id == task.executor_principal_id
     if actor.principal_id == task.executor_principal_id:
         return True
     # A person/agent principal resolving to the same employee is the same
@@ -335,9 +431,53 @@ def _is_execution_producer(actor: GovernancePrincipal, task: Task) -> bool:
     )
 
 
-def _require_execution_producer(actor: GovernancePrincipal, task: Task) -> None:
+def _require_execution_producer(
+    session: Session,
+    actor: GovernancePrincipal,
+    task: Task,
+    *,
+    operation: str = "execution_fact",
+) -> None:
     _require_actor(actor)
-    if not _is_execution_producer(actor, task):
+    if task.company_id is None:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation=operation,
+            reason="company_scope_missing",
+            message="isolated task cannot receive execution facts",
+        )
+    if actor.company_id is None or actor.company_id != task.company_id:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation=operation,
+            reason="company_scope_mismatch",
+            message="execution producer belongs to another company",
+        )
+    if actor.principal_type in {"service", "runtime"}:
+        if not is_system_recovery_principal(actor, company_id=task.company_id):
+            if verified_service_identity(session, actor) is None:
+                _deny_company_scope(
+                    session,
+                    actor,
+                    task,
+                    operation=operation,
+                    reason="service_identity_unbound_or_revoked",
+                    message="service/runtime producer has no active company binding",
+                )
+    if not _is_execution_producer(session, actor, task):
+        if actor.principal_type in {"service", "runtime"}:
+            _deny_company_scope(
+                session,
+                actor,
+                task,
+                operation=operation,
+                reason="service_boundary_mismatch",
+                message="service/runtime producer is not bound to this task boundary",
+            )
         raise TaskError(
             "task_unauthorized_actor",
             "only the bound executor or a trusted service may write execution facts",
@@ -346,13 +486,74 @@ def _require_execution_producer(actor: GovernancePrincipal, task: Task) -> None:
 
 
 def _require_task_authority(
-    actor: GovernancePrincipal, task: Task, *, allow_service: bool = True
+    session: Session,
+    actor: GovernancePrincipal,
+    task: Task,
+    *,
+    allow_service: bool = True,
+    operation: str = "task",
 ) -> None:
-    """Participants, privileged identities and (optionally) services only."""
+    """Participants, company-matched privileged identities and bound services."""
     _require_actor(actor)
-    if allow_service and actor.principal_type in {"service", "runtime"}:
-        return
-    if _is_privileged(actor) or _is_participant(actor, task):
+    if task.company_id is None:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation=operation,
+            reason="company_scope_missing",
+            message="isolated task has no verified company ownership",
+        )
+    if actor.company_id is None or actor.company_id != task.company_id:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation=operation,
+            reason="company_scope_mismatch",
+            message="actor belongs to another company",
+        )
+    if actor.principal_type in {"service", "runtime"}:
+        if is_system_recovery_principal(actor, company_id=task.company_id):
+            if allow_service:
+                return
+            _deny_company_scope(
+                session,
+                actor,
+                task,
+                operation=operation,
+                reason="service_not_allowed",
+                message="service principal is not allowed for this operation",
+            )
+        if not allow_service:
+            _deny_company_scope(
+                session,
+                actor,
+                task,
+                operation=operation,
+                reason="service_not_allowed",
+                message="service principal is not allowed for this operation",
+            )
+        if verified_service_identity(session, actor) is None:
+            _deny_company_scope(
+                session,
+                actor,
+                task,
+                operation=operation,
+                reason="service_identity_unbound_or_revoked",
+                message="service/runtime principal has no active company binding",
+            )
+        if _is_participant(actor, task) or task.execution_mode == "managed_execution":
+            return
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation=operation,
+            reason="service_boundary_mismatch",
+            message="service/runtime principal is not bound to this task boundary",
+        )
+    if _is_privileged(actor, task) or _is_participant(actor, task):
         return
     raise TaskError(
         "task_unauthorized_actor",
@@ -1248,7 +1449,7 @@ def _base_context(
     return TransitionContext(
         actor_verified=actor is not None,
         actor_active=bool(actor and actor.is_active),
-        actor_authorized=bool(actor and _actor_authorized(actor, task)),
+        actor_authorized=bool(actor and _actor_authorized(session, actor, task)),
         actor_is_requester=bool(actor and actor.principal_id == task.requester_principal_id),
         actor_is_owner=bool(actor and actor.principal_id == task.owner_principal_id),
         actor_is_executor=bool(actor and actor.principal_id == task.executor_principal_id),
@@ -1463,6 +1664,16 @@ def _assert_completion_authority(
             "the grant is bound to another task",
             context={"grant_id": grant.grant_id},
         )
+    if (
+        task.company_id is None
+        or grant.company_id is None
+        or grant.company_id != task.company_id
+    ):
+        raise TaskError(
+            "grant_scope_mismatch",
+            "the grant is not bound to the task company",
+            context={"grant_id": grant.grant_id, "field": "company_id"},
+        )
     if grant.status == "revoked":
         raise TaskError("grant_revoked", context={"grant_id": grant.grant_id})
     if grant.status == "expired":
@@ -1477,6 +1688,16 @@ def _assert_completion_authority(
             "grant_scope_mismatch",
             "the grant no longer matches the persisted decision",
             context={"grant_id": grant.grant_id},
+        )
+    if (
+        record.company_id is None
+        or record.company_id != task.company_id
+        or record.company_id != grant.company_id
+    ):
+        raise TaskError(
+            "grant_scope_mismatch",
+            "the decision is not bound to the task company",
+            context={"decision_id": record.decision_id, "field": "company_id"},
         )
     _assert_task_budget(session, task, grant, now=now)
 
@@ -1536,6 +1757,12 @@ def _approver_is_independent(
     if approver is None:
         return False
     if approver.principal_type != "person":
+        return False
+    if (
+        approver.company_id is None
+        or task.company_id is None
+        or approver.company_id != task.company_id
+    ):
         return False
     return approver.principal_id not in {
         task.requester_principal_id,
@@ -2719,12 +2946,7 @@ def assign_task(
         raise TaskStateConflict(
             task.task_id, expected=expected_revision, actual=task.state_revision
         )
-    if not _actor_authorized(actor, task):
-        raise TaskError(
-            "task_unauthorized_actor",
-            "only the requester/owner or an identity manager may assign",
-            context={"actor": actor.principal_id},
-        )
+    _require_task_authority(session, actor, task, operation="assign_task")
     if task.state not in {
         "draft",
         "evaluated",
@@ -2847,12 +3069,7 @@ def add_dependency(
             "a task cannot depend on itself",
             context={"task_id": task.task_id},
         )
-    if not _actor_authorized(actor, task):
-        raise TaskError(
-            "task_unauthorized_actor",
-            "only a participant may add a dependency",
-            context={"actor": actor.principal_id},
-        )
+    _require_task_authority(session, actor, task, operation="add_dependency")
     if task.state in {"dispatched", "running", "verifying"} or is_terminal(task.state):
         raise TaskError(
             "task_invalid_transition",
@@ -3024,7 +3241,8 @@ def acquire_recovery_lease(
     timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
-    if not _is_privileged(actor) and actor.principal_type not in {
+    _require_task_authority(session, actor, task, operation="acquire_recovery_lease")
+    if not _is_privileged(actor, task) and actor.principal_type not in {
         "service",
         "runtime",
     }:
@@ -3114,7 +3332,7 @@ def start_attempt(
     boundary_fields = _boundary_fields(boundary)
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
-    _require_execution_producer(actor, task)
+    _require_execution_producer(session, actor, task)
     if is_terminal(task.state):
         _reject_terminal(
             session, task, actor,
@@ -3334,7 +3552,7 @@ def mark_running(
     timestamp = now or _utcnow()
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
-    _require_execution_producer(actor, task)
+    _require_execution_producer(session, actor, task)
     _assert_lease(
         session, task, worker_id=worker_id, fencing_token=fencing_token, now=timestamp
     )
@@ -3401,7 +3619,7 @@ def record_attempt_result(
     timestamp = now or _utcnow()
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
-    _require_execution_producer(actor, task)
+    _require_execution_producer(session, actor, task)
     _assert_managed_lease(
         session,
         task,
@@ -3664,7 +3882,7 @@ def record_dispatch_failure(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_execution_producer(actor, task)
+    _require_execution_producer(session, actor, task)
     _assert_managed_lease(
         session,
         task,
@@ -3838,6 +4056,7 @@ def request_cancel(
     timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
+    _require_task_authority(session, actor, task, operation="request_cancel")
     if task.state in {"cancelled", "cancel_requested"}:
         return task
     if is_terminal(task.state):
@@ -3845,22 +4064,6 @@ def request_cancel(
             session, task, actor,
             event="task.cancel_requested", target="cancel_requested",
             message="a terminal task cannot be cancelled",
-        )
-    if not (
-        actor.principal_id
-        in {
-            task.requester_principal_id,
-            task.owner_principal_id,
-            task.assignee_principal_id,
-            task.executor_principal_id,
-        }
-        or _is_privileged(actor)
-        or actor.principal_type in {"service", "runtime"}
-    ):
-        raise TaskError(
-            "task_unauthorized_actor",
-            "only a participant or an authorised service may cancel",
-            context={"actor": actor.principal_id},
         )
     if task.state in {
         "draft",
@@ -3928,7 +4131,7 @@ def confirm_stop(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     _assert_managed_lease(
         session,
         task,
@@ -4079,20 +4282,12 @@ def complete_task(
     timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
+    _require_task_authority(session, actor, task, operation="complete_task")
     if task.state != "verifying":
         raise TaskError(
             "task_invalid_transition",
             "completion verification requires the verifying state",
             context={"state": task.state},
-        )
-    if not (
-        _actor_authorized(actor, task)
-        or actor.principal_type in {"service", "runtime"}
-    ):
-        raise TaskError(
-            "task_unauthorized_actor",
-            "only a participant or an authorised verifier may complete the task",
-            context={"actor": actor.principal_id},
         )
     if (
         task.executor_principal_id == actor.principal_id
@@ -4268,7 +4463,7 @@ def fail_task(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     _assert_managed_lease(
         session,
         task,
@@ -4527,12 +4722,7 @@ def retry_task(
             "only a failed task can be retried",
             context={"state": task.state},
         )
-    if not _actor_authorized(actor, task):
-        raise TaskError(
-            "task_unauthorized_actor",
-            "only a participant may retry a task",
-            context={"actor": actor.principal_id},
-        )
+    _require_task_authority(session, actor, task, operation="retry_task")
     retryable = task.retry_safe if action_safely_retryable is None else action_safely_retryable
     if task.attempt < 1:
         # F39: never-started failures cannot enter the T64/T70 loop.
@@ -4789,7 +4979,7 @@ def reconcile_task(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     _assert_managed_lease(
         session,
         task,
@@ -5075,13 +5265,31 @@ def takeover_task(
     timestamp = now or _utcnow()
     _require_human(actor)
     task = _load_task(session, task_id, for_update=True)
+    if task.company_id is None:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation="takeover_task",
+            reason="company_scope_missing",
+            message="isolated task cannot be taken over",
+        )
+    if actor.company_id is None or actor.company_id != task.company_id:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation="takeover_task",
+            reason="company_scope_mismatch",
+            message="actor belongs to another company",
+        )
     if task.state != "needs_human":
         raise TaskError(
             "task_invalid_transition",
             "takeover requires the needs_human state",
             context={"state": task.state},
         )
-    if not (_is_privileged(actor) or actor.principal_id == task.owner_principal_id):
+    if not (_is_privileged(actor, task) or actor.principal_id == task.owner_principal_id):
         raise TaskError(
             "task_unauthorized_actor",
             "only the accountable owner or an identity manager may take over",
@@ -5476,7 +5684,7 @@ def escalate_task(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     if is_terminal(task.state) or task.state not in _ESCALATABLE_STATES:
         raise TaskError(
             "task_invalid_transition",
@@ -5542,7 +5750,7 @@ def provide_clarification(
     """T11: the missing inputs were supplied; re-run the PDP."""
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     if task.state != "awaiting_clarification":
         raise TaskError(
             "task_invalid_transition",
@@ -5652,7 +5860,7 @@ def deny_task(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     if task.state not in {"awaiting_clarification", "queued"}:
         raise TaskError(
             "task_invalid_transition",
@@ -5751,12 +5959,11 @@ def dispatch_deadline_exceeded(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
-    if not _is_privileged(actor) and actor.principal_type not in {
-        "service",
-        "runtime",
-    }:
-        _require_execution_producer(actor, task)
+    _require_task_authority(session, actor, task, operation="dispatch_deadline_exceeded")
+    if not _is_privileged(actor, task):
+        _require_execution_producer(
+            session, actor, task, operation="dispatch_deadline_exceeded"
+        )
     if task.state != "dispatched":
         raise TaskError(
             "task_invalid_transition",
@@ -5840,7 +6047,7 @@ def evidence_unavailable(
     """T46: the evidence source is unavailable while verifying -> unknown."""
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     if task.state != "verifying":
         raise TaskError(
             "task_invalid_transition",
@@ -5905,7 +6112,7 @@ def revoke_approval(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     if task.state not in {"awaiting_approval", "queued"}:
         raise TaskError(
             "task_invalid_transition",
@@ -5979,7 +6186,7 @@ def escalate_owner_account(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     if is_terminal(task.state) or task.state not in _ESCALATABLE_STATES:
         raise TaskError(
             "task_invalid_transition",
@@ -6050,7 +6257,7 @@ def resolve_owner_escalation(
     timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     if task.state != "needs_human":
         raise TaskError(
             "task_invalid_transition",
@@ -6260,6 +6467,24 @@ def create_confirmation(
             context={"field": "ttl_seconds", "max": CONFIRMATION_MAX_TTL_SECONDS},
         )
     task = _load_task(session, task_id, for_update=True)
+    if task.company_id is None:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation="create_confirmation",
+            reason="company_scope_missing",
+            message="isolated task cannot receive a confirmation",
+        )
+    if actor.company_id is None or actor.company_id != task.company_id:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation="create_confirmation",
+            reason="company_scope_mismatch",
+            message="actor belongs to another company",
+        )
     # Only the parties who own the request may mint a confirmation; an
     # executor/assignee must not be able to generate the consent it needs.
     _require_confirmation_issuer(actor, task)
@@ -6340,6 +6565,12 @@ def _confirmation_for_task(
 
 
 def _confirmer_authorized(actor: GovernancePrincipal, task: Task) -> bool:
+    if (
+        actor.company_id is None
+        or task.company_id is None
+        or actor.company_id != task.company_id
+    ):
+        return False
     return actor.principal_id in {
         task.requester_principal_id,
         task.owner_principal_id,
@@ -6351,7 +6582,7 @@ def _require_confirmation_issuer(
 ) -> None:
     """Requester, accountable owner or an identity manager may mint a gate."""
     _require_actor(actor)
-    if _is_privileged(actor):
+    if _is_privileged(actor, task):
         return
     if _confirmer_authorized(actor, task):
         return
@@ -6377,6 +6608,15 @@ def satisfy_confirmation(
     timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
+    if task.company_id is None or actor.company_id is None or actor.company_id != task.company_id:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation="satisfy_confirmation",
+            reason="company_scope_missing" if task.company_id is None else "company_scope_mismatch",
+            message="confirmation actor must belong to the task company",
+        )
     row = _confirmation_for_task(session, task, confirmation_id)
     if not _confirmer_authorized(actor, task):
         raise ConfirmationError(
@@ -6467,6 +6707,15 @@ def confirm_task(
     timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
+    if task.company_id is None or actor.company_id is None or actor.company_id != task.company_id:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation="confirm_task",
+            reason="company_scope_missing" if task.company_id is None else "company_scope_mismatch",
+            message="confirmation actor must belong to the task company",
+        )
     if task.state != "awaiting_confirmation":
         if task.state in {"evaluated", "queued", "awaiting_approval"} and task.confirmation_ref:
             return task
@@ -6581,7 +6830,7 @@ def consume_confirmation(
     # Consumption is an execution-boundary action: the bound executor (or
     # another participant/service) may consume, but an outsider may not burn
     # someone else's single-use consent.
-    _require_task_authority(actor, task)
+    _require_task_authority(session, actor, task)
     row = _confirmation_for_task(session, task, confirmation_id)
     if row.status == "consumed":
         raise ConfirmationError(
@@ -6665,6 +6914,15 @@ def record_approval(
     timestamp = now or _utcnow()
     _require_human(actor)
     task = _load_task(session, task_id, for_update=True)
+    if task.company_id is None or actor.company_id is None or actor.company_id != task.company_id:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation="record_approval",
+            reason="company_scope_missing" if task.company_id is None else "company_scope_mismatch",
+            message="approver must belong to the task company",
+        )
     if task.state != "awaiting_approval":
         if task.approval_ref and task.state in {"evaluated", "queued"}:
             return task
@@ -6967,6 +7225,7 @@ def recheck_execution(
     timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
+    _require_task_authority(session, actor, task, operation="recheck_execution")
     if task.state in TASK_TERMINAL_STATES or task.state == "unknown":
         raise TaskError(
             "grant_revoked",

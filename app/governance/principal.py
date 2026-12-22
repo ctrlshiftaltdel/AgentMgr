@@ -36,19 +36,102 @@ from app.identity.authorization import (
 
 __all__ = [
     "CLIENT_ASSERTED_IDENTITY_FIELDS",
+    "SYSTEM_RECOVERY_PRINCIPAL_PREFIX",
     "GovernancePrincipal",
     "audit_actor_id",
+    "is_system_recovery_principal",
     "principal_ref",
     "reject_client_asserted_identity",
     "require_management_permission",
     "resolve_employee_principal",
     "resolve_principal",
     "resolve_service_principal",
+    "system_recovery_principal",
+    "verified_service_identity",
 ]
 
 VERIFIED_ASSURANCES = frozenset(
     {"verified_session", "verified_mtls", "verified_signed_token"}
 )
+
+#: Prefix of the controlled system recovery principal created by the worker.
+#: It is not a database ServiceIdentity; it is bound to exactly one company and
+#: only accepted for recovery/SLA paths that target a task in that company.
+SYSTEM_RECOVERY_PRINCIPAL_PREFIX = "svc_system_recovery_"
+
+
+def system_recovery_principal(company_id: int) -> GovernancePrincipal:
+    """Build a company-bound system recovery principal (never company-less)."""
+    if (
+        isinstance(company_id, bool)
+        or not isinstance(company_id, int)
+        or company_id <= 0
+    ):
+        raise ValueError("system recovery principal requires a positive company id")
+    return GovernancePrincipal(
+        principal_id=f"{SYSTEM_RECOVERY_PRINCIPAL_PREFIX}{company_id}",
+        principal_type="service",
+        employee_id=None,
+        service_identity_id=None,
+        company_id=company_id,
+        role_ids=(),
+        account_status="active",
+        identity_assurance="verified_signed_token",
+    )
+
+
+def is_system_recovery_principal(
+    principal: GovernancePrincipal, *, company_id: int | None = None
+) -> bool:
+    """Whether ``principal`` is the controlled system recovery boundary."""
+    if principal.principal_type != "service":
+        return False
+    if principal.service_identity_id is not None:
+        return False
+    if principal.service_identity_pk is not None:
+        return False
+    if principal.company_id is None or principal.company_id <= 0:
+        return False
+    if company_id is not None and principal.company_id != company_id:
+        return False
+    return principal.principal_id == (
+        f"{SYSTEM_RECOVERY_PRINCIPAL_PREFIX}{principal.company_id}"
+    )
+
+
+def verified_service_identity(
+    session: Session, principal: GovernancePrincipal
+) -> ServiceIdentity | None:
+    """Return the active, company-matched ServiceIdentity behind ``principal``.
+
+    ``service`` and verified ``runtime`` principals must resolve to a real
+    active ``service_identities`` row whose company matches ``principal``.
+    A missing, revoked/inactive or cross-company binding returns ``None``
+    (callers fail closed).  The controlled system recovery principal has no
+    ServiceIdentity row and is handled separately by
+    :func:`is_system_recovery_principal`.
+    """
+    if principal.principal_type not in {"service", "runtime"}:
+        return None
+    if principal.company_id is None:
+        return None
+    pk = principal.service_identity_pk
+    if pk is None and principal.service_identity_id is not None:
+        raw = principal.service_identity_id
+        if raw.startswith("svc_"):
+            raw = raw[len("svc_") :]
+        try:
+            pk = int(raw)
+        except (TypeError, ValueError):
+            return None
+    if pk is None:
+        return None
+    row = session.get(ServiceIdentity, pk)
+    if row is None or row.status != "active":
+        return None
+    if row.company_id is None or row.company_id != principal.company_id:
+        return None
+    return row
 
 
 def principal_ref(prefix: str, value: int | str) -> str:

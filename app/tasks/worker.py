@@ -25,7 +25,13 @@ from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
 from app.db.models.organization import Employee
-from app.governance.principal import GovernancePrincipal, audit_actor_id
+from app.governance.principal import (
+    GovernancePrincipal,
+    audit_actor_id,
+    is_system_recovery_principal,
+    system_recovery_principal,
+    verified_service_identity,
+)
 from app.tasks import priority as scheduling
 from app.tasks import service
 from app.tasks.errors import TaskError, TaskNotFound
@@ -187,7 +193,32 @@ def claim_task(
             "worker_id is required",
             context={"field": "worker_id"},
         )
-    candidate_query = select(Task).where(Task.state == "queued")
+    if actor is not None:
+        if actor.company_id is None:
+            raise TaskError(
+                "task_unauthorized_actor",
+                "claiming actor has no verified company scope",
+                context={"reason": "company_scope_missing", "actor": actor.principal_id},
+            )
+        if actor.principal_type in {"service", "runtime"}:
+            if not is_system_recovery_principal(
+                actor, company_id=actor.company_id
+            ) and verified_service_identity(session, actor) is None:
+                raise TaskError(
+                    "task_unauthorized_actor",
+                    "service/runtime claimer has no active company binding",
+                    context={
+                        "reason": "service_identity_unbound_or_revoked",
+                        "actor": actor.principal_id,
+                    },
+                )
+    candidate_query = select(Task).where(
+        Task.state == "queued", Task.company_id.is_not(None)
+    )
+    if actor is not None:
+        candidate_query = candidate_query.where(
+            Task.company_id == actor.company_id
+        )
     if execution_mode is not None:
         # The filter belongs in the locked scan, not after it: a different
         # mode's older rows must not consume the bounded window and hide a
@@ -361,6 +392,22 @@ def claim_specific_task(
     )
     if task is None:
         raise TaskNotFound(task_id)
+    if task.company_id is None:
+        _audit(
+            session,
+            actor=None,
+            action="task.company_scope.denied",
+            task=task,
+            details={
+                "operation": "claim_specific_task",
+                "reason_code": "company_scope_missing",
+            },
+        )
+        raise TaskError(
+            "task_unauthorized_actor",
+            "isolated task has no verified company ownership",
+            context={"task_id": task.task_id, "reason": "company_scope_missing"},
+        )
     current = session.scalar(
         select(TaskLease)
         .where(TaskLease.task_id == task.task_id, TaskLease.released_at.is_(None))
@@ -578,6 +625,33 @@ def recover_expired_leases(
         )
         if task is None:
             continue
+        if task.company_id is None:
+            _audit(
+                session,
+                actor=actor,
+                action="task.company_scope.denied",
+                task=task,
+                details={
+                    "operation": "recover_expired_leases",
+                    "reason_code": "company_scope_missing",
+                },
+            )
+            continue
+        if actor is not None and (
+            actor.company_id is None or actor.company_id != task.company_id
+        ):
+            _audit(
+                session,
+                actor=actor,
+                action="task.company_scope.denied",
+                task=task,
+                details={
+                    "operation": "recover_expired_leases",
+                    "reason_code": "company_scope_mismatch",
+                },
+            )
+            continue
+        task_actor = actor if actor is not None else _service_principal(task)
         if execution_mode is not None and task.execution_mode != execution_mode:
             # Another mode's lease: this pass must not release or rewrite it.
             continue
@@ -604,7 +678,7 @@ def recover_expired_leases(
         if task.state == "queued":
             _audit(
                 session,
-                actor=actor,
+                actor=task_actor,
                 action="task.worker.lease_expired",
                 task=task,
                 details={"lease_id": lease.id, "action": "released"},
@@ -656,7 +730,7 @@ def recover_expired_leases(
                     )
                 with session.no_autoflush:
                     ctx = service._base_context(  # noqa: SLF001 - same domain
-                        session, task, actor, now=timestamp
+                        session, task, task_actor, now=timestamp
                     )
                 ctx = replace(
                     ctx,
@@ -667,7 +741,7 @@ def recover_expired_leases(
                 service._perform_transition(  # noqa: SLF001
                     session,
                     task,
-                    actor,
+                    task_actor,
                     event="worker.lease_expired",
                     target="queued",
                     ctx=ctx,
@@ -676,7 +750,7 @@ def recover_expired_leases(
                 )
                 _audit(
                     session,
-                    actor=actor,
+                    actor=task_actor,
                     action="task.worker.lease_expired",
                     task=task,
                     details={"lease_id": lease.id, "action": "attempt_rolled_back"},
@@ -693,7 +767,7 @@ def recover_expired_leases(
 
         if task.state == "dispatched" and outcome == "failed" and stop_confirmed:
             recovery_actor, recovery_worker, recovery_token, recovery_lease = (
-                _recovery_writer(session, task, actor=actor, now=timestamp)
+                _recovery_writer(session, task, actor=task_actor, now=timestamp)
             )
             service.fail_task(
                 session,
@@ -720,7 +794,7 @@ def recover_expired_leases(
 
         if task.state in {"dispatched", "running"}:
             recovery_actor, recovery_worker, recovery_token, recovery_lease = (
-                _recovery_writer(session, task, actor=actor, now=timestamp)
+                _recovery_writer(session, task, actor=task_actor, now=timestamp)
             )
             service.record_attempt_result(
                 session,
@@ -735,7 +809,7 @@ def recover_expired_leases(
             _release_recovery_lease(recovery_lease, now=timestamp)
             _audit(
                 session,
-                actor=actor,
+                actor=task_actor,
                 action="task.worker.lease_expired",
                 task=task,
                 details={"lease_id": lease.id, "action": "entered_unknown"},
@@ -756,13 +830,13 @@ def recover_expired_leases(
             service.evidence_unavailable(
                 session,
                 task_id=task.task_id,
-                actor=actor or _service_principal(),
+                actor=task_actor,
                 evidence_refs=["evidence:worker_lease_expired_evidence_unavailable"],
                 now=timestamp,
             )
             _audit(
                 session,
-                actor=actor,
+                actor=task_actor,
                 action="task.worker.lease_expired",
                 task=task,
                 details={"lease_id": lease.id, "action": "verifying_unknown"},
@@ -779,7 +853,7 @@ def recover_expired_leases(
 
         _audit(
             session,
-            actor=actor,
+            actor=task_actor,
             action="task.worker.lease_expired",
             task=task,
             details={
@@ -812,11 +886,11 @@ def _recovery_writer(
     the recovery path acquires a fresh lease (higher token) instead of reusing
     the expired one.  The old worker's token is therefore stale immediately.
     """
-    resolved = actor or _service_principal()
+    resolved = actor if actor is not None else _service_principal(task)
     if task.execution_mode != "managed_execution":
         return resolved, None, None, None
     if resolved.principal_type not in {"service", "runtime"}:
-        resolved = _service_principal()
+        resolved = _service_principal(task)
     highest = session.scalar(
         select(func.max(TaskLease.fencing_token)).where(
             TaskLease.task_id == task.task_id
@@ -859,7 +933,6 @@ def escalate_overdue_tasks(
     * ``running`` past deadline -> T40 ``needs_human`` (stop not confirmed).
     """
     timestamp = now or _utcnow()
-    resolved_actor = actor or _service_principal()
     # A response_by-only row (no due_at) must not be starved behind every row
     # that has a due date.  Order by the *earliest* of the two deadlines;
     # PostgreSQL ``LEAST`` ignores NULLs, so a row with only one deadline still
@@ -871,7 +944,10 @@ def escalate_overdue_tasks(
     rows = list(
         session.scalars(
             select(Task)
-            .where(Task.state.in_(("queued", "dispatched", "running")))
+            .where(
+                Task.state.in_(("queued", "dispatched", "running")),
+                Task.company_id.is_not(None),
+            )
             .order_by(earliest_deadline.asc().nulls_last(), Task.created_at)
             .limit(limit)
             .with_for_update(skip_locked=True)
@@ -879,6 +955,20 @@ def escalate_overdue_tasks(
     )
     results: list[SlaEscalation] = []
     for task in rows:
+        if actor is not None and (
+            actor.company_id is None or actor.company_id != task.company_id
+        ):
+            _audit(
+                session,
+                actor=actor,
+                action="task.company_scope.denied",
+                task=task,
+                details={
+                    "operation": "escalate_overdue_tasks",
+                    "reason_code": "company_scope_mismatch",
+                },
+            )
+            continue
         due = _to_utc(task.due_at) if task.due_at is not None else None
         raw_response = (task.sla or {}).get("response_by")
         response_by = None
@@ -894,6 +984,9 @@ def escalate_overdue_tasks(
         if not (due_passed or response_passed):
             continue
         try:
+            resolved_actor = (
+                actor if actor is not None else _service_principal(task)
+            )
             if task.state == "queued":
                 if due_passed:
                     if task.execution_mode == "managed_execution":
@@ -1062,18 +1155,25 @@ def escalate_overdue_tasks(
     return results
 
 
-def _service_principal() -> GovernancePrincipal:
-    """A trusted system principal for recovery writes (no human attribution)."""
-    return GovernancePrincipal(
-        principal_id=f"svc_{uuid.uuid4().hex[:12]}",
-        principal_type="service",
-        employee_id=None,
-        service_identity_id=None,
-        company_id=None,
-        role_ids=(),
-        account_status="active",
-        identity_assurance="verified_signed_token",
+def _service_principal(task_or_company: Task | int) -> GovernancePrincipal:
+    """A company-bound system recovery principal (never company-less)."""
+    company_id = (
+        task_or_company.company_id
+        if isinstance(task_or_company, Task)
+        else task_or_company
     )
+    if (
+        company_id is None
+        or isinstance(company_id, bool)
+        or not isinstance(company_id, int)
+        or company_id <= 0
+    ):
+        raise TaskError(
+            "task_unauthorized_actor",
+            "task has no verified company scope",
+            context={"reason": "company_scope_missing"},
+        )
+    return system_recovery_principal(company_id)
 
 
 def retry_or_escalate(

@@ -87,6 +87,7 @@ from app.security.approval.identity import (
     CHANNEL_TYPE_NEXTCLOUD,
     approval_eligibility,
     channel_identity_ref_for_binding,
+    company_scope_denial,
     confirmation_binding_denial,
     confirmation_eligibility,
     nextcloud_binding_for_verified_uid,
@@ -892,6 +893,24 @@ class TrustedGovernanceService:
         if task is None:
             return _notice(
                 404, _HEADING_NOT_FOUND, _DETAIL_NOT_FOUND, reminder=True
+            )
+        scope_denial = company_scope_denial(actor, task)
+        if scope_denial is not None:
+            self._record_decision_rejected(
+                session,
+                actor=actor,
+                task=task,
+                gate="access",
+                reason_code=scope_denial,
+                confirmation_id=confirmation_id,
+                request_id=request_id,
+            )
+            return _notice(
+                403,
+                "无权访问该决策页面",
+                "当前核验的 Nextcloud 身份不属于该任务的所属组织。",
+                reason=scope_denial,
+                reminder=True,
             )
         summary = build_operation_summary(task)
 

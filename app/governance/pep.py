@@ -37,6 +37,7 @@ from app.governance.grants import (
 from app.governance.models import ExecutionGrant
 from app.governance.pdp import (
     ApprovalEvidenceVerifier,
+    _task_company_mismatch,
     _validate_delegation,
 )
 from app.governance.policies import (
@@ -432,6 +433,32 @@ def enforce_tool_call(
             call_id=call_id,
             capability=capability,
         )
+    if (
+        grant.company_id is None
+        or principal.company_id is None
+        or grant.company_id != principal.company_id
+    ):
+        _deny(
+            session,
+            grant=grant,
+            grant_id=grant_id,
+            principal=principal,
+            reason_code="grant_scope_mismatch",
+            call_id=call_id,
+            capability=capability,
+            context={"field": "company_id"},
+        )
+    if _task_company_mismatch(session, grant.task_id, grant.company_id):
+        _deny(
+            session,
+            grant=grant,
+            grant_id=grant_id,
+            principal=principal,
+            reason_code="grant_scope_mismatch",
+            call_id=call_id,
+            capability=capability,
+            context={"field": "task_company_id"},
+        )
 
     # Mandatory context: omission fails closed.
     if resource_scope is None:
@@ -590,7 +617,7 @@ def enforce_tool_call(
             capability=capability,
             context=exc.context,
         )
-    if active_policy is None:
+    if active_policy is None or active_policy.company_id != grant.company_id:
         _deny(
             session,
             grant=grant,

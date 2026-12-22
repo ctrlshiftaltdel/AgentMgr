@@ -716,6 +716,27 @@ def _hash_value(value: Any) -> Any:
     return f"{type(value).__name__}:{value!r}"
 
 
+def _task_company_mismatch(
+    session: Session, task_id: str | None, company_id: int | None
+) -> bool:
+    """Whether an existing task row is isolated or owned by another company.
+
+    A non-existent task id (for example a pure governance pre-evaluation in
+    tests) is not a mismatch; if the task row exists its company must be
+    non-null and identical to ``company_id``.
+    """
+    if not task_id:
+        return False
+    from app.tasks.models import Task
+
+    task = session.scalar(select(Task).where(Task.task_id == task_id))
+    if task is None:
+        return False
+    if task.company_id is None or company_id is None:
+        return True
+    return task.company_id != company_id
+
+
 def _next_revision(
     session: Session,
     *,
@@ -1204,6 +1225,18 @@ def _validate_delegation(
                 "reason": "delegator_inactive",
             },
         )
+    if (
+        principal.company_id is None
+        or delegator.company_id is None
+        or delegator.company_id != principal.company_id
+    ):
+        raise GovernanceError(
+            "delegation_expired",
+            context={
+                "delegation_ref": reference,
+                "reason": "company_scope_mismatch",
+            },
+        )
     if row.policy_set_id is not None and row.policy_set_id != policy_row.policy_set_id:
         raise GovernanceError("policy_version_invalid", context={"delegation_ref": reference})
     if row.policy_version != policy_row.version:
@@ -1409,6 +1442,10 @@ def evaluate(
         return deny(["identity_unverified"])
     if not request.principal.is_active:
         return deny(["principal_disabled"])
+    if _task_company_mismatch(
+        session, request.task_id, request.principal.company_id
+    ):
+        return deny(["grant_scope_mismatch"], scope=request.resource_scope)
 
     # 1. Malformed request shape fails closed with a schema-valid decision.
     if shape_error is not None:

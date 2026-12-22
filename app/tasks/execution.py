@@ -179,7 +179,10 @@ from app.governance.errors import GovernanceError
 from app.governance.grants import grant_document
 from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
 from app.governance.policies import canonical_json
-from app.governance.principal import GovernancePrincipal
+from app.governance.principal import (
+    GovernancePrincipal,
+    verified_service_identity,
+)
 from app.runtime.contract import (
     CancelOutcome,
     CapabilityStatus,
@@ -1686,6 +1689,24 @@ class RuntimeDispatcher:
                 },
             )
         principal.require_active()
+        if principal.company_id is None:
+            raise TaskError(
+                "task_unauthorized_actor",
+                "the dispatcher principal must be bound to a company",
+                context={
+                    "principal_id": principal.principal_id,
+                    "reason": "company_scope_missing",
+                },
+            )
+        if verified_service_identity(self._session, principal) is None:
+            raise TaskError(
+                "task_unauthorized_actor",
+                "the dispatcher service identity is missing, revoked, or cross-company",
+                context={
+                    "principal_id": principal.principal_id,
+                    "reason": "service_identity_unbound_or_revoked",
+                },
+            )
 
     def _load_grant(self, task: Task) -> ExecutionGrant | None:
         if not task.grant_id:

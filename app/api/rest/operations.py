@@ -166,7 +166,9 @@ def _load_authorized_task(
     exactly the duplicated authorization rule Issue #80 forbids.
     """
     task = _load_task(session, task_id)
-    _require_task_authority(actor.governance, task)
+    _require_task_authority(
+        session, actor.governance, task, operation="read_task"
+    )
     return task
 
 
@@ -390,6 +392,9 @@ def list_my_tasks(
     _rate_limit(OPERATION_LIST, actor)
     bounded = max(1, min(int(limit), 100))
     principal_id = actor.principal_id
+    company_id = actor.governance.company_id
+    if company_id is None:
+        return {"tasks": [], "count": 0}
     # Reuse the core participant column list instead of copying it.  An
     # approver only participates through an actual approval gate: a stray
     # approver on a non-gated task must not see it in their list.
@@ -406,7 +411,11 @@ def list_my_tasks(
     )
     rows = session.scalars(
         select(Task)
-        .where(or_(*clauses))
+        .where(
+            or_(*clauses),
+            Task.company_id.is_not(None),
+            Task.company_id == company_id,
+        )
         .order_by(Task.created_at.desc())
         .limit(bounded)
     ).all()

@@ -45,6 +45,7 @@ __all__ = [
     "PDP_CHANNEL_REF_PATTERN",
     "approval_eligibility",
     "channel_identity_ref_for_binding",
+    "company_scope_denial",
     "confirmation_binding_denial",
     "confirmation_eligibility",
     "nextcloud_binding_for_verified_uid",
@@ -66,6 +67,18 @@ PDP_CHANNEL_REF_PATTERN = re.compile(r"^chan_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 #: 页面级拒绝原因（服务层没有对应枚举时的稳定内部代号，仅进审计 details）。
 REASON_ACTOR_NOT_ELIGIBLE = "actor_not_eligible"
 REASON_CONFIRMATION_IDENTITY_MISMATCH = "task_confirmation_identity_ref_mismatch"
+REASON_COMPANY_SCOPE_MISMATCH = "company_scope_mismatch"
+REASON_COMPANY_SCOPE_MISSING = "company_scope_missing"
+
+
+def company_scope_denial(actor: TrustedActor, task: Task) -> str | None:
+    """Cross-company actors and isolated (NULL-company) tasks fail closed."""
+    actor_company = actor.governance.company_id
+    if task.company_id is None:
+        return REASON_COMPANY_SCOPE_MISSING
+    if actor_company is None or actor_company != task.company_id:
+        return REASON_COMPANY_SCOPE_MISMATCH
+    return None
 
 
 def channel_identity_ref_for_binding(binding_id: int) -> str:
@@ -125,6 +138,9 @@ def confirmation_eligibility(actor: TrustedActor, task: Task) -> str | None:
     确认（服务层 ``_require_confirmation_issuer``），但不能代替请求人满足确认，
     因此这里不放行。
     """
+    denial = company_scope_denial(actor, task)
+    if denial is not None:
+        return denial
     if actor.principal_id not in {
         task.requester_principal_id,
         task.owner_principal_id,
@@ -141,6 +157,9 @@ def approval_eligibility(actor: TrustedActor, task: Task) -> str | None:
       ``self_approval_forbidden``；
     * 实际审批人不等于配置审批人 → ``separation_of_duties_violation``。
     """
+    denial = company_scope_denial(actor, task)
+    if denial is not None:
+        return denial
     if task.approver_employee_id is None:
         return "task_approver_unresolved"
     if actor.principal_id in {
@@ -169,6 +188,9 @@ def task_access_denial(actor: TrustedActor, task: Task) -> str | None:
     * 其它状态（已决定 / 已终结）：合格确认人或配置审批人可进入（页面只展示
       中性状态，不展示决定表单）；其余返回 ``actor_not_eligible``。
     """
+    denial = company_scope_denial(actor, task)
+    if denial is not None:
+        return denial
     if task.state == "awaiting_confirmation":
         return confirmation_eligibility(actor, task)
     if task.state == "awaiting_approval":

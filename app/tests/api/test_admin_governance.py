@@ -1934,3 +1934,49 @@ def test_adr_5_1_30_synthetic_credentials_never_leak(
     assert synthetic_refresh not in combined
     assert code_verifier not in combined
     harness.adapter.error = None
+
+
+def test_cross_company_verified_identity_is_rejected_at_page_entry(
+    harness: Harness, world: GovWorld, gov_db: Engine
+) -> None:
+    from app.db.models.organization import Company, Employee
+
+    task_id, confirmation_id = _confirm_task(gov_db, world, key="cross_company")
+    with Session(gov_db) as session:
+        other = Company(name="Trusted Page Other Company")
+        session.add(other)
+        session.flush()
+        employee = Employee(
+            company_id=other.id,
+            employee_no="E-trusted-other",
+            status="active",
+        )
+        session.add(employee)
+        session.flush()
+        cross_uid = f"nc-synthetic-cross-company-{employee.id}"
+        session.add(
+            EmployeeChannelBinding(
+                employee_id=employee.id,
+                channel_type="nextcloud",
+                external_user_id=cross_uid,
+                status="active",
+                verified_at=datetime.now(timezone.utc),
+            )
+        )
+        session.commit()
+        employee_id = employee.id
+
+    location, query, _ = _start_verify(harness.client, task_id, confirmation_id)
+    harness.adapter.uid = cross_uid
+    rejected = _callback(harness.client, state=query["state"][0])
+    assert rejected.status_code == 403
+    assert rejected.headers.get("x-governance-reason") == "company_scope_mismatch"
+    assert TRUSTED_SESSION_COOKIE_NAME not in harness.client.cookies
+    assert cross_uid not in rejected.text
+    events = _audit_events(gov_db, action=AUDIT_IDENTITY_REJECTED)
+    assert len(events) == 1
+    assert events[0]["actor_id"] == employee_id
+    assert events[0]["details"]["reason_code"] == "company_scope_mismatch"
+    assert events[0]["details"]["task_id"] == task_id
+    assert _audit_events(gov_db, action=AUDIT_IDENTITY_VERIFIED) == []
+    assert _task_state(gov_db, task_id)["state"] == "awaiting_confirmation"

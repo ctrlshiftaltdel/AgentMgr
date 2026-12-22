@@ -137,7 +137,10 @@ def _service_principal(
 ) -> GovernancePrincipal:
     """Resolve a real service identity; the dispatcher must never act as a person."""
     identity = make_service_identity(session, owner=world.org.admin)
-    return resolve_service_principal(session, identity.id)
+    principal = resolve_service_principal(session, identity.id)
+    # run_forever validates the service identity through a fresh session.
+    session.commit()
+    return principal
 
 
 def _dispatcher(
@@ -3583,11 +3586,15 @@ class _StubPrincipal:
     """Minimal trusted-service actor for DB-free unit checks.
 
     ``recover_leases`` and ``_persist_reconciliation`` only read the principal
-    type/id and call ``require_active``; no governance row is involved.
+    type/id/company and call ``require_active``; the service-identity lookup is
+    answered by :class:`_StubSession`.
     """
 
     principal_type = "service"
     principal_id = "svc_dispatcher_unit"
+    company_id = 1
+    service_identity_id = "svc_0001"
+    service_identity_pk = 1
 
     def require_active(self) -> None:
         return None
@@ -3605,6 +3612,9 @@ class _StubSession:
 
     def __exit__(self, *exc: object) -> bool:
         return False
+
+    def get(self, model: object, pk: object, **kwargs: object) -> object:
+        return SimpleNamespace(status="active", company_id=1)
 
     def commit(self) -> None:
         self.commits += 1
