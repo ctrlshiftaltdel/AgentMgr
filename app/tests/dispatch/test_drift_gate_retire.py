@@ -80,7 +80,10 @@ def _publish_marked_catalog(session, org, resolver, *, service_key=None):
         session, org, resolver, service_key=service_key, commit=False
     )
     capability = register_capability_row(
-        session, service, declaration=_marked_capability_declaration()
+        session,
+        service,
+        actor_id=org.approver.id,
+        declaration=_marked_capability_declaration(),
     )
     capability = verify_capability(session, capability.id, actor_id=org.approver.id)
     capability = publish_capability(
@@ -285,7 +288,7 @@ def test_service_drift_suspends_service_and_blocks_all_capabilities(
 def test_drift_does_not_change_non_published_entities(session, org, resolver) -> None:
     mismatch = "e" * 64
 
-    registered = register_service_row(session)
+    registered = register_service_row(session, actor_id=org.approver.id)
     registered_after = detect_service_drift(
         session, registered.id, observed_contract_hash=mismatch
     )
@@ -308,7 +311,7 @@ def test_drift_does_not_change_non_published_entities(session, org, resolver) ->
     assert suspended_after.suspension_reason == "manual"
     assert suspended_after.observed_contract_hash is None
 
-    removed = register_service_row(session)
+    removed = register_service_row(session, actor_id=org.approver.id)
     removed = remove_service(session, removed.id, actor_id=org.approver.id)
     removed_after = detect_service_drift(
         session, removed.id, observed_contract_hash=mismatch
@@ -700,6 +703,7 @@ def test_retirement_keeps_history_and_gate_always_rejects(
             tool_contract_id=capability.tool_contract_id,
             tool_contract_version=capability.tool_contract_version,
             declaration=capability_declaration(),
+            actor_id=org.approver.id,
         )
     assert excinfo.value.code == "duplicate_capability"
     session.rollback()
@@ -742,7 +746,9 @@ def test_retirement_keeps_history_and_gate_always_rejects(
 
     with pytest.raises(CatalogError) as excinfo:
         register_service(
-            session, service_declaration(service_key=service.service_key)
+            session,
+            service_declaration(service_key=service.service_key),
+            actor_id=org.approver.id,
         )
     assert excinfo.value.code == "duplicate_service"
     session.rollback()
@@ -786,7 +792,10 @@ def test_every_transition_is_audited_without_sensitive_declaration_content(
 ) -> None:
     service = published_service(session, org, resolver)
     capability = register_capability_row(
-        session, service, declaration=_marked_capability_declaration()
+        session,
+        service,
+        actor_id=org.approver.id,
+        declaration=_marked_capability_declaration(),
     )
     capability = verify_capability(session, capability.id, actor_id=org.approver.id)
     capability = publish_capability(

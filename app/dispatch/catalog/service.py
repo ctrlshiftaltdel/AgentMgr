@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
+from app.db.models.organization import Employee
 from app.dispatch.catalog.contract import (
     CANONICALIZATION_VERSION,
     CONTRACT_HASH_ALGORITHM,
@@ -87,6 +88,55 @@ def _copy_declaration(raw: Any, *, field: str) -> dict[str, Any]:
     return copied
 
 
+def _validate_actor(
+    session: Session,
+    employee_id: Any,
+    *,
+    missing_code: str,
+    invalid_code: str,
+    field: str,
+) -> int:
+    if employee_id is None:
+        raise CatalogError(missing_code, context={})
+    if isinstance(employee_id, bool) or not isinstance(employee_id, int):
+        raise CatalogError(invalid_code, context={field: employee_id})
+    employee = session.get(Employee, employee_id)
+    if employee is None or employee.status != "active":
+        raise CatalogError(invalid_code, context={field: employee_id})
+    return employee_id
+
+
+def _validate_actor_required(session: Session, actor_id: Any) -> int:
+    """Validate the explicit human actor for manual catalog operations."""
+
+    return _validate_actor(
+        session,
+        actor_id,
+        missing_code="actor_required",
+        invalid_code="invalid_actor",
+        field="actor_id",
+    )
+
+
+def _reject_retired_mcp_stdio(declaration: dict[str, Any]) -> None:
+    """Reject the deferred subprocess MCP transport/driver at write time.
+
+    ``mcp_stdio`` is not accepted in phase 1 (controlled network connections
+    only); registration / declaration updates must return the same stable
+    error codes as technical verification rather than surfacing a DB CHECK.
+    """
+
+    if declaration.get("transport_protocol") == "mcp_stdio":
+        raise CatalogError(
+            "unsupported_transport_protocol",
+            context={"transport_protocol": "mcp_stdio"},
+        )
+    if declaration.get("driver_kind") == "mcp_stdio":
+        raise CatalogError(
+            "unsupported_driver_kind", context={"driver_kind": "mcp_stdio"}
+        )
+
+
 def get_service(session: Session, service_id: int) -> DispatchService | None:
     return session.get(DispatchService, service_id, populate_existing=True)
 
@@ -147,11 +197,13 @@ def register_service(
     session: Session,
     declaration: Any,
     *,
-    actor_id: int | None = None,
+    actor_id: int,
 ) -> DispatchService:
     """Register a new service module in ``REGISTERED`` state."""
 
+    _validate_actor_required(session, actor_id)
     raw = _copy_declaration(declaration, field="service")
+    _reject_retired_mcp_stdio(raw)
     service_key = raw.get("service_key")
     if not isinstance(service_key, str) or not SERVICE_KEY_PATTERN.fullmatch(
         service_key
@@ -199,11 +251,13 @@ def update_service_declaration(
     service_id: int,
     declaration: Any,
     *,
-    actor_id: int | None = None,
+    actor_id: int,
 ) -> DispatchService:
     """Replace a ``REGISTERED`` service declaration (hash not locked yet)."""
 
+    _validate_actor_required(session, actor_id)
     raw = _copy_declaration(declaration, field="service")
+    _reject_retired_mcp_stdio(raw)
     row = session.get(DispatchService, service_id, populate_existing=True)
     if row is None:
         raise CatalogError("not_found", context={"service_id": service_id})
@@ -261,10 +315,11 @@ def register_capability(
     tool_contract_id: str,
     tool_contract_version: str,
     declaration: Any,
-    actor_id: int | None = None,
+    actor_id: int,
 ) -> DispatchCapability:
     """Register a capability of a service module in ``REGISTERED`` state."""
 
+    _validate_actor_required(session, actor_id)
     if not isinstance(tool_contract_id, str) or not TOOL_CONTRACT_ID_PATTERN.fullmatch(
         tool_contract_id
     ):
@@ -349,10 +404,11 @@ def update_capability_declaration(
     capability_id: int,
     declaration: Any,
     *,
-    actor_id: int | None = None,
+    actor_id: int,
 ) -> DispatchCapability:
     """Replace a ``REGISTERED`` capability declaration (hash not locked yet)."""
 
+    _validate_actor_required(session, actor_id)
     raw = _copy_declaration(declaration, field="capability")
     row = session.get(DispatchCapability, capability_id, populate_existing=True)
     if row is None:

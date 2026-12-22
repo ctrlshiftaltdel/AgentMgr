@@ -65,22 +65,22 @@ def _audit_events(session, action: str, resource_id: str):
 # ---------------------------------------------------------------------------
 
 
-def test_register_requires_service_key_and_rejects_duplicate(session) -> None:
+def test_register_requires_service_key_and_rejects_duplicate(session, org) -> None:
     raw = service_declaration()
     raw.pop("service_key")
     with pytest.raises(CatalogError) as excinfo:
-        register_service(session, raw)
+        register_service(session, raw, actor_id=org.approver.id)
     assert excinfo.value.code == "invalid_declaration"
 
-    service = register_service_row(session)
+    service = register_service_row(session, actor_id=org.approver.id)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
-        register_service(session, service_declaration(service_key=service.service_key))
+        register_service(session, service_declaration(service_key=service.service_key), actor_id=org.approver.id)
     assert excinfo.value.code == "duplicate_service"
 
 
 def test_verify_service_locks_hash_and_audits(session, org, resolver) -> None:
-    service = register_service_row(session)
+    service = register_service_row(session, actor_id=org.approver.id)
     assert service.lifecycle_status == "REGISTERED"
     assert service.contract_hash is None
     service = verify_service(session, service.id, actor_id=org.approver.id, resolver=resolver)
@@ -138,7 +138,7 @@ def test_failed_service_verification_leaves_state_and_hash_unchanged(
 ) -> None:
     raw = copy_declaration(service_declaration(service_key="verify_fail_service"))
     mutator(raw)
-    service = register_service_row(session, declaration=raw)
+    service = register_service_row(session, actor_id=org.approver.id, declaration=raw)
     original_declaration = copy_declaration(service.declaration)
     session.commit()
 
@@ -160,7 +160,7 @@ def test_service_verification_blocks_resolved_private_address(
     resolver = FakeResolver(
         mapping={"api.example.com": [PRIVATE_IP]}
     )
-    service = register_service_row(session)
+    service = register_service_row(session, actor_id=org.approver.id)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
         verify_service(session, service.id, actor_id=org.approver.id, resolver=resolver)
@@ -174,8 +174,8 @@ def test_service_verification_blocks_resolved_private_address(
 def test_verify_capability_locks_hash_and_requires_verified_service(
     session, org, resolver
 ) -> None:
-    service = register_service_row(session)
-    capability = register_capability_row(session, service)
+    service = register_service_row(session, actor_id=org.approver.id)
+    capability = register_capability_row(session, service, actor_id=org.approver.id)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
         verify_capability(session, capability.id, actor_id=org.approver.id)
@@ -247,7 +247,7 @@ def test_failed_capability_verification_leaves_state_and_hash_unchanged(
     service = verified_service(session, org, resolver)
     raw = copy_declaration(capability_declaration())
     mutator(raw)
-    capability = register_capability_row(session, service, declaration=raw)
+    capability = register_capability_row(session, service, actor_id=org.approver.id, declaration=raw)
     original = copy_declaration(capability.declaration)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
@@ -462,11 +462,11 @@ def test_publish_capability_records_approval_and_companies(
 def test_registered_declaration_can_be_updated_but_key_cannot(
     session, org, resolver
 ) -> None:
-    service = register_service_row(session)
+    service = register_service_row(session, actor_id=org.approver.id)
     changed = service_declaration(
         service_key=service.service_key, name="Updated Name"
     )
-    service = update_service_declaration(session, service.id, changed)
+    service = update_service_declaration(session, service.id, changed, actor_id=org.approver.id)
     session.commit()
     assert service.declaration["name"] == "Updated Name"
     with pytest.raises(CatalogError) as excinfo:
@@ -474,6 +474,7 @@ def test_registered_declaration_can_be_updated_but_key_cannot(
             session,
             service.id,
             service_declaration(service_key="other_service_key"),
+            actor_id=org.approver.id,
         )
     assert excinfo.value.code == "service_key_immutable"
 
@@ -485,6 +486,7 @@ def test_registered_declaration_can_be_updated_but_key_cannot(
             session,
             service.id,
             service_declaration(service_key=service.service_key, name="Tampered"),
+            actor_id=org.approver.id,
         )
     assert excinfo.value.code == "contract_immutable"
     session.rollback()
@@ -504,7 +506,7 @@ def test_capability_declaration_is_immutable_after_verified(
     tampered = copy_declaration(capability_declaration())
     tampered["required_permissions"] = ["expense.write"]
     with pytest.raises(CatalogError) as excinfo:
-        update_capability_declaration(session, capability.id, tampered)
+        update_capability_declaration(session, capability.id, tampered, actor_id=org.approver.id)
     assert excinfo.value.code == "contract_immutable"
     session.rollback()
     row = get_capability(session, capability.id)
@@ -560,6 +562,7 @@ def test_change_requires_new_capability_version_from_registered(
         tool_contract_id=capability.tool_contract_id,
         tool_contract_version="1.0.1",
         declaration=capability_declaration(),
+        actor_id=org.approver.id,
     )
     session.commit()
     assert new_capability.lifecycle_status == "REGISTERED"
@@ -577,5 +580,6 @@ def test_change_requires_new_capability_version_from_registered(
             tool_contract_id=capability.tool_contract_id,
             tool_contract_version=capability.tool_contract_version,
             declaration=capability_declaration(),
+            actor_id=org.approver.id,
         )
     assert excinfo.value.code == "duplicate_capability"

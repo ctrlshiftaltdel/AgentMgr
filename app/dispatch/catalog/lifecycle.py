@@ -36,6 +36,8 @@ from app.dispatch.catalog.models import (
     DispatchServiceCompany,
 )
 from app.dispatch.catalog.service import (
+    _validate_actor,
+    _validate_actor_required,
     get_capability,
     get_service,
     service_contract_from_row,
@@ -171,24 +173,6 @@ def _capability_resource_id(
     )
 
 
-def _validate_actor(
-    session: Session,
-    employee_id: Any,
-    *,
-    missing_code: str,
-    invalid_code: str,
-    field: str,
-) -> int:
-    if employee_id is None:
-        raise CatalogError(missing_code, context={})
-    if isinstance(employee_id, bool) or not isinstance(employee_id, int):
-        raise CatalogError(invalid_code, context={field: employee_id})
-    employee = session.get(Employee, employee_id)
-    if employee is None or employee.status != "active":
-        raise CatalogError(invalid_code, context={field: employee_id})
-    return employee_id
-
-
 def _validate_approver(session: Session, approver_employee_id: Any) -> int:
     return _validate_actor(
         session,
@@ -196,18 +180,6 @@ def _validate_approver(session: Session, approver_employee_id: Any) -> int:
         missing_code="approver_required",
         invalid_code="invalid_approver",
         field="approver_employee_id",
-    )
-
-
-def _validate_actor_required(session: Session, actor_id: Any) -> int:
-    """Validate the explicit human actor for manual lifecycle operations."""
-
-    return _validate_actor(
-        session,
-        actor_id,
-        missing_code="actor_required",
-        invalid_code="invalid_actor",
-        field="actor_id",
     )
 
 

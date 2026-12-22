@@ -167,11 +167,31 @@ def _assert_objects_present(engine: Engine) -> None:
                 "WHERE conname = 'ck_dispatch_capabilities_tool_contract_hash_format'"
             )
         )
+        transport_def = connection.scalar(
+            text(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conname = 'ck_dispatch_services_transport_protocol_allowed'"
+            )
+        )
+        driver_def = connection.scalar(
+            text(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conname = 'ck_dispatch_services_driver_kind_allowed'"
+            )
+        )
     assert lifecycle_def is not None
     for state in ("REGISTERED", "VERIFIED", "PUBLISHED", "SUSPENDED", "REMOVED"):
         assert state in lifecycle_def
     assert hash_def is not None
     assert "a-f0-9" in hash_def and "{64}" in hash_def
+    assert transport_def is not None
+    assert "mcp_stdio" not in transport_def
+    for value in ("https", "http", "mcp_streamable_http"):
+        assert f"'{value}'" in transport_def
+    assert driver_def is not None
+    assert "mcp_stdio" not in driver_def
+    for value in ("http_template", "mcp_streamable_http"):
+        assert f"'{value}'" in driver_def
 
     unique_names = {
         row["name"] for row in inspector.get_unique_constraints("dispatch_services")
@@ -231,7 +251,9 @@ def _run_catalog_flow(engine: Engine) -> None:
 
         resolver = FakeResolver()
         service = register_service(
-            session, service_declaration(service_key=f"migration_service_{token}")
+            session,
+            service_declaration(service_key=f"migration_service_{token}"),
+            actor_id=approver_id,
         )
         service = verify_service(
             session, service.id, actor_id=approver_id, resolver=resolver
@@ -249,6 +271,7 @@ def _run_catalog_flow(engine: Engine) -> None:
             tool_contract_id="expense.read",
             tool_contract_version="1.0.0",
             declaration=capability_declaration(),
+            actor_id=approver_id,
         )
         capability = verify_capability(
             session, capability.id, actor_id=approver_id

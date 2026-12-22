@@ -11,6 +11,10 @@ import pytest
 from app.dispatch.catalog.contract import (
     CANONICALIZATION_VERSION,
     CONTRACT_HASH_ALGORITHM,
+    SUPPORTED_DRIVER_KINDS,
+    SUPPORTED_TRANSPORT_PROTOCOLS,
+    TRANSPORT_DRIVER_COMPATIBILITY,
+    TRANSPORT_ENDPOINT_SCHEMES,
     build_service_contract_document,
     canonical_json_bytes,
     contract_hash,
@@ -280,8 +284,10 @@ def test_service_declaration_missing_field_is_rejected(missing_field) -> None:
     ("overrides", "code"),
     [
         ({"transport_protocol": "grpc"}, "unsupported_transport_protocol"),
+        ({"transport_protocol": "mcp_stdio"}, "unsupported_transport_protocol"),
         ({"auth_mode": "magic_token"}, "unsupported_auth_mode"),
         ({"driver_kind": "shell"}, "unsupported_driver_kind"),
+        ({"driver_kind": "mcp_stdio"}, "unsupported_driver_kind"),
         ({"service_key": "BadKey"}, "invalid_declaration"),
         ({"unknown_field": "x"}, "invalid_declaration"),
     ],
@@ -329,12 +335,15 @@ def test_every_service_url_field_is_validated(url_field) -> None:
             "transport_protocol_mismatch",
         ),
         (
-            {"transport_protocol": "https", "driver_kind": "mcp_stdio"},
-            "service.driver_kind",
-            "transport_protocol_mismatch",
-        ),
-        (
-            {"transport_protocol": "mcp_stdio", "driver_kind": "http_template"},
+            {
+                "transport_protocol": "http",
+                "endpoint_url": "http://api.example.com/v1",
+                "driver_kind": "mcp_streamable_http",
+                "egress_policy": {
+                    "allowed_schemes": ["http"],
+                    "allowed_hosts": ["api.example.com"],
+                },
+            },
             "service.driver_kind",
             "transport_protocol_mismatch",
         ),
@@ -360,10 +369,7 @@ def test_service_transport_and_driver_consistency_is_enforced(
             "transport_protocol": "mcp_streamable_http",
             "driver_kind": "mcp_streamable_http",
         },
-        {
-            "transport_protocol": "mcp_stdio",
-            "driver_kind": "mcp_stdio",
-        },
+        {"driver_kind": "mcp_streamable_http"},
     ],
 )
 def test_valid_transport_and_driver_combinations_are_accepted(overrides) -> None:
@@ -541,3 +547,22 @@ def test_canonical_json_bytes_handles_none_and_bools() -> None:
     assert canonical_json_bytes({"ok": True, "missing": None}) == (
         b'{"missing":null,"ok":true}'
     )
+
+
+def test_mcp_stdio_is_excluded_from_supported_transport_and_driver_lists() -> None:
+    assert SUPPORTED_TRANSPORT_PROTOCOLS == {
+        "https",
+        "http",
+        "mcp_streamable_http",
+    }
+    assert SUPPORTED_DRIVER_KINDS == {"http_template", "mcp_streamable_http"}
+    assert set(TRANSPORT_ENDPOINT_SCHEMES) == set(SUPPORTED_TRANSPORT_PROTOCOLS)
+    assert set(TRANSPORT_DRIVER_COMPATIBILITY) == set(
+        SUPPORTED_TRANSPORT_PROTOCOLS
+    )
+    assert "mcp_stdio" not in SUPPORTED_TRANSPORT_PROTOCOLS
+    assert "mcp_stdio" not in SUPPORTED_DRIVER_KINDS
+    for schemes in TRANSPORT_ENDPOINT_SCHEMES.values():
+        assert schemes <= {"http", "https"}
+    for drivers in TRANSPORT_DRIVER_COMPATIBILITY.values():
+        assert drivers <= SUPPORTED_DRIVER_KINDS

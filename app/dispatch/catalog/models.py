@@ -11,6 +11,10 @@ and ``dispatch_capability_companies``); there is no implicit "all companies"
 scope.  Every foreign key uses ``ON DELETE RESTRICT`` and the migration also
 installs triggers rejecting DELETE outright, so historical contracts and hashes
 are retained permanently for reconciliation.
+
+Phase 1 accepts controlled network transports only; ``mcp_stdio`` (subprocess
+MCP) is intentionally absent from the transport / driver CHECK lists until its
+isolation requirements are evaluated separately.
 """
 
 from __future__ import annotations
@@ -51,14 +55,12 @@ _SEMVER_PATTERN = r"^[0-9]+\.[0-9]+\.[0-9]+$"
 _SERVICE_KEY_PATTERN = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$"
 _SHA256_HEX_PATTERN = r"^[a-f0-9]{64}$"
 _RISK_LEVELS_SQL = ", ".join(f"'{level}'" for level in sorted(RISK_LEVELS))
-_TRANSPORT_SQL = (
-    "'https', 'http', 'mcp_streamable_http', 'mcp_stdio'"
-)
+_TRANSPORT_SQL = "'https', 'http', 'mcp_streamable_http'"
 _AUTH_SQL = (
     "'none', 'oauth2_client_credentials', 'oauth2_authorization_code', "
     "'api_key_header', 'signed_request'"
 )
-_DRIVER_SQL = "'http_template', 'mcp_streamable_http', 'mcp_stdio'"
+_DRIVER_SQL = "'http_template', 'mcp_streamable_http'"
 _CONFIRMATION_SQL = "'none', 'confirm', 'approve'"
 
 

@@ -15,6 +15,13 @@ deterministic.  Only JSON-native values are accepted (``None``, ``bool``,
 ``int``, ``str``, ``list``, ``dict`` with string keys); bytes, sets,
 non-string keys and arbitrary objects fail closed with
 ``invalid_declaration``.
+
+Transport scope for phase 1 follows design §4.1: only controlled network
+connections are accepted (``https``, ``http`` and ``mcp_streamable_http``
+transports, ``http_template`` / ``mcp_streamable_http`` drivers).  Subprocess
+MCP services (``mcp_stdio`` as transport or driver) are rejected with the
+stable ``unsupported_transport_protocol`` / ``unsupported_driver_kind`` error
+codes until their isolation requirements are evaluated separately.
 """
 
 from __future__ import annotations
@@ -68,7 +75,7 @@ SHA256_HEX_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 _PERMISSION_PATTERN = re.compile(r"^[a-z][a-z0-9_./-]{0,127}$")
 
 SUPPORTED_TRANSPORT_PROTOCOLS: frozenset[str] = frozenset(
-    {"https", "http", "mcp_streamable_http", "mcp_stdio"}
+    {"https", "http", "mcp_streamable_http"}
 )
 SUPPORTED_AUTH_MODES: frozenset[str] = frozenset(
     {
@@ -80,7 +87,7 @@ SUPPORTED_AUTH_MODES: frozenset[str] = frozenset(
     }
 )
 SUPPORTED_DRIVER_KINDS: frozenset[str] = frozenset(
-    {"http_template", "mcp_streamable_http", "mcp_stdio"}
+    {"http_template", "mcp_streamable_http"}
 )
 #: Backwards-friendly alias used in docs/tests.
 DRIVER_KINDS = SUPPORTED_DRIVER_KINDS
@@ -93,15 +100,13 @@ TRANSPORT_ENDPOINT_SCHEMES: dict[str, frozenset[str]] = {
     "https": frozenset({"https"}),
     "http": frozenset({"http"}),
     "mcp_streamable_http": frozenset({"https", "http"}),
-    "mcp_stdio": frozenset({"https", "http"}),
 }
 TRANSPORT_DRIVER_COMPATIBILITY: dict[str, frozenset[str]] = {
     "https": frozenset({"http_template", "mcp_streamable_http"}),
-    "http": frozenset({"http_template", "mcp_streamable_http"}),
+    "http": frozenset({"http_template"}),
     "mcp_streamable_http": frozenset(
         {"http_template", "mcp_streamable_http"}
     ),
-    "mcp_stdio": frozenset({"mcp_stdio"}),
 }
 RISK_LEVELS_SET: frozenset[str] = frozenset(RISK_LEVELS)
 CONFIRMATION_POLICIES: frozenset[str] = frozenset({"none", "confirm", "approve"})
@@ -268,8 +273,11 @@ def normalize_service_declaration(
       ``https`` endpoint; ``http`` transport requires an ``http`` endpoint;
       MCP transports accept either HTTP(S) scheme).
     * ``TRANSPORT_DRIVER_COMPATIBILITY``: ``driver_kind`` must be compatible
-      with ``transport_protocol`` (e.g. ``mcp_stdio`` driver only with
-      ``mcp_stdio`` transport).
+      with ``transport_protocol`` (e.g. the ``mcp_streamable_http`` driver is
+      not compatible with plain ``http`` transport).
+    * Phase 1 accepts controlled network transports only; subprocess MCP
+      (``mcp_stdio``) is rejected as ``unsupported_transport_protocol`` /
+      ``unsupported_driver_kind`` pending separate isolation evaluation.
     """
 
     declaration = _require_mapping(raw, field="service")

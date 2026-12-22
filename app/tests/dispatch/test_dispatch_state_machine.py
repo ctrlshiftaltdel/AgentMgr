@@ -72,7 +72,7 @@ def test_state_machine_5x5_matrix_pure() -> None:
 
 def _service_in_state(session: Session, org, resolver, state: str) -> DispatchService:
     if state == "REGISTERED":
-        service = register_service_row(session)
+        service = register_service_row(session, actor_id=org.approver.id)
     elif state == "VERIFIED":
         service = verified_service(session, org, resolver)
     elif state == "PUBLISHED":
@@ -81,7 +81,7 @@ def _service_in_state(session: Session, org, resolver, state: str) -> DispatchSe
         service = published_service(session, org, resolver)
         service = suspend_service(session, service.id, actor_id=org.approver.id)
     elif state == "REMOVED":
-        service = register_service_row(session)
+        service = register_service_row(session, actor_id=org.approver.id)
         service = remove_service(session, service.id, actor_id=org.approver.id)
     else:  # pragma: no cover - guard for typo
         raise AssertionError(state)
@@ -112,7 +112,7 @@ def test_illegal_transition_rejected_by_database_trigger(
 
 
 def test_registered_to_published_is_rejected(session, org, resolver) -> None:
-    service = register_service_row(session)
+    service = register_service_row(session, actor_id=org.approver.id)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
         publish_service(
@@ -239,7 +239,7 @@ def test_api_rejects_examples_of_illegal_transitions(
 
 
 def test_reloaded_verify_state_is_rejected(session, org, resolver, engine) -> None:
-    service = register_service_row(session)
+    service = register_service_row(session, actor_id=org.approver.id)
     session.commit()
     with Session(engine) as stale, Session(engine) as fresh:
         stale_row = stale.get(DispatchService, service.id)
@@ -256,7 +256,7 @@ def test_reloaded_verify_state_is_rejected(session, org, resolver, engine) -> No
 
 
 def test_concurrent_verify_exactly_one_wins(session, org, engine) -> None:
-    service = register_service_row(session)
+    service = register_service_row(session, actor_id=org.approver.id)
     session.commit()
     barrier = threading.Barrier(2)
     results: list[tuple[str, str]] = []
@@ -335,7 +335,7 @@ def test_reloaded_publish_state_is_rejected(session, org, resolver, engine) -> N
 def _capability_in_state(session: Session, org, resolver, state: str):
     if state == "REGISTERED":
         service = verified_service(session, org, resolver)
-        capability = register_capability_row(session, service)
+        capability = register_capability_row(session, service, actor_id=org.approver.id)
     elif state == "VERIFIED":
         service = verified_service(session, org, resolver)
         capability = verified_capability(
@@ -350,7 +350,7 @@ def _capability_in_state(session: Session, org, resolver, state: str):
         )
     elif state == "REMOVED":
         service = verified_service(session, org, resolver)
-        capability = register_capability_row(session, service)
+        capability = register_capability_row(session, service, actor_id=org.approver.id)
         capability = remove_capability(
             session, capability.id, actor_id=org.approver.id
         )

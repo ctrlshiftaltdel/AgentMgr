@@ -52,12 +52,12 @@ _SERVICE_KEY = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$"
 _SEMVER = r"^[0-9]+\.[0-9]+\.[0-9]+$"
 _SHA256_HEX = r"^[a-f0-9]{64}$"
 _RISK_LEVELS = "'critical', 'high', 'low', 'medium'"
-_TRANSPORT = "'https', 'http', 'mcp_streamable_http', 'mcp_stdio'"
+_TRANSPORT = "'https', 'http', 'mcp_streamable_http'"
 _AUTH = (
     "'none', 'oauth2_client_credentials', 'oauth2_authorization_code', "
     "'api_key_header', 'signed_request'"
 )
-_DRIVER = "'http_template', 'mcp_streamable_http', 'mcp_stdio'"
+_DRIVER = "'http_template', 'mcp_streamable_http'"
 _CONFIRMATION = "'none', 'confirm', 'approve'"
 _STATES = "'REGISTERED', 'VERIFIED', 'PUBLISHED', 'SUSPENDED', 'REMOVED'"
 

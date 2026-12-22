@@ -207,6 +207,7 @@ def make_org(session: Session) -> TestOrg:
 def register_service_row(
     session: Session,
     *,
+    actor_id: int,
     service_key: str | None = None,
     resolver: EgressResolver | None = None,
     declaration: dict[str, Any] | None = None,
@@ -215,13 +216,14 @@ def register_service_row(
     raw = declaration if declaration is not None else service_declaration(
         service_key=key
     )
-    return register_service(session, raw)
+    return register_service(session, raw, actor_id=actor_id)
 
 
 def register_capability_row(
     session: Session,
     service: DispatchService,
     *,
+    actor_id: int,
     tool_contract_id: str = "expense.read",
     tool_contract_version: str = "1.0.0",
     declaration: dict[str, Any] | None = None,
@@ -233,6 +235,7 @@ def register_capability_row(
         tool_contract_id=tool_contract_id,
         tool_contract_version=tool_contract_version,
         declaration=raw,
+        actor_id=actor_id,
     )
 
 
@@ -244,7 +247,9 @@ def verified_service(
     service_key: str | None = None,
     commit: bool = False,
 ) -> DispatchService:
-    service = register_service_row(session, service_key=service_key)
+    service = register_service_row(
+        session, actor_id=org.approver.id, service_key=service_key
+    )
     service = verify_service(
         session, service.id, actor_id=org.approver.id, resolver=resolver
     )
@@ -290,6 +295,7 @@ def verified_capability(
     capability = register_capability_row(
         session,
         service,
+        actor_id=actor_id,
         tool_contract_id=tool_contract_id,
         tool_contract_version=tool_contract_version,
         declaration=declaration,

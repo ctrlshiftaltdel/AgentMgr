@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
@@ -176,8 +178,8 @@ def test_mutable_observation_and_timestamps_can_still_be_written(
 def test_registered_to_removed_must_not_mutate_contract_columns(
     session, org, resolver, engine
 ) -> None:
-    service = register_service_row(session)
-    capability = register_capability_row(session, service)
+    service = register_service_row(session, actor_id=org.approver.id)
+    capability = register_capability_row(session, service, actor_id=org.approver.id)
     session.commit()
     with engine.connect() as connection:
         with pytest.raises(DBAPIError):
@@ -212,8 +214,8 @@ def test_registered_to_removed_must_not_mutate_contract_columns(
 def test_registered_rows_cannot_write_locked_hash(
     session, org, engine
 ) -> None:
-    service = register_service_row(session)
-    capability = register_capability_row(session, service)
+    service = register_service_row(session, actor_id=org.approver.id)
+    capability = register_capability_row(session, service, actor_id=org.approver.id)
     session.commit()
     _expect_raw_update_rejected(
         engine,
@@ -239,8 +241,8 @@ def test_registered_rows_cannot_write_locked_hash(
 def test_manual_transition_entrypoints_require_actor_keyword(
     session, org, resolver
 ) -> None:
-    service = register_service_row(session)
-    capability = register_capability_row(session, service)
+    service = register_service_row(session, actor_id=org.approver.id)
+    capability = register_capability_row(session, service, actor_id=org.approver.id)
     session.commit()
     with pytest.raises(TypeError):
         verify_service(session, service.id, resolver=resolver)
@@ -253,8 +255,8 @@ def test_manual_transition_entrypoints_require_actor_keyword(
 
 
 def test_verify_requires_active_actor(session, org, resolver) -> None:
-    service = register_service_row(session)
-    capability = register_capability_row(session, service)
+    service = register_service_row(session, actor_id=org.approver.id)
+    capability = register_capability_row(session, service, actor_id=org.approver.id)
     session.commit()
     bad_actors = [
         (None, "actor_required"),
@@ -410,11 +412,15 @@ def test_removed_service_rejects_capability_registration_and_update(
             tool_contract_id="probe.tool",
             tool_contract_version="2.0.0",
             declaration=capability_declaration(),
+            actor_id=org.approver.id,
         )
     assert excinfo.value.code == "service_removed"
     with pytest.raises(CatalogError) as excinfo:
         update_capability_declaration(
-            session, capability.id, capability_declaration()
+            session,
+            capability.id,
+            capability_declaration(),
+            actor_id=org.approver.id,
         )
     assert excinfo.value.code == "service_removed"
     with pytest.raises(CatalogError) as excinfo:
@@ -432,17 +438,20 @@ def test_removed_service_rejects_capability_registration_and_update(
 def test_update_service_declaration_requires_matching_service_key(
     session, org
 ) -> None:
-    service = register_service_row(session)
+    service = register_service_row(session, actor_id=org.approver.id)
     original = copy_declaration(service.declaration)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
-        update_service_declaration(session, service.id, {"name": "Only Name"})
+        update_service_declaration(
+            session, service.id, {"name": "Only Name"}, actor_id=org.approver.id
+        )
     assert excinfo.value.code == "invalid_declaration"
     with pytest.raises(CatalogError) as excinfo:
         update_service_declaration(
             session,
             service.id,
             service_declaration(service_key="Bad Key"),
+            actor_id=org.approver.id,
         )
     assert excinfo.value.code == "invalid_declaration"
     with pytest.raises(CatalogError) as excinfo:
@@ -450,6 +459,7 @@ def test_update_service_declaration_requires_matching_service_key(
             session,
             service.id,
             service_declaration(service_key="other_valid_key"),
+            actor_id=org.approver.id,
         )
     assert excinfo.value.code == "service_key_immutable"
     session.rollback()
@@ -672,7 +682,7 @@ def test_set_applicable_companies_rejects_disallowed_states(
     session, org, resolver
 ) -> None:
     # REGISTERED service
-    registered = register_service_row(session)
+    registered = register_service_row(session, actor_id=org.approver.id)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
         set_service_applicable_companies(
@@ -786,6 +796,7 @@ def test_remove_service_cascades_all_capabilities_with_audit(
     capability_two = register_capability_row(
         session,
         service,
+        actor_id=org.approver.id,
         tool_contract_id="expense.submit",
         tool_contract_version="1.0.0",
     )
@@ -847,7 +858,7 @@ def test_verify_capability_rejects_suspended_service(
 ) -> None:
     service = published_service(session, org, resolver)
     suspend_service(session, service.id, actor_id=org.approver.id)
-    capability = register_capability_row(session, service)
+    capability = register_capability_row(session, service, actor_id=org.approver.id)
     session.commit()
     with pytest.raises(CatalogError) as excinfo:
         verify_capability(session, capability.id, actor_id=org.approver.id)
@@ -972,3 +983,277 @@ def test_resume_capability_rejects_recomputed_hash_mismatch(
     assert (
         get_capability(session, capability.id).lifecycle_status == "SUSPENDED"
     )
+
+
+# ---------------------------------------------------------------------------
+# Round 2: manual declaration write entrypoints require an active actor
+# ---------------------------------------------------------------------------
+
+
+def _events_for(session, action: str, resource_id: str):
+    return session.scalars(
+        select(AuditEvent).where(
+            AuditEvent.action == action,
+            AuditEvent.resource_id == resource_id,
+        )
+    ).all()
+
+
+def test_manual_declaration_writes_require_actor_keyword(
+    session, org
+) -> None:
+    service = register_service_row(session, actor_id=org.approver.id)
+    capability = register_capability_row(
+        session, service, actor_id=org.approver.id
+    )
+    session.commit()
+    with pytest.raises(TypeError):
+        register_service(session, service_declaration(service_key="no_actor"))
+    with pytest.raises(TypeError):
+        update_service_declaration(
+            session,
+            service.id,
+            service_declaration(service_key=service.service_key),
+        )
+    with pytest.raises(TypeError):
+        register_capability(
+            session,
+            service_id=service.id,
+            tool_contract_id="no.actor",
+            tool_contract_version="1.0.0",
+            declaration=capability_declaration(),
+        )
+    with pytest.raises(TypeError):
+        update_capability_declaration(
+            session, capability.id, capability_declaration()
+        )
+
+
+def test_manual_declaration_writes_reject_invalid_actor(
+    session, org
+) -> None:
+    service = register_service_row(session, actor_id=org.approver.id)
+    capability = register_capability_row(
+        session, service, actor_id=org.approver.id
+    )
+    session.commit()
+    service_decl = copy_declaration(service.declaration)
+    cap_decl = copy_declaration(capability.declaration)
+    bad_actors = [
+        (None, "actor_required"),
+        (99999999, "invalid_actor"),
+        (org.inactive_employee.id, "invalid_actor"),
+    ]
+    rejected_keys = []
+    for index, (actor_id, code) in enumerate(bad_actors):
+        rejected_key = f"rejected_actor_service_{index}"
+        rejected_keys.append(rejected_key)
+        with pytest.raises(CatalogError) as excinfo:
+            register_service(
+                session,
+                service_declaration(service_key=rejected_key),
+                actor_id=actor_id,
+            )
+        assert excinfo.value.code == code
+        with pytest.raises(CatalogError) as excinfo:
+            update_service_declaration(
+                session,
+                service.id,
+                service_declaration(
+                    service_key=service.service_key, name="Should Not Apply"
+                ),
+                actor_id=actor_id,
+            )
+        assert excinfo.value.code == code
+        with pytest.raises(CatalogError) as excinfo:
+            register_capability(
+                session,
+                service_id=service.id,
+                tool_contract_id=f"rejected.tool_{index}",
+                tool_contract_version="1.0.0",
+                declaration=capability_declaration(),
+                actor_id=actor_id,
+            )
+        assert excinfo.value.code == code
+        with pytest.raises(CatalogError) as excinfo:
+            update_capability_declaration(
+                session,
+                capability.id,
+                capability_declaration(risk={"level": "high", "side_effects": []}),
+                actor_id=actor_id,
+            )
+        assert excinfo.value.code == code
+    session.rollback()
+    assert get_service(session, service.id).declaration == service_decl
+    assert get_capability(session, capability.id).declaration == cap_decl
+    created = session.scalars(
+        select(DispatchService).where(
+            DispatchService.service_key.in_(rejected_keys)
+        )
+    ).all()
+    assert created == []
+    for key in rejected_keys:
+        assert _events_for(session, "dispatch.service.registered", key) == []
+
+
+def test_manual_declaration_writes_audit_actor(session, org) -> None:
+    service = register_service(
+        session,
+        service_declaration(service_key="audit_actor_service"),
+        actor_id=org.approver.id,
+    )
+    session.commit()
+    service = update_service_declaration(
+        session,
+        service.id,
+        service_declaration(
+            service_key=service.service_key, name="Updated Name"
+        ),
+        actor_id=org.approver.id,
+    )
+    session.commit()
+    capability = register_capability(
+        session,
+        service_id=service.id,
+        tool_contract_id="audit.tool",
+        tool_contract_version="1.0.0",
+        declaration=capability_declaration(),
+        actor_id=org.approver.id,
+    )
+    session.commit()
+    capability = update_capability_declaration(
+        session,
+        capability.id,
+        capability_declaration(confirmation_policy="confirm"),
+        actor_id=org.approver.id,
+    )
+    session.commit()
+    cap_rid = (
+        f"{service.service_key}/{capability.tool_contract_id}"
+        f"@{capability.tool_contract_version}"
+    )
+    for action, resource_id in (
+        ("dispatch.service.registered", service.service_key),
+        ("dispatch.service.declaration_updated", service.service_key),
+        ("dispatch.capability.registered", cap_rid),
+        ("dispatch.capability.declaration_updated", cap_rid),
+    ):
+        events = _events_for(session, action, resource_id)
+        assert len(events) == 1
+        assert events[0].actor_id == org.approver.id
+
+
+# ---------------------------------------------------------------------------
+# Round 2: mcp_stdio is rejected at register / update / verification
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_stdio_rejected_at_register_update_and_verify(
+    session, org, resolver, engine
+) -> None:
+    with pytest.raises(CatalogError) as excinfo:
+        register_service(
+            session,
+            service_declaration(
+                service_key="stdio_transport_service",
+                transport_protocol="mcp_stdio",
+            ),
+            actor_id=org.approver.id,
+        )
+    assert excinfo.value.code == "unsupported_transport_protocol"
+    with pytest.raises(CatalogError) as excinfo:
+        register_service(
+            session,
+            service_declaration(
+                service_key="stdio_driver_service",
+                driver_kind="mcp_stdio",
+            ),
+            actor_id=org.approver.id,
+        )
+    assert excinfo.value.code == "unsupported_driver_kind"
+    session.rollback()
+    assert (
+        session.scalars(
+            select(DispatchService).where(
+                DispatchService.service_key.in_(
+                    ["stdio_transport_service", "stdio_driver_service"]
+                )
+            )
+        ).all()
+        == []
+    )
+
+    service = register_service_row(session, actor_id=org.approver.id)
+    original = copy_declaration(service.declaration)
+    session.commit()
+    with pytest.raises(CatalogError) as excinfo:
+        update_service_declaration(
+            session,
+            service.id,
+            service_declaration(
+                service_key=service.service_key,
+                transport_protocol="mcp_stdio",
+            ),
+            actor_id=org.approver.id,
+        )
+    assert excinfo.value.code == "unsupported_transport_protocol"
+    with pytest.raises(CatalogError) as excinfo:
+        update_service_declaration(
+            session,
+            service.id,
+            service_declaration(
+                service_key=service.service_key, driver_kind="mcp_stdio"
+            ),
+            actor_id=org.approver.id,
+        )
+    assert excinfo.value.code == "unsupported_driver_kind"
+    session.rollback()
+    assert get_service(session, service.id).declaration == original
+
+    for field, value, expected_code in (
+        ("transport_protocol", "mcp_stdio", "unsupported_transport_protocol"),
+        ("driver_kind", "mcp_stdio", "unsupported_driver_kind"),
+    ):
+        raw = service_declaration(service_key=service.service_key)
+        raw[field] = value
+        with engine.connect() as connection:
+            with connection.begin():
+                connection.execute(
+                    text(
+                        "UPDATE dispatch_services SET declaration = "
+                        "CAST(:declaration AS jsonb) WHERE id = :id"
+                    ),
+                    {"declaration": json.dumps(raw), "id": service.id},
+                )
+        with pytest.raises(CatalogError) as excinfo:
+            verify_service(
+                session,
+                service.id,
+                actor_id=org.approver.id,
+                resolver=resolver,
+            )
+        assert excinfo.value.code == expected_code
+        session.rollback()
+        row = get_service(session, service.id)
+        assert row.lifecycle_status == "REGISTERED"
+        assert row.contract_hash is None
+
+    with engine.connect() as connection:
+        with pytest.raises(DBAPIError):
+            with connection.begin():
+                connection.execute(
+                    text(
+                        "UPDATE dispatch_services SET "
+                        "transport_protocol = 'mcp_stdio' WHERE id = :id"
+                    ),
+                    {"id": service.id},
+                )
+        with pytest.raises(DBAPIError):
+            with connection.begin():
+                connection.execute(
+                    text(
+                        "UPDATE dispatch_services SET "
+                        "driver_kind = 'mcp_stdio' WHERE id = :id"
+                    ),
+                    {"id": service.id},
+                )
