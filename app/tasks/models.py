@@ -216,6 +216,15 @@ class Task(TimestampMixin, Base):
     __tablename__ = "tasks"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    #: Owning company scope.  Always populated by the service layer for new
+    #: rows; ``NULL`` marks a historical record whose organisation ownership
+    #: could not be proven during the 0016 backfill and is isolated pending
+    #: manual review (never dispatched as a normal organisation task).
+    company_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     task_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
     request_hash: Mapped[str] = mapped_column(Text, nullable=False)
@@ -581,6 +590,14 @@ class Task(TimestampMixin, Base):
             name="policy_content_hash_format",
         ),
         Index("ix_tasks_state_priority_due", "state", "priority", "due_at"),
+        Index("ix_tasks_company_id", "company_id"),
+        Index(
+            "ix_tasks_company_state_priority_due",
+            "company_id",
+            "state",
+            "priority",
+            "due_at",
+        ),
         Index("ix_tasks_requester_principal_id", "requester_principal_id"),
         Index("ix_tasks_owner_principal_id", "owner_principal_id"),
         Index("ix_tasks_assignee_principal_id", "assignee_principal_id"),
@@ -591,13 +608,18 @@ class Task(TimestampMixin, Base):
         # C8: two concurrent equivalent submissions with different
         # idempotency keys cannot both create a live task.  The database
         # serialises them; the service resolves the loser to ``task_duplicate``.
+        # The index is company-scoped and excludes isolated legacy rows
+        # (``company_id IS NULL``) so they cannot block a normal organisation's
+        # new submission with the same requester/goal.
         Index(
             "uq_tasks_live_requester_goal",
+            "company_id",
             "requester_principal_id",
             "goal_hash",
             unique=True,
             postgresql_where=text(
-                f"goal_hash IS NOT NULL AND state NOT IN ({_NON_LIVE_STATE_SQL})"
+                "company_id IS NOT NULL AND goal_hash IS NOT NULL AND "
+                f"state NOT IN ({_NON_LIVE_STATE_SQL})"
             ),
         ),
         Index("ix_tasks_created_at", "created_at"),

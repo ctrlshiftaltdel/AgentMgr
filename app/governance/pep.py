@@ -193,6 +193,10 @@ def _verify_decision_binding(
     """Re-read the decision and verify every grant binding against it."""
     decision = _load_decision(session, grant.decision_id)
     document = decision.document
+    if decision.company_id is None or decision.company_id != grant.company_id:
+        raise GovernanceError(
+            "grant_scope_mismatch", context={"field": "decision_company_id"}
+        )
     if decision.decision_type not in {"allow", "managed_execution_required"}:
         raise GovernanceError("policy_denied", context={"field": "decision_type"})
     if (
@@ -220,7 +224,10 @@ def _verify_decision_binding(
             "policy_version_invalid", context={"reason": "policy_content_hash"}
         )
     if _current_revision(
-        session, task_id=grant.task_id, principal_id=grant.subject_id
+        session,
+        task_id=grant.task_id,
+        principal_id=grant.subject_id,
+        company_id=grant.company_id,
     ) > grant.decision_revision:
         raise GovernanceError(
             "decision_revision_stale",
@@ -534,6 +541,21 @@ def enforce_tool_call(
             capability=capability,
             context={"field": "requester_identity"},
         )
+    if (
+        grant.company_id is None
+        or refreshed.company_id is None
+        or refreshed.company_id != grant.company_id
+    ):
+        _deny(
+            session,
+            grant=grant,
+            grant_id=grant_id,
+            principal=principal,
+            reason_code="grant_scope_mismatch",
+            call_id=call_id,
+            capability=capability,
+            context={"field": "company_id"},
+        )
 
     # Policy version/content must still be the published one that issued the
     # grant.  A retired or replaced version invalidates the grant.
@@ -551,7 +573,12 @@ def enforce_tool_call(
             context={"requested_policy_version": resolved_version},
         )
     try:
-        active_policy = get_active(session, grant.policy_set_id, grant.policy_version)
+        active_policy = get_active(
+            session,
+            grant.policy_set_id,
+            grant.policy_version,
+            company_id=grant.company_id,
+        )
     except GovernanceError as exc:
         _deny(
             session,

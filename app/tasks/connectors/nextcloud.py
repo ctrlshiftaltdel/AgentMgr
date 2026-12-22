@@ -403,9 +403,13 @@ def _arguments_hash(arguments: Mapping[str, Any]) -> str | None:
     return hash_channel_identity("nextcloud_tool_arguments", canonical)
 
 
-def _active_policy(session: Session) -> PolicyDocument | None:
+def _active_policy(session: Session, *, company_id: int | None) -> PolicyDocument | None:
+    if company_id is None:
+        return None
     try:
-        row = get_active(session, NEXTCLOUD_POLICY_SET_ID)
+        row = get_active(
+            session, NEXTCLOUD_POLICY_SET_ID, company_id=company_id
+        )
         if row is None:
             return None
         return parse_policy_document(row.document)
@@ -559,7 +563,7 @@ def prepare_read_call(
     ``polset_nextcloud`` rule (never from a client-supplied value).
     """
     timestamp = now or datetime.now(UTC)
-    policy = _active_policy(session)
+    policy = _active_policy(session, company_id=actor.company_id)
     rule = _matched_rule(policy, capability, config)
     max_calls = int(rule.max_calls)
     max_runtime_seconds = int(rule.max_runtime_seconds or 60)
@@ -1332,7 +1336,7 @@ def open_write_task(
                 attempt=attempt,
             )
         )
-        policy = _active_policy(session)
+        policy = _active_policy(session, company_id=actor.company_id)
         rule = _matched_rule(policy, effective.capability, config)
         approver: GovernancePrincipal | None = None
         if rule.required_approval:

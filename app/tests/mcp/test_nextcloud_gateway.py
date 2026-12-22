@@ -1168,3 +1168,57 @@ def test_call_quota_unit_window():
     assert quota.reserve("prin_0002", limit=2, window_seconds=10.0) == 0.0
     now[0] += 10.0
     assert quota.reserve("prin_0001", limit=2, window_seconds=10.0) == 0.0
+
+
+@pytest.mark.anyio
+async def test_b2_tools_list_is_company_scoped_across_organizations(
+    b2_world, engine, monkeypatch
+):
+    """Each organisation sees its own polset_nextcloud tools; no policy fails closed."""
+    _base_env(monkeypatch)
+    with Session(engine) as db:
+        org_b = make_org(db)
+        admin_b = resolve_employee_principal(db, employee_id=org_b.admin.id)
+        publish_initial_policy(db, admin_b, version="1.0.0")
+        db.add(
+            EmployeeChannelBinding(
+                employee_id=org_b.employee.id,
+                channel_type="nextcloud",
+                external_user_id="synthetic-org-b",
+                verified_at=datetime.now(UTC),
+                status="active",
+            )
+        )
+        org_c = make_org(db)
+        db.add(
+            EmployeeChannelBinding(
+                employee_id=org_c.employee.id,
+                channel_type="nextcloud",
+                external_user_id="synthetic-org-c",
+                verified_at=datetime.now(UTC),
+                status="active",
+            )
+        )
+        db.commit()
+
+    async def _tool_names(user_id: str) -> set[str]:
+        fake = FakeUpstream(user_id=user_id)
+        adapter = make_adapter(fake)
+        app = _app(monkeypatch, adapter)
+        try:
+            async with open_b2_session(app, headers=B2_BASIC) as session:
+                listed = await session.list_tools()
+                return {tool.name for tool in listed.tools}
+        finally:
+            await adapter.aclose()
+
+    names_a = await _tool_names(SYNTHETIC_UID)
+    names_b = await _tool_names("synthetic-org-b")
+    names_c = await _tool_names("synthetic-org-c")
+
+    assert {"files_list", "files_mkdir"}.issubset(names_a)
+    assert {"files_list", "files_mkdir"}.issubset(names_b)
+    # No published policy for org C: fail closed, governance tools only.
+    assert GOVERNANCE_TOOL_NAMES.issubset(names_c)
+    assert "files_list" not in names_c
+    assert "files_mkdir" not in names_c

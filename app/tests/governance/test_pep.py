@@ -7,10 +7,11 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+import pytest
 from app.audit.models import AuditEvent
 from app.governance.errors import GovernanceError
 from app.governance.grants import issue_grant, revoke_grant
-from app.governance.models import ExecutionGrant
+from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
 from app.governance.pdp import EvaluationRequest, evaluate
 from app.governance.pep import enforce_tool_call
 from app.governance.principal import (
@@ -23,6 +24,7 @@ from app.tests.governance.helpers import (
     PolicyContext,
     approval_ref,
     confirmation_ref,
+    make_org,
     make_service_identity,
     publish_policy,
     scope,
@@ -107,6 +109,31 @@ def test_pep_allows_and_audits(session, org, policy) -> None:
     consumed = _last_event(session, "governance.grant.consumed")
     assert consumed is not None
     assert consumed.details["call_id"] == "call_gov_pep_0001"
+
+
+def test_pep_denies_when_decision_company_scope_does_not_match_grant(
+    session, org, policy
+) -> None:
+    grant = _grant(session, org, _allow(session, org, policy))
+    decision = session.scalar(
+        select(GovernanceDecisionRecord).where(
+            GovernanceDecisionRecord.decision_id == grant.decision_id
+        )
+    )
+    assert decision is not None
+    assert decision.company_id == org.company.id
+    other_org = make_org(session)
+
+    for mutated_company_id in (None, other_org.company.id):
+        decision.company_id = mutated_company_id
+        session.flush()
+        with pytest.raises(GovernanceError) as excinfo:
+            _enforce(session, org, grant)
+        assert excinfo.value.reason_code == "grant_scope_mismatch"
+        assert excinfo.value.context.get("field") == "decision_company_id"
+        event = _last_event(session, "governance.pep.denied")
+        assert event is not None
+        assert event.details["reason_code"] == "grant_scope_mismatch"
 
 
 def test_pep_missing_grant_denies_and_audits(session, org) -> None:

@@ -717,16 +717,23 @@ def _hash_value(value: Any) -> Any:
 
 
 def _next_revision(
-    session: Session, *, task_id: str | None, principal_id: str
+    session: Session,
+    *,
+    task_id: str | None,
+    principal_id: str,
+    company_id: int | None = None,
 ) -> int:
     if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
         return 1
-    current = session.scalar(
-        select(func.max(GovernanceDecisionRecord.decision_revision)).where(
-            GovernanceDecisionRecord.task_id == task_id,
-            GovernanceDecisionRecord.principal_id == principal_id,
-        )
+    stmt = select(func.max(GovernanceDecisionRecord.decision_revision)).where(
+        GovernanceDecisionRecord.task_id == task_id,
+        GovernanceDecisionRecord.principal_id == principal_id,
     )
+    if company_id is not None:
+        stmt = stmt.where(GovernanceDecisionRecord.company_id == company_id)
+    else:
+        stmt = stmt.where(GovernanceDecisionRecord.company_id.is_not(None))
+    current = session.scalar(stmt)
     return int(current or 0) + 1
 
 
@@ -775,6 +782,7 @@ def _build_decision(
         session,
         task_id=request.task_id,
         principal_id=request.principal.principal_id,
+        company_id=request.principal.company_id,
     )
 
     policy_version = _policy_version_document(
@@ -802,6 +810,8 @@ def _build_decision(
                 GovernanceDecisionRecord.task_id == safe_task_id,
                 GovernanceDecisionRecord.principal_id
                 == request.principal.principal_id,
+                GovernanceDecisionRecord.company_id
+                == request.principal.company_id,
             )
             .order_by(GovernanceDecisionRecord.decision_revision.desc())
             .limit(1)
@@ -949,7 +959,13 @@ def _persist(
     policy_row: GovernancePolicyVersion | None,
 ) -> GovernanceDecision:
     task_ref = decision.task_ref
+    if request.principal.company_id is None:
+        raise GovernanceError(
+            "identity_unverified",
+            context={"field": "company_id", "reason": "company_scope_missing"},
+        )
     record = GovernanceDecisionRecord(
+        company_id=request.principal.company_id,
         decision_id=decision.decision_id,
         decision_revision=decision.decision_revision,
         decision_hash=decision.decision_hash,
@@ -1170,6 +1186,11 @@ def _validate_delegation(
     row = _find_delegation(session, reference)
     if row is None:
         raise GovernanceError("delegation_expired", context={"delegation_ref": reference})
+    if row.company_id is None or row.company_id != principal.company_id:
+        raise GovernanceError(
+            "delegation_expired",
+            context={"delegation_ref": reference, "reason": "company_scope_mismatch"},
+        )
     if row.status != "active":
         raise GovernanceError("delegation_expired", context={"status": row.status})
     if not (row.starts_at <= now < row.expires_at):
@@ -1328,6 +1349,12 @@ def evaluate(
             "do not combine an EvaluationRequest with keyword request fields"
         )
 
+    if request.principal.company_id is None:
+        raise GovernanceError(
+            "identity_unverified",
+            context={"field": "company_id", "reason": "company_scope_missing"},
+        )
+
     evaluated_at = now or _utcnow()
     verifier = evidence_verifier or DENY_ALL_EVIDENCE
     decision_purpose = request.decision_purpose
@@ -1420,6 +1447,8 @@ def evaluate(
                 GovernanceDecisionRecord.task_id == request.task_id,
                 GovernanceDecisionRecord.principal_id
                 == request.principal.principal_id,
+                GovernanceDecisionRecord.company_id
+                == request.principal.company_id,
             )
             .order_by(GovernanceDecisionRecord.decision_revision.desc())
             .limit(1)
@@ -1433,7 +1462,9 @@ def evaluate(
         if supersedes is not None:
             superseded = session.scalar(
                 select(GovernanceDecisionRecord).where(
-                    GovernanceDecisionRecord.decision_id == supersedes
+                    GovernanceDecisionRecord.decision_id == supersedes,
+                    GovernanceDecisionRecord.company_id
+                    == request.principal.company_id,
                 )
             )
             if (
@@ -1454,7 +1485,10 @@ def evaluate(
     # 2. Policy must exist and be the published version (fail closed).
     try:
         policy_row = get_active(
-            session, request.policy_set_id, request.policy_version
+            session,
+            request.policy_set_id,
+            request.policy_version,
+            company_id=request.principal.company_id,
         )
     except PolicyError as exc:
         return deny([exc.reason_code])

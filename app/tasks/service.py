@@ -1604,6 +1604,8 @@ def classify_necessity(
         select(Task.task_id)
         .where(
             Task.requester_principal_id == requester.principal_id,
+            Task.company_id.is_not(None),
+            Task.company_id == requester.company_id,
             Task.goal_hash == fingerprint,
             Task.state == "succeeded",
         )
@@ -1619,6 +1621,8 @@ def classify_necessity(
         select(Task.task_id)
         .where(
             Task.requester_principal_id == requester.principal_id,
+            Task.company_id.is_not(None),
+            Task.company_id == requester.company_id,
             Task.goal_hash == fingerprint,
             Task.state.notin_(tuple(TASK_TERMINAL_STATES) + ("failed",)),
         )
@@ -1863,6 +1867,33 @@ def submit_task(
                 context={"approver": approver.principal_id},
             )
 
+    # Every participant must resolve to one verified company before any task
+    # row is created; organisation-less or cross-company submissions fail
+    # closed instead of persisting a task without a company scope.
+    participant_principals = [requester, owner, executor, assignee]
+    if approver is not None:
+        participant_principals.append(approver)
+    participant_companies: set[int] = set()
+    for participant in participant_principals:
+        if participant.company_id is None:
+            raise TaskError(
+                "identity_unverified",
+                "all task participants must belong to a company",
+                context={
+                    "field": "company_id",
+                    "reason": "company_scope_missing",
+                    "principal_id": participant.principal_id,
+                },
+            )
+        participant_companies.add(participant.company_id)
+    if len(participant_companies) != 1:
+        raise TaskError(
+            "identity_unverified",
+            "all task participants must belong to the same company",
+            context={"field": "company_id", "reason": "participant_company_mismatch"},
+        )
+    company_id = next(iter(participant_companies))
+
     execution_payload = dict(
         payload
         if payload is not None
@@ -1900,6 +1931,15 @@ def submit_task(
         )
     )
     if existing is not None:
+        if existing.company_id is None or existing.company_id != company_id:
+            raise TaskError(
+                "identity_unverified",
+                "the idempotency key is bound to a different company scope",
+                context={
+                    "field": "company_id",
+                    "reason": "idempotent_replay_company_mismatch",
+                },
+            )
         if existing.request_hash != request_hash:
             raise IdempotencyConflict(
                 existing.task_id, idempotency_key=idempotency_key
@@ -1933,6 +1973,7 @@ def submit_task(
         )
 
     task = Task(
+        company_id=company_id,
         task_id=_new_id("task_"),
         idempotency_key=idempotency_key,
         request_hash=request_hash,
@@ -2003,6 +2044,15 @@ def submit_task(
             )
         )
         if existing is not None:
+            if existing.company_id is None or existing.company_id != company_id:
+                raise TaskError(
+                    "identity_unverified",
+                    "the idempotency key is bound to a different company scope",
+                    context={
+                        "field": "company_id",
+                        "reason": "idempotent_replay_company_mismatch",
+                    },
+                ) from None
             if existing.request_hash != request_hash:
                 raise IdempotencyConflict(
                     existing.task_id, idempotency_key=idempotency_key
@@ -2015,6 +2065,8 @@ def submit_task(
             select(Task.task_id)
             .where(
                 Task.requester_principal_id == requester.principal_id,
+                Task.company_id.is_not(None),
+                Task.company_id == company_id,
                 Task.goal_hash == goal_hash,
                 Task.state.notin_(tuple(TASK_TERMINAL_STATES) + ("failed",)),
             )

@@ -791,9 +791,15 @@ def _client_addr_from_scope(scope: Scope) -> str | None:
     return None
 
 
-def _active_policy(session) -> PolicyDocument | None:
+def _active_policy(
+    session, *, company_id: int | None
+) -> PolicyDocument | None:
+    if company_id is None:
+        return None
     try:
-        row = get_active(session, NEXTCLOUD_POLICY_SET_ID)
+        row = get_active(
+            session, NEXTCLOUD_POLICY_SET_ID, company_id=company_id
+        )
         if row is None:
             return None
         return parse_policy_document(row.document)
@@ -801,10 +807,14 @@ def _active_policy(session) -> PolicyDocument | None:
         return None
 
 
-def _allowed_capabilities(catalog: NextcloudCatalog) -> frozenset[str]:
-    """Capabilities of the catalog that the active ``polset_nextcloud`` allows."""
+def _allowed_capabilities(
+    catalog: NextcloudCatalog, *, company_id: int | None
+) -> frozenset[str]:
+    """Capabilities of the catalog that the company's active policy allows."""
+    if company_id is None:
+        return frozenset()
     with SessionLocal() as session:
-        policy = _active_policy(session)
+        policy = _active_policy(session, company_id=company_id)
     if policy is None:
         return frozenset()
     allowed: set[str] = set()
@@ -1452,7 +1462,9 @@ class NextcloudGateway:
             upstream_version,
             observed_at=observed_at,
         )
-        allowed = _allowed_capabilities(catalog)
+        allowed = _allowed_capabilities(
+            catalog, company_id=actor.governance.company_id
+        )
         return _PendingSession(
             actor=actor,
             catalog=catalog,

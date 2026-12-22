@@ -373,6 +373,7 @@ def make_service_identity(
     role_names: tuple[str, ...] = ("employee",),
 ) -> ServiceIdentity:
     identity = ServiceIdentity(
+        company_id=owner.company_id,
         name=f"svc-{uuid.uuid4().hex[:10]}",
         owner_employee_id=owner.id,
         status="active",
@@ -411,6 +412,7 @@ def make_delegation(
 ) -> GovernanceDelegation:
     now = datetime.now(UTC)
     delegation = GovernanceDelegation(
+        company_id=delegator.company_id,
         delegation_id=f"dlg_{uuid.uuid4().hex[:16]}",
         delegator_employee_id=delegator.id,
         delegatee_employee_id=delegatee.id if delegatee is not None else None,
