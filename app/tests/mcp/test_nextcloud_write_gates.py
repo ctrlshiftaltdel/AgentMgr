@@ -2130,6 +2130,64 @@ def test_create_confirmation_enforces_web_binding_for_web_channel_tasks(
         assert explicit.channel_binding == expected_binding
 
 
+def test_create_confirmation_rejects_explicit_web_binding_mismatch(
+    write_world, engine
+):
+    """#142(2)：显式传入的 web 绑定与推导结果不一致（引用/字段）即拒绝。"""
+    task = _submit_nextcloud_task(
+        engine,
+        write_world,
+        key="idem_synthetic_142_web_mismatch_0001",
+        sla={"confirmation_channel": "web"},
+    )
+    assert task.state == "awaiting_confirmation"
+    binding_id = write_world.requester_binding_id
+    mismatched_bindings = [
+        {"channel": "web", "channel_identity_ref": "chan_nc_999999"},
+        {"channel": "web", "channel_identity_ref": f"chan_nc_0{binding_id}"},
+        {"channel": "web"},
+        {
+            "channel": "web",
+            "channel_identity_ref": f"chan_nc_{binding_id}",
+            "extra": "synthetic",
+        },
+    ]
+    for binding in mismatched_bindings:
+        with Session(engine) as db:
+            requester = resolve_employee_principal(
+                db, employee_id=write_world.org.employee.id
+            )
+            with pytest.raises(ConfirmationError) as excinfo:
+                create_confirmation(
+                    db,
+                    task_id=task.task_id,
+                    actor=requester,
+                    channel_binding=binding,
+                )
+            assert excinfo.value.reason_code == (
+                "task_confirmation_channel_mismatch"
+            )
+            db.rollback()
+
+    expected_binding = {
+        "channel": "web",
+        "channel_identity_ref": f"chan_nc_{binding_id}",
+    }
+    with Session(engine) as db:
+        requester = resolve_employee_principal(
+            db, employee_id=write_world.org.employee.id
+        )
+        explicit = create_confirmation(
+            db,
+            task_id=task.task_id,
+            actor=requester,
+            channel_binding=expected_binding,
+        )
+        db.commit()
+        db.refresh(explicit)
+        assert explicit.channel_binding == expected_binding
+
+
 def test_create_confirmation_rejects_web_task_without_unique_verified_binding(
     write_world, engine
 ):
