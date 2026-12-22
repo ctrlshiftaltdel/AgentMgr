@@ -35,7 +35,9 @@ def test_0013_creates_and_drops_governance_tables(test_db_url: str) -> None:
             index["name"]
             for index in inspect(engine).get_indexes("governance_policy_versions")
         }
-        assert "uq_governance_policy_versions_published_policy_set" in indexes
+        assert (
+            "uq_governance_policy_versions_company_published_policy_set" in indexes
+        )
         assert "ix_governance_policy_versions_policy_set_status" in indexes
 
         decision_columns = {

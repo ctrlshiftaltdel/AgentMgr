@@ -216,6 +216,15 @@ class Task(TimestampMixin, Base):
     __tablename__ = "tasks"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    #: Owning company scope.  Always populated by the service layer for new
+    #: rows; ``NULL`` marks a historical record whose organisation ownership
+    #: could not be proven during the 0016 backfill and is isolated pending
+    #: manual review (never dispatched as a normal organisation task).
+    company_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     task_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
     request_hash: Mapped[str] = mapped_column(Text, nullable=False)
@@ -581,6 +590,14 @@ class Task(TimestampMixin, Base):
             name="policy_content_hash_format",
         ),
         Index("ix_tasks_state_priority_due", "state", "priority", "due_at"),
+        Index("ix_tasks_company_id", "company_id"),
+        Index(
+            "ix_tasks_company_state_priority_due",
+            "company_id",
+            "state",
+            "priority",
+            "due_at",
+        ),
         Index("ix_tasks_requester_principal_id", "requester_principal_id"),
         Index("ix_tasks_owner_principal_id", "owner_principal_id"),
         Index("ix_tasks_assignee_principal_id", "assignee_principal_id"),

@@ -841,6 +841,7 @@ def _audit(
         "version": row.version,
         "content_hash": row.content_hash,
         "status": row.status,
+        "company_id": row.company_id,
     }
     if extra:
         details.update(extra)
@@ -871,10 +872,17 @@ def create_draft(
     attribute a policy change to somebody else.
     """
     require_management_permission(principal)
+    company_id = principal.company_id
+    if company_id is None:
+        raise PolicyError(
+            "identity_unverified",
+            context={"field": "company_id", "reason": "company_scope_missing"},
+        )
     actor_id = audit_actor_id(principal)
     parsed = parse_policy_document(document)
     existing = session.scalar(
         select(GovernancePolicyVersion.id).where(
+            GovernancePolicyVersion.company_id == company_id,
             GovernancePolicyVersion.policy_set_id == parsed.policy_set_id,
             GovernancePolicyVersion.version == parsed.version,
         )
@@ -889,10 +897,12 @@ def create_draft(
         if (
             superseded is None
             or superseded.policy_set_id != parsed.policy_set_id
+            or superseded.company_id != company_id
         ):
             raise PolicyError("policy_version_invalid", context={"field": "supersedes_id"})
 
     row = GovernancePolicyVersion(
+        company_id=company_id,
         policy_set_id=parsed.policy_set_id,
         version=parsed.version,
         status="draft",
@@ -925,6 +935,12 @@ def publish(
     employee id.
     """
     require_management_permission(principal)
+    company_id = principal.company_id
+    if company_id is None:
+        raise PolicyError(
+            "identity_unverified",
+            context={"field": "company_id", "reason": "company_scope_missing"},
+        )
     actor_id = audit_actor_id(principal)
     timestamp = now or datetime.now(UTC)
     row = session.get(
@@ -935,6 +951,11 @@ def publish(
     )
     if row is None:
         raise PolicyError("policy_version_invalid", context={"field": "policy_version_id"})
+    if row.company_id is None or row.company_id != company_id:
+        raise PolicyError(
+            "policy_version_invalid",
+            context={"policy_version_id": policy_version_id, "reason": "company_scope_mismatch"},
+        )
     if row.status == "published":
         return row
     if row.status != "draft":
@@ -955,6 +976,7 @@ def publish(
     session.execute(
         update(GovernancePolicyVersion)
         .where(
+            GovernancePolicyVersion.company_id == row.company_id,
             GovernancePolicyVersion.policy_set_id == row.policy_set_id,
             GovernancePolicyVersion.status == "published",
             GovernancePolicyVersion.id != row.id,
@@ -977,26 +999,52 @@ def publish(
 
 
 def get_version(
-    session: Session, policy_set_id: str, version: str
+    session: Session,
+    policy_set_id: str,
+    version: str,
+    *,
+    company_id: int | None = None,
 ) -> GovernancePolicyVersion | None:
-    """Return a specific policy version regardless of status."""
-    return session.scalar(
-        select(GovernancePolicyVersion).where(
-            GovernancePolicyVersion.policy_set_id == policy_set_id,
-            GovernancePolicyVersion.version == version,
-        )
+    """Return a specific policy version regardless of status.
+
+    When ``company_id`` is supplied the lookup is strictly company-scoped
+    (historical isolated rows with ``NULL`` are never matched).  Without it
+    the legacy single-organisation lookup is preserved and an ambiguous
+    multi-company result fails closed.
+    """
+    stmt = select(GovernancePolicyVersion).where(
+        GovernancePolicyVersion.policy_set_id == policy_set_id,
+        GovernancePolicyVersion.version == version,
     )
+    if company_id is not None:
+        stmt = stmt.where(GovernancePolicyVersion.company_id == company_id)
+    rows = session.scalars(stmt).all()
+    if len(rows) > 1:
+        raise PolicyError(
+            "policy_version_invalid",
+            context={
+                "policy_set_id": policy_set_id,
+                "version": version,
+                "reason": "ambiguous_company_scope",
+            },
+        )
+    return rows[0] if rows else None
 
 
 def get_active(
     session: Session,
     policy_set_id: str = DEFAULT_POLICY_SET_ID,
     version: str | None = None,
+    *,
+    company_id: int | None = None,
 ) -> GovernancePolicyVersion | None:
     """Return the active published version, or ``None`` (callers fail closed).
 
     When ``version`` is supplied it must be the *published* version; an old or
-    draft version reference is never silently accepted.
+    draft version reference is never silently accepted.  Passing ``company_id``
+    restricts the lookup to that organisation and excludes isolated legacy rows;
+    callers without a company context keep the legacy global lookup, which
+    fails closed if more than one organisation publishes the same set/version.
     """
     stmt = (
         select(GovernancePolicyVersion)
@@ -1006,6 +1054,8 @@ def get_active(
         )
         .execution_options(populate_existing=True)
     )
+    if company_id is not None:
+        stmt = stmt.where(GovernancePolicyVersion.company_id == company_id)
     if version is not None:
         stmt = stmt.where(GovernancePolicyVersion.version == version)
     rows = session.scalars(stmt).all()
@@ -1018,16 +1068,18 @@ def get_active(
 
 
 def list_versions(
-    session: Session, policy_set_id: str
+    session: Session,
+    policy_set_id: str,
+    *,
+    company_id: int | None = None,
 ) -> list[GovernancePolicyVersion]:
     """Return all versions of a policy set, newest first by semantic version."""
-    rows = list(
-        session.scalars(
-            select(GovernancePolicyVersion).where(
-                GovernancePolicyVersion.policy_set_id == policy_set_id
-            )
-        )
+    stmt = select(GovernancePolicyVersion).where(
+        GovernancePolicyVersion.policy_set_id == policy_set_id
     )
+    if company_id is not None:
+        stmt = stmt.where(GovernancePolicyVersion.company_id == company_id)
+    rows = list(session.scalars(stmt))
 
     def _key(row: GovernancePolicyVersion) -> tuple[int, int, int]:
         return tuple(int(part) for part in row.version.split("."))  # type: ignore[return-value]
@@ -1036,9 +1088,16 @@ def list_versions(
 
 
 def _next_version(
-    session: Session, policy_set_id: str, *, base: str | None = None
+    session: Session,
+    policy_set_id: str,
+    *,
+    company_id: int,
+    base: str | None = None,
 ) -> str:
-    versions = [row.version for row in list_versions(session, policy_set_id)]
+    versions = [
+        row.version
+        for row in list_versions(session, policy_set_id, company_id=company_id)
+    ]
     if base is None:
         if not versions:
             return "1.0.0"
@@ -1048,7 +1107,10 @@ def _next_version(
         raise PolicyError("policy_version_invalid", context={"field": "version"})
     major, minor, patch = (int(part) for part in parts)
     candidate = f"{major}.{minor}.{patch + 1}"
-    while get_version(session, policy_set_id, candidate) is not None:
+    while (
+        get_version(session, policy_set_id, candidate, company_id=company_id)
+        is not None
+    ):
         patch += 1
         candidate = f"{major}.{minor}.{patch + 1}"
     return candidate
@@ -1071,8 +1133,16 @@ def rollback(
     the resolved principal throughout.
     """
     require_management_permission(principal)
+    company_id = principal.company_id
+    if company_id is None:
+        raise PolicyError(
+            "identity_unverified",
+            context={"field": "company_id", "reason": "company_scope_missing"},
+        )
     actor_id = audit_actor_id(principal)
-    target = get_version(session, policy_set_id, target_version)
+    target = get_version(
+        session, policy_set_id, target_version, company_id=company_id
+    )
     if target is None:
         raise PolicyError(
             "policy_version_invalid",
@@ -1084,9 +1154,14 @@ def rollback(
             context={"policy_set_id": policy_set_id, "version": target_version},
         )
 
-    current = get_active(session, policy_set_id)
-    version = new_version or _next_version(session, policy_set_id)
-    if get_version(session, policy_set_id, version) is not None:
+    current = get_active(session, policy_set_id, company_id=company_id)
+    version = new_version or _next_version(
+        session, policy_set_id, company_id=company_id
+    )
+    if (
+        get_version(session, policy_set_id, version, company_id=company_id)
+        is not None
+    ):
         raise PolicyError(
             "policy_version_invalid",
             context={"policy_set_id": policy_set_id, "version": version},

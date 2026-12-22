@@ -949,7 +949,13 @@ def _persist(
     policy_row: GovernancePolicyVersion | None,
 ) -> GovernanceDecision:
     task_ref = decision.task_ref
+    if request.principal.company_id is None:
+        raise GovernanceError(
+            "identity_unverified",
+            context={"field": "company_id", "reason": "company_scope_missing"},
+        )
     record = GovernanceDecisionRecord(
+        company_id=request.principal.company_id,
         decision_id=decision.decision_id,
         decision_revision=decision.decision_revision,
         decision_hash=decision.decision_hash,
@@ -1170,6 +1176,11 @@ def _validate_delegation(
     row = _find_delegation(session, reference)
     if row is None:
         raise GovernanceError("delegation_expired", context={"delegation_ref": reference})
+    if row.company_id is None or row.company_id != principal.company_id:
+        raise GovernanceError(
+            "delegation_expired",
+            context={"delegation_ref": reference, "reason": "company_scope_mismatch"},
+        )
     if row.status != "active":
         raise GovernanceError("delegation_expired", context={"status": row.status})
     if not (row.starts_at <= now < row.expires_at):
@@ -1328,6 +1339,12 @@ def evaluate(
             "do not combine an EvaluationRequest with keyword request fields"
         )
 
+    if request.principal.company_id is None:
+        raise GovernanceError(
+            "identity_unverified",
+            context={"field": "company_id", "reason": "company_scope_missing"},
+        )
+
     evaluated_at = now or _utcnow()
     verifier = evidence_verifier or DENY_ALL_EVIDENCE
     decision_purpose = request.decision_purpose
@@ -1454,7 +1471,10 @@ def evaluate(
     # 2. Policy must exist and be the published version (fail closed).
     try:
         policy_row = get_active(
-            session, request.policy_set_id, request.policy_version
+            session,
+            request.policy_set_id,
+            request.policy_version,
+            company_id=request.principal.company_id,
         )
     except PolicyError as exc:
         return deny([exc.reason_code])

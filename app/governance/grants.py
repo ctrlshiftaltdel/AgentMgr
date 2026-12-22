@@ -363,6 +363,7 @@ def _audit_grant(
         "policy_content_hash": grant.policy_content_hash,
         "tool_contract_version": grant.tool_contract_version,
         "status": grant.status,
+        "company_id": grant.company_id,
     }
     if extra:
         details.update(extra)
@@ -415,6 +416,11 @@ def issue_grant(
     """
     issued_at = now or _utcnow()
     principal.require_active()
+    if principal.company_id is None:
+        raise GovernanceError(
+            "identity_unverified",
+            context={"field": "company_id", "reason": "company_scope_missing"},
+        )
     reject_client_asserted_identity(client_payload)
     record = _resolve_decision(session, decision=decision, decision_id=decision_id)
     document = verify_decision_document(record)
@@ -425,6 +431,8 @@ def issue_grant(
         )
     if record.principal_id != principal.principal_id or record.principal_type != principal.principal_type:
         raise GovernanceError("grant_scope_mismatch", context={"field": "subject"})
+    if record.company_id is None or record.company_id != principal.company_id:
+        raise GovernanceError("grant_scope_mismatch", context={"field": "company_id"})
     if record.expires_at <= issued_at:
         raise GovernanceError("decision_expired", context={"decision_id": record.decision_id})
     if not record.task_id or record.task_revision is None:
@@ -602,8 +610,13 @@ def issue_grant(
 
     if record.policy_set_id is None or record.policy_version is None:
         raise GovernanceError("policy_version_invalid")
-    policy_row = get_active(session, record.policy_set_id, record.policy_version)
-    if policy_row is None:
+    policy_row = get_active(
+        session,
+        record.policy_set_id,
+        record.policy_version,
+        company_id=record.company_id,
+    )
+    if policy_row is None or policy_row.company_id != record.company_id:
         raise GovernanceError("policy_version_invalid")
     if (
         record.policy_content_hash is not None
@@ -632,9 +645,14 @@ def issue_grant(
     }
     existing = _find_grant_by_idempotency_key(session, key)
     if existing is not None:
+        if existing.company_id != principal.company_id:
+            raise GovernanceError(
+                "grant_scope_mismatch", context={"field": "company_id"}
+            )
         return _replay_grant(existing, key=key, **replay)
 
     grant = ExecutionGrant(
+        company_id=principal.company_id,
         grant_id=_new_id("grnt_"),
         idempotency_key=key,
         decision_id=record.decision_id,

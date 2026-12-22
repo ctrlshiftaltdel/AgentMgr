@@ -170,7 +170,9 @@ def _load_authorized_task(
     return task
 
 
-def _policy_requires_approval(session: Session, capability: str) -> bool:
+def _policy_requires_approval(
+    session: Session, capability: str, *, company_id: int
+) -> bool:
     """Whether the published policy gates this capability behind approval.
 
     This only decides whether an approver should be resolved.  The PDP remains
@@ -180,7 +182,7 @@ def _policy_requires_approval(session: Session, capability: str) -> bool:
     approver who would otherwise become a visible participant.
     """
     try:
-        row = get_active(session, DEFAULT_POLICY_SET_ID)
+        row = get_active(session, DEFAULT_POLICY_SET_ID, company_id=company_id)
         if row is None:
             return False
         document = parse_policy_document(row.document)
@@ -334,7 +336,10 @@ def submit_task(
     capability = request.requested_capabilities[0]
     approver = (
         _resolve_approver(session, actor)
-        if _policy_requires_approval(session, capability)
+        if actor.governance.company_id is not None
+        and _policy_requires_approval(
+            session, capability, company_id=actor.governance.company_id
+        )
         else None
     )
     try:

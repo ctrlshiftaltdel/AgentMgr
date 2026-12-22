@@ -1863,6 +1863,33 @@ def submit_task(
                 context={"approver": approver.principal_id},
             )
 
+    # Every participant must resolve to one verified company before any task
+    # row is created; organisation-less or cross-company submissions fail
+    # closed instead of persisting a task without a company scope.
+    participant_principals = [requester, owner, executor, assignee]
+    if approver is not None:
+        participant_principals.append(approver)
+    participant_companies: set[int] = set()
+    for participant in participant_principals:
+        if participant.company_id is None:
+            raise TaskError(
+                "identity_unverified",
+                "all task participants must belong to a company",
+                context={
+                    "field": "company_id",
+                    "reason": "company_scope_missing",
+                    "principal_id": participant.principal_id,
+                },
+            )
+        participant_companies.add(participant.company_id)
+    if len(participant_companies) != 1:
+        raise TaskError(
+            "identity_unverified",
+            "all task participants must belong to the same company",
+            context={"field": "company_id", "reason": "participant_company_mismatch"},
+        )
+    company_id = next(iter(participant_companies))
+
     execution_payload = dict(
         payload
         if payload is not None
@@ -1933,6 +1960,7 @@ def submit_task(
         )
 
     task = Task(
+        company_id=company_id,
         task_id=_new_id("task_"),
         idempotency_key=idempotency_key,
         request_hash=request_hash,

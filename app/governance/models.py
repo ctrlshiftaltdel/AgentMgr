@@ -40,9 +40,10 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-# Import the identity models so ``service_identity_roles.role_id -> roles.id``
-# resolves when this module is imported on its own (the model-import
-# self-sufficiency test runs each module in a fresh interpreter).
+# Import the identity and organisation models so foreign keys to ``roles`` and
+# ``companies`` resolve when this module is imported on its own (the
+# model-import self-sufficiency test runs each module in a fresh interpreter).
+import app.db.models.organization  # noqa: F401
 import app.identity.models  # noqa: F401
 from app.db.base import Base
 from app.db.models.organization import TimestampMixin
@@ -77,6 +78,14 @@ class ServiceIdentity(TimestampMixin, Base):
     __tablename__ = "service_identities"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    #: Owning company scope, derived from the accountable owner employee.  New
+    #: writes always carry a non-null company; legacy rows that could not be
+    #: proven stay ``NULL`` (isolated for manual review).
+    company_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     name: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     owner_employee_id: Mapped[int] = mapped_column(
@@ -90,6 +99,7 @@ class ServiceIdentity(TimestampMixin, Base):
 
     __table_args__ = (
         CheckConstraint("status IN ('active', 'revoked')", name="status_allowed"),
+        Index("ix_service_identities_company_id", "company_id"),
         Index("ix_service_identities_owner_employee_id", "owner_employee_id"),
     )
 
@@ -126,6 +136,13 @@ class GovernancePolicyVersion(Base):
     __tablename__ = "governance_policy_versions"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    #: Owning company scope (derived from ``created_by_employee_id``).  Legacy
+    #: rows without a provable owner stay ``NULL`` and are isolated.
+    company_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     policy_set_id: Mapped[str] = mapped_column(Text, nullable=False)
     version: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(
@@ -159,9 +176,11 @@ class GovernancePolicyVersion(Base):
 
     __table_args__ = (
         UniqueConstraint(
+            "company_id",
             "policy_set_id",
             "version",
-            name="uq_governance_policy_versions_policy_set_version",
+            name="uq_governance_policy_versions_company_set_version",
+            postgresql_nulls_not_distinct=True,
         ),
         CheckConstraint(
             f"policy_set_id ~ '{_POLICY_SET_ID_PATTERN}'",
@@ -180,9 +199,21 @@ class GovernancePolicyVersion(Base):
             "status",
         ),
         Index(
-            "uq_governance_policy_versions_published_policy_set",
+            "ix_governance_policy_versions_company_id",
+            "company_id",
+        ),
+        Index(
+            "ix_governance_policy_versions_company_policy_status",
+            "company_id",
+            "policy_set_id",
+            "status",
+        ),
+        Index(
+            "uq_governance_policy_versions_company_published_policy_set",
+            "company_id",
             "policy_set_id",
             unique=True,
+            postgresql_nulls_not_distinct=True,
             postgresql_where=text("status = 'published'"),
         ),
     )
@@ -199,6 +230,13 @@ class GovernanceDelegation(TimestampMixin, Base):
     __tablename__ = "governance_delegations"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    #: Owning company scope, derived from the delegator employee; conflicts
+    #: leave legacy rows ``NULL`` and isolated.
+    company_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     # Optional public reference.  The contract uses ``dlg_*``; when omitted the
     # service also accepts ``dlg_<row id>`` so callers cannot be forced to
     # generate a second identifier just to reference a delegation.
@@ -255,6 +293,7 @@ class GovernanceDelegation(TimestampMixin, Base):
         CheckConstraint("status IN ('active', 'revoked', 'expired')", name="status_allowed"),
         CheckConstraint("starts_at < expires_at", name="starts_before_expires"),
         CheckConstraint(f"policy_version ~ '{_SEMVER_PATTERN}'", name="version_format"),
+        Index("ix_governance_delegations_company_id", "company_id"),
         Index(
             "ix_governance_delegations_delegator_employee_id",
             "delegator_employee_id",
@@ -281,6 +320,14 @@ class GovernanceDecisionRecord(Base):
     __tablename__ = "governance_decisions"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    #: Owning company scope, derived from the associated task or principal at
+    #: backfill time.  Legacy rows with ambiguous/conflicting ownership stay
+    #: ``NULL`` and are isolated pending manual review.
+    company_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     decision_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     decision_revision: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("1")
@@ -354,6 +401,8 @@ class GovernanceDecisionRecord(Base):
             "decision_revision",
             name="uq_governance_decisions_task_principal_revision",
         ),
+        Index("ix_governance_decisions_company_id", "company_id"),
+        Index("ix_governance_decisions_company_task_id", "company_id", "task_id"),
         Index("ix_governance_decisions_task_id", "task_id"),
         Index(
             "ix_governance_decisions_task_principal",
@@ -377,6 +426,14 @@ class ExecutionGrant(TimestampMixin, Base):
     __tablename__ = "execution_grants"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    #: Owning company scope, derived from the decision/task/subject at
+    #: backfill time.  Ambiguous/conflicting legacy rows stay ``NULL`` and are
+    #: isolated pending manual review.
+    company_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     grant_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     idempotency_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     decision_id: Mapped[str] = mapped_column(
@@ -521,6 +578,9 @@ class ExecutionGrant(TimestampMixin, Base):
         CheckConstraint("expires_at > issued_at", name="expires_after_issued"),
         CheckConstraint("task_revision >= 1", name="task_revision_positive"),
         CheckConstraint("decision_revision >= 1", name="decision_revision_positive"),
+        Index("ix_execution_grants_company_id", "company_id"),
+        Index("ix_execution_grants_company_status", "company_id", "status"),
+        Index("ix_execution_grants_company_task_id", "company_id", "task_id"),
         Index("ix_execution_grants_decision_id", "decision_id"),
         Index("ix_execution_grants_task_id", "task_id"),
         Index("ix_execution_grants_status", "status"),

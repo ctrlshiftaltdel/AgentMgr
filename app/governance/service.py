@@ -103,14 +103,26 @@ class GovernanceService:
         )
 
     def get_active_policy(
-        self, policy_set_id: str, version: str | None = None
+        self,
+        policy_set_id: str,
+        version: str | None = None,
+        *,
+        company_id: int | None = None,
     ) -> GovernancePolicyVersion | None:
-        return policies.get_active(self.session, policy_set_id, version)
+        return policies.get_active(
+            self.session, policy_set_id, version, company_id=company_id
+        )
 
     def get_active(
-        self, policy_set_id: str, version: str | None = None
+        self,
+        policy_set_id: str,
+        version: str | None = None,
+        *,
+        company_id: int | None = None,
     ) -> GovernancePolicyVersion | None:
-        return self.get_active_policy(policy_set_id, version)
+        return self.get_active_policy(
+            policy_set_id, version, company_id=company_id
+        )
 
     def rollback(
         self,
@@ -242,6 +254,12 @@ def rollback_policy(session: Session, **kwargs: Any) -> GovernancePolicyVersion:
 
 
 def get_active_policy(
-    session: Session, policy_set_id: str, version: str | None = None
+    session: Session,
+    policy_set_id: str,
+    version: str | None = None,
+    *,
+    company_id: int | None = None,
 ) -> GovernancePolicyVersion | None:
-    return policies.get_active(session, policy_set_id, version)
+    return policies.get_active(
+        session, policy_set_id, version, company_id=company_id
+    )

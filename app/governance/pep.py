@@ -534,6 +534,21 @@ def enforce_tool_call(
             capability=capability,
             context={"field": "requester_identity"},
         )
+    if (
+        grant.company_id is None
+        or refreshed.company_id is None
+        or refreshed.company_id != grant.company_id
+    ):
+        _deny(
+            session,
+            grant=grant,
+            grant_id=grant_id,
+            principal=principal,
+            reason_code="grant_scope_mismatch",
+            call_id=call_id,
+            capability=capability,
+            context={"field": "company_id"},
+        )
 
     # Policy version/content must still be the published one that issued the
     # grant.  A retired or replaced version invalidates the grant.
@@ -551,7 +566,12 @@ def enforce_tool_call(
             context={"requested_policy_version": resolved_version},
         )
     try:
-        active_policy = get_active(session, grant.policy_set_id, grant.policy_version)
+        active_policy = get_active(
+            session,
+            grant.policy_set_id,
+            grant.policy_version,
+            company_id=grant.company_id,
+        )
     except GovernanceError as exc:
         _deny(
             session,

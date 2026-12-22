@@ -13,7 +13,7 @@ from app.api.rest import operations
 from app.api.rest.ratelimit import RateLimiter
 from app.audit.models import AuditEvent
 from app.db.models.organization import Company, Employee
-from app.governance.models import ExecutionGrant
+from app.governance.models import ExecutionGrant, GovernancePolicyVersion
 from app.identity.models import EmployeeRole, Role
 from app.tasks import service as task_service
 from app.tasks.models import Task
@@ -469,6 +469,20 @@ async def test_no_approver_rejection_leaves_no_task_and_retry_is_deterministic(
         role = session.scalar(select(Role).where(Role.name == "employee"))
         assert role is not None
         session.add(EmployeeRole(employee_id=employee.id, role_id=role.id))
+        # Policies are company-scoped since 0016: publish the same policy set
+        # for the lonely company so the gated capability reaches approval
+        # resolution instead of failing with policy_unavailable.
+        session.add(
+            GovernancePolicyVersion(
+                company_id=company.id,
+                policy_set_id=world.policy.policy_set_id,
+                version=world.policy.version,
+                status="published",
+                document=dict(world.policy.row.document),
+                content_hash=world.policy.content_hash,
+                created_by_employee_id=employee.id,
+            )
+        )
         session.commit()
         lonely_id = employee.id
 
