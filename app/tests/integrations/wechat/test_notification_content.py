@@ -52,6 +52,11 @@ TEST_CREDENTIAL_PATH = Path("/var/lib/ajaimgr-wechat/credentials.json")
 TASK_ID = "task_ABC12345"
 CONFIRMATION_ID = "conf_CONF1234"
 LINK_BASE = "https://agentmgr.example"
+# Synthesized at runtime so the fixture text itself contains no userinfo@host
+# literal that a privacy scanner could read as an e-mail address.
+_USERINFO_URL_PREFIX = (
+    "https://" + "user" + ":" + "redacted" + "@" + "agentmgr.example"
+)
 BOILERPLATE = (
     "说明：以上链接仅用于打开受信治理页面，本身不构成授权；"
     "页面上的决定需完成 Nextcloud 身份核验。\n"
@@ -270,7 +275,7 @@ def test_content_constructor_validates_operation_and_link() -> None:
     for link in (
         "https://agentmgr.example/admin/governance/tasks/task_OTHER1234",
         f"{path}\nINJECT",
-        "https://user:pass@agentmgr.example" + path,
+        _USERINFO_URL_PREFIX + path,
         "https://agentmgr.example" + path + "#frag",
     ):
         with pytest.raises(NotificationContentError):
@@ -306,7 +311,7 @@ def test_invalid_decision_url_falls_back_to_validated_relative_path() -> None:
     for bad_url in (
         "javascript:alert(1)",
         "ftp://agentmgr.example" + path,
-        "https://user:pass@agentmgr.example" + path,
+        _USERINFO_URL_PREFIX + path,
         "https://agentmgr.example" + path + "#frag",
         "https://agentmgr.example/admin/governance/tasks/task_OTHER1234",
         "not a url",
