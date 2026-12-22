@@ -137,7 +137,10 @@ def _service_principal(
 ) -> GovernancePrincipal:
     """Resolve a real service identity; the dispatcher must never act as a person."""
     identity = make_service_identity(session, owner=world.org.admin)
-    return resolve_service_principal(session, identity.id)
+    principal = resolve_service_principal(session, identity.id)
+    # run_forever validates the service identity through a fresh session.
+    session.commit()
+    return principal
 
 
 def _dispatcher(
@@ -2647,7 +2650,7 @@ def test_recovery_observation_does_not_block_an_external_cancel(
     session.commit()
     adapter = _ExternalCancelAdapter(
         engine=engine,
-        actor=principal,
+        actor=world.actors.requester,
         task_id=task.task_id,
         after_status_calls=1,
         status=[
@@ -3583,11 +3586,15 @@ class _StubPrincipal:
     """Minimal trusted-service actor for DB-free unit checks.
 
     ``recover_leases`` and ``_persist_reconciliation`` only read the principal
-    type/id and call ``require_active``; no governance row is involved.
+    type/id/company and call ``require_active``; the service-identity lookup is
+    answered by :class:`_StubSession`.
     """
 
     principal_type = "service"
-    principal_id = "svc_dispatcher_unit"
+    principal_id = "svc_0001"
+    company_id = 1
+    service_identity_id = "svc_0001"
+    service_identity_pk = 1
 
     def require_active(self) -> None:
         return None
@@ -3605,6 +3612,14 @@ class _StubSession:
 
     def __exit__(self, *exc: object) -> bool:
         return False
+
+    def get(self, model: object, pk: object, **kwargs: object) -> object:
+        return SimpleNamespace(
+            id=1,
+            owner_employee_id=1,
+            status="active",
+            company_id=1,
+        )
 
     def commit(self) -> None:
         self.commits += 1
@@ -3810,7 +3825,7 @@ def test_run_forever_backs_off_on_a_recoverable_error(
     # service principal id (and any other context) must not appear.
     assert [args[0] for _, args in warnings] == ["task_not_found"] * 3
     assert [args[2] for _, args in warnings] == [0.25, 0.5, 1.0]
-    assert all("svc_dispatcher_unit" not in repr(args) for _, args in warnings)
+    assert all("svc_0001" not in repr(args) for _, args in warnings)
 
 
 def test_run_forever_propagates_a_programming_error(
