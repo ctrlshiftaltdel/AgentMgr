@@ -274,6 +274,30 @@ def _load_task(
 #: Audit action for every company-scope / isolation rejection.
 COMPANY_SCOPE_DENIED_ACTION = "task.company_scope.denied"
 
+#: Operations the controlled system recovery principal may perform.  It is a
+#: recovery/SLA boundary, not a general company super-user: business actions
+#: (completion, cancellation, assignment, approvals, confirmations, reads) must
+#: be performed by a real participant, privileged human or bound service.
+SYSTEM_RECOVERY_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "acquire_recovery_lease",
+        "dispatch_deadline_exceeded",
+        "escalate_task",
+        "evidence_unavailable",
+        "fail_task",
+        "reconcile_task",
+    }
+)
+
+#: Execution-fact writes the controlled system recovery principal may perform.
+SYSTEM_RECOVERY_EXECUTION_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "dispatch_deadline_exceeded",
+        "record_attempt_result",
+        "record_dispatch_failure",
+    }
+)
+
 
 def _audit_company_denied(
     session: Session,
@@ -468,6 +492,19 @@ def _require_execution_producer(
                     reason="service_identity_unbound_or_revoked",
                     message="service/runtime producer has no active company binding",
                 )
+    if actor.principal_type in {"service", "runtime"} and is_system_recovery_principal(
+        actor, company_id=task.company_id
+    ):
+        if operation in SYSTEM_RECOVERY_EXECUTION_OPERATIONS:
+            return
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation=operation,
+            reason="service_boundary_mismatch",
+            message="system recovery principal is not allowed for this execution fact",
+        )
     if not _is_execution_producer(session, actor, task):
         if actor.principal_type in {"service", "runtime"}:
             _deny_company_scope(
@@ -491,9 +528,16 @@ def _require_task_authority(
     task: Task,
     *,
     allow_service: bool = True,
+    allow_managed_service: bool = False,
     operation: str = "task",
 ) -> None:
-    """Participants, company-matched privileged identities and bound services."""
+    """Participants, company-matched privileged identities and bound services.
+
+    ``allow_managed_service`` is only set by callers that verify a current
+    managed-execution lease/fencing token (or are acquiring a recovery lease)
+    right after this check.  A plain same-company ``ServiceIdentity`` is never
+    enough on its own for reads, business actions or lease-free writes.
+    """
     _require_actor(actor)
     if task.company_id is None:
         _deny_company_scope(
@@ -515,15 +559,15 @@ def _require_task_authority(
         )
     if actor.principal_type in {"service", "runtime"}:
         if is_system_recovery_principal(actor, company_id=task.company_id):
-            if allow_service:
+            if allow_service and operation in SYSTEM_RECOVERY_OPERATIONS:
                 return
             _deny_company_scope(
                 session,
                 actor,
                 task,
                 operation=operation,
-                reason="service_not_allowed",
-                message="service principal is not allowed for this operation",
+                reason="service_boundary_mismatch",
+                message="system recovery principal is restricted to recovery/SLA operations",
             )
         if not allow_service:
             _deny_company_scope(
@@ -543,7 +587,9 @@ def _require_task_authority(
                 reason="service_identity_unbound_or_revoked",
                 message="service/runtime principal has no active company binding",
             )
-        if _is_participant(actor, task) or task.execution_mode == "managed_execution":
+        if _is_participant(actor, task):
+            return
+        if allow_managed_service and task.execution_mode == "managed_execution":
             return
         _deny_company_scope(
             session,
@@ -3241,7 +3287,13 @@ def acquire_recovery_lease(
     timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(session, actor, task, operation="acquire_recovery_lease")
+    _require_task_authority(
+        session,
+        actor,
+        task,
+        allow_managed_service=True,
+        operation="acquire_recovery_lease",
+    )
     if not _is_privileged(actor, task) and actor.principal_type not in {
         "service",
         "runtime",
@@ -3332,7 +3384,7 @@ def start_attempt(
     boundary_fields = _boundary_fields(boundary)
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
-    _require_execution_producer(session, actor, task)
+    _require_execution_producer(session, actor, task, operation="start_attempt")
     if is_terminal(task.state):
         _reject_terminal(
             session, task, actor,
@@ -3552,7 +3604,7 @@ def mark_running(
     timestamp = now or _utcnow()
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
-    _require_execution_producer(session, actor, task)
+    _require_execution_producer(session, actor, task, operation="mark_running")
     _assert_lease(
         session, task, worker_id=worker_id, fencing_token=fencing_token, now=timestamp
     )
@@ -3619,7 +3671,7 @@ def record_attempt_result(
     timestamp = now or _utcnow()
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
-    _require_execution_producer(session, actor, task)
+    _require_execution_producer(session, actor, task, operation="record_attempt_result")
     _assert_managed_lease(
         session,
         task,
@@ -3882,7 +3934,9 @@ def record_dispatch_failure(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_execution_producer(session, actor, task)
+    _require_execution_producer(
+        session, actor, task, operation="record_dispatch_failure"
+    )
     _assert_managed_lease(
         session,
         task,
@@ -4131,7 +4185,13 @@ def confirm_stop(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(session, actor, task)
+    _require_task_authority(
+        session,
+        actor,
+        task,
+        allow_managed_service=True,
+        operation="confirm_stop",
+    )
     _assert_managed_lease(
         session,
         task,
@@ -4463,7 +4523,13 @@ def fail_task(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(session, actor, task)
+    _require_task_authority(
+        session,
+        actor,
+        task,
+        allow_managed_service=True,
+        operation="fail_task",
+    )
     _assert_managed_lease(
         session,
         task,
@@ -4979,7 +5045,13 @@ def reconcile_task(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(session, actor, task)
+    _require_task_authority(
+        session,
+        actor,
+        task,
+        allow_managed_service=True,
+        operation="reconcile_task",
+    )
     _assert_managed_lease(
         session,
         task,
@@ -5674,6 +5746,8 @@ def escalate_task(
     actor: GovernancePrincipal,
     reason_code: str,
     evidence_refs: Sequence[str] = (),
+    worker_id: str | None = None,
+    fencing_token: int | None = None,
     expected_revision: int | None = None,
     now: datetime | None = None,
 ) -> Task:
@@ -5684,7 +5758,30 @@ def escalate_task(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(session, actor, task)
+    _require_task_authority(
+        session,
+        actor,
+        task,
+        allow_managed_service=True,
+        operation="escalate_task",
+    )
+    if (
+        task.execution_mode == "managed_execution"
+        and actor.principal_type in {"service", "runtime"}
+        and not is_system_recovery_principal(actor, company_id=task.company_id)
+        and not _is_participant(actor, task)
+    ):
+        # A plain company ServiceIdentity may escalate a managed task only
+        # while it is bound to the task as executor/participant or holds the
+        # current lease/fencing token.
+        _assert_managed_lease(
+            session,
+            task,
+            actor=actor,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+            now=timestamp,
+        )
     if is_terminal(task.state) or task.state not in _ESCALATABLE_STATES:
         raise TaskError(
             "task_invalid_transition",
@@ -5959,7 +6056,13 @@ def dispatch_deadline_exceeded(
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(session, actor, task, operation="dispatch_deadline_exceeded")
+    _require_task_authority(
+        session,
+        actor,
+        task,
+        allow_managed_service=True,
+        operation="dispatch_deadline_exceeded",
+    )
     if not _is_privileged(actor, task):
         _require_execution_producer(
             session, actor, task, operation="dispatch_deadline_exceeded"
@@ -6047,7 +6150,9 @@ def evidence_unavailable(
     """T46: the evidence source is unavailable while verifying -> unknown."""
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(session, actor, task)
+    _require_task_authority(
+        session, actor, task, operation="evidence_unavailable"
+    )
     if task.state != "verifying":
         raise TaskError(
             "task_invalid_transition",
@@ -6821,6 +6926,7 @@ def consume_confirmation(
     call_id: str,
     payload_hash_value: str | None = None,
     channel: str | None = None,
+    allow_managed_service: bool = False,
     now: datetime | None = None,
 ) -> TaskConfirmation:
     """Consume a satisfied confirmation exactly once (atomic, replay-proof)."""
@@ -6830,7 +6936,13 @@ def consume_confirmation(
     # Consumption is an execution-boundary action: the bound executor (or
     # another participant/service) may consume, but an outsider may not burn
     # someone else's single-use consent.
-    _require_task_authority(session, actor, task)
+    _require_task_authority(
+        session,
+        actor,
+        task,
+        allow_managed_service=allow_managed_service,
+        operation="consume_confirmation",
+    )
     row = _confirmation_for_task(session, task, confirmation_id)
     if row.status == "consumed":
         raise ConfirmationError(
@@ -7225,7 +7337,13 @@ def recheck_execution(
     timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
-    _require_task_authority(session, actor, task, operation="recheck_execution")
+    _require_task_authority(
+        session,
+        actor,
+        task,
+        allow_managed_service=True,
+        operation="recheck_execution",
+    )
     if task.state in TASK_TERMINAL_STATES or task.state == "unknown":
         raise TaskError(
             "grant_revoked",
@@ -7312,6 +7430,7 @@ def recheck_execution(
             call_id=call_id,
             payload_hash_value=payload_hash_value or task.payload_hash,
             channel=channel,
+            allow_managed_service=True,
             now=timestamp,
         )
     return result

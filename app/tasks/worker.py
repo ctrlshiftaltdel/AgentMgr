@@ -651,6 +651,25 @@ def recover_expired_leases(
                 },
             )
             continue
+        if (
+            actor is not None
+            and actor.principal_type in {"service", "runtime"}
+            and not is_system_recovery_principal(
+                actor, company_id=task.company_id
+            )
+            and verified_service_identity(session, actor) is None
+        ):
+            _audit(
+                session,
+                actor=actor,
+                action="task.company_scope.denied",
+                task=task,
+                details={
+                    "operation": "recover_expired_leases",
+                    "reason_code": "service_identity_unbound_or_revoked",
+                },
+            )
+            continue
         task_actor = actor if actor is not None else _service_principal(task)
         if execution_mode is not None and task.execution_mode != execution_mode:
             # Another mode's lease: this pass must not release or rewrite it.
@@ -966,6 +985,25 @@ def escalate_overdue_tasks(
                 details={
                     "operation": "escalate_overdue_tasks",
                     "reason_code": "company_scope_mismatch",
+                },
+            )
+            continue
+        if (
+            actor is not None
+            and actor.principal_type in {"service", "runtime"}
+            and not is_system_recovery_principal(
+                actor, company_id=task.company_id
+            )
+            and verified_service_identity(session, actor) is None
+        ):
+            _audit(
+                session,
+                actor=actor,
+                action="task.company_scope.denied",
+                task=task,
+                details={
+                    "operation": "escalate_overdue_tasks",
+                    "reason_code": "service_identity_unbound_or_revoked",
                 },
             )
             continue

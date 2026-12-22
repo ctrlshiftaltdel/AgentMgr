@@ -90,6 +90,10 @@ def is_system_recovery_principal(
         return False
     if principal.service_identity_pk is not None:
         return False
+    if principal.employee_id is not None:
+        return False
+    if principal.role_ids or principal.effective_permissions:
+        return False
     if principal.company_id is None or principal.company_id <= 0:
         return False
     if company_id is not None and principal.company_id != company_id:
@@ -105,8 +109,9 @@ def verified_service_identity(
     """Return the active, company-matched ServiceIdentity behind ``principal``.
 
     ``service`` and verified ``runtime`` principals must resolve to a real
-    active ``service_identities`` row whose company matches ``principal``.
-    A missing, revoked/inactive or cross-company binding returns ``None``
+    active ``service_identities`` row whose company matches ``principal`` and
+    whose accountable owner is still active in that company.  A missing,
+    revoked/inactive, mismatched or cross-company binding returns ``None``
     (callers fail closed).  The controlled system recovery principal has no
     ServiceIdentity row and is handled separately by
     :func:`is_system_recovery_principal`.
@@ -130,6 +135,23 @@ def verified_service_identity(
     if row is None or row.status != "active":
         return None
     if row.company_id is None or row.company_id != principal.company_id:
+        return None
+    expected_ref = principal_ref("svc", row.id)
+    if principal.principal_id != expected_ref:
+        return None
+    if (
+        principal.service_identity_id is not None
+        and principal.service_identity_id != expected_ref
+    ):
+        return None
+    if principal.service_identity_pk is not None and principal.service_identity_pk != row.id:
+        return None
+    owner = session.get(Employee, row.owner_employee_id)
+    if (
+        owner is None
+        or owner.status != "active"
+        or owner.company_id != row.company_id
+    ):
         return None
     return row
 

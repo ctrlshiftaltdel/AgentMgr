@@ -2296,6 +2296,8 @@ class RuntimeDispatcher:
                 actor=self._service_principal,
                 reason_code=reason,
                 evidence_refs=(stop_ref,) if stop_ref else (),
+                worker_id=lease.worker_id,
+                fencing_token=lease.fencing_token,
                 now=now,
             )
         except TaskError:

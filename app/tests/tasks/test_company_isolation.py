@@ -41,6 +41,7 @@ from app.tests.tasks.helpers import (
     claim,
     pending_confirmation,
     submit_gated,
+    submit_managed,
     submit_read,
     utcnow,
 )
@@ -411,3 +412,77 @@ def test_governance_cross_company_task_and_grant_references_are_rejected(
             tool_contract_version="1.0.0",
         )
     assert pep_error.value.reason_code == "grant_scope_mismatch"
+
+
+def test_same_company_service_and_system_recovery_need_task_or_lease_boundary(
+    session: Session, world: TaskWorld
+) -> None:
+    task = submit_managed(session, world)
+    session.commit()
+    dispatcher_identity = make_service_identity(session, owner=world.org.admin)
+    dispatcher = resolve_service_principal(session, dispatcher_identity.id)
+    unrelated_identity = make_service_identity(session, owner=world.org.admin)
+    unrelated = resolve_service_principal(session, unrelated_identity.id)
+
+    # The real dispatcher identity can claim and hold a managed lease.
+    claimed = worker.claim_task(
+        session,
+        worker_id="managed-boundary-1",
+        actor=dispatcher,
+        execution_mode="managed_execution",
+    )
+    assert claimed is not None
+
+    # An unrelated active ServiceIdentity in the same company is still not
+    # bound to this managed task: read, cancel, complete, escalate and
+    # lease-free reconciliation writes must all fail closed.
+    for operation in (
+        lambda: task_service.request_cancel(
+            session, task_id=task.task_id, actor=unrelated
+        ),
+        lambda: task_service.complete_task(
+            session,
+            task_id=task.task_id,
+            actor=unrelated,
+            result_ref="result_scope_0001",
+            evidence_refs=("evidence:scope_0001",),
+            evidence=(),
+        ),
+        lambda: task_service.evidence_unavailable(
+            session, task_id=task.task_id, actor=unrelated
+        ),
+        lambda: task_service._require_task_authority(  # noqa: SLF001
+            session, unrelated, task, operation="read_task"
+        ),
+    ):
+        with pytest.raises(TaskError) as denied:
+            operation()
+        assert denied.value.context.get("reason") == "service_boundary_mismatch"
+
+    with pytest.raises(TaskError):
+        task_service.escalate_task(
+            session,
+            task_id=task.task_id,
+            actor=unrelated,
+            reason_code="scope_escape",
+        )
+
+    # The controlled system recovery boundary is restricted to recovery/SLA
+    # operations; it cannot cancel or certify business completion.
+    recovery = worker._service_principal(task)  # noqa: SLF001
+    with pytest.raises(TaskError) as recovery_cancel:
+        task_service.request_cancel(
+            session, task_id=task.task_id, actor=recovery
+        )
+    assert recovery_cancel.value.context.get("reason") == "service_boundary_mismatch"
+    with pytest.raises(TaskError) as recovery_complete:
+        task_service.complete_task(
+            session,
+            task_id=task.task_id,
+            actor=recovery,
+            result_ref="result_scope_0002",
+            evidence_refs=("evidence:scope_0002",),
+            evidence=(),
+        )
+    assert recovery_complete.value.context.get("reason") == "service_boundary_mismatch"
+    assert _scope_audits(session, task.task_id)
