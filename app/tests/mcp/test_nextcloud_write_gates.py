@@ -187,14 +187,27 @@ def _base_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _clear_audit_ledger(engine):
-    """Drop this file's append-only audit rows after each test.
+    """Empty the whole ``audit_events`` table after each test in this file.
 
-    ``audit_events`` is not part of ``reset_task_state``; without this,
-    denial-audit rows from these write-gate tests leak into later test files
-    and trip unrelated exact-set assertions (cross-file residue is tracked by
-    Issue #134, outside this branch's scope).  Clearing only what this file
-    appended keeps the documented write-gates + gateway validation command
-    independent of execution order without changing any assertion.
+    Scope: the teardown runs ``TRUNCATE TABLE audit_events RESTART IDENTITY
+    CASCADE``, which clears **every** row in ``audit_events`` — not only the
+    rows appended by this file.  It is not row-scoped and also resets the id
+    sequence; ``CASCADE`` would extend to any future table referencing it.
+
+    Why whole-table ``TRUNCATE``: ``audit_events`` is append-only at the
+    database layer (its ``BEFORE UPDATE OR DELETE`` trigger rejects row-level
+    UPDATE / DELETE), so ``TRUNCATE`` is the only way to empty it.
+
+    Why clear at all: ``audit_events`` is not part of ``reset_task_state``,
+    so denial-audit rows written by these write-gate tests would otherwise
+    leak into later test files in the same session and trip unrelated
+    exact-set assertions (cross-file residue is tracked by Issue #134,
+    outside this branch's scope).
+
+    Side effect: within the same pytest session, audit rows left behind by
+    earlier test files are cleared as well.  This keeps the documented
+    write-gates + gateway validation command independent of execution order
+    without changing any assertion.
     """
     yield
     with engine.begin() as connection:
