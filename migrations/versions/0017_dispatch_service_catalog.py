@@ -90,45 +90,61 @@ FOR EACH ROW EXECUTE FUNCTION public.dispatch_catalog_reject_delete();
 # be deleted/replaced) by the audited ``set_*_applicable_companies`` operation;
 # only the two catalog main tables reject row DELETE outright.
 
-_SERVICE_GUARD_FUNCTION = """
+# Guard trigger column policy (集中常量):
+#   * _MUTABLE_COLUMNS is the allow-list of columns that may change after a
+#     row leaves REGISTERED (lifecycle/observation/approval/timestamp state).
+#   * Every other schema column is frozen by default via pg_attribute at
+#     trigger time; identity columns are additionally frozen in every state.
+#   * The two guards are bound to one table each and report only the offending
+#     column name (never column values or declaration contents).
+_MUTABLE_COLUMNS = (
+    "lifecycle_status",
+    "suspension_reason",
+    "suspended_at",
+    "observed_contract_hash",
+    "approver_employee_id",
+    "approved_at",
+    "approved_contract_hash",
+    "verified_at",
+    "published_at",
+    "removed_at",
+    "updated_at",
+)
+_SERVICE_IDENTITY_COLUMNS = ("id", "service_key", "created_at")
+_CAPABILITY_IDENTITY_COLUMNS = (
+    "id",
+    "service_id",
+    "tool_contract_id",
+    "tool_contract_version",
+    "created_at",
+)
+
+
+def _text_array_sql(columns: tuple[str, ...]) -> str:
+    return "ARRAY[" + ", ".join(f"'{column}'" for column in columns) + "]::text[]"
+
+
+_MUTABLE_ARRAY_SQL = _text_array_sql(_MUTABLE_COLUMNS)
+_SERVICE_IDENTITY_ARRAY_SQL = _text_array_sql(_SERVICE_IDENTITY_COLUMNS)
+_CAPABILITY_IDENTITY_ARRAY_SQL = _text_array_sql(_CAPABILITY_IDENTITY_COLUMNS)
+
+_SERVICE_GUARD_TEMPLATE = """
 CREATE OR REPLACE FUNCTION public.dispatch_services_guard()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    contract_changed boolean;
+    col_name text;
+    changed boolean;
 BEGIN
-    -- Mutable columns once a row leaves REGISTERED (allow-list):
+    -- Mutable allow-list (only these columns may change after REGISTERED):
     --   lifecycle_status, suspension_reason, suspended_at, observed_contract_hash,
     --   approver_employee_id, approved_at, approved_contract_hash,
     --   verified_at, published_at, removed_at, updated_at.
-    -- Every other column (service_key, contract-derived declarations/columns,
-    -- locked hash/algorithm/version, created_at, id) is frozen.
-    contract_changed := (
-        NEW.name IS DISTINCT FROM OLD.name
-        OR NEW.transport_protocol IS DISTINCT FROM OLD.transport_protocol
-        OR NEW.endpoint_url IS DISTINCT FROM OLD.endpoint_url
-        OR NEW.oauth_discovery_url IS DISTINCT FROM OLD.oauth_discovery_url
-        OR NEW.callback_url IS DISTINCT FROM OLD.callback_url
-        OR NEW.webhook_url IS DISTINCT FROM OLD.webhook_url
-        OR NEW.auth_mode IS DISTINCT FROM OLD.auth_mode
-        OR NEW.driver_kind IS DISTINCT FROM OLD.driver_kind
-        OR NEW.egress_policy IS DISTINCT FROM OLD.egress_policy
-        OR NEW.declaration IS DISTINCT FROM OLD.declaration
-        OR NEW.contract_hash IS DISTINCT FROM OLD.contract_hash
-        OR NEW.contract_hash_algorithm IS DISTINCT FROM OLD.contract_hash_algorithm
-        OR NEW.canonicalization_version IS DISTINCT FROM OLD.canonicalization_version
-    );
-
-    IF NEW.id IS DISTINCT FROM OLD.id
-       OR NEW.service_key IS DISTINCT FROM OLD.service_key
-       OR NEW.created_at IS DISTINCT FROM OLD.created_at
-    THEN
-        RAISE EXCEPTION
-            'dispatch service identity is immutable'
-            USING ERRCODE = 'restrict_violation';
-    END IF;
-
+    -- Every other table column is frozen by default.  Identity columns
+    -- (__IDENTITY__) are immutable in every state; all remaining columns are
+    -- contract columns and may change only on REGISTERED -> VERIFIED (or while
+    -- staying REGISTERED except contract_hash, which stays NULL until verified).
     IF NEW.lifecycle_status IS DISTINCT FROM OLD.lifecycle_status THEN
         IF NOT (
             (OLD.lifecycle_status = 'REGISTERED' AND NEW.lifecycle_status IN ('VERIFIED', 'REMOVED'))
@@ -143,27 +159,43 @@ BEGIN
         END IF;
     END IF;
 
-    IF OLD.lifecycle_status = 'REGISTERED' THEN
-        IF NEW.lifecycle_status = 'VERIFIED' THEN
-            NULL;
-        ELSIF NEW.lifecycle_status = 'REGISTERED' THEN
-            IF NEW.contract_hash IS NOT NULL THEN
-                RAISE EXCEPTION
-                    'dispatch service contract hash cannot be locked while REGISTERED'
-                    USING ERRCODE = 'restrict_violation';
-            END IF;
-        ELSE
-            -- REGISTERED -> REMOVED must not mutate contract columns or hash.
-            IF contract_changed THEN
-                RAISE EXCEPTION
-                    'dispatch service contract columns are immutable on REGISTERED -> REMOVED'
-                    USING ERRCODE = 'restrict_violation';
-            END IF;
+    FOR col_name IN
+        SELECT a.attname
+        FROM pg_attribute a
+        WHERE a.attrelid = TG_RELID
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+          AND a.attname <> ALL (__MUTABLE__)
+        ORDER BY a.attnum
+    LOOP
+        EXECUTE format('SELECT ($1.%I IS DISTINCT FROM $2.%I)', col_name, col_name)
+        INTO changed USING NEW, OLD;
+        IF NOT changed THEN
+            CONTINUE;
         END IF;
-    ELSE
-        IF contract_changed THEN
+        IF col_name = ANY (__IDENTITY__) THEN
             RAISE EXCEPTION
-                'dispatch service contract columns are immutable after REGISTERED'
+                'dispatch service identity column is immutable: %', col_name
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+        IF OLD.lifecycle_status = 'REGISTERED' AND NEW.lifecycle_status = 'VERIFIED' THEN
+            CONTINUE;
+        END IF;
+        IF OLD.lifecycle_status = 'REGISTERED' AND NEW.lifecycle_status = 'REGISTERED' THEN
+            CONTINUE;
+        END IF;
+        RAISE EXCEPTION
+            'dispatch service contract column is immutable: %', col_name
+            USING ERRCODE = 'restrict_violation';
+    END LOOP;
+
+    IF OLD.lifecycle_status = 'REGISTERED' AND NEW.lifecycle_status = 'REGISTERED' THEN
+        IF NEW.contract_hash IS NOT NULL
+           OR NEW.contract_hash IS DISTINCT FROM OLD.contract_hash
+        THEN
+            RAISE EXCEPTION
+                'dispatch service contract column cannot be locked while REGISTERED: %',
+                'contract_hash'
                 USING ERRCODE = 'restrict_violation';
         END IF;
     END IF;
@@ -172,54 +204,35 @@ END;
 $$;
 """
 
+_SERVICE_GUARD_FUNCTION = (
+    _SERVICE_GUARD_TEMPLATE.replace("__MUTABLE__", _MUTABLE_ARRAY_SQL).replace(
+        "__IDENTITY__", _SERVICE_IDENTITY_ARRAY_SQL
+    )
+)
+
 _SERVICE_GUARD_TRIGGER = """
 CREATE TRIGGER trg_dispatch_services_guard
 BEFORE UPDATE ON public.dispatch_services
 FOR EACH ROW EXECUTE FUNCTION public.dispatch_services_guard();
 """
 
-_CAPABILITY_GUARD_FUNCTION = """
+_CAPABILITY_GUARD_TEMPLATE = """
 CREATE OR REPLACE FUNCTION public.dispatch_capabilities_guard()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    contract_changed boolean;
+    col_name text;
+    changed boolean;
 BEGIN
-    -- Mutable columns once a row leaves REGISTERED (allow-list):
+    -- Mutable allow-list (only these columns may change after REGISTERED):
     --   lifecycle_status, suspension_reason, suspended_at, observed_contract_hash,
     --   approver_employee_id, approved_at, approved_contract_hash,
     --   verified_at, published_at, removed_at, updated_at.
-    -- Every other column (service_id, tool_contract_id/version, normalized
-    -- declaration, risk/permissions/confirmation/timeout/budget/hooks/
-    -- compensation/bypass-risk columns, locked hash/algorithm/version,
-    -- created_at, id) is frozen.
-    contract_changed := (
-        NEW.declaration IS DISTINCT FROM OLD.declaration
-        OR NEW.risk_level IS DISTINCT FROM OLD.risk_level
-        OR NEW.required_permissions IS DISTINCT FROM OLD.required_permissions
-        OR NEW.confirmation_policy IS DISTINCT FROM OLD.confirmation_policy
-        OR NEW.timeout_seconds IS DISTINCT FROM OLD.timeout_seconds
-        OR NEW.budget IS DISTINCT FROM OLD.budget
-        OR NEW.hooks IS DISTINCT FROM OLD.hooks
-        OR NEW.compensation IS DISTINCT FROM OLD.compensation
-        OR NEW.direct_bypass_risk IS DISTINCT FROM OLD.direct_bypass_risk
-        OR NEW.tool_contract_hash IS DISTINCT FROM OLD.tool_contract_hash
-        OR NEW.contract_hash_algorithm IS DISTINCT FROM OLD.contract_hash_algorithm
-        OR NEW.canonicalization_version IS DISTINCT FROM OLD.canonicalization_version
-    );
-
-    IF NEW.id IS DISTINCT FROM OLD.id
-       OR NEW.service_id IS DISTINCT FROM OLD.service_id
-       OR NEW.tool_contract_id IS DISTINCT FROM OLD.tool_contract_id
-       OR NEW.tool_contract_version IS DISTINCT FROM OLD.tool_contract_version
-       OR NEW.created_at IS DISTINCT FROM OLD.created_at
-    THEN
-        RAISE EXCEPTION
-            'dispatch capability identity is immutable'
-            USING ERRCODE = 'restrict_violation';
-    END IF;
-
+    -- Every other table column is frozen by default.  Identity columns
+    -- (__IDENTITY__) are immutable in every state; all remaining columns are
+    -- contract columns and may change only on REGISTERED -> VERIFIED (or while
+    -- staying REGISTERED except tool_contract_hash, which stays NULL until verified).
     IF NEW.lifecycle_status IS DISTINCT FROM OLD.lifecycle_status THEN
         IF NOT (
             (OLD.lifecycle_status = 'REGISTERED' AND NEW.lifecycle_status IN ('VERIFIED', 'REMOVED'))
@@ -234,27 +247,43 @@ BEGIN
         END IF;
     END IF;
 
-    IF OLD.lifecycle_status = 'REGISTERED' THEN
-        IF NEW.lifecycle_status = 'VERIFIED' THEN
-            NULL;
-        ELSIF NEW.lifecycle_status = 'REGISTERED' THEN
-            IF NEW.tool_contract_hash IS NOT NULL THEN
-                RAISE EXCEPTION
-                    'dispatch capability contract hash cannot be locked while REGISTERED'
-                    USING ERRCODE = 'restrict_violation';
-            END IF;
-        ELSE
-            -- REGISTERED -> REMOVED must not mutate contract columns or hash.
-            IF contract_changed THEN
-                RAISE EXCEPTION
-                    'dispatch capability contract columns are immutable on REGISTERED -> REMOVED'
-                    USING ERRCODE = 'restrict_violation';
-            END IF;
+    FOR col_name IN
+        SELECT a.attname
+        FROM pg_attribute a
+        WHERE a.attrelid = TG_RELID
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+          AND a.attname <> ALL (__MUTABLE__)
+        ORDER BY a.attnum
+    LOOP
+        EXECUTE format('SELECT ($1.%I IS DISTINCT FROM $2.%I)', col_name, col_name)
+        INTO changed USING NEW, OLD;
+        IF NOT changed THEN
+            CONTINUE;
         END IF;
-    ELSE
-        IF contract_changed THEN
+        IF col_name = ANY (__IDENTITY__) THEN
             RAISE EXCEPTION
-                'dispatch capability contract columns are immutable after REGISTERED'
+                'dispatch capability identity column is immutable: %', col_name
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+        IF OLD.lifecycle_status = 'REGISTERED' AND NEW.lifecycle_status = 'VERIFIED' THEN
+            CONTINUE;
+        END IF;
+        IF OLD.lifecycle_status = 'REGISTERED' AND NEW.lifecycle_status = 'REGISTERED' THEN
+            CONTINUE;
+        END IF;
+        RAISE EXCEPTION
+            'dispatch capability contract column is immutable: %', col_name
+            USING ERRCODE = 'restrict_violation';
+    END LOOP;
+
+    IF OLD.lifecycle_status = 'REGISTERED' AND NEW.lifecycle_status = 'REGISTERED' THEN
+        IF NEW.tool_contract_hash IS NOT NULL
+           OR NEW.tool_contract_hash IS DISTINCT FROM OLD.tool_contract_hash
+        THEN
+            RAISE EXCEPTION
+                'dispatch capability contract column cannot be locked while REGISTERED: %',
+                'tool_contract_hash'
                 USING ERRCODE = 'restrict_violation';
         END IF;
     END IF;
@@ -262,6 +291,12 @@ BEGIN
 END;
 $$;
 """
+
+_CAPABILITY_GUARD_FUNCTION = (
+    _CAPABILITY_GUARD_TEMPLATE.replace("__MUTABLE__", _MUTABLE_ARRAY_SQL).replace(
+        "__IDENTITY__", _CAPABILITY_IDENTITY_ARRAY_SQL
+    )
+)
 
 _CAPABILITY_GUARD_TRIGGER = """
 CREATE TRIGGER trg_dispatch_capabilities_guard

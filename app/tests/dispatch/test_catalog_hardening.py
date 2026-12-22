@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
 
 from app.audit.models import AuditEvent
 from app.dispatch.catalog import (
@@ -47,7 +49,25 @@ from app.tests.dispatch.helpers import (
     verified_service,
 )
 
+_SERVICE_MUTABLE_COLUMNS = frozenset(
+    {
+        "lifecycle_status",
+        "suspension_reason",
+        "suspended_at",
+        "observed_contract_hash",
+        "approver_employee_id",
+        "approved_at",
+        "approved_contract_hash",
+        "verified_at",
+        "published_at",
+        "removed_at",
+        "updated_at",
+    }
+)
+_CAPABILITY_MUTABLE_COLUMNS = _SERVICE_MUTABLE_COLUMNS
+
 _SERVICE_FROZEN_CASES = [
+    ("id", "id + 100000"),
     ("service_key", "'other_service_key'"),
     ("name", "'tampered-name'"),
     ("transport_protocol", "'http'"),
@@ -62,11 +82,16 @@ _SERVICE_FROZEN_CASES = [
     ("contract_hash", "repeat('f', 64)"),
     ("contract_hash_algorithm", "'md5'"),
     ("canonicalization_version", "'other-canonical-v2'"),
-    ("created_at", "now()"),
+    ("created_at", "created_at + interval '1 second'"),
 ]
 
 _CAPABILITY_FROZEN_CASES = [
-    ("service_id", "service_id + 1"),
+    ("id", "id + 100000"),
+    (
+        "service_id",
+        "(SELECT MIN(id) FROM dispatch_services "
+        "WHERE id <> dispatch_capabilities.service_id)",
+    ),
     ("tool_contract_id", "'tampered.tool'"),
     ("tool_contract_version", "'9.9.9'"),
     ("declaration", "'{\"tampered\": true}'::jsonb"),
@@ -85,15 +110,28 @@ _CAPABILITY_FROZEN_CASES = [
     ("tool_contract_hash", "repeat('f', 64)"),
     ("contract_hash_algorithm", "'md5'"),
     ("canonicalization_version", "'other-canonical-v2'"),
-    ("created_at", "now()"),
+    ("created_at", "created_at + interval '1 second'"),
 ]
+
+
+def _raw_row_snapshot(
+    engine, table: str, row_id: int
+) -> str:
+    with engine.connect() as connection:
+        return connection.scalar(
+            text(
+                f"SELECT row_to_json(t)::text FROM {table} t WHERE t.id = :id"
+            ),
+            {"id": row_id},
+        )
 
 
 def _expect_raw_update_rejected(
     engine, table: str, column: str, expression: str, row_id: int
 ) -> None:
+    before = _raw_row_snapshot(engine, table, row_id)
     with engine.connect() as connection:
-        with pytest.raises(DBAPIError):
+        with pytest.raises(DBAPIError) as excinfo:
             with connection.begin():
                 connection.execute(
                     text(
@@ -102,6 +140,48 @@ def _expect_raw_update_rejected(
                     ),
                     {"id": row_id},
                 )
+    original = excinfo.value.orig
+    assert getattr(original, "sqlstate", None) == "23001"
+    assert column in str(original)
+    assert _raw_row_snapshot(engine, table, row_id) == before
+
+
+def test_frozen_column_sets_match_schema_minus_mutable_whitelist(
+    engine,
+) -> None:
+    with engine.connect() as connection:
+        service_columns = set(
+            connection.scalars(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'dispatch_services'"
+                )
+            ).all()
+        )
+        capability_columns = set(
+            connection.scalars(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'dispatch_capabilities'"
+                )
+            ).all()
+        )
+    service_frozen = {name for name, _ in _SERVICE_FROZEN_CASES}
+    capability_frozen = {name for name, _ in _CAPABILITY_FROZEN_CASES}
+    assert _SERVICE_MUTABLE_COLUMNS <= service_columns
+    assert _CAPABILITY_MUTABLE_COLUMNS <= capability_columns
+    assert service_frozen == service_columns - _SERVICE_MUTABLE_COLUMNS
+    assert capability_frozen == (
+        capability_columns - _CAPABILITY_MUTABLE_COLUMNS
+    )
+    assert {"id", "service_key", "created_at"} <= service_frozen
+    assert {
+        "id",
+        "service_id",
+        "tool_contract_id",
+        "tool_contract_version",
+        "created_at",
+    } <= capability_frozen
 
 
 @pytest.mark.parametrize(("column", "expression"), _SERVICE_FROZEN_CASES)
@@ -429,6 +509,7 @@ def test_removed_service_rejects_capability_registration_and_update(
             capability.id,
             approver_employee_id=org.approver.id,
             company_ids=[org.company.id],
+            expected_contract_hash=capability.tool_contract_hash,
         )
     assert excinfo.value.code == "service_removed"
     session.rollback()
@@ -491,12 +572,14 @@ def test_set_applicable_companies_replaces_scope_and_audits(
         service.id,
         approver_employee_id=org.approver.id,
         company_ids=[org.other_company.id],
+        expected_contract_hash=service_hash,
     )
     updated_capability = set_capability_applicable_companies(
         session,
         capability.id,
         approver_employee_id=org.approver.id,
         company_ids=[org.other_company.id],
+        expected_contract_hash=capability_hash,
     )
     session.commit()
     assert updated_service.contract_hash == service_hash
@@ -561,16 +644,82 @@ def test_set_applicable_companies_replaces_scope_and_audits(
         service.id,
         approver_employee_id=org.approver.id,
         company_ids=[org.company.id, org.other_company.id],
+        expected_contract_hash=service_hash,
     )
     set_capability_applicable_companies(
         session,
         capability.id,
         approver_employee_id=org.approver.id,
         company_ids=[org.company.id, org.other_company.id],
+        expected_contract_hash=capability_hash,
     )
     session.commit()
     assert gate(org.company.id).allowed is True
     assert gate(org.other_company.id).allowed is True
+
+
+def test_set_applicable_companies_requires_expected_contract_hash(
+    session, org, resolver
+) -> None:
+    service, capability = published_capability(
+        session, org, resolver, commit=True
+    )
+    service_hash = service.contract_hash
+    capability_hash = capability.tool_contract_hash
+
+    with pytest.raises(TypeError):
+        set_service_applicable_companies(
+            session,
+            service.id,
+            approver_employee_id=org.approver.id,
+            company_ids=[org.company.id],
+        )
+    with pytest.raises(TypeError):
+        set_capability_applicable_companies(
+            session,
+            capability.id,
+            approver_employee_id=org.approver.id,
+            company_ids=[org.company.id],
+        )
+    for operation in (
+        lambda: set_service_applicable_companies(
+            session,
+            service.id,
+            approver_employee_id=org.approver.id,
+            company_ids=[org.company.id],
+            expected_contract_hash=None,
+        ),
+        lambda: set_service_applicable_companies(
+            session,
+            service.id,
+            approver_employee_id=org.approver.id,
+            company_ids=[org.company.id],
+            expected_contract_hash="0" * 64,
+        ),
+        lambda: set_capability_applicable_companies(
+            session,
+            capability.id,
+            approver_employee_id=org.approver.id,
+            company_ids=[org.company.id],
+            expected_contract_hash=None,
+        ),
+        lambda: set_capability_applicable_companies(
+            session,
+            capability.id,
+            approver_employee_id=org.approver.id,
+            company_ids=[org.company.id],
+            expected_contract_hash="0" * 64,
+        ),
+    ):
+        with pytest.raises(CatalogError) as excinfo:
+            operation()
+        assert excinfo.value.code == "contract_mismatch"
+        session.rollback()
+    assert get_service(session, service.id).contract_hash == service_hash
+    assert (
+        get_capability(session, capability.id).tool_contract_hash
+        == capability_hash
+    )
 
 
 def test_set_applicable_companies_rejects_invalid_inputs(
@@ -579,6 +728,8 @@ def test_set_applicable_companies_rejects_invalid_inputs(
     service, capability = published_capability(
         session, org, resolver, commit=True
     )
+    service_hash = service.contract_hash
+    capability_hash = capability.tool_contract_hash
     cases = [
         (
             lambda: set_service_applicable_companies(
@@ -586,6 +737,7 @@ def test_set_applicable_companies_rejects_invalid_inputs(
                 service.id,
                 approver_employee_id=None,
                 company_ids=[org.company.id],
+                expected_contract_hash=service_hash,
             ),
             "approver_required",
         ),
@@ -595,6 +747,7 @@ def test_set_applicable_companies_rejects_invalid_inputs(
                 service.id,
                 approver_employee_id=org.inactive_employee.id,
                 company_ids=[org.company.id],
+                expected_contract_hash=service_hash,
             ),
             "invalid_approver",
         ),
@@ -604,6 +757,7 @@ def test_set_applicable_companies_rejects_invalid_inputs(
                 service.id,
                 approver_employee_id=99999999,
                 company_ids=[org.company.id],
+                expected_contract_hash=service_hash,
             ),
             "invalid_approver",
         ),
@@ -613,6 +767,7 @@ def test_set_applicable_companies_rejects_invalid_inputs(
                 service.id,
                 approver_employee_id=org.approver.id,
                 company_ids=[],
+                expected_contract_hash=service_hash,
             ),
             "applicable_companies_required",
         ),
@@ -622,6 +777,7 @@ def test_set_applicable_companies_rejects_invalid_inputs(
                 service.id,
                 approver_employee_id=org.approver.id,
                 company_ids=[99999999],
+                expected_contract_hash=service_hash,
             ),
             "unknown_company",
         ),
@@ -631,6 +787,7 @@ def test_set_applicable_companies_rejects_invalid_inputs(
                 capability.id,
                 approver_employee_id=None,
                 company_ids=[org.company.id],
+                expected_contract_hash=capability_hash,
             ),
             "approver_required",
         ),
@@ -640,6 +797,7 @@ def test_set_applicable_companies_rejects_invalid_inputs(
                 capability.id,
                 approver_employee_id=org.inactive_employee.id,
                 company_ids=[org.company.id],
+                expected_contract_hash=capability_hash,
             ),
             "invalid_approver",
         ),
@@ -649,6 +807,7 @@ def test_set_applicable_companies_rejects_invalid_inputs(
                 capability.id,
                 approver_employee_id=99999999,
                 company_ids=[org.company.id],
+                expected_contract_hash=capability_hash,
             ),
             "invalid_approver",
         ),
@@ -658,6 +817,17 @@ def test_set_applicable_companies_rejects_invalid_inputs(
                 capability.id,
                 approver_employee_id=org.approver.id,
                 company_ids=[],
+                expected_contract_hash=capability_hash,
+            ),
+            "applicable_companies_required",
+        ),
+        (
+            lambda: set_capability_applicable_companies(
+                session,
+                capability.id,
+                approver_employee_id=org.approver.id,
+                company_ids=None,
+                expected_contract_hash=capability_hash,
             ),
             "applicable_companies_required",
         ),
@@ -667,6 +837,7 @@ def test_set_applicable_companies_rejects_invalid_inputs(
                 capability.id,
                 approver_employee_id=org.approver.id,
                 company_ids=[99999999],
+                expected_contract_hash=capability_hash,
             ),
             "unknown_company",
         ),
@@ -690,6 +861,7 @@ def test_set_applicable_companies_rejects_disallowed_states(
             registered.id,
             approver_employee_id=org.approver.id,
             company_ids=[org.company.id],
+            expected_contract_hash=registered.contract_hash,
         )
     assert excinfo.value.code == "invalid_transition"
 
@@ -700,6 +872,7 @@ def test_set_applicable_companies_rejects_disallowed_states(
         verified.id,
         approver_employee_id=org.approver.id,
         company_ids=[org.other_company.id],
+        expected_contract_hash=verified.contract_hash,
     )
     session.commit()
     published = publish_service(
@@ -720,9 +893,10 @@ def test_set_applicable_companies_rejects_disallowed_states(
             published.id,
             approver_employee_id=org.approver.id,
             company_ids=[org.company.id],
+            expected_contract_hash=published.contract_hash,
         )
     assert excinfo.value.code == "invalid_transition"
-    # REMOVED service rejected
+    # REMOVED service rejected with service_removed
     resumed = resume_service(
         session,
         published.id,
@@ -738,8 +912,9 @@ def test_set_applicable_companies_rejects_disallowed_states(
             resumed.id,
             approver_employee_id=org.approver.id,
             company_ids=[org.company.id],
+            expected_contract_hash=resumed.contract_hash,
         )
-    assert excinfo.value.code == "invalid_transition"
+    assert excinfo.value.code == "service_removed"
 
     # Capability: VERIFIED allowed then publish; SUSPENDED/REMOVED rejected
     service = published_service(session, org, resolver)
@@ -751,6 +926,7 @@ def test_set_applicable_companies_rejects_disallowed_states(
         capability.id,
         approver_employee_id=org.approver.id,
         company_ids=[org.other_company.id],
+        expected_contract_hash=capability.tool_contract_hash,
     )
     capability = publish_capability(
         session,
@@ -768,6 +944,7 @@ def test_set_applicable_companies_rejects_disallowed_states(
             capability.id,
             approver_employee_id=org.approver.id,
             company_ids=[org.company.id],
+            expected_contract_hash=capability.tool_contract_hash,
         )
     assert excinfo.value.code == "invalid_transition"
     remove_capability(session, capability.id, actor_id=org.approver.id)
@@ -778,8 +955,44 @@ def test_set_applicable_companies_rejects_disallowed_states(
             capability.id,
             approver_employee_id=org.approver.id,
             company_ids=[org.company.id],
+            expected_contract_hash=capability.tool_contract_hash,
         )
     assert excinfo.value.code == "invalid_transition"
+
+    # Capability REGISTERED itself is rejected
+    register_service = published_service(session, org, resolver)
+    registered_capability = register_capability_row(
+        session, register_service, actor_id=org.approver.id
+    )
+    session.commit()
+    with pytest.raises(CatalogError) as excinfo:
+        set_capability_applicable_companies(
+            session,
+            registered_capability.id,
+            approver_employee_id=org.approver.id,
+            company_ids=[org.company.id],
+            expected_contract_hash=registered_capability.tool_contract_hash,
+        )
+    assert excinfo.value.code == "invalid_transition"
+
+    # Capability scope change rejected while parent service is SUSPENDED
+    suspended_service, suspended_capability = published_capability(
+        session, org, resolver
+    )
+    suspend_service(
+        session, suspended_service.id, actor_id=org.approver.id
+    )
+    session.commit()
+    with pytest.raises(CatalogError) as excinfo:
+        set_capability_applicable_companies(
+            session,
+            suspended_capability.id,
+            approver_employee_id=org.approver.id,
+            company_ids=[org.company.id],
+            expected_contract_hash=suspended_capability.tool_contract_hash,
+        )
+    assert excinfo.value.code == "invalid_transition"
+    assert excinfo.value.context["entity"] == "service"
 
 
 # ---------------------------------------------------------------------------
@@ -1257,3 +1470,135 @@ def test_mcp_stdio_rejected_at_register_update_and_verify(
                     ),
                     {"id": service.id},
                 )
+
+
+# ---------------------------------------------------------------------------
+# Round 3: cascade rollback and concurrent remove/register mutual exclusion
+# ---------------------------------------------------------------------------
+
+
+def test_remove_service_cascade_failure_rolls_back_all_states(
+    session, org, resolver, monkeypatch
+) -> None:
+    service, capability_one = published_capability(
+        session, org, resolver, commit=False
+    )
+    capability_two = register_capability_row(
+        session,
+        service,
+        actor_id=org.approver.id,
+        tool_contract_id="expense.submit",
+        tool_contract_version="1.0.0",
+    )
+    session.commit()
+
+    import app.dispatch.catalog.lifecycle as lifecycle_module
+
+    original = lifecycle_module._audit_transition
+    capability_audits = {"count": 0}
+
+    def failing_audit(sess, **kwargs):
+        if kwargs.get("action") == "dispatch.capability.removed":
+            capability_audits["count"] += 1
+            if capability_audits["count"] == 2:
+                raise RuntimeError("injected cascade audit failure")
+        return original(sess, **kwargs)
+
+    monkeypatch.setattr(
+        "app.dispatch.catalog.lifecycle._audit_transition", failing_audit
+    )
+    with pytest.raises(RuntimeError, match="injected cascade audit failure"):
+        remove_service(session, service.id, actor_id=org.approver.id)
+    session.rollback()
+    service_row = get_service(session, service.id)
+    assert service_row.lifecycle_status == "PUBLISHED"
+    assert service_row.removed_at is None
+    assert (
+        get_capability(session, capability_one.id).lifecycle_status
+        == "PUBLISHED"
+    )
+    assert (
+        get_capability(session, capability_two.id).lifecycle_status
+        == "REGISTERED"
+    )
+    assert _events_for(session, "dispatch.service.removed", service.service_key) == []
+
+
+def test_remove_service_and_register_capability_are_mutually_exclusive(
+    session, org, resolver, engine
+) -> None:
+    service = published_service(
+        session, org, resolver, commit=True
+    )
+    service_id = service.id
+    barrier = threading.Barrier(2)
+    results: dict[str, tuple[str, str | int | None]] = {}
+    results_lock = threading.Lock()
+
+    def remove_worker() -> None:
+        with Session(engine) as worker_session:
+            try:
+                barrier.wait(timeout=10)
+                remove_service(
+                    worker_session,
+                    service_id,
+                    actor_id=org.approver.id,
+                )
+                worker_session.commit()
+                outcome: tuple[str, str | int | None] = ("removed", None)
+            except CatalogError as exc:
+                worker_session.rollback()
+                outcome = ("error", exc.code)
+            with results_lock:
+                results["remove"] = outcome
+
+    def register_worker() -> None:
+        with Session(engine) as worker_session:
+            try:
+                barrier.wait(timeout=10)
+                capability = register_capability(
+                    worker_session,
+                    service_id=service_id,
+                    tool_contract_id="expense.concurrent",
+                    tool_contract_version="1.0.0",
+                    declaration=capability_declaration(),
+                    actor_id=org.approver.id,
+                )
+                worker_session.commit()
+                outcome: tuple[str, str | int | None] = (
+                    "registered",
+                    capability.id,
+                )
+            except CatalogError as exc:
+                worker_session.rollback()
+                outcome = ("error", exc.code)
+            with results_lock:
+                results["register"] = outcome
+
+    threads = [
+        threading.Thread(target=remove_worker),
+        threading.Thread(target=register_worker),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+
+    assert results["remove"] == ("removed", None)
+    register_status, register_value = results["register"]
+    if register_status == "error":
+        assert register_value == "service_removed"
+    else:
+        assert register_status == "registered"
+
+    session.expire_all()
+    assert get_service(session, service_id).lifecycle_status == "REMOVED"
+    capabilities = session.scalars(
+        select(DispatchCapability).where(
+            DispatchCapability.service_id == service_id
+        )
+    ).all()
+    if register_status == "registered":
+        assert any(row.id == register_value for row in capabilities)
+    for capability in capabilities:
+        assert capability.lifecycle_status == "REMOVED"

@@ -22,6 +22,11 @@ transports, ``http_template`` / ``mcp_streamable_http`` drivers).  Subprocess
 MCP services (``mcp_stdio`` as transport or driver) are rejected with the
 stable ``unsupported_transport_protocol`` / ``unsupported_driver_kind`` error
 codes until their isolation requirements are evaluated separately.
+
+MCP streamable HTTP (whether selected as ``transport_protocol`` or
+``driver_kind``) requires an ``https`` endpoint: the streamable HTTP driver
+carries OAuth tokens and tool invocations, so plaintext ``http`` endpoints are
+rejected for it.
 """
 
 from __future__ import annotations
@@ -99,7 +104,8 @@ DRIVER_KINDS = SUPPORTED_DRIVER_KINDS
 TRANSPORT_ENDPOINT_SCHEMES: dict[str, frozenset[str]] = {
     "https": frozenset({"https"}),
     "http": frozenset({"http"}),
-    "mcp_streamable_http": frozenset({"https", "http"}),
+    # MCP streamable HTTP carries OAuth tokens and tool calls: TLS is required.
+    "mcp_streamable_http": frozenset({"https"}),
 }
 TRANSPORT_DRIVER_COMPATIBILITY: dict[str, frozenset[str]] = {
     "https": frozenset({"http_template", "mcp_streamable_http"}),
@@ -274,7 +280,9 @@ def normalize_service_declaration(
       MCP transports accept either HTTP(S) scheme).
     * ``TRANSPORT_DRIVER_COMPATIBILITY``: ``driver_kind`` must be compatible
       with ``transport_protocol`` (e.g. the ``mcp_streamable_http`` driver is
-      not compatible with plain ``http`` transport).
+      not compatible with plain ``http`` transport, and both the
+      ``mcp_streamable_http`` transport and driver require an ``https``
+      endpoint because the driver carries OAuth tokens and tool invocations).
     * Phase 1 accepts controlled network transports only; subprocess MCP
       (``mcp_stdio``) is rejected as ``unsupported_transport_protocol`` /
       ``unsupported_driver_kind`` pending separate isolation evaluation.
@@ -360,6 +368,14 @@ def normalize_service_declaration(
             context={
                 "field": "service.driver_kind",
                 "reason": "transport_protocol_mismatch",
+            },
+        )
+    if driver_kind == "mcp_streamable_http" and endpoint_scheme != "https":
+        raise CatalogError(
+            "invalid_declaration",
+            context={
+                "field": "service.endpoint_url",
+                "reason": "mcp_streamable_http_requires_https",
             },
         )
 
@@ -561,7 +577,7 @@ def _validate_request_template(value: Any) -> dict[str, Any]:
                 )
             seen_header_names.add(lowered)
             if not isinstance(item, str) or any(
-                ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in item
+                ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item
             ):
                 raise CatalogError(
                     "invalid_declaration",

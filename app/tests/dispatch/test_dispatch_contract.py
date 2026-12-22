@@ -370,6 +370,18 @@ def test_service_transport_and_driver_consistency_is_enforced(
             "driver_kind": "mcp_streamable_http",
         },
         {"driver_kind": "mcp_streamable_http"},
+        {
+            "transport_protocol": "mcp_streamable_http",
+            "driver_kind": "http_template",
+        },
+        {
+            "transport_protocol": "http",
+            "endpoint_url": "http://api.example.com/v1",
+            "egress_policy": {
+                "allowed_schemes": ["http"],
+                "allowed_hosts": ["api.example.com"],
+            },
+        },
     ],
 )
 def test_valid_transport_and_driver_combinations_are_accepted(overrides) -> None:
@@ -463,8 +475,11 @@ def test_capability_compensation_is_optional_and_normalized() -> None:
         lambda d: d["request_template"]["headers"].update(
             {"X-Test": "ok\r\nInjected: yes"}
         ),
+        lambda d: d["request_template"]["headers"].update({"X-Test": "ok\r"}),
+        lambda d: d["request_template"]["headers"].update({"X-Test": "ok\n"}),
         lambda d: d["request_template"]["headers"].update({"X-Test": "ok\x00"}),
         lambda d: d["request_template"]["headers"].update({"X-Test": "ok\t"}),
+        lambda d: d["request_template"]["headers"].update({"X-Test": "ok\x7f"}),
         lambda d: d["request_template"]["headers"].update(
             {"accept": "text/plain"}
         ),
@@ -566,3 +581,94 @@ def test_mcp_stdio_is_excluded_from_supported_transport_and_driver_lists() -> No
         assert schemes <= {"http", "https"}
     for drivers in TRANSPORT_DRIVER_COMPATIBILITY.values():
         assert drivers <= SUPPORTED_DRIVER_KINDS
+
+
+def test_request_template_headers_allow_ascii_spaces() -> None:
+    raw = capability_declaration()
+    raw["request_template"]["headers"] = {
+        "Authorization": "Bearer abc",
+        "Accept": "application/json, text/plain",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    normalized = normalize_capability_declaration(raw)
+    assert normalized["request_template"]["headers"] == {
+        "authorization": "Bearer abc",
+        "accept": "application/json, text/plain",
+        "content-type": "application/json; charset=utf-8",
+    }
+
+
+@pytest.mark.parametrize(
+    ("overrides", "field"),
+    [
+        (
+            {
+                "transport_protocol": "mcp_streamable_http",
+                "driver_kind": "mcp_streamable_http",
+                "endpoint_url": "http://api.example.com/v1",
+                "egress_policy": {
+                    "allowed_schemes": ["http"],
+                    "allowed_hosts": ["api.example.com"],
+                },
+            },
+            "service.endpoint_url",
+        ),
+        (
+            {
+                "transport_protocol": "mcp_streamable_http",
+                "driver_kind": "http_template",
+                "endpoint_url": "http://api.example.com/v1",
+                "egress_policy": {
+                    "allowed_schemes": ["http"],
+                    "allowed_hosts": ["api.example.com"],
+                },
+            },
+            "service.endpoint_url",
+        ),
+        (
+            {
+                "transport_protocol": "https",
+                "driver_kind": "mcp_streamable_http",
+                "endpoint_url": "http://api.example.com/v1",
+                "egress_policy": {
+                    "allowed_schemes": ["http", "https"],
+                    "allowed_hosts": ["api.example.com"],
+                },
+            },
+            "service.endpoint_url",
+        ),
+        (
+            {
+                "transport_protocol": "http",
+                "driver_kind": "mcp_streamable_http",
+                "endpoint_url": "http://api.example.com/v1",
+                "egress_policy": {
+                    "allowed_schemes": ["http"],
+                    "allowed_hosts": ["api.example.com"],
+                },
+            },
+            "service.driver_kind",
+        ),
+    ],
+)
+def test_mcp_streamable_http_requires_https_endpoint(overrides, field) -> None:
+    with pytest.raises(CatalogError) as excinfo:
+        normalize_service_declaration(
+            service_declaration(**overrides), resolver=FakeResolver()
+        )
+    assert excinfo.value.code == "invalid_declaration"
+    assert excinfo.value.context["field"] == field
+
+
+def test_mcp_streamable_http_with_https_endpoint_and_http_template_valid() -> None:
+    normalized = normalize_service_declaration(
+        service_declaration(
+            transport_protocol="mcp_streamable_http",
+            driver_kind="http_template",
+            endpoint_url="https://api.example.com/v1",
+        ),
+        resolver=FakeResolver(),
+    )
+    assert normalized["transport_protocol"] == "mcp_streamable_http"
+    assert normalized["driver_kind"] == "http_template"
+    assert normalized["endpoint_url"].startswith("https://")

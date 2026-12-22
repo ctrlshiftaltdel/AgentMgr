@@ -226,8 +226,8 @@ def _assert_objects_present(engine: Engine) -> None:
             fks.add((table, fk["name"]))
     assert fks == FOREIGN_KEYS
 
-    assert TRIGGERS <= _trigger_names(engine)
-    assert FUNCTIONS <= _function_names(engine)
+    assert TRIGGERS == _trigger_names(engine)
+    assert FUNCTIONS == _function_names(engine)
 
 
 def _run_catalog_flow(engine: Engine) -> None:

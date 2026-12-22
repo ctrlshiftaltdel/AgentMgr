@@ -15,6 +15,7 @@ from app.dispatch.catalog.errors import CatalogError
 from app.tests.dispatch.helpers import (
     DOC_IP,
     DOC_NETWORK,
+    DRONE_DET_ADDRESS,
     GLOBAL_IP,
     IPV4_COMPATIBLE_LOOPBACK,
     LINK_LOCAL_IP,
@@ -26,6 +27,7 @@ from app.tests.dispatch.helpers import (
     NAT64_LOOPBACK,
     NAT64_METADATA,
     NAT64_PRIVATE,
+    ORCHID_V2_ADDRESS,
     PRIVATE_IP,
     PRIVATE_NETWORK,
     RESERVED_IP,
@@ -249,6 +251,8 @@ def test_fragment_denied() -> None:
         SIX_TO_FOUR_LOOPBACK,
         TEREDO_LOOPBACK,
         IPV4_COMPATIBLE_LOOPBACK,
+        ORCHID_V2_ADDRESS,
+        DRONE_DET_ADDRESS,
     ],
     ids=[
         "loopback",
@@ -266,6 +270,8 @@ def test_fragment_denied() -> None:
         "6to4_loopback",
         "teredo_loopback",
         "ipv4_compatible_loopback",
+        "orchid_v2",
+        "drone_det",
     ],
 )
 def test_forbidden_ip_literals_denied(address) -> None:
@@ -508,3 +514,20 @@ def test_public_validators_reject_bad_policy_shape_with_catalog_error() -> None:
             policy={},
         )
     assert excinfo.value.code == "egress_policy_invalid"
+
+
+def test_special_non_routable_ranges_denied_unless_explicitly_allowed_as_network() -> None:
+    for address in (ORCHID_V2_ADDRESS, DRONE_DET_ADDRESS):
+        policy = _policy(allowed_hosts=[str(address)])
+        with pytest.raises(CatalogError) as excinfo:
+            validate_egress_url(_url_with_host(str(address)), policy)
+        assert excinfo.value.code == "egress_address_denied"
+
+    orchid_network = str(
+        ipaddress.ip_network(f"{ORCHID_V2_ADDRESS}/28", strict=False)
+    )
+    policy = _policy(
+        allowed_hosts=[str(ORCHID_V2_ADDRESS)],
+        allowed_networks=[orchid_network],
+    )
+    validate_egress_url(_url_with_host(str(ORCHID_V2_ADDRESS)), policy)

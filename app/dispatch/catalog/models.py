@@ -8,9 +8,12 @@ Two levels share one lifecycle state machine:
 
 Applicable companies are explicit associations (``dispatch_service_companies``
 and ``dispatch_capability_companies``); there is no implicit "all companies"
-scope.  Every foreign key uses ``ON DELETE RESTRICT`` and the migration also
-installs triggers rejecting DELETE outright, so historical contracts and hashes
-are retained permanently for reconciliation.
+scope.  Every foreign key uses ``ON DELETE RESTRICT``.  The migration installs
+triggers rejecting row DELETE on the two catalog main tables
+(``dispatch_services`` / ``dispatch_capabilities``), so historical contracts
+and hashes are retained permanently for reconciliation; the applicable-company
+association rows are intentionally replaceable only through the audited
+``set_*_applicable_companies`` operations.
 
 Phase 1 accepts controlled network transports only; ``mcp_stdio`` (subprocess
 MCP) is intentionally absent from the transport / driver CHECK lists until its

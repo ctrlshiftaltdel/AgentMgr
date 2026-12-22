@@ -16,7 +16,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
-from app.db.models.organization import Company, Employee
+from app.db.models.organization import Company
 from app.dispatch.catalog.contract import (
     CANONICALIZATION_VERSION,
     CONTRACT_HASH_ALGORITHM,
@@ -36,6 +36,8 @@ from app.dispatch.catalog.models import (
     DispatchServiceCompany,
 )
 from app.dispatch.catalog.service import (
+    _lock_capability_row,
+    _lock_service_row,
     _validate_actor,
     _validate_actor_required,
     get_capability,
@@ -208,6 +210,14 @@ def _validate_companies(session: Session, company_ids: Any) -> list[int]:
     return sorted(normalized)
 
 
+def _validate_scope_expected_hash(expected: Any, locked: str | None) -> None:
+    if locked is None or not isinstance(expected, str) or expected != locked:
+        raise CatalogError(
+            "contract_mismatch",
+            context={"locked_contract_hash": locked},
+        )
+
+
 def _validate_expected_hash(expected: Any, locked: str | None) -> None:
     if (
         locked is None
@@ -330,9 +340,12 @@ def verify_capability(
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
     _validate_actor_required(session, actor_id)
-    service = get_service(session, row.service_id)
+    service = _lock_service_row(session, row.service_id, exclusive=False)
     if service is None:
         raise CatalogError("not_found", context={"service_id": row.service_id})
+    row = _lock_capability_row(session, capability_id)
+    if row is None:
+        raise CatalogError("not_found", context={"capability_id": capability_id})
     if service.lifecycle_status not in {"VERIFIED", "PUBLISHED"}:
         raise CatalogError(
             "service_not_verified",
@@ -474,9 +487,12 @@ def publish_capability(
     row = get_capability(session, capability_id)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
-    service = get_service(session, row.service_id)
+    service = _lock_service_row(session, row.service_id, exclusive=False)
     if service is None:
         raise CatalogError("not_found", context={"service_id": row.service_id})
+    row = _lock_capability_row(session, capability_id)
+    if row is None:
+        raise CatalogError("not_found", context={"capability_id": capability_id})
     _require_legal(row.lifecycle_status, "PUBLISHED", entity="capability")
     if service.lifecycle_status != "PUBLISHED":
         raise CatalogError(
@@ -911,10 +927,10 @@ def remove_service(
     *,
     actor_id: int,
 ) -> DispatchService:
-    row = get_service(session, service_id)
+    _validate_actor_required(session, actor_id)
+    row = _lock_service_row(session, service_id, exclusive=True)
     if row is None:
         raise CatalogError("not_found", context={"service_id": service_id})
-    _validate_actor_required(session, actor_id)
     _require_legal(row.lifecycle_status, "REMOVED", entity="service")
     service_status = row.lifecycle_status
     now = _now()
@@ -958,6 +974,7 @@ def remove_service(
                 DispatchCapability.lifecycle_status != "REMOVED",
             )
             .order_by(DispatchCapability.id)
+            .with_for_update()
             .execution_options(populate_existing=True)
         ).all()
     )
@@ -1071,18 +1088,28 @@ def set_service_applicable_companies(
     *,
     approver_employee_id: int | None,
     company_ids: Any,
+    expected_contract_hash: str | None,
 ) -> DispatchService:
     """Replace a VERIFIED/PUBLISHED service's applicable companies.
 
-    Requires an active approver (also the audit actor), makes no change to the
-    locked contract hash or the original approval record, and records the
-    before/after company identifier lists in the audit event.
+    Requires an active approver (also the audit actor) and an
+    ``expected_contract_hash`` equal to the locked hash (binding the approval
+    to the exact contract), makes no change to the locked contract hash or the
+    original approval record, and records the before/after company identifier
+    lists in the audit event.  The service row is locked (FOR UPDATE) before
+    state checks so scope changes are serialized with lifecycle transitions.
     """
 
-    row = get_service(session, service_id)
+    row = _lock_service_row(session, service_id, exclusive=True)
     if row is None:
         raise CatalogError("not_found", context={"service_id": service_id})
+    if row.lifecycle_status == "REMOVED":
+        raise CatalogError(
+            "service_removed",
+            context={"service_id": row.id, "service_key": row.service_key},
+        )
     _require_scope_change_allowed(row, entity="service")
+    _validate_scope_expected_hash(expected_contract_hash, row.contract_hash)
     companies = _validate_companies(session, company_ids)
     approver_id = _validate_approver(session, approver_employee_id)
     before = sorted(
@@ -1132,24 +1159,44 @@ def set_capability_applicable_companies(
     *,
     approver_employee_id: int | None,
     company_ids: Any,
+    expected_contract_hash: str | None,
 ) -> DispatchCapability:
-    """Replace a VERIFIED/PUBLISHED capability's applicable companies."""
+    """Replace a VERIFIED/PUBLISHED capability's applicable companies.
+
+    The parent service must also be VERIFIED/PUBLISHED (a SUSPENDED parent is
+    rejected).  Locks are taken in a fixed order (parent service FOR SHARE,
+    then capability FOR UPDATE) to stay mutually exclusive with
+    ``remove_service`` and with service-scope changes.
+    """
 
     row = get_capability(session, capability_id)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
-    service = get_service(session, row.service_id)
+    service = _lock_service_row(session, row.service_id, exclusive=False)
     if service is None:
         raise CatalogError("not_found", context={"service_id": row.service_id})
+    row = _lock_capability_row(session, capability_id)
+    if row is None:
+        raise CatalogError("not_found", context={"capability_id": capability_id})
     if service.lifecycle_status == "REMOVED":
         raise CatalogError(
             "service_removed",
+            context={"service_id": service.id, "service_key": service.service_key},
+        )
+    if service.lifecycle_status not in {"VERIFIED", "PUBLISHED"}:
+        raise CatalogError(
+            "invalid_transition",
             context={
-                "service_id": service.id,
-                "service_key": service.service_key,
+                "entity": "service",
+                "from_status": service.lifecycle_status,
+                "allowed": ["VERIFIED", "PUBLISHED"],
+                "reason": "state_not_allowed",
             },
         )
     _require_scope_change_allowed(row, entity="capability")
+    _validate_scope_expected_hash(
+        expected_contract_hash, row.tool_contract_hash
+    )
     companies = _validate_companies(session, company_ids)
     approver_id = _validate_approver(session, approver_employee_id)
     before = sorted(

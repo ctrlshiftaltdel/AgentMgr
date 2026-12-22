@@ -18,6 +18,11 @@ Documented behavior / boundaries:
   deliberately allow private / loopback / cloud-metadata ranges.  Such a
   declaration is part of the declaration hashed into ``tool_contract_hash``
   and therefore requires the approval binding.
+* **IANA special-purpose non-routable ranges**: ORCHIDv2 (``2001:20::/28``)
+  and Drone Remote ID DET (``2001:30::/28``) are denied by default even though
+  CPython's ``ipaddress`` currently classifies them as ``is_global``; the
+  explicit ``allowed_networks`` precedence still applies if an approved
+  declaration allows such a network on purpose.
 * **DNS rebinding**: address resolution here is a validation-time check only;
   it cannot prevent DNS rebinding at connect time.  The connector (``P2-1``)
   must re-resolve and pin the checked addresses when it actually connects.
@@ -42,6 +47,7 @@ __all__ = [
     "ALLOWED_SCHEMES",
     "DEFAULT_PORTS",
     "EgressResolver",
+    "SPECIAL_NON_ROUTABLE_NETWORKS",
     "default_resolver",
     "normalize_egress_policy",
     "validate_egress_redirect",
@@ -53,6 +59,20 @@ __all__ = [
 ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
 DEFAULT_ALLOWED_SCHEMES: tuple[str, ...] = ("https",)
+
+#: IANA special-purpose identifier ranges that CPython currently reports with
+#: ``is_global=True`` but which are not routed on the public Internet.  They
+#: are denied by default (an explicit ``allowed_networks`` entry still wins).
+SPECIAL_NON_ROUTABLE_NETWORKS: tuple[
+    ipaddress.IPv4Network | ipaddress.IPv6Network, ...
+] = (
+    ipaddress.ip_network(
+        f"{ipaddress.IPv6Address(bytes.fromhex('20010020000000000000000000000000'))}/28"
+    ),
+    ipaddress.ip_network(
+        f"{ipaddress.IPv6Address(bytes.fromhex('20010030000000000000000000000000'))}/28"
+    ),
+)
 
 _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 EgressResolver = Callable[[str], Iterable[_IPAddress | str]]
@@ -251,6 +271,12 @@ def _address_allowed(
     for network in allowed_networks:
         if candidate.version == network.version and candidate in network:
             return True
+    for special_network in SPECIAL_NON_ROUTABLE_NETWORKS:
+        if (
+            candidate.version == special_network.version
+            and candidate in special_network
+        ):
+            return False
     if (
         candidate.is_loopback
         or candidate.is_private

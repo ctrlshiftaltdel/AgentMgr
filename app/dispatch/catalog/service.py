@@ -157,6 +157,39 @@ def get_capability(
     )
 
 
+def _lock_service_row(
+    session: Session, service_id: int, *, exclusive: bool = True
+) -> DispatchService | None:
+    """Lock the service row (FOR UPDATE or FOR SHARE) and re-read it.
+
+    Capability-level writes take a shared lock on the parent service row so
+    they are mutually exclusive with ``remove_service`` (which takes an
+    exclusive lock before cascading retirement state).
+    """
+
+    stmt = (
+        select(DispatchService)
+        .where(DispatchService.id == service_id)
+        .with_for_update(read=not exclusive)
+        .execution_options(populate_existing=True)
+    )
+    return session.scalar(stmt)
+
+
+def _lock_capability_row(
+    session: Session, capability_id: int
+) -> DispatchCapability | None:
+    """Lock the capability row (FOR UPDATE) and re-read it."""
+
+    stmt = (
+        select(DispatchCapability)
+        .where(DispatchCapability.id == capability_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return session.scalar(stmt)
+
+
 def service_contract_from_row(service: DispatchService) -> dict[str, Any]:
     """Return the flat service-contract snapshot used in capability hashing."""
 
@@ -333,7 +366,7 @@ def register_capability(
             "invalid_declaration", context={"field": "tool_contract_version"}
         )
     raw = _copy_declaration(declaration, field="capability")
-    service = session.get(DispatchService, service_id, populate_existing=True)
+    service = _lock_service_row(session, service_id, exclusive=False)
     if service is None:
         raise CatalogError("not_found", context={"service_id": service_id})
     if service.lifecycle_status == "REMOVED":
@@ -413,11 +446,12 @@ def update_capability_declaration(
     row = session.get(DispatchCapability, capability_id, populate_existing=True)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
-    service = session.get(
-        DispatchService, row.service_id, populate_existing=True
-    )
+    service = _lock_service_row(session, row.service_id, exclusive=False)
     if service is None:
         raise CatalogError("not_found", context={"service_id": row.service_id})
+    row = get_capability(session, capability_id)
+    if row is None:
+        raise CatalogError("not_found", context={"capability_id": capability_id})
     if service.lifecycle_status == "REMOVED":
         raise CatalogError(
             "service_removed",

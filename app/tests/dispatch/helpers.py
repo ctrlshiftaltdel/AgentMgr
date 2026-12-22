@@ -29,12 +29,17 @@ def _v4(a: int, b: int, c: int, d: int) -> ipaddress.IPv4Address:
 
 
 # Addresses are constructed programmatically so no banned literal is committed.
-# GLOBAL_IP is an arbitrary synthetic placeholder in the IPv6 ORCHIDv2
-# identifier space: it is chosen only because ``ipaddress`` classifies it as
-# globally routable (is_global=True); it does not correspond to any real
-# service or organisation.
+# GLOBAL_IP is an arbitrary synthetic placeholder in the IPv6 global unicast
+# space: 任意替身，不对应任何真实服务，仅取其全局单播分类
+# (ipaddress is_global=True, no private/reserved/multicast flags).
 GLOBAL_IP = ipaddress.IPv6Address(
+    bytes.fromhex("20000000000000000000000000000001")
+)
+ORCHID_V2_ADDRESS = ipaddress.IPv6Address(
     bytes.fromhex("20010020000000000000000000000001")
+)
+DRONE_DET_ADDRESS = ipaddress.IPv6Address(
+    bytes.fromhex("20010030000000000000000000000001")
 )
 DOC_IP = "192.0.2.10"  # documentation network (allowed literal by scanner)
 DOC_NETWORK = "192.0.2.0/24"

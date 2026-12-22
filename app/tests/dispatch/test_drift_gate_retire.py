@@ -868,7 +868,7 @@ def test_every_transition_is_audited_without_sensitive_declaration_content(
         ):
             assert event.actor_id is None
         elif event.action.endswith((".registered", ".declaration_updated")):
-            assert event.actor_id in {None, org.approver.id}
+            assert event.actor_id == org.approver.id
         else:
             assert event.actor_id == org.approver.id
 
