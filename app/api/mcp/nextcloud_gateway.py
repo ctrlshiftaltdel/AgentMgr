@@ -144,6 +144,11 @@ from app.api.rest.models import (
     ResourceScope,
     SubmitTaskRequest,
 )
+from app.api.entry_security import (
+    EntrySecurityConfig,
+    EntrySecurityMiddleware,
+    load_entry_security_config,
+)
 from app.api.rest.principal import (
     NEXTCLOUD_CHANNEL_TYPE,
     TrustedActor,
@@ -186,16 +191,23 @@ from app.tasks.errors import TaskError
 from app.tasks.models import Task
 
 __all__ = [
+    "ENABLE_NEXTCLOUD_B2_ENV",
     "NEXTCLOUD_B2_PATH",
     "B2GatewayConfig",
     "NextcloudGateway",
+    "b2_asgi_app",
     "build_nextcloud_gateway",
     "build_shared_adapter",
+    "create_b2_app",
     "gateway_config_from_env",
+    "is_b2_enabled",
     "mount_nextcloud_gateway",
 ]
 
 logger = logging.getLogger(__name__)
+
+#: Opt-in flag for launching the isolated B2 ASGI application (ADR-012).
+ENABLE_NEXTCLOUD_B2_ENV = "AJAIMGR_ENABLE_NEXTCLOUD_B2"
 
 #: Client-visible mount path (same-origin interception keeps ``/apps/mcp/``;
 #: ADR-011 §3.9 item 2).
@@ -1100,10 +1112,12 @@ class NextcloudGateway:
         *,
         adapter: NextcloudMcpAdapter | None = None,
         clock: Callable[[], float] = time.monotonic,
+        security_config: EntrySecurityConfig | None = None,
     ) -> None:
         self._adapter = adapter
         self._owns_adapter = adapter is None
         self._clock = clock
+        self._security_config = security_config or load_entry_security_config("b2")
         self._fingerprint_secret = secrets.token_bytes(32)
         self._auth_guard = AuthFailureGuard(clock)
         self._call_quota = CallQuota(clock)
@@ -1129,7 +1143,7 @@ class NextcloudGateway:
             streamable_http_path="/",
             json_response=True,
             stateless_http=False,
-            transport_security=b1_mcp._transport_security_settings(),
+            transport_security=self._security_config.to_mcp_transport_security(),
         )
         self.asgi = _B2AuthASGI(self)
 
@@ -2032,13 +2046,23 @@ class _B2AuthASGI:
         await self._gateway.handle_http(scope, receive, send)
 
 
+def is_b2_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return ``True`` only when B2 is explicitly enabled via environment."""
+    source = os.environ if env is None else env
+    raw = source.get(ENABLE_NEXTCLOUD_B2_ENV, "")
+    return raw.strip().lower() == "true"
+
+
 def build_nextcloud_gateway(
     *,
     adapter: NextcloudMcpAdapter | None = None,
     clock: Callable[[], float] = time.monotonic,
+    security_config: EntrySecurityConfig | None = None,
 ) -> NextcloudGateway:
     """Build one gateway (one per application instance, like the B1 server)."""
-    return NextcloudGateway(adapter=adapter, clock=clock)
+    return NextcloudGateway(
+        adapter=adapter, clock=clock, security_config=security_config
+    )
 
 
 def mount_nextcloud_gateway(app: Any, gateway: NextcloudGateway) -> None:
@@ -2050,3 +2074,48 @@ def mount_nextcloud_gateway(app: Any, gateway: NextcloudGateway) -> None:
     """
     app.mount(NEXTCLOUD_B2_PATH, gateway.asgi)
     app.state.nextcloud_gateway = gateway
+
+
+def create_b2_app(
+    *,
+    adapter: NextcloudMcpAdapter | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    security_config: EntrySecurityConfig | None = None,
+) -> Any:
+    """Build the isolated B2 ASGI application (``/apps/mcp/`` + ``/health``)."""
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+
+    config = security_config or load_entry_security_config("b2")
+    gateway = build_nextcloud_gateway(
+        adapter=adapter, clock=clock, security_config=config
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        async with gateway.session_manager.run():
+            try:
+                yield
+            finally:
+                await gateway.aclose()
+
+    app = FastAPI(title="ajaimgr nextcloud b2", version="0.1.0", lifespan=lifespan)
+
+    @app.get("/health")
+    @app.get("/health/")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    mount_nextcloud_gateway(app, gateway)
+    app.add_middleware(EntrySecurityMiddleware, config=config)
+    return app
+
+
+def b2_asgi_app() -> Any:
+    """Opt-in ASGI factory; fails closed unless ``AJAIMGR_ENABLE_NEXTCLOUD_B2=true``."""
+    if not is_b2_enabled():
+        raise RuntimeError(
+            f"Nextcloud B2 gateway is disabled; set {ENABLE_NEXTCLOUD_B2_ENV}=true to enable"
+        )
+    return create_b2_app()

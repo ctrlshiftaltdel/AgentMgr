@@ -56,6 +56,10 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api.deps import _configured_token, _extract_bearer
+from app.api.entry_security import (
+    B1_LEGACY_ALLOWED_HOSTS_ENV,
+    load_entry_security_config,
+)
 from app.api.errors import ApiError, error_body
 from app.api.rest import operations
 from app.api.rest.errors import to_api_error
@@ -78,12 +82,7 @@ logger = logging.getLogger(__name__)
 
 #: Comma-separated ``host:port`` patterns accepted in the HTTP ``Host`` header.
 #: Unset or blank keeps the loopback-only default.
-MCP_ALLOWED_HOSTS_ENV = "AJAIMGR_MCP_ALLOWED_HOSTS"
-_DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = (
-    "127.0.0.1:*",
-    "localhost:*",
-    "[::1]:*",
-)
+MCP_ALLOWED_HOSTS_ENV = B1_LEGACY_ALLOWED_HOSTS_ENV
 
 _CAPABILITY = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*@[0-9]+\.[0-9]+\.[0-9]+$"
 _TASK_ID = r"^task_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
@@ -583,30 +582,12 @@ def build_mcp_server() -> MCPServer:
 
 
 def _transport_security_settings() -> TransportSecuritySettings:
-    """DNS-rebinding/Origin policy for the mounted MCP transport.
+    """DNS-rebinding/Origin policy for the B1 mounted MCP transport.
 
-    Loopback-only by default.  Operators that front the endpoint with a trusted
-    gateway can extend the allowed ``Host`` values without disabling the
-    protection.  Origins are derived for both ``http`` and ``https`` so a
-    browser-based client behind TLS is still validated.
+    Delegates to :func:`app.api.entry_security.load_entry_security_config` with
+    surface ``"b1"`` so B1 never shares defaults with Hub or B2.
     """
-    raw = os.environ.get(MCP_ALLOWED_HOSTS_ENV)
-    if raw is None or not raw.strip():
-        hosts = list(_DEFAULT_ALLOWED_HOSTS)
-    else:
-        hosts = [part.strip() for part in raw.split(",") if part.strip()]
-        if not hosts:
-            hosts = list(_DEFAULT_ALLOWED_HOSTS)
-    origins = [
-        f"{scheme}://{host}"
-        for host in hosts
-        for scheme in ("http", "https")
-    ]
-    return TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=hosts,
-        allowed_origins=origins,
-    )
+    return load_entry_security_config("b1").to_mcp_transport_security()
 
 
 class _MCPBearerAuth:

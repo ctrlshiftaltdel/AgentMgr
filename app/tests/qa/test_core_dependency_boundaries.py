@@ -50,9 +50,6 @@ FORBIDDEN_PREFIXES: tuple[str, ...] = (
 #: Legacy imports allowed temporarily until their scheduled removal issue lands.
 #: Entries may only be removed, never added for new dependencies.
 LEGACY_ALLOWLIST: dict[tuple[str, str], str] = {
-    ("app/api/app.py", "app.api.mcp.nextcloud_gateway"): (
-        "Planned removal in #166 (P1H-1)"
-    ),
     ("app/api/rest/principal.py", "app.integrations.nextcloud"): (
         "Planned removal in Q2 / P1H"
     ),
