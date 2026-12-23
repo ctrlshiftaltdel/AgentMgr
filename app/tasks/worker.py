@@ -270,6 +270,24 @@ def claim_task(
             task.owner_account_status = status
         if service.dependency_blockers(session, task.task_id):
             continue
+        auth_live, auth_reason = service.is_task_auth_source_live(
+            session, task, now=timestamp
+        )
+        if not auth_live:
+            if actor is not None:
+                service.escalate_task(
+                    session,
+                    task_id=task.task_id,
+                    actor=actor,
+                    reason_code="identity_unverified",
+                    now=timestamp,
+                )
+                task.result = {
+                    **dict(task.result or {}),
+                    "authorization_status": "awaiting_authorization",
+                    "authorization_revoked_reason": auth_reason or "revoked",
+                }
+            continue
         if service._requeue_would_exceed_runtime(  # noqa: SLF001 - same domain
             session,
             task,

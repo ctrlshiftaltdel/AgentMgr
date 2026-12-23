@@ -1,0 +1,111 @@
+"""Pure unit tests for unified Hub auth helpers and task auth-source schema."""
+
+from __future__ import annotations
+
+import pytest
+
+from app.api.hub_auth import (
+    FORBIDDEN_IDENTITY_HEADERS,
+    find_forged_identity_headers,
+    has_required_scopes,
+    narrow_scopes,
+)
+from app.tasks.auth_source import (
+    extract_task_auth_source,
+    normalize_task_auth_source,
+)
+from app.tasks.errors import TaskError
+
+
+@pytest.mark.parametrize("header_name", sorted(FORBIDDEN_IDENTITY_HEADERS))
+def test_find_forged_identity_headers_detects_all_variants(
+    header_name: str,
+) -> None:
+    assert find_forged_identity_headers({header_name: "123"}) == (header_name,)
+    assert find_forged_identity_headers({header_name.upper(): ""}) == (header_name,)
+    assert find_forged_identity_headers(
+        [(header_name.encode("latin-1"), b"spoofed"), (b"authorization", b"Bearer x")]
+    ) == (header_name,)
+
+
+def test_find_forged_identity_headers_allows_safe_headers() -> None:
+    assert find_forged_identity_headers(
+        {
+            "Authorization": "Bearer placeholder",
+            "Content-Type": "application/json",
+            "X-Request-Id": "req-1",
+        }
+    ) == ()
+    assert find_forged_identity_headers(None) == ()
+
+
+def test_scope_helpers() -> None:
+    assert has_required_scopes(["hub.read", "hub.write"], ["hub.read"]) is True
+    assert has_required_scopes(["hub.read"], ["hub.read", "hub.write"]) is False
+    assert narrow_scopes(["hub.write", "hub.read", "extra"], ["hub.read", "hub.write"]) == (
+        "hub.read",
+        "hub.write",
+    )
+
+
+def test_normalize_task_auth_source_valid_hub_token() -> None:
+    normalized = normalize_task_auth_source(
+        {
+            "source_kind": "hub_token",
+            "company_id": 1,
+            "employee_id": 2,
+            "token_id": 3,
+            "audience": "hub",
+            "scopes": ["hub.write", "hub.read"],
+        }
+    )
+    assert normalized == {
+        "source_kind": "hub_token",
+        "company_id": 1,
+        "employee_id": 2,
+        "token_id": 3,
+        "audience": "hub",
+        "scopes": ["hub.read", "hub.write"],
+    }
+    assert extract_task_auth_source({"hub_authorization": normalized}) == normalized
+
+
+def test_normalize_task_auth_source_valid_channel_binding() -> None:
+    normalized = normalize_task_auth_source(
+        {
+            "source_kind": "channel_binding",
+            "company_id": 1,
+            "employee_id": 2,
+            "channel_type": "wechat",
+            "channel_binding_id": 9,
+            "scopes": ["hub.read"],
+        }
+    )
+    assert normalized == {
+        "source_kind": "channel_binding",
+        "company_id": 1,
+        "employee_id": 2,
+        "channel_type": "wechat",
+        "channel_binding_id": 9,
+        "scopes": ["hub.read"],
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_source",
+    [
+        {"source_kind": "hub_token", "company_id": 1, "employee_id": 2, "token_id": 3, "audience": "other"},
+        {"source_kind": "hub_token", "company_id": 1, "employee_id": 2, "token_id": 3, "audience": "hub", "plaintext_token": "x"},
+        {"source_kind": "hub_token", "company_id": 1, "employee_id": 2, "token_id": 3, "audience": "hub", "token_hash": "x"},
+        {"source_kind": "hub_token", "company_id": 1, "employee_id": 2, "token_id": 3, "audience": "hub", "client_secret": "x"},
+        {"source_kind": "channel_binding", "company_id": 1, "employee_id": 2, "channel_type": "", "channel_binding_id": 1},
+        {"source_kind": "internal", "company_id": 1, "employee_id": 2},
+        {"source_kind": "hub_token", "company_id": True, "employee_id": 2, "token_id": 3, "audience": "hub"},
+    ],
+)
+def test_normalize_task_auth_source_rejects_invalid_or_secret_fields(
+    bad_source: dict,
+) -> None:
+    with pytest.raises(TaskError) as exc_info:
+        normalize_task_auth_source(bad_source)
+    assert exc_info.value.reason_code == "identity_unverified"
