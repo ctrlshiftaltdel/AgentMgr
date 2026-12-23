@@ -35,6 +35,12 @@ from app.governance.grants import (
     get_grant,
     grant_remaining_calls,
 )
+from app.governance.managed_guard import (
+    MANAGED_DECISION_TYPE,
+    MANAGED_EXECUTION_MODE,
+    assert_no_managed_downgrade_for_decision,
+    catalog_service_proves_managed_equivalence,
+)
 from app.governance.models import ExecutionGrant
 from app.governance.pdp import (
     ApprovalEvidenceVerifier,
@@ -43,6 +49,7 @@ from app.governance.pdp import (
 )
 from app.governance.policies import (
     CAPABILITY_PATTERN,
+    EXECUTION_MODES,
     get_active,
     parse_policy_document,
     scope_is_subset,
@@ -274,6 +281,11 @@ def _verify_decision_binding(
     constraints = document.get("constraints") or {}
     if grant.execution_mode != constraints.get("execution_mode"):
         raise GovernanceError("execution_mode_mismatch")
+    assert_no_managed_downgrade_for_decision(
+        decision_type=decision.decision_type,
+        decision_execution_mode=constraints.get("execution_mode"),
+        requested_execution_mode=grant.execution_mode,
+    )
     allowed = set(constraints.get("allowed_capabilities") or [])
     denied = set(constraints.get("denied_capabilities") or [])
     if not set(grant.capabilities).issubset(allowed) or set(grant.capabilities) & denied:
@@ -443,6 +455,9 @@ def _recheck_rbac(
     policy,
     capability: str,
     resource_scope: Mapping[str, Any],
+    grant: ExecutionGrant,
+    requested_execution_mode: str | None = None,
+    dispatch_driver_kind: str | None = None,
 ) -> None:
     """Re-check the existing RBAC permission triples for the grant's rule."""
     rule = policy.rule_for(capability)
@@ -456,6 +471,30 @@ def _recheck_rbac(
         )
     if resource_scope.get("scope_type") not in rule.allowed_scope_types:
         raise GovernanceError("resource_scope_denied")
+    assert_no_managed_downgrade_for_decision(
+        decision_type=grant.decision_type,
+        decision_execution_mode=grant.execution_mode,
+        requested_execution_mode=requested_execution_mode,
+        rule_requires_managed_execution=bool(rule.requires_managed_execution),
+    )
+    managed_required = (
+        bool(rule.requires_managed_execution)
+        or grant.decision_type == MANAGED_DECISION_TYPE
+        or grant.execution_mode == MANAGED_EXECUTION_MODE
+    )
+    if (
+        managed_required
+        and dispatch_driver_kind is not None
+        and not catalog_service_proves_managed_equivalence(dispatch_driver_kind)
+    ):
+        raise GovernanceError(
+            "runtime_capability_unverified",
+            context={
+                "reason": "managed_execution_downgrade_forbidden",
+                "driver_kind": dispatch_driver_kind,
+                "capability": capability,
+            },
+        )
 
 
 def enforce_tool_call(
@@ -477,6 +516,8 @@ def enforce_tool_call(
     policy_set_id: str | None = None,
     policy_version: str | None = None,
     policy_content_hash: str | None = None,
+    execution_mode: str | None = None,
+    dispatch_driver_kind: str | None = None,
     evidence_verifier: ApprovalEvidenceVerifier | None = None,
     client_payload: Mapping[str, Any] | None = None,
     now: datetime | None = None,
@@ -544,6 +585,41 @@ def enforce_tool_call(
             capability=capability,
             context={"field": "task_company_id"},
         )
+    if execution_mode is not None:
+        if execution_mode not in EXECUTION_MODES:
+            _deny(
+                session,
+                grant=grant,
+                grant_id=grant_id,
+                principal=principal,
+                reason_code="unsupported_execution_mode",
+                call_id=call_id,
+                capability=capability,
+                context={"field": "execution_mode"},
+            )
+        if execution_mode != grant.execution_mode:
+            reason = (
+                "managed_execution_downgrade_forbidden"
+                if (
+                    grant.execution_mode == MANAGED_EXECUTION_MODE
+                    or grant.decision_type == MANAGED_DECISION_TYPE
+                )
+                else "execution_mode_mismatch"
+            )
+            _deny(
+                session,
+                grant=grant,
+                grant_id=grant_id,
+                principal=principal,
+                reason_code="execution_mode_mismatch",
+                call_id=call_id,
+                capability=capability,
+                context={
+                    "reason": reason,
+                    "requested_execution_mode": execution_mode,
+                    "grant_execution_mode": grant.execution_mode,
+                },
+            )
 
     task_contract, task_exists = _task_contract_context(session, grant.task_id)
     grant_contract_present = (
@@ -967,6 +1043,9 @@ def enforce_tool_call(
             policy=policy,
             capability=capability,
             resource_scope=resource_scope,
+            grant=grant,
+            requested_execution_mode=execution_mode,
+            dispatch_driver_kind=dispatch_driver_kind,
         )
     except GovernanceError as exc:
         _deny(

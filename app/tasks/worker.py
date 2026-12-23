@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
-from sqlalchemy import DateTime, cast, func, select
+from sqlalchemy import DateTime, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
@@ -226,6 +226,15 @@ def claim_task(
         candidate_query = candidate_query.where(
             Task.execution_mode == execution_mode
         )
+    # P1B-3 / ADR-013: exclude downgraded/inconsistent managed rows BEFORE LIMIT
+    # (preserving NULL decision_type semantics) so they cannot starve valid tasks.
+    candidate_query = candidate_query.where(
+        or_(
+            Task.decision_type.is_(None),
+            Task.decision_type != "managed_execution_required",
+            Task.execution_mode == "managed_execution",
+        )
+    )
     candidates = list(
         session.scalars(
             candidate_query.order_by(Task.created_at, Task.id)
@@ -247,6 +256,12 @@ def claim_task(
     admissible: list[Task] = []
     for task in candidates:
         if task.task_id in leased:
+            continue
+        if (
+            task.decision_type == "managed_execution_required"
+            and task.execution_mode != "managed_execution"
+        ):
+            # P1B-3 / ADR-013: never claim a downgraded or inconsistent task.
             continue
         status = _owner_status(session, task)
         if status != "active":
