@@ -248,6 +248,12 @@ def claim_task(
     for task in candidates:
         if task.task_id in leased:
             continue
+        if (
+            task.decision_type == "managed_execution_required"
+            and task.execution_mode != "managed_execution"
+        ):
+            # P1B-3 / ADR-013: never claim a downgraded or inconsistent task.
+            continue
         status = _owner_status(session, task)
         if status != "active":
             # Escalate instead of claiming: the database forbids an active

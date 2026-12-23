@@ -38,6 +38,11 @@ from app.audit.service import record_event
 from app.db.models.organization import Employee
 from app.governance.errors import GovernanceError
 from app.governance.grants import get_grant, issue_grant, revoke_grant
+from app.governance.managed_guard import (
+    MANAGED_DECISION_TYPE,
+    MANAGED_EXECUTION_MODE,
+    assert_no_managed_downgrade_for_decision,
+)
 from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
 from app.governance.pdp import (
     DEFAULT_POLICY_SET_ID,
@@ -2899,6 +2904,23 @@ def _issue_grant_and_queue(
             context={"field": "decision_id"},
         )
     contract = resolve_task_contract(session, task)
+    decision_constraints = (record.document or {}).get("constraints") or {}
+    decision_mode = decision_constraints.get("execution_mode")
+    try:
+        assert_no_managed_downgrade_for_decision(
+            decision_type=record.decision_type,
+            decision_execution_mode=decision_mode,
+            requested_execution_mode=task.execution_mode,
+        )
+    except GovernanceError as exc:
+        _escalate_after_queue_rejection(
+            session, task, actor, reason_code=exc.reason_code, now=now
+        )
+        raise TaskError(
+            exc.reason_code,
+            f"managed execution downgrade refused: {exc.reason_code}",
+            context=exc.context,
+        ) from exc
     confirmation_ref = None
     if task.confirmation_ref:
         row = _confirmation_row(
@@ -2914,7 +2936,10 @@ def _issue_grant_and_queue(
     # rejection escalates through T10 for the caller to keep or roll back.
     ctx = _base_context(session, task, actor, now=now)
     if (
-        task.execution_mode == "managed_execution"
+        (
+            task.execution_mode == MANAGED_EXECUTION_MODE
+            or record.decision_type == MANAGED_DECISION_TYPE
+        )
         and not runtime_capabilities_verified
     ):
         ctx = replace(ctx, mode_capabilities_ok=False)
@@ -3501,6 +3526,35 @@ def start_attempt(
             "Advisory/Governed execution requires an execution_ref",
             context={"execution_mode": task.execution_mode},
         )
+    grant_row = _grant_record(session, task)
+    if (
+        task.execution_mode == MANAGED_EXECUTION_MODE
+        or task.decision_type == MANAGED_DECISION_TYPE
+        or (grant_row is not None and grant_row.execution_mode == MANAGED_EXECUTION_MODE)
+    ):
+        try:
+            assert_no_managed_downgrade_for_decision(
+                decision_type=task.decision_type,
+                decision_execution_mode=(
+                    grant_row.execution_mode if grant_row is not None else None
+                ),
+                requested_execution_mode=task.execution_mode,
+            )
+        except GovernanceError as exc:
+            raise TaskError(
+                exc.reason_code,
+                f"managed execution downgrade refused: {exc.reason_code}",
+                context=exc.context,
+            ) from exc
+        if not bool((task.result or {}).get("runtime_capabilities_verified", False)):
+            raise TaskError(
+                "runtime_capability_unverified",
+                "managed execution capabilities are not verified",
+                context={
+                    "reason": "managed_execution_frozen_no_equivalent_boundary",
+                    "task_id": task.task_id,
+                },
+            )
     if task.state != "queued":
         raise TaskError(
             "task_invalid_transition",
@@ -4766,6 +4820,30 @@ def _fresh_retry_decision(
             "the task has no capability to re-evaluate",
             context={"field": "requested_capabilities"},
         )
+    try:
+        assert_no_managed_downgrade_for_decision(
+            decision_type=task.decision_type,
+            decision_execution_mode=grant.execution_mode,
+            requested_execution_mode=task.execution_mode,
+        )
+    except GovernanceError as exc:
+        raise TaskError(
+            exc.reason_code,
+            f"managed execution downgrade refused: {exc.reason_code}",
+            context=exc.context,
+        ) from exc
+    if (
+        task.execution_mode == MANAGED_EXECUTION_MODE
+        and not bool((task.result or {}).get("runtime_capabilities_verified", False))
+    ):
+        raise TaskError(
+            "runtime_capability_unverified",
+            "managed execution capabilities are not verified",
+            context={
+                "reason": "managed_execution_frozen_no_equivalent_boundary",
+                "task_id": task.task_id,
+            },
+        )
     contract = resolve_task_contract(session, task, capability=capability)
     executor = resolve_principal(
         session,
@@ -4815,6 +4893,32 @@ def _fresh_retry_decision(
             "task_retry_requires_fresh_authorization",
             "a retry must be authorised by a fresh allow decision",
             context={"decision_type": decision.decision_type},
+        )
+    try:
+        assert_no_managed_downgrade_for_decision(
+            decision_type=decision.decision_type,
+            decision_execution_mode=(decision.constraints or {}).get(
+                "execution_mode"
+            ),
+            requested_execution_mode=task.execution_mode,
+        )
+    except GovernanceError as exc:
+        raise TaskError(
+            exc.reason_code,
+            f"managed execution downgrade refused: {exc.reason_code}",
+            context=exc.context,
+        ) from exc
+    if (
+        task.execution_mode == MANAGED_EXECUTION_MODE
+        or decision.decision_type == MANAGED_DECISION_TYPE
+    ) and not bool((task.result or {}).get("runtime_capabilities_verified", False)):
+        raise TaskError(
+            "runtime_capability_unverified",
+            "managed execution capabilities are not verified; retry refused without downgrade",
+            context={
+                "reason": "managed_execution_frozen_no_equivalent_boundary",
+                "task_id": task.task_id,
+            },
         )
     new_record = session.scalar(
         select(GovernanceDecisionRecord).where(
@@ -7517,6 +7621,30 @@ def recheck_execution(
         now=timestamp,
     )
 
+    try:
+        assert_no_managed_downgrade_for_decision(
+            decision_type=task.decision_type,
+            decision_execution_mode=grant.execution_mode,
+            requested_execution_mode=task.execution_mode,
+        )
+    except GovernanceError as exc:
+        raise TaskError(
+            exc.reason_code,
+            f"managed execution downgrade refused: {exc.reason_code}",
+            context=exc.context,
+        ) from exc
+    if (
+        task.execution_mode == MANAGED_EXECUTION_MODE
+        and not bool((task.result or {}).get("runtime_capabilities_verified", False))
+    ):
+        raise TaskError(
+            "runtime_capability_unverified",
+            "managed execution capabilities are not verified",
+            context={
+                "reason": "managed_execution_frozen_no_equivalent_boundary",
+                "task_id": task.task_id,
+            },
+        )
     contract = resolve_task_contract(session, task, capability=capability)
     resolved_contract_version = (
         contract.tool_contract_version
@@ -7563,6 +7691,7 @@ def recheck_execution(
             tool_contract_version=resolved_contract_version,
             tool_contract_id=effective_contract_id,
             tool_contract_hash=effective_contract_hash,
+            execution_mode=task.execution_mode,
             evidence_verifier=TaskEvidenceVerifier(session, task_id=task.task_id),
             now=timestamp,
         )
