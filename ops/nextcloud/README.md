@@ -1,5 +1,7 @@
 # Nextcloud B2 gateway ops assets (Issue #116)
 
+> [ADR-012](../../docs/architecture/ADR-012-independent-hub-entry.md) · Legacy B2 compatibility templates only. The original same-origin rollout remains paused. Do not deploy from this directory.
+
 - `ajaimgr-nextcloud-gateway.service` — systemd **template** for the
   Nextcloud governed-resource gateway, deployed on the Nextcloud host itself.
   Replace every `<placeholder>`; do not install or start it from a code change.
