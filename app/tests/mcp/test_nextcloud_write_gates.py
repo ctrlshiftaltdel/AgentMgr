@@ -301,10 +301,9 @@ async def open_b2_session(app, headers=None, *, base_url="http://127.0.0.1:8000"
 
 
 def _app(monkeypatch: pytest.MonkeyPatch, adapter) -> Any:
+    monkeypatch.setenv("AJAIMGR_B2_ALLOWED_HOSTS", "127.0.0.1:8000")
     monkeypatch.setattr(nextcloud_gateway, "build_shared_adapter", lambda: adapter)
-    from app.api.app import create_app
-
-    return create_app()
+    return nextcloud_gateway.create_b2_app()
 
 
 def _tool_text(result: Any) -> str:

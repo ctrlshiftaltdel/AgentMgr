@@ -174,7 +174,7 @@ def client(api_token: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
     monkeypatch.setenv(TOKEN_ENV, api_token)
     from app.api.app import create_app
 
-    with TestClient(create_app()) as test_client:
+    with TestClient(create_app(), base_url="http://127.0.0.1:8000") as test_client:
         yield test_client
 
 
@@ -184,7 +184,7 @@ def client_without_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient
     monkeypatch.delenv(TOKEN_ENV, raising=False)
     from app.api.app import create_app
 
-    with TestClient(create_app()) as test_client:
+    with TestClient(create_app(), base_url="http://127.0.0.1:8000") as test_client:
         yield test_client
 
 

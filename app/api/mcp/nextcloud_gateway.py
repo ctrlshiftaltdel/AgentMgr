@@ -122,6 +122,7 @@ from mcp_types import (
 )
 from pydantic import Field, TypeAdapter
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
@@ -143,6 +144,12 @@ from app.api.rest.models import (
     Goal,
     ResourceScope,
     SubmitTaskRequest,
+)
+from app.api.entry_security import (
+    EntrySecurityConfig,
+    EntrySecurityMiddleware,
+    load_entry_security_config,
+    resolve_client_ip_from_trusted_proxy,
 )
 from app.api.rest.principal import (
     NEXTCLOUD_CHANNEL_TYPE,
@@ -170,6 +177,8 @@ from app.governance.principal import (
     GovernancePrincipal,
 )
 from app.identity.channel_routing import record_rejection_audit
+from app.identity.hub_tokens import hash_token
+from app.identity.models import HubToken
 from app.integrations.nextcloud import (
     NextcloudConfigError,
     NextcloudCredentials,
@@ -186,16 +195,23 @@ from app.tasks.errors import TaskError
 from app.tasks.models import Task
 
 __all__ = [
+    "ENABLE_NEXTCLOUD_B2_ENV",
     "NEXTCLOUD_B2_PATH",
     "B2GatewayConfig",
     "NextcloudGateway",
+    "b2_asgi_app",
     "build_nextcloud_gateway",
     "build_shared_adapter",
+    "create_b2_app",
     "gateway_config_from_env",
+    "is_b2_enabled",
     "mount_nextcloud_gateway",
 ]
 
 logger = logging.getLogger(__name__)
+
+#: Opt-in flag for launching the isolated B2 ASGI application (ADR-012).
+ENABLE_NEXTCLOUD_B2_ENV = "AJAIMGR_ENABLE_NEXTCLOUD_B2"
 
 #: Client-visible mount path (same-origin interception keeps ``/apps/mcp/``;
 #: ADR-011 §3.9 item 2).
@@ -1100,10 +1116,14 @@ class NextcloudGateway:
         *,
         adapter: NextcloudMcpAdapter | None = None,
         clock: Callable[[], float] = time.monotonic,
+        security_config: EntrySecurityConfig | None = None,
+        session_factory: Callable[[], Session] | None = None,
     ) -> None:
         self._adapter = adapter
         self._owns_adapter = adapter is None
         self._clock = clock
+        self._security_config = security_config or load_entry_security_config("b2")
+        self._session_factory = session_factory
         self._fingerprint_secret = secrets.token_bytes(32)
         self._auth_guard = AuthFailureGuard(clock)
         self._call_quota = CallQuota(clock)
@@ -1129,7 +1149,7 @@ class NextcloudGateway:
             streamable_http_path="/",
             json_response=True,
             stateless_http=False,
-            transport_security=b1_mcp._transport_security_settings(),
+            transport_security=self._security_config.to_mcp_transport_security(),
         )
         self.asgi = _B2AuthASGI(self)
 
@@ -1197,6 +1217,24 @@ class NextcloudGateway:
             candidate.encode("utf-8"), configured.encode("utf-8")
         )
 
+    def _is_issued_hub_token(
+        self, session: Session, authorization: str | None
+    ) -> bool:
+        """Whether the Bearer token matches any stored Hub token digest.
+
+        Checks the stored ``hub_tokens.token_hash`` index without guessing by
+        token shape, rejecting active, revoked and expired Hub tokens alike
+        before any credential can reach the Nextcloud upstream (TH-37).
+        """
+        candidate = _extract_bearer(authorization)
+        if candidate is None:
+            return False
+        digest = hash_token(candidate)
+        matched = session.scalar(
+            select(HubToken.token_id).where(HubToken.token_hash == digest).limit(1)
+        )
+        return matched is not None
+
     def _failure_keys(
         self, client_addr: str | None, authorization: str | None
     ) -> tuple[str, str]:
@@ -1205,6 +1243,30 @@ class NextcloudGateway:
             f"src:{source}",
             f"srcid:{source}:{self._credential_fingerprint(authorization)}",
         )
+
+    def _resolve_peer_and_client(
+        self, scope: Scope
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return ``(direct_peer, effective_client, upstream_forwarded_for)``.
+
+        Preserves ``direct_peer`` for proxy-trust checks and upstream
+        ``append_forwarded_for(..., direct_peer)``.  When ``direct_peer`` is a
+        trusted proxy, peels the forwarded chain right-to-left so spoofed
+        leftmost entries cannot collide or rotate another client's rate limit
+        or upstream attribution.
+        """
+        peer_addr = _client_addr_from_scope(scope)
+        raw_headers = list(scope.get("headers") or ())
+        effective_client = resolve_client_ip_from_trusted_proxy(
+            peer_addr, raw_headers, self._security_config
+        )
+        if (
+            self._security_config.peer_is_trusted_proxy(peer_addr)
+            and effective_client
+            and effective_client != peer_addr
+        ):
+            return peer_addr, effective_client, effective_client
+        return peer_addr, effective_client, None
 
     # -- ASGI entry --------------------------------------------------------
 
@@ -1228,9 +1290,10 @@ class NextcloudGateway:
             return
         headers = Headers(scope=scope)
         authorization = headers.get("authorization")
-        client_addr = _client_addr_from_scope(scope)
-        forwarded_for = headers.get("x-forwarded-for")
-        source_keys = self._failure_keys(client_addr, authorization)
+        client_addr, effective_client_addr, forwarded_for = self._resolve_peer_and_client(
+            scope
+        )
+        source_keys = self._failure_keys(effective_client_addr, authorization)
 
         wait = self._auth_guard.wait_seconds(source_keys, config)
         if wait > 0:
@@ -1259,6 +1322,27 @@ class NextcloudGateway:
             await _respond_unauthorized(scope, receive, send, config, CODE_UNAUTHORIZED)
             return
 
+        session_factory = self._session_factory or SessionLocal
+        try:
+            with session_factory() as check_session:
+                is_hub_token = self._is_issued_hub_token(check_session, authorization)
+        except Exception as exc:  # noqa: BLE001 - fail closed without calling upstream
+            logger.error("nextcloud B2 hub-token refusal check failed: %s", type(exc).__name__)
+            await _respond(
+                scope,
+                receive,
+                send,
+                _ResponseOverride(500, "internal_error", "internal server error"),
+            )
+            return
+        if is_hub_token:
+            # Refuse any issued Hub Opaque Token (active, revoked or expired)
+            # locally by stored digest before touching the upstream adapter.
+            self._auth_guard.record_failure(source_keys, config)
+            self._record_identity_refusal()
+            await _respond_unauthorized(scope, receive, send, config, CODE_UNAUTHORIZED)
+            return
+
         try:
             adapter = self._require_adapter()
         except ServiceUnavailableError:
@@ -1273,7 +1357,7 @@ class NextcloudGateway:
             return
 
         try:
-            with SessionLocal() as session:
+            with session_factory() as session:
                 try:
                     actor = await resolve_actor_from_nextcloud(
                         session,
@@ -1813,8 +1897,9 @@ class NextcloudGateway:
         except ServiceUnavailableError:
             raise _tool_error(CODE_SERVICE_UNAVAILABLE, "service unavailable") from None
         scope = context.request_context.request.scope
-        client_addr = _client_addr_from_scope(scope)
-        forwarded_for = headers.get("x-forwarded-for")
+        client_addr, _effective_client_addr, forwarded_for = self._resolve_peer_and_client(
+            scope
+        )
         connector_config = connector.B2ConnectorConfig(
             data_classifications=config.data_classifications,
             governed_bypass_possible=config.governed_bypass_possible,
@@ -2032,13 +2117,27 @@ class _B2AuthASGI:
         await self._gateway.handle_http(scope, receive, send)
 
 
+def is_b2_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return ``True`` only when B2 is explicitly enabled via environment."""
+    source = os.environ if env is None else env
+    raw = source.get(ENABLE_NEXTCLOUD_B2_ENV, "")
+    return raw.strip().lower() == "true"
+
+
 def build_nextcloud_gateway(
     *,
     adapter: NextcloudMcpAdapter | None = None,
     clock: Callable[[], float] = time.monotonic,
+    security_config: EntrySecurityConfig | None = None,
+    session_factory: Callable[[], Session] | None = None,
 ) -> NextcloudGateway:
     """Build one gateway (one per application instance, like the B1 server)."""
-    return NextcloudGateway(adapter=adapter, clock=clock)
+    return NextcloudGateway(
+        adapter=adapter,
+        clock=clock,
+        security_config=security_config,
+        session_factory=session_factory,
+    )
 
 
 def mount_nextcloud_gateway(app: Any, gateway: NextcloudGateway) -> None:
@@ -2050,3 +2149,52 @@ def mount_nextcloud_gateway(app: Any, gateway: NextcloudGateway) -> None:
     """
     app.mount(NEXTCLOUD_B2_PATH, gateway.asgi)
     app.state.nextcloud_gateway = gateway
+
+
+def create_b2_app(
+    *,
+    adapter: NextcloudMcpAdapter | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    security_config: EntrySecurityConfig | None = None,
+    session_factory: Callable[[], Session] | None = None,
+) -> Any:
+    """Build the isolated B2 ASGI application (``/apps/mcp/`` + ``/health``)."""
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+
+    config = security_config or load_entry_security_config("b2")
+    gateway = build_nextcloud_gateway(
+        adapter=adapter,
+        clock=clock,
+        security_config=config,
+        session_factory=session_factory,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        async with gateway.session_manager.run():
+            try:
+                yield
+            finally:
+                await gateway.aclose()
+
+    app = FastAPI(title="ajaimgr nextcloud b2", version="0.1.0", lifespan=lifespan)
+
+    @app.get("/health")
+    @app.get("/health/")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    mount_nextcloud_gateway(app, gateway)
+    app.add_middleware(EntrySecurityMiddleware, config=config)
+    return app
+
+
+def b2_asgi_app() -> Any:
+    """Opt-in ASGI factory; fails closed unless ``AJAIMGR_ENABLE_NEXTCLOUD_B2=true``."""
+    if not is_b2_enabled():
+        raise RuntimeError(
+            f"Nextcloud B2 gateway is disabled; set {ENABLE_NEXTCLOUD_B2_ENV}=true to enable"
+        )
+    return create_b2_app()

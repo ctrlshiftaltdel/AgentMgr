@@ -13,37 +13,42 @@ from app.api.admin import register_admin_exception_handlers
 from app.api.admin import router as admin_router
 from app.api.claims import router as claims_router
 from app.api.documents import router as documents_router
+from app.api.entry_security import (
+    EntrySecurityConfig,
+    EntrySecurityMiddleware,
+    load_entry_security_config,
+)
 from app.api.errors import register_exception_handlers
 from app.api.invoices import router as invoices_router
-from app.api.mcp.nextcloud_gateway import (
-    build_nextcloud_gateway,
-    mount_nextcloud_gateway,
-)
 from app.api.mcp.server import build_mcp_server, mount_mcp
 from app.api.rest.errors import register_governance_exception_handlers
 from app.api.rest.router import router as governance_router
 from app.db.session import engine
 
+__all__ = ["create_app", "create_b1_app"]
 
-def create_app() -> FastAPI:
-    """Build and return the business backend ASGI application."""
+
+def create_app(
+    *, security_config: EntrySecurityConfig | None = None
+) -> FastAPI:
+    """Build and return the B1 business backend ASGI application.
+
+    Per ADR-012, B2 (Nextcloud governed resource surface ``/apps/mcp/``) is
+    never constructed or mounted by default here; it lives behind the opt-in
+    isolated factory :func:`app.api.mcp.nextcloud_gateway.create_b2_app`.
+    """
+    config = security_config or load_entry_security_config("b1")
     # The MCP server is built per application instance.  The SDK's Streamable
     # HTTP session manager may only be run once per instance, so a fresh server
     # is required for every ``create_app`` (tests build several apps per process).
     mcp_server = build_mcp_server()
-    # B2 governed Nextcloud resource surface (Issue #112): its own MCP server
-    # and stateful session manager, mounted independently at ``/apps/mcp``.
-    nextcloud_gateway = build_nextcloud_gateway()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # Mounted Starlette apps do not automatically run their own lifespan;
         # the MCP SDK exposes the session manager for exactly this use case.
-        async with mcp_server.session_manager.run(), nextcloud_gateway.session_manager.run():
-            try:
-                yield
-            finally:
-                await nextcloud_gateway.aclose()
+        async with mcp_server.session_manager.run():
+            yield
 
     app = FastAPI(title="ajaimgr backend", version="0.1.0", lifespan=lifespan)
 
@@ -83,8 +88,7 @@ def create_app() -> FastAPI:
     # PDP/PEP and authorization rules.  The MCP server uses the official SDK's
     # Streamable HTTP transport and is reachable at ``/mcp/``.
     app.include_router(governance_router)
-    mount_mcp(app, mcp_server)
-    mount_nextcloud_gateway(app, nextcloud_gateway)
+    mount_mcp(app, mcp_server, security_config=config)
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -102,4 +106,10 @@ def create_app() -> FastAPI:
             return JSONResponse(status_code=503, content={"database": "unavailable"})
         return JSONResponse(status_code=200, content={"database": "ok"})
 
+    # Starlette runs middleware in LIFO order: EntrySecurityMiddleware executes
+    # FIRST (outermost) on every B1 route (health, REST, admin and /mcp/).
+    app.add_middleware(EntrySecurityMiddleware, config=config)
     return app
+
+
+create_b1_app = create_app

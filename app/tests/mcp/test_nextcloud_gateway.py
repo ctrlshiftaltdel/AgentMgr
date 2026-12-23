@@ -338,10 +338,9 @@ def _rejection_reasons(engine) -> list[str]:
 
 
 def _app(monkeypatch: pytest.MonkeyPatch, adapter) -> Any:
+    monkeypatch.setenv("AJAIMGR_B2_ALLOWED_HOSTS", "127.0.0.1:8000")
     monkeypatch.setattr(nextcloud_gateway, "build_shared_adapter", lambda: adapter)
-    from app.api.app import create_app
-
-    return create_app()
+    return nextcloud_gateway.create_b2_app()
 
 
 def _fake_clock(values: list[float]):
@@ -363,6 +362,7 @@ async def test_b2_initialize_list_and_read_call_succeeds_with_metadata_only_audi
     b2_world, engine, monkeypatch
 ):
     _base_env(monkeypatch)
+    monkeypatch.setenv("AJAIMGR_B2_TRUSTED_PROXIES", "203.0.113.50/32")
     fake = FakeUpstream(send_set_cookie=True)
     adapter = make_adapter(fake)
     app = _app(monkeypatch, adapter)
@@ -1090,10 +1090,11 @@ async def test_b2_upstream_unmapped_tool_fails_catalog_construction(
 @pytest.mark.anyio
 async def test_b2_host_not_in_allowlist_is_rejected(b2_world, monkeypatch):
     _base_env(monkeypatch)
-    monkeypatch.setenv("AJAIMGR_MCP_ALLOWED_HOSTS", "agentmgr.example.com")
+    monkeypatch.setenv("AJAIMGR_B2_ALLOWED_HOSTS", "agentmgr.example.com")
     fake = FakeUpstream()
     adapter = make_adapter(fake)
-    app = _app(monkeypatch, adapter)
+    monkeypatch.setattr(nextcloud_gateway, "build_shared_adapter", lambda: adapter)
+    app = nextcloud_gateway.create_b2_app()
     reject_status: int | None = None
     reject_headers: dict[str, str] = {}
     async with app.router.lifespan_context(app):
