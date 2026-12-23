@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+import json
 
 import pytest
 from fastapi import Depends, FastAPI
@@ -260,9 +261,19 @@ def test_unified_rest_and_mcp_hub_token_auth_and_no_leak(
             },
         )
         assert mcp_tool_resp.status_code == 200
-        assert f'"employee_id": {emp.id}' in mcp_tool_resp.text
-        assert f'"company_id": {company.id}' in mcp_tool_resp.text
-        assert f'"token_id": {issued.token_id}' in mcp_tool_resp.text
+        data_lines = [
+            line.removeprefix("data:").strip()
+            for line in mcp_tool_resp.text.splitlines()
+            if line.startswith("data:")
+        ]
+        assert len(data_lines) == 1
+        tool_payload = json.loads(data_lines[0])
+        assert tool_payload["result"]["isError"] is False
+        assert tool_payload["result"]["structuredContent"] == {
+            "employee_id": emp.id,
+            "company_id": company.id,
+            "token_id": issued.token_id,
+        }
         _assert_no_token_leak(session, issued.plaintext_token, mcp_tool_resp.text)
 
         # Internal shared token is rejected on Hub surfaces (no token-shape fallback).
