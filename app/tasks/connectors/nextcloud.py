@@ -163,8 +163,6 @@ B2_VERIFIER_ID = "ver_nextcloud_b2"
 B2_VERIFIER_VERSION = "1.0.0"
 B2_CRITERION_ID = "crit_nextcloud_read"
 
-#: Grant ``tool_contract_version`` used by the PEP for the pinned adapter.
-B2_TOOL_CONTRACT_VERSION = "1.0.0"
 
 #: Default connector-level data classifications (ADR-011 §3.2 item 5).
 DEFAULT_DATA_CLASSIFICATIONS: tuple[str, ...] = (
@@ -677,7 +675,6 @@ def prepare_read_call(
         capability=capability,
         call_id=call_id,
         payload_hash_value=task.payload_hash,
-        tool_contract_version=B2_TOOL_CONTRACT_VERSION,
         now=timestamp,
     )
     return PreparedReadCall(
@@ -1861,7 +1858,6 @@ def _dispatch_queued_write(
         capability=plan.capability,
         call_id=call_id,
         payload_hash_value=plan.payload_hash,
-        tool_contract_version=B2_TOOL_CONTRACT_VERSION,
         channel="web",
         now=now,
     )

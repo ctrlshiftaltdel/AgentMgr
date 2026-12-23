@@ -70,6 +70,11 @@ from app.governance.principal import (
     audit_actor_id,
     principal_ref,
 )
+from app.governance.tool_contract import (
+    normalize_tool_contract_hash,
+    tool_contract_id_is_valid,
+    tool_contract_version_is_valid,
+)
 from app.identity.authorization import effective_permissions
 
 __all__ = [
@@ -234,6 +239,9 @@ class EvaluationRequest:
     priority: str = "normal"
     execution_mode: str = "advisory"
     risk: str = "low"
+    tool_contract_id: str | None = None
+    tool_contract_version: str | None = None
+    tool_contract_hash: str | None = None
     delegation_ref: str | None = None
     confirmation_ref: Mapping[str, Any] | None = None
     approval_ref: Mapping[str, Any] | None = None
@@ -624,8 +632,10 @@ def _constraints(
     required_approval: bool,
     confirmation_ref: Mapping[str, Any] | None,
     approval_ref: Mapping[str, Any] | None,
+    risk: str | None = None,
+    tool_contract: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    document: dict[str, Any] = {
         "execution_mode": execution_mode,
         "allowed_capabilities": list(allowed_capabilities),
         "denied_capabilities": list(denied_capabilities),
@@ -639,6 +649,48 @@ def _constraints(
         "confirmation_ref": dict(confirmation_ref) if confirmation_ref else None,
         "approval_ref": dict(approval_ref) if approval_ref else None,
     }
+    if risk is not None:
+        document["risk"] = risk
+    if tool_contract is not None:
+        document["tool_contract"] = dict(tool_contract)
+    return document
+
+
+def _request_tool_contract(request: EvaluationRequest) -> dict[str, Any] | None:
+    """Return the validated tool-contract binding carried by a request.
+
+    A task-bound catalog request must provide all three fields together; direct
+    legacy governance requests that omit every field keep their historical
+    contract-free shape.  Partial or malformed values are rejected by
+    ``_validate_request_shape`` before the decision is built.
+    """
+
+    values = (
+        request.tool_contract_id,
+        request.tool_contract_version,
+        request.tool_contract_hash,
+    )
+    if all(value is None for value in values):
+        return None
+    if (
+        not tool_contract_id_is_valid(request.tool_contract_id)
+        or not tool_contract_version_is_valid(request.tool_contract_version)
+        or normalize_tool_contract_hash(request.tool_contract_hash) is None
+    ):
+        return None
+    return {
+        "catalog_id": request.tool_contract_id,
+        "version": request.tool_contract_version,
+        "content_hash": request.tool_contract_hash,
+    }
+
+
+def _request_risk(request: EvaluationRequest) -> str | None:
+    """Project malformed caller risk values onto ``None`` for the schema."""
+
+    if isinstance(request.risk, str) and request.risk in RISK_LEVELS:
+        return request.risk
+    return None
 
 
 def _policy_version_document(
@@ -690,6 +742,9 @@ def _request_hash(request: EvaluationRequest) -> str:
         "priority": request.priority,
         "execution_mode": request.execution_mode,
         "risk": request.risk,
+        "tool_contract_id": request.tool_contract_id,
+        "tool_contract_version": request.tool_contract_version,
+        "tool_contract_hash": request.tool_contract_hash,
         "delegation_ref": request.delegation_ref or request.principal.delegation_ref,
         "confirmation_ref": request.confirmation_ref,
         "approval_ref": request.approval_ref,
@@ -1057,6 +1112,9 @@ def _persist(
             "execution_mode": _hash_value(request.execution_mode),
             "priority": _hash_value(request.priority),
             "risk": _hash_value(request.risk),
+            "tool_contract_id": _hash_value(request.tool_contract_id),
+            "tool_contract_version": _hash_value(request.tool_contract_version),
+            "tool_contract_hash": _hash_value(request.tool_contract_hash),
             "principal_id": request.principal.principal_id,
             "service_identity_id": request.principal.service_identity_id,
         },
@@ -1094,6 +1152,8 @@ def _deny(
         required_approval=False,
         confirmation_ref=None,
         approval_ref=None,
+        risk=_request_risk(request),
+        tool_contract=_request_tool_contract(request),
     )
     decision = _build_decision(
         session=session,
@@ -1146,6 +1206,8 @@ def _non_authorizing(
         required_approval=required_approval,
         confirmation_ref=None,
         approval_ref=None,
+        risk=_request_risk(request),
+        tool_contract=_request_tool_contract(request),
     )
     decision = _build_decision(
         session=session,
@@ -1322,6 +1384,20 @@ def _validate_request_shape(request: EvaluationRequest) -> tuple[str, str] | Non
         return ("deny", "unsupported_execution_mode")
     if not isinstance(request.risk, str) or request.risk not in RISK_LEVELS:
         return ("deny", "risk_above_ceiling")
+    contract_fields = (
+        request.tool_contract_id,
+        request.tool_contract_version,
+        request.tool_contract_hash,
+    )
+    if any(value is not None for value in contract_fields):
+        if not all(value is not None for value in contract_fields):
+            return ("deny", "tool_contract_mismatch")
+        if not tool_contract_id_is_valid(request.tool_contract_id):
+            return ("deny", "tool_contract_mismatch")
+        if not tool_contract_version_is_valid(request.tool_contract_version):
+            return ("deny", "tool_contract_mismatch")
+        if normalize_tool_contract_hash(request.tool_contract_hash) is None:
+            return ("deny", "tool_contract_mismatch")
     if not isinstance(request.priority, str) or request.priority not in PRIORITY_LEVELS:
         return ("needs_clarification", "required_input_missing")
     if request.resource_scope is not None and not isinstance(
@@ -1847,6 +1923,8 @@ def evaluate(
         required_approval=rule.required_approval,
         confirmation_ref=confirmation_ref,
         approval_ref=approval_ref,
+        risk=_request_risk(request),
+        tool_contract=_request_tool_contract(request),
     )
     decision = _build_decision(
         session=session,

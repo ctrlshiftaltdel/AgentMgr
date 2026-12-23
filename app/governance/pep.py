@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
@@ -52,6 +53,14 @@ from app.governance.principal import (
     reject_client_asserted_identity,
     resolve_employee_principal,
     resolve_service_principal,
+)
+from app.governance.tool_contract import (
+    ToolContract,
+    normalize_tool_contract_hash,
+    resolve_tool_contract,
+    tool_contract_hash_matches,
+    tool_contract_id_is_valid,
+    tool_contract_version_is_valid,
 )
 
 __all__ = ["EnforcementResult", "enforce_tool_call"]
@@ -122,6 +131,8 @@ def _deny(
                 "policy_version": grant.policy_version,
                 "policy_content_hash": grant.policy_content_hash,
                 "tool_contract_version": grant.tool_contract_version,
+                "tool_contract_id": grant.tool_contract_id,
+                "tool_contract_hash": grant.tool_contract_hash,
             }
         )
     if context:
@@ -183,6 +194,28 @@ def _refresh_principal(
     )
 
 
+def _task_contract_context(
+    session: Session, task_id: str
+) -> tuple[dict[str, Any] | None, bool]:
+    """Return the persisted task contract binding (if any) and task existence."""
+
+    from app.tasks.models import Task
+
+    task = session.scalar(
+        select(Task)
+        .where(Task.task_id == task_id)
+        .execution_options(populate_existing=True)
+    )
+    if task is None:
+        return None, False
+    result = task.result if isinstance(task.result, Mapping) else {}
+    binding = result.get("tool_contract")
+    risk = result.get("risk")
+    if not isinstance(binding, Mapping):
+        return None, True
+    return {"binding": dict(binding), "risk": risk}, True
+
+
 def _verify_decision_binding(
     session: Session,
     *,
@@ -190,6 +223,7 @@ def _verify_decision_binding(
     principal: GovernancePrincipal,
     policy,
     policy_row,
+    catalog_contract: ToolContract | None = None,
 ) -> None:
     """Re-read the decision and verify every grant binding against it."""
     decision = _load_decision(session, grant.decision_id)
@@ -338,6 +372,54 @@ def _verify_decision_binding(
         ):
             raise GovernanceError("approval_missing")
 
+    # Catalog -> Decision -> Grant contract binding and risk consistency.
+    decision_contract = constraints.get("tool_contract")
+    if decision_contract is not None:
+        if not isinstance(decision_contract, Mapping):
+            raise GovernanceError(
+                "tool_contract_mismatch",
+                context={"field": "constraints.tool_contract"},
+            )
+        decision_contract_id = decision_contract.get("catalog_id")
+        decision_contract_version = decision_contract.get("version")
+        decision_contract_hash = decision_contract.get("content_hash")
+        if (
+            not tool_contract_id_is_valid(decision_contract_id)
+            or not tool_contract_version_is_valid(decision_contract_version)
+            or normalize_tool_contract_hash(decision_contract_hash) is None
+        ):
+            raise GovernanceError(
+                "tool_contract_mismatch",
+                context={"field": "constraints.tool_contract"},
+            )
+        if (
+            grant.tool_contract_id != decision_contract_id
+            or grant.tool_contract_version != decision_contract_version
+            or grant.tool_contract_hash is None
+            or not tool_contract_hash_matches(
+                grant.tool_contract_hash, decision_contract_hash
+            )
+        ):
+            raise GovernanceError(
+                "tool_contract_mismatch",
+                context={"field": "decision_tool_contract_grant_mismatch"},
+            )
+    elif (
+        grant.tool_contract_id is not None
+        and not str(grant.tool_contract_id).startswith("cat_")
+    ):
+        raise GovernanceError(
+            "tool_contract_mismatch",
+            context={"field": "decision_tool_contract", "reason": "missing_binding"},
+        )
+    if catalog_contract is not None:
+        decision_risk = constraints.get("risk")
+        if decision_risk != catalog_contract.risk:
+            raise GovernanceError(
+                "tool_contract_mismatch",
+                context={"field": "risk", "reason": "decision_catalog_risk_mismatch"},
+            )
+
     # Delegation provenance must still be live.
     if grant.delegation_ref is not None:
         rule = policy.rule_for(grant.capabilities[0])
@@ -388,6 +470,8 @@ def enforce_tool_call(
     resource_scope: Mapping[str, Any] | None = None,
     payload_hash: str | None = None,
     tool_contract_version: str | None = None,
+    tool_contract_id: str | None = None,
+    tool_contract_hash: str | None = None,
     task_idempotency_key: str | None = None,
     cost_units: float = 0.0,
     policy_set_id: str | None = None,
@@ -399,9 +483,10 @@ def enforce_tool_call(
 ) -> EnforcementResult:
     """Enforce one controlled call, or fail closed with an audit event.
 
-    ``resource_scope``, ``tool_contract_version`` and (for gated grants)
-    ``payload_hash`` are mandatory.  Passing ``None`` is a denial, never a
-    skipped check.
+    ``resource_scope``, ``tool_contract_version``, ``tool_contract_id`` and
+    ``tool_contract_hash`` are mandatory for catalog-bound grants; legacy
+    governance-only grants keep the historical contract identity/hash snapshot.
+    Passing ``None`` for mandatory context is a denial, never a skipped check.
     """
     try:
         principal.require_active()
@@ -460,6 +545,30 @@ def enforce_tool_call(
             context={"field": "task_company_id"},
         )
 
+    task_contract, task_exists = _task_contract_context(session, grant.task_id)
+    grant_contract_present = (
+        grant.tool_contract_id is not None or grant.tool_contract_hash is not None
+    )
+    legacy_contract_grant = (
+        isinstance(grant.tool_contract_id, str)
+        and grant.tool_contract_id.startswith("cat_")
+        and task_contract is None
+    )
+    requires_full_contract = task_contract is not None or (
+        grant_contract_present and not legacy_contract_grant
+    )
+    if task_exists and task_contract is None and grant_contract_present and not legacy_contract_grant:
+        _deny(
+            session,
+            grant=grant,
+            grant_id=grant_id,
+            principal=principal,
+            reason_code="tool_contract_mismatch",
+            call_id=call_id,
+            capability=capability,
+            context={"field": "task_tool_contract", "reason": "missing_binding"},
+        )
+
     # Mandatory context: omission fails closed.
     if resource_scope is None:
         _deny(
@@ -493,6 +602,46 @@ def enforce_tool_call(
             call_id=call_id,
             capability=capability,
             context={"field": "tool_contract_version", "reason": "missing_context"},
+        )
+    if tool_contract_id is None:
+        if requires_full_contract:
+            _deny(
+                session,
+                grant=grant,
+                grant_id=grant_id,
+                principal=principal,
+                reason_code="tool_contract_mismatch",
+                call_id=call_id,
+                capability=capability,
+                context={"field": "tool_contract_id", "reason": "missing_context"},
+            )
+        tool_contract_id = grant.tool_contract_id
+    if tool_contract_hash is None:
+        if requires_full_contract:
+            _deny(
+                session,
+                grant=grant,
+                grant_id=grant_id,
+                principal=principal,
+                reason_code="tool_contract_mismatch",
+                call_id=call_id,
+                capability=capability,
+                context={"field": "tool_contract_hash", "reason": "missing_context"},
+            )
+        tool_contract_hash = grant.tool_contract_hash
+    if requires_full_contract and (
+        not tool_contract_id_is_valid(tool_contract_id)
+        or normalize_tool_contract_hash(tool_contract_hash) is None
+    ):
+        _deny(
+            session,
+            grant=grant,
+            grant_id=grant_id,
+            principal=principal,
+            reason_code="tool_contract_mismatch",
+            call_id=call_id,
+            capability=capability,
+            context={"field": "tool_contract", "reason": "invalid_context"},
         )
     if (
         (grant.confirmation_ref is not None or grant.approval_ref is not None)
@@ -660,6 +809,147 @@ def enforce_tool_call(
             capability=capability,
             context={"tool_contract_version": tool_contract_version},
         )
+    if grant.tool_contract_id is not None and tool_contract_id != grant.tool_contract_id:
+        _deny(
+            session,
+            grant=grant,
+            grant_id=grant_id,
+            principal=principal,
+            reason_code="tool_contract_mismatch",
+            call_id=call_id,
+            capability=capability,
+            context={"field": "tool_contract_id"},
+        )
+    if grant.tool_contract_hash is not None and not tool_contract_hash_matches(
+        tool_contract_hash, grant.tool_contract_hash
+    ):
+        _deny(
+            session,
+            grant=grant,
+            grant_id=grant_id,
+            principal=principal,
+            reason_code="tool_contract_mismatch",
+            call_id=call_id,
+            capability=capability,
+            context={"field": "tool_contract_hash"},
+        )
+
+    catalog_contract: ToolContract | None = None
+    if task_contract is not None:
+        try:
+            catalog_contract = resolve_tool_contract(
+                session,
+                company_id=grant.company_id,
+                capability=capability,
+            )
+        except GovernanceError as exc:
+            _deny(
+                session,
+                grant=grant,
+                grant_id=grant_id,
+                principal=principal,
+                reason_code="tool_contract_mismatch",
+                call_id=call_id,
+                capability=capability,
+                context=exc.context,
+            )
+        binding = task_contract["binding"]
+        if (
+            binding.get("tool_contract_id") != catalog_contract.tool_contract_id
+            or binding.get("tool_contract_version")
+            != catalog_contract.tool_contract_version
+            or not tool_contract_hash_matches(
+                binding.get("tool_contract_hash"),
+                catalog_contract.tool_contract_hash,
+            )
+        ):
+            _deny(
+                session,
+                grant=grant,
+                grant_id=grant_id,
+                principal=principal,
+                reason_code="tool_contract_mismatch",
+                call_id=call_id,
+                capability=capability,
+                context={
+                    "field": "task_tool_contract",
+                    "reason": "task_catalog_contract_mismatch",
+                },
+            )
+        if task_contract.get("risk") != catalog_contract.risk:
+            _deny(
+                session,
+                grant=grant,
+                grant_id=grant_id,
+                principal=principal,
+                reason_code="tool_contract_mismatch",
+                call_id=call_id,
+                capability=capability,
+                context={
+                    "field": "task_risk",
+                    "reason": "task_catalog_risk_mismatch",
+                },
+            )
+    elif grant_contract_present and not legacy_contract_grant:
+        try:
+            catalog_contract = resolve_tool_contract(
+                session,
+                company_id=grant.company_id,
+                capability=capability,
+            )
+        except GovernanceError as exc:
+            _deny(
+                session,
+                grant=grant,
+                grant_id=grant_id,
+                principal=principal,
+                reason_code="tool_contract_mismatch",
+                call_id=call_id,
+                capability=capability,
+                context=exc.context,
+            )
+
+    if catalog_contract is not None:
+        if (
+            grant.tool_contract_id != catalog_contract.tool_contract_id
+            or grant.tool_contract_version != catalog_contract.tool_contract_version
+            or not tool_contract_hash_matches(
+                grant.tool_contract_hash, catalog_contract.tool_contract_hash
+            )
+        ):
+            _deny(
+                session,
+                grant=grant,
+                grant_id=grant_id,
+                principal=principal,
+                reason_code="tool_contract_mismatch",
+                call_id=call_id,
+                capability=capability,
+                context={
+                    "field": "grant_tool_contract",
+                    "reason": "grant_catalog_contract_mismatch",
+                },
+            )
+        if (
+            tool_contract_id != catalog_contract.tool_contract_id
+            or tool_contract_version != catalog_contract.tool_contract_version
+            or not tool_contract_hash_matches(
+                tool_contract_hash, catalog_contract.tool_contract_hash
+            )
+        ):
+            _deny(
+                session,
+                grant=grant,
+                grant_id=grant_id,
+                principal=principal,
+                reason_code="tool_contract_mismatch",
+                call_id=call_id,
+                capability=capability,
+                context={
+                    "field": "call_tool_contract",
+                    "reason": "call_catalog_contract_mismatch",
+                },
+            )
 
     # Decision document + binding + current RBAC authority.
     try:
@@ -670,6 +960,7 @@ def enforce_tool_call(
             principal=refreshed,
             policy=policy,
             policy_row=active_policy,
+            catalog_contract=catalog_contract,
         )
         _recheck_rbac(
             principal=refreshed,
@@ -702,6 +993,8 @@ def enforce_tool_call(
             resource_scope=resource_scope,
             payload_hash=payload_hash,
             tool_contract_version=tool_contract_version,
+            tool_contract_id=tool_contract_id,
+            tool_contract_hash=tool_contract_hash,
             cost_units=cost_units,
             evidence_verifier=evidence_verifier,
             now=now,
@@ -726,6 +1019,9 @@ def enforce_tool_call(
                     "policy_set_id": grant.policy_set_id,
                     "policy_version": grant.policy_version,
                     "policy_content_hash": grant.policy_content_hash,
+                    "tool_contract_id": grant.tool_contract_id,
+                    "tool_contract_version": grant.tool_contract_version,
+                    "tool_contract_hash": grant.tool_contract_hash,
                     **exc.context,
                 },
             )
@@ -746,7 +1042,9 @@ def enforce_tool_call(
             "policy_set_id": consumed.policy_set_id,
             "policy_version": consumed.policy_version,
             "policy_content_hash": consumed.policy_content_hash,
+            "tool_contract_id": consumed.tool_contract_id,
             "tool_contract_version": consumed.tool_contract_version,
+            "tool_contract_hash": consumed.tool_contract_hash,
             "remaining_calls": grant_remaining_calls(consumed),
         },
     )

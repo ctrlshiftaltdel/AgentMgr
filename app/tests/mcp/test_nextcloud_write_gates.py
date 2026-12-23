@@ -66,6 +66,7 @@ from app.tasks.service import (
     submit_task,
 )
 from app.tasks.verification import validate_goal
+from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.governance.helpers import Org, make_org
 from app.tests.integrations.nextcloud.fake_upstream import (
     SECRET_FRAGMENTS,
@@ -225,6 +226,25 @@ def write_world(engine):
         org = make_org(session)
         admin = resolve_employee_principal(session, employee_id=org.admin.id)
         publish_initial_policy(session, admin, version="1.0.0")
+        publish_catalog_capabilities(
+            session,
+            company_id=org.company.id,
+            approver_employee_id=org.admin.id,
+            capabilities=(
+                "nextcloud.files.read@1.4.0",
+                "nextcloud.files.create@1.4.0",
+                "nextcloud.files.create.preview@1.4.0",
+                "nextcloud.files.delete@1.4.0",
+                "nextcloud.files.edit@1.4.0",
+                "nextcloud.files.share@1.4.0",
+                "nextcloud.files.link@1.4.0",
+                "nextcloud.mail.send@1.4.0",
+                "nextcloud.collectives.collective.create@1.4.0",
+                "nextcloud.mcp.read@1.4.0",
+                "nextcloud.people.read@1.4.0",
+                "nextcloud.polls.options.remove@1.4.0",
+            ),
+        )
         requester_binding = EmployeeChannelBinding(
             employee_id=org.employee.id,
             channel_type="nextcloud",

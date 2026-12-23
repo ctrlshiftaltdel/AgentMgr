@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.governance.principal import GovernancePrincipal, resolve_employee_principal
 from app.identity.seed import seed_permission_catalog
+from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.governance.helpers import (
     Org,
     PolicyContext,
@@ -120,6 +121,21 @@ def world(session: Session, org: Org, policy: PolicyContext) -> TaskWorld:
         executor=resolve_employee_principal(session, employee_id=org.employee.id),
         approver=resolve_employee_principal(session, employee_id=org.finance.id),
         outsider=resolve_employee_principal(session, employee_id=org.auditor.id),
+    )
+    # Publish the catalog capabilities used by the default policy so every
+    # task gate (P1B-2) resolves a real catalog contract and risk level.
+    publish_catalog_capabilities(
+        session,
+        company_id=org.company.id,
+        approver_employee_id=org.admin.id,
+        capabilities=(
+            "expense.read@1.0.0",
+            "expense.submit@1.0.0",
+            "inventory.read@1.0.0",
+            "risk.high@1.0.0",
+            "managed.task@1.0.0",
+            "delegated.read@1.0.0",
+        ),
     )
     # Commit the organisation/policy so concurrent test sessions can see them;
     # each subsequent operation still owns its own transaction.

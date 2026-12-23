@@ -355,7 +355,7 @@
       "properties": {
         "catalog_id": {
           "type": "string",
-          "pattern": "^cat_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
+          "pattern": "^(?:cat_[A-Za-z0-9][A-Za-z0-9_-]{3,63}|[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*)$"
         },
         "version": {
           "type": "string",

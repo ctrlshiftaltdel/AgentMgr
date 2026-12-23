@@ -27,6 +27,7 @@ from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeChannelBinding
 from app.identity.seed import seed_permission_catalog
 from app.tasks.models import Task, TaskEvent
+from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.governance.helpers import Org, make_org
 from app.tests.integrations.nextcloud.fake_upstream import (
     SECRET_FRAGMENTS,
@@ -210,6 +211,20 @@ def b2_world(engine):
         org = make_org(session)
         admin = resolve_employee_principal(session, employee_id=org.admin.id)
         publish_initial_policy(session, admin, version="1.0.0")
+        publish_catalog_capabilities(
+            session,
+            company_id=org.company.id,
+            approver_employee_id=org.admin.id,
+            capabilities=(
+                "nextcloud.files.read@1.4.0",
+                "nextcloud.files.create@1.4.0",
+                "nextcloud.files.create.preview@1.4.0",
+                "nextcloud.files.delete@1.4.0",
+                "nextcloud.files.edit@1.4.0",
+                "nextcloud.files.share@1.4.0",
+                "nextcloud.files.link@1.4.0",
+            ),
+        )
         session.add_all(
             [
                 EmployeeChannelBinding(
@@ -853,6 +868,20 @@ async def test_b2_upstream_business_errors_timeouts_and_oversize_map_task_state(
         org = make_org(db)
         admin = resolve_employee_principal(db, employee_id=org.admin.id)
         publish_initial_policy(db, admin, version="1.0.0")
+        publish_catalog_capabilities(
+            db,
+            company_id=org.company.id,
+            approver_employee_id=org.admin.id,
+            capabilities=(
+                "nextcloud.files.read@1.4.0",
+                "nextcloud.files.create@1.4.0",
+                "nextcloud.files.create.preview@1.4.0",
+                "nextcloud.files.delete@1.4.0",
+                "nextcloud.files.edit@1.4.0",
+                "nextcloud.files.share@1.4.0",
+                "nextcloud.files.link@1.4.0",
+            ),
+        )
         db.add(
             EmployeeChannelBinding(
                 employee_id=org.employee.id,
@@ -885,6 +914,20 @@ async def test_b2_upstream_business_errors_timeouts_and_oversize_map_task_state(
         org = make_org(db)
         admin = resolve_employee_principal(db, employee_id=org.admin.id)
         publish_initial_policy(db, admin, version="1.0.0")
+        publish_catalog_capabilities(
+            db,
+            company_id=org.company.id,
+            approver_employee_id=org.admin.id,
+            capabilities=(
+                "nextcloud.files.read@1.4.0",
+                "nextcloud.files.create@1.4.0",
+                "nextcloud.files.create.preview@1.4.0",
+                "nextcloud.files.delete@1.4.0",
+                "nextcloud.files.edit@1.4.0",
+                "nextcloud.files.share@1.4.0",
+                "nextcloud.files.link@1.4.0",
+            ),
+        )
         db.add(
             EmployeeChannelBinding(
                 employee_id=org.employee.id,
@@ -917,6 +960,20 @@ async def test_b2_upstream_business_errors_timeouts_and_oversize_map_task_state(
         org = make_org(db)
         admin = resolve_employee_principal(db, employee_id=org.admin.id)
         publish_initial_policy(db, admin, version="1.0.0")
+        publish_catalog_capabilities(
+            db,
+            company_id=org.company.id,
+            approver_employee_id=org.admin.id,
+            capabilities=(
+                "nextcloud.files.read@1.4.0",
+                "nextcloud.files.create@1.4.0",
+                "nextcloud.files.create.preview@1.4.0",
+                "nextcloud.files.delete@1.4.0",
+                "nextcloud.files.edit@1.4.0",
+                "nextcloud.files.share@1.4.0",
+                "nextcloud.files.link@1.4.0",
+            ),
+        )
         db.add(
             EmployeeChannelBinding(
                 employee_id=org.employee.id,
@@ -950,6 +1007,20 @@ async def test_b2_upstream_business_errors_timeouts_and_oversize_map_task_state(
         org = make_org(db)
         admin = resolve_employee_principal(db, employee_id=org.admin.id)
         publish_initial_policy(db, admin, version="1.0.0")
+        publish_catalog_capabilities(
+            db,
+            company_id=org.company.id,
+            approver_employee_id=org.admin.id,
+            capabilities=(
+                "nextcloud.files.read@1.4.0",
+                "nextcloud.files.create@1.4.0",
+                "nextcloud.files.create.preview@1.4.0",
+                "nextcloud.files.delete@1.4.0",
+                "nextcloud.files.edit@1.4.0",
+                "nextcloud.files.share@1.4.0",
+                "nextcloud.files.link@1.4.0",
+            ),
+        )
         db.add(
             EmployeeChannelBinding(
                 employee_id=org.employee.id,

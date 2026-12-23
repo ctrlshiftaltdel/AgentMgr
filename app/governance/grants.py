@@ -58,6 +58,13 @@ from app.governance.principal import (
     principal_ref,
     reject_client_asserted_identity,
 )
+from app.governance.tool_contract import (
+    normalize_tool_contract_hash,
+    normalized_tool_contract_hash,
+    tool_contract_hash_matches,
+    tool_contract_id_is_valid,
+    tool_contract_version_is_valid,
+)
 
 __all__ = [
     "get_grant",
@@ -92,18 +99,11 @@ _TASK_ID = re.compile(r"^task_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 _DECISION_ID = re.compile(r"^gdec_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 _CALL_ID = re.compile(r"^call_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 _SHA256 = re.compile(r"^sha256:[a-f0-9]{64}$")
-_CATALOG_ID = re.compile(r"^cat_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 _DELEGATION_ID = re.compile(r"^dlg_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 
 
 def _require_task_id(value: Any, *, field: str = "task_id") -> str:
     if not isinstance(value, str) or not _TASK_ID.fullmatch(value):
-        raise GovernanceError("required_input_missing", context={"field": field})
-    return value
-
-
-def _require_sha256(value: Any, *, field: str) -> str:
-    if not isinstance(value, str) or not _SHA256.fullmatch(value):
         raise GovernanceError("required_input_missing", context={"field": field})
     return value
 
@@ -400,7 +400,7 @@ def issue_grant(
     ttl_seconds: int | None = None,
     budget: Mapping[str, Any] | None = None,
     consumption_mode: str = "single_use",
-    tool_contract_version: str = "1.0.0",
+    tool_contract_version: str | None = None,
     tool_contract_id: str | None = None,
     tool_contract_hash: str | None = None,
     confirmation_ref: Mapping[str, Any] | None = None,
@@ -592,17 +592,79 @@ def issue_grant(
     normalized_budget = _normalize_budget(
         budget, constraints, ttl, consumption_mode=consumption_mode
     )
-    if not isinstance(tool_contract_version, str) or not _SEMVER.fullmatch(
-        tool_contract_version
-    ):
+
+    # Decision -> Grant contract binding: a catalog-bound decision is the
+    # authority for the contract identity/version/hash.  Callers may omit them
+    # (they are derived) or pass the exact same values, but never a different
+    # contract.  Legacy contract-free decisions keep the historical path for
+    # older governance-only callers.
+    decision_contract = constraints.get("tool_contract")
+    if decision_contract is not None:
+        if not isinstance(decision_contract, Mapping):
+            raise GovernanceError(
+                "tool_contract_mismatch",
+                context={"field": "constraints.tool_contract"},
+            )
+        decision_contract_id = decision_contract.get("catalog_id")
+        decision_contract_version = decision_contract.get("version")
+        decision_contract_hash = decision_contract.get("content_hash")
+        if (
+            not tool_contract_id_is_valid(decision_contract_id)
+            or not tool_contract_version_is_valid(decision_contract_version)
+            or normalize_tool_contract_hash(decision_contract_hash) is None
+        ):
+            raise GovernanceError(
+                "tool_contract_mismatch",
+                context={"field": "constraints.tool_contract"},
+            )
+        if (
+            tool_contract_id is not None
+            and tool_contract_id != decision_contract_id
+        ):
+            raise GovernanceError(
+                "tool_contract_mismatch",
+                context={"field": "tool_contract_id"},
+            )
+        if (
+            tool_contract_version is not None
+            and tool_contract_version != decision_contract_version
+        ):
+            raise GovernanceError(
+                "tool_contract_mismatch",
+                context={"field": "tool_contract_version"},
+            )
+        if (
+            tool_contract_hash is not None
+            and not tool_contract_hash_matches(
+                tool_contract_hash, decision_contract_hash
+            )
+        ):
+            raise GovernanceError(
+                "tool_contract_mismatch",
+                context={"field": "tool_contract_hash"},
+            )
+        tool_contract_id = decision_contract_id
+        tool_contract_version = decision_contract_version
+        tool_contract_hash = decision_contract_hash
+    elif tool_contract_version is None:
+        raise GovernanceError(
+            "tool_contract_mismatch", context={"field": "tool_contract_version"}
+        )
+
+    if not tool_contract_version_is_valid(tool_contract_version):
         raise GovernanceError("tool_contract_mismatch")
-    if tool_contract_id is not None and (
-        not isinstance(tool_contract_id, str)
-        or not _CATALOG_ID.fullmatch(tool_contract_id)
+    if tool_contract_id is not None and not tool_contract_id_is_valid(
+        tool_contract_id
     ):
-        raise GovernanceError("tool_contract_mismatch", context={"field": "tool_contract_id"})
-    if tool_contract_hash is not None:
-        _require_sha256(tool_contract_hash, field="tool_contract_hash")
+        raise GovernanceError(
+            "tool_contract_mismatch", context={"field": "tool_contract_id"}
+        )
+    if tool_contract_hash is not None and normalize_tool_contract_hash(
+        tool_contract_hash
+    ) is None:
+        raise GovernanceError(
+            "tool_contract_mismatch", context={"field": "tool_contract_hash"}
+        )
     if (tool_contract_id is None) != (tool_contract_hash is None):
         raise GovernanceError(
             "tool_contract_mismatch",
@@ -782,7 +844,12 @@ def _replay_grant(
         and existing.consumption_mode == consumption_mode
         and existing.tool_contract_version == tool_contract_version
         and existing.tool_contract_id == tool_contract_id
-        and existing.tool_contract_hash == tool_contract_hash
+        and (
+            existing.tool_contract_hash == tool_contract_hash
+            or tool_contract_hash_matches(
+                existing.tool_contract_hash, tool_contract_hash
+            )
+        )
         and existing.confirmation_ref == confirmation_ref
         and existing.approval_ref == approval_ref
         and existing.issued_by_service_identity_id is None
@@ -894,6 +961,8 @@ def _validate_subject_and_binding(
     capability: str,
     resource_scope: Mapping[str, Any],
     tool_contract_version: str,
+    tool_contract_id: str | None = None,
+    tool_contract_hash: str | None = None,
 ) -> dict[str, Any]:
     if grant.subject_id != principal.principal_id or grant.subject_type != principal.principal_type:
         raise GovernanceError("grant_scope_mismatch", context={"field": "subject"})
@@ -929,7 +998,21 @@ def _validate_subject_and_binding(
     if not scope_is_subset(requested, grant.resource_scope):
         raise GovernanceError("grant_scope_mismatch", context={"field": "resource_scope"})
     if tool_contract_version != grant.tool_contract_version:
-        raise GovernanceError("tool_contract_mismatch")
+        raise GovernanceError(
+            "tool_contract_mismatch", context={"field": "tool_contract_version"}
+        )
+    if tool_contract_id is not None and grant.tool_contract_id is not None:
+        if tool_contract_id != grant.tool_contract_id:
+            raise GovernanceError(
+                "tool_contract_mismatch", context={"field": "tool_contract_id"}
+            )
+    if tool_contract_hash is not None and grant.tool_contract_hash is not None:
+        if not tool_contract_hash_matches(
+            tool_contract_hash, grant.tool_contract_hash
+        ):
+            raise GovernanceError(
+                "tool_contract_mismatch", context={"field": "tool_contract_hash"}
+            )
     return requested
 
 
@@ -945,6 +1028,8 @@ def _consume_grant(
     call_id: str,
     resource_scope: Mapping[str, Any],
     tool_contract_version: str,
+    tool_contract_id: str | None = None,
+    tool_contract_hash: str | None = None,
     payload_hash: str | None = None,
     cost_units: float = 0.0,
     evidence_verifier: ApprovalEvidenceVerifier | None = None,
@@ -1049,6 +1134,8 @@ def _consume_grant(
             capability=capability,
             resource_scope=resource_scope,
             tool_contract_version=tool_contract_version,
+            tool_contract_id=tool_contract_id,
+            tool_contract_hash=tool_contract_hash,
         )
     except GovernanceError as exc:
         _deny_grant(
@@ -1575,6 +1662,8 @@ def grant_document(grant: ExecutionGrant) -> dict[str, Any]:
         document["tool_contract"] = {
             "catalog_id": grant.tool_contract_id,
             "version": grant.tool_contract_version,
-            "content_hash": grant.tool_contract_hash,
+            "content_hash": normalized_tool_contract_hash(
+                grant.tool_contract_hash
+            ),
         }
     return document
