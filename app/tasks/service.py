@@ -30,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1947,15 +1947,16 @@ def classify_necessity(
             # Cross-service natural-key check: never filter by service_id.
             op_stmt = select(BusinessOperation).where(
                 BusinessOperation.company_id == requester.company_id,
-                BusinessOperation.natural_business_key == natural_business_key,
+                or_(
+                    BusinessOperation.natural_business_key == natural_business_key,
+                    BusinessOperation.operation_key == operation_key,
+                ),
             )
         else:
             op_stmt = select(BusinessOperation).where(
                 BusinessOperation.company_id == requester.company_id,
                 BusinessOperation.operation_key == operation_key,
             )
-            if service_id is not None:
-                op_stmt = op_stmt.where(BusinessOperation.service_id == service_id)
         op_rows = list(
             session.scalars(
                 op_stmt.execution_options(populate_existing=True)
@@ -2310,6 +2311,7 @@ def submit_task(
     # Task -> TaskLease).
     locked_operation = None
     effective_call_role: str | None = None
+    derived_execution_payload: dict[str, Any] | None = None
     if request_record_id is not None:
         from app.plans.errors import PlanError
         from app.plans.service import validate_request_company
@@ -2330,6 +2332,7 @@ def submit_task(
     if business_operation_id is not None:
         from app.plans.errors import PlanError
         from app.plans.keys import (
+            EXCLUDED_FINGERPRINT_KEYS,
             build_layered_task_goal,
             canonical_operation_fingerprint,
         )
@@ -2344,7 +2347,7 @@ def submit_task(
                 session,
                 company_id=company_id,
                 operation_id=business_operation_id,
-                include_parent=(effective_call_role == "compensation"),
+                include_parent=True,
             )
         except PlanError as exc:
             code = (
@@ -2392,30 +2395,101 @@ def submit_task(
                 "compensation operation must be submitted with call_role='compensation'",
                 context={"operation_id": locked_operation.operation_id},
             )
+        elif (
+            effective_call_role == "primary_write"
+            and locked_operation.relation_kind == "replacement"
+            and (locked_parent is None or locked_parent.status != "superseded")
+        ):
+            raise TaskError(
+                "task_idempotency_conflict",
+                "replacement operation requires its parent operation to be superseded",
+                context={
+                    "operation_id": locked_operation.operation_id,
+                    "parent_status": (
+                        locked_parent.status if locked_parent is not None else None
+                    ),
+                },
+            )
 
         if effective_call_role in SIDE_EFFECT_CALL_ROLES:
-            source_mapping: Mapping[str, Any] | None = None
-            if business_content is not None:
-                source_mapping = business_content
-            elif payload is not None:
-                nested = payload.get("business_content")
-                source_mapping = nested if isinstance(nested, Mapping) else payload
-            if source_mapping is None:
+            if payload is None and business_content is None:
                 raise TaskError(
                     "required_input_missing",
                     "business_content or payload is required for side-effecting business operation submission",
                     context={"field": "payload"},
                 )
-            try:
-                _cleaned_sub, recomputed_fp = canonical_operation_fingerprint(
-                    source_mapping
-                )
-            except PlanError as exc:
-                raise TaskError(
-                    "required_input_missing",
-                    str(exc),
-                    context={"reason": exc.reason_code, **exc.context},
-                ) from exc
+            if payload is None:
+                assert business_content is not None
+                try:
+                    _cleaned_bc, recomputed_fp = canonical_operation_fingerprint(
+                        business_content
+                    )
+                except PlanError as exc:
+                    raise TaskError(
+                        "required_input_missing",
+                        str(exc),
+                        context={"reason": exc.reason_code, **exc.context},
+                    ) from exc
+                derived_execution_payload = dict(business_content)
+            else:
+                derived_execution_payload = dict(payload)
+                if "business_content" in derived_execution_payload:
+                    nested = derived_execution_payload["business_content"]
+                    if not isinstance(nested, Mapping):
+                        raise TaskError(
+                            "required_input_missing",
+                            "payload.business_content must be a mapping",
+                            context={"field": "payload.business_content"},
+                        )
+                    extra_keys = sorted(
+                        str(k)
+                        for k in derived_execution_payload
+                        if k != "business_content"
+                        and str(k) not in EXCLUDED_FINGERPRINT_KEYS
+                    )
+                    if extra_keys:
+                        raise TaskError(
+                            "task_idempotency_conflict",
+                            "payload contains non-metadata fields outside payload.business_content",
+                            context={
+                                "operation_id": locked_operation.operation_id,
+                                "reason": "business_content_extra_payload_fields",
+                                "fields": extra_keys,
+                            },
+                        )
+                    payload_source: Mapping[str, Any] = nested
+                else:
+                    payload_source = derived_execution_payload
+                try:
+                    _cleaned_sub, recomputed_fp = canonical_operation_fingerprint(
+                        payload_source
+                    )
+                except PlanError as exc:
+                    raise TaskError(
+                        "required_input_missing",
+                        str(exc),
+                        context={"reason": exc.reason_code, **exc.context},
+                    ) from exc
+                if business_content is not None:
+                    try:
+                        _cleaned_arg, arg_fp = canonical_operation_fingerprint(
+                            business_content
+                        )
+                    except PlanError as exc:
+                        raise TaskError(
+                            "required_input_missing",
+                            str(exc),
+                            context={"reason": exc.reason_code, **exc.context},
+                        ) from exc
+                    if arg_fp != recomputed_fp:
+                        raise TaskError(
+                            "task_idempotency_conflict",
+                            "business_content conflicts with execution payload",
+                            context={
+                                "operation_id": locked_operation.operation_id,
+                                "reason": "business_content_payload_mismatch",
+                            },
+                        )
             if recomputed_fp != locked_operation.operation_fingerprint:
                 raise TaskError(
                     "task_idempotency_conflict",
@@ -2462,15 +2536,19 @@ def submit_task(
             ) from exc
         goal_hash = payload_hash(normalized_goal)
 
-    execution_payload = dict(
-        payload
-        if payload is not None
-        else {
-            "goal": normalized_goal,
-            "resource_scope": scope,
-            "requested_capabilities": list(capabilities),
-            "execution_mode": execution_mode,
-        }
+    execution_payload = (
+        derived_execution_payload
+        if derived_execution_payload is not None
+        else dict(
+            payload
+            if payload is not None
+            else {
+                "goal": normalized_goal,
+                "resource_scope": scope,
+                "requested_capabilities": list(capabilities),
+                "execution_mode": execution_mode,
+            }
+        )
     )
     payload_hash_value = payload_hash(execution_payload)
     request_hash = _request_fingerprint(

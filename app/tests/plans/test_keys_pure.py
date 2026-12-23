@@ -139,6 +139,40 @@ def test_derive_operation_key_natural_and_generated() -> None:
     assert nat2 is None
     assert origin2 == "generated"
 
+    # Reusing an existing natural key as explicit_operation_key MUST preserve
+    # natural identity instead of downgrading to generated.
+    reused, reused_nat, reused_origin = derive_operation_key(
+        business_domain="finance",
+        action="voucher.create_draft",
+        explicit_operation_key="finance:voucher.create_draft:INV-2026-0001",
+    )
+    assert reused == "finance:voucher.create_draft:INV-2026-0001"
+    assert reused_nat == reused
+    assert reused_origin == "natural"
+
+    # Mismatched domain/action prefix or conflicting natural_id MUST fail closed.
+    for bad_kwargs in (
+        {
+            "business_domain": "finance",
+            "action": "voucher.create_draft",
+            "explicit_operation_key": "hr:voucher.create_draft:INV-1",
+        },
+        {
+            "business_domain": "finance",
+            "action": "voucher.create_draft",
+            "explicit_operation_key": "finance:voucher.create_draft:",
+        },
+        {
+            "business_domain": "finance",
+            "action": "voucher.create_draft",
+            "natural_id": "INV-1",
+            "explicit_operation_key": "finance:voucher.create_draft:INV-2",
+        },
+    ):
+        with pytest.raises(PlanError) as exc_info:
+            derive_operation_key(**bad_kwargs)
+        assert exc_info.value.reason_code == "invalid_business_operation"
+
     gen1, nat3, origin3 = derive_operation_key(
         business_domain="finance", action="voucher.create_draft"
     )

@@ -1017,3 +1017,495 @@ def test_submit_task_layered_dedup_exclusive_writer_state_machine_and_compensati
         )
     assert dup_comp.value.reason_code == "task_duplicate"
     session.rollback()
+
+
+def test_submit_task_payload_and_business_content_single_source_of_truth(
+    session: Session,
+) -> None:
+    """Finding 5034604270: persisted Task.payload cannot diverge from validated business_content."""
+    org, _other_org, policy, svc_a, _svc_b, _other_svc, requester, _req2, owner = _world(session)
+    registered_content = {"amount": 500, "currency": "CNY"}
+    op = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-PAYLOAD-1",
+        business_content=registered_content,
+    ).operation
+    session.commit()
+
+    # Case 1: business_content=500 + payload=600 -> rejected, no Task, slot stays open.
+    with pytest.raises(TaskError) as conflict_1:
+        task_service.submit_task(
+            session,
+            requester=requester,
+            owner=owner,
+            executor=requester,
+            idempotency_key="idem_pl_conflict_1",
+            goal=goal(summary="Conflict business_content vs payload"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            business_content=registered_content,
+            payload={"amount": 600, "currency": "CNY"},
+            business_operation_id=op.id,
+            call_role="primary_write",
+        )
+    assert conflict_1.value.reason_code == "task_idempotency_conflict"
+    session.rollback()
+
+    # Case 2: nested payload.business_content=500 + extra top-level amount=600 -> rejected.
+    with pytest.raises(TaskError) as conflict_2:
+        task_service.submit_task(
+            session,
+            requester=requester,
+            owner=owner,
+            executor=requester,
+            idempotency_key="idem_pl_conflict_2",
+            goal=goal(summary="Conflict extra top-level key"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload={"business_content": registered_content, "amount": 600},
+            business_operation_id=op.id,
+            call_role="primary_write",
+        )
+    assert conflict_2.value.reason_code == "task_idempotency_conflict"
+    session.rollback()
+
+    session.refresh(op)
+    assert op.status == "open" and op.active_writer_task_id is None
+    assert list_operation_tasks(session, company_id=org.company.id, operation_id=op.id) == []
+
+    # Case 3: only business_content supplied -> persisted Task.payload carries amount=500.
+    task = task_service.submit_task(
+        session,
+        requester=requester,
+        owner=owner,
+        executor=requester,
+        idempotency_key="idem_pl_only_bc",
+        goal=goal(summary="Only business_content"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_WRITE],
+        policy_set_id=policy.policy_set_id,
+        business_content=registered_content,
+        business_operation_id=op.id,
+        call_role="primary_write",
+    )
+    session.commit()
+    assert task.payload == registered_content
+    session.refresh(op)
+    assert op.status == "in_flight" and op.active_writer_task_id == task.task_id
+
+
+def test_explicit_operation_key_reuse_preserves_natural_identity_across_services(
+    engine: Engine, session: Session
+) -> None:
+    """Finding 5034604282: passing A's operation_key as explicit_operation_key on B keeps natural identity."""
+    org, _other_org, policy, svc_a, svc_b, _other_svc, req1, req2, owner = _world(session)
+    content = {"amount": 800, "currency": "CNY"}
+
+    op_a = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-REUSE-1",
+        business_content=content,
+    ).operation
+    session.commit()
+    assert op_a.key_origin == "natural"
+
+    # Mismatched prefix fails closed.
+    with pytest.raises(PlanError) as bad_prefix:
+        register_or_resolve_business_operation(
+            session,
+            company_id=org.company.id,
+            service_id=svc_b,
+            business_domain="hr",
+            action="draft.create",
+            explicit_operation_key=op_a.operation_key,
+            business_content=content,
+        )
+    assert bad_prefix.value.reason_code == "invalid_business_operation"
+    session.rollback()
+
+    # Service B passes A's returned operation_key as explicit_operation_key:
+    # natural identity MUST be preserved and cross-service single-writer enforced.
+    op_b = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_b,
+        business_domain="finance",
+        action="draft.create",
+        explicit_operation_key=op_a.operation_key,
+        business_content=content,
+    ).operation
+    session.commit()
+    assert op_b.operation_key == op_a.operation_key
+    assert op_b.natural_business_key == op_a.natural_business_key
+    assert op_b.key_origin == "natural"
+
+    # Service A claims the writer slot.
+    task_a = task_service.submit_task(
+        session,
+        requester=req1,
+        owner=owner,
+        executor=req1,
+        idempotency_key="idem_reuse_a",
+        goal=goal(summary="Service A writer"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_WRITE],
+        policy_set_id=policy.policy_set_id,
+        payload=content,
+        business_operation_id=op_a.id,
+        call_role="primary_write",
+    )
+    session.commit()
+
+    # Service B MUST be rejected while A holds the writer slot.
+    with pytest.raises(TaskError) as dup_b:
+        task_service.submit_task(
+            session,
+            requester=req2,
+            owner=owner,
+            executor=req2,
+            idempotency_key="idem_reuse_b",
+            goal=goal(summary="Service B writer"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_B_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=content,
+            business_operation_id=op_b.id,
+            call_role="primary_write",
+        )
+    assert dup_b.value.reason_code == "task_duplicate"
+    assert dup_b.value.context["existing_task_id"] == task_a.task_id
+    session.rollback()
+
+    # Also verify cross-service reuse when a generated key (biz_...) is passed to B.
+    gen_a = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="memo.create",
+        business_content={"note": "single"},
+    ).operation
+    gen_b = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_b,
+        business_domain="finance",
+        action="memo.create",
+        explicit_operation_key=gen_a.operation_key,
+        business_content={"note": "single"},
+    ).operation
+    session.commit()
+    task_gen_a = task_service.submit_task(
+        session,
+        requester=req1,
+        owner=owner,
+        executor=req1,
+        idempotency_key="idem_gen_reuse_a",
+        goal=goal(summary="Gen A"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_WRITE],
+        policy_set_id=policy.policy_set_id,
+        payload={"note": "single"},
+        business_operation_id=gen_a.id,
+        call_role="primary_write",
+    )
+    session.commit()
+    with pytest.raises(TaskError) as gen_dup_b:
+        task_service.submit_task(
+            session,
+            requester=req2,
+            owner=owner,
+            executor=req2,
+            idempotency_key="idem_gen_reuse_b",
+            goal=goal(summary="Gen B"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_B_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload={"note": "single"},
+            business_operation_id=gen_b.id,
+            call_role="primary_write",
+        )
+    assert gen_dup_b.value.reason_code == "task_duplicate"
+    assert gen_dup_b.value.context["existing_task_id"] == task_gen_a.task_id
+    session.rollback()
+
+
+def test_replacement_supersedes_parent_and_rejects_inflight_or_unknown(
+    session: Session,
+) -> None:
+    """Finding 5034604296: replacement atomically supersedes parent and rejects in_flight/unknown."""
+    org, _other_org, policy, svc_a, _svc_b, _other_svc, req1, req2, owner = _world(session)
+
+    # 1) Replacing an in_flight or unknown parent MUST fail closed.
+    inflight_content = {"amount": 400, "currency": "CNY"}
+    op_active = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-REP-ACTIVE",
+        business_content=inflight_content,
+    ).operation
+    active_task = task_service.submit_task(
+        session,
+        requester=req1,
+        owner=owner,
+        executor=req1,
+        idempotency_key="idem_rep_active_1",
+        goal=goal(summary="Active op"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_WRITE],
+        policy_set_id=policy.policy_set_id,
+        payload=inflight_content,
+        business_operation_id=op_active.id,
+        call_role="primary_write",
+    )
+    session.commit()
+
+    with pytest.raises(PlanError) as rep_in_flight:
+        register_or_resolve_business_operation(
+            session,
+            company_id=org.company.id,
+            service_id=svc_a,
+            business_domain="finance",
+            action="draft.create",
+            natural_id="INV-REP-ACTIVE-V2",
+            business_content={"amount": 450, "currency": "CNY"},
+            parent_operation_id=op_active.id,
+            relation_kind="replacement",
+        )
+    assert rep_in_flight.value.reason_code == "business_operation_in_flight"
+    session.rollback()
+
+    release_operation_writer(
+        session,
+        company_id=org.company.id,
+        operation_id=op_active.id,
+        task_id=active_task.task_id,
+        outcome_status="unknown",
+    )
+    session.commit()
+    with pytest.raises(PlanError) as rep_unknown:
+        register_or_resolve_business_operation(
+            session,
+            company_id=org.company.id,
+            service_id=svc_a,
+            business_domain="finance",
+            action="draft.create",
+            natural_id="INV-REP-ACTIVE-V2",
+            business_content={"amount": 450, "currency": "CNY"},
+            parent_operation_id=op_active.id,
+            relation_kind="replacement",
+        )
+    assert rep_unknown.value.reason_code == "business_operation_unknown"
+    session.rollback()
+
+    # 2) Replacing an open parent atomically transitions parent to superseded,
+    # blocking old op writes while allowing the replacement to claim its slot.
+    old_content = {"amount": 300, "currency": "CNY"}
+    rep_content = {"amount": 350, "currency": "CNY"}
+    old_op = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-REP-OPEN-V1",
+        business_content=old_content,
+    ).operation
+    rep_op = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-REP-OPEN-V2",
+        business_content=rep_content,
+        parent_operation_id=old_op.id,
+        relation_kind="replacement",
+    ).operation
+    session.commit()
+
+    session.refresh(old_op)
+    assert old_op.status == "superseded"
+    assert old_op.active_writer_task_id is None
+
+    # Idempotent replay of the replacement succeeds even though parent is now superseded.
+    rep_replay = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-REP-OPEN-V2",
+        business_content=rep_content,
+        parent_operation_id=old_op.id,
+        relation_kind="replacement",
+    )
+    assert rep_replay.created is False
+    assert rep_replay.operation.id == rep_op.id
+
+    # Old operation can NO LONGER claim a writer slot.
+    with pytest.raises(TaskError) as old_retry:
+        task_service.submit_task(
+            session,
+            requester=req1,
+            owner=owner,
+            executor=req1,
+            idempotency_key="idem_rep_old_retry",
+            goal=goal(summary="Old op retry after replacement"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=old_content,
+            business_operation_id=old_op.id,
+            call_role="primary_write",
+        )
+    assert old_retry.value.reason_code == "task_idempotency_conflict"
+    session.rollback()
+
+    # Replacement claims its own writer slot cleanly.
+    rep_task = task_service.submit_task(
+        session,
+        requester=req2,
+        owner=owner,
+        executor=req2,
+        idempotency_key="idem_rep_new_write",
+        goal=goal(summary="Replacement write"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_WRITE],
+        policy_set_id=policy.policy_set_id,
+        payload=rep_content,
+        business_operation_id=rep_op.id,
+        call_role="primary_write",
+    )
+    session.commit()
+    session.refresh(rep_op)
+    assert rep_op.status == "in_flight" and rep_op.active_writer_task_id == rep_task.task_id
+
+
+def test_concurrent_compensation_replay_and_submit_no_deadlock(
+    engine: Engine, session: Session
+) -> None:
+    """Finding 5034604309: replaying compensation registration concurrently with submit cannot deadlock."""
+    org, _other_org, policy, svc_a, _svc_b, _other_svc, req1, req2, owner = _world(session)
+    parent_content = {"amount": 650, "currency": "CNY"}
+    parent_op = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-DL-PARENT",
+        business_content=parent_content,
+    ).operation
+    parent_task = task_service.submit_task(
+        session,
+        requester=req1,
+        owner=owner,
+        executor=req1,
+        idempotency_key="idem_dl_parent",
+        goal=goal(summary="Parent op"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_WRITE],
+        policy_set_id=policy.policy_set_id,
+        payload=parent_content,
+        business_operation_id=parent_op.id,
+        call_role="primary_write",
+    )
+    release_operation_writer(
+        session,
+        company_id=org.company.id,
+        operation_id=parent_op.id,
+        task_id=parent_task.task_id,
+        outcome_status="succeeded",
+    )
+    comp_content = {"reverses": parent_op.operation_id, "amount": 650, "currency": "CNY"}
+    comp_op = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.reverse",
+        natural_id="INV-DL-COMP-1",
+        business_content=comp_content,
+        parent_operation_id=parent_op.id,
+        relation_kind="compensation",
+    ).operation
+    session.commit()
+
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+    outcomes: list[str] = []
+    lock = threading.Lock()
+
+    def _replay_comp() -> None:
+        with Session(engine) as s:
+            try:
+                barrier.wait(timeout=5)
+                res = register_or_resolve_business_operation(
+                    s,
+                    company_id=org.company.id,
+                    service_id=svc_a,
+                    business_domain="finance",
+                    action="draft.reverse",
+                    natural_id="INV-DL-COMP-1",
+                    business_content=comp_content,
+                    parent_operation_id=parent_op.id,
+                    relation_kind="compensation",
+                )
+                s.commit()
+                with lock:
+                    outcomes.append(f"replay:{res.created}")
+            except Exception as exc:  # noqa: BLE001
+                s.rollback()
+                with lock:
+                    errors.append(exc)
+
+    def _submit_comp() -> None:
+        with Session(engine) as s:
+            try:
+                barrier.wait(timeout=5)
+                t = task_service.submit_task(
+                    s,
+                    requester=req2,
+                    owner=owner,
+                    executor=req2,
+                    idempotency_key="idem_dl_comp_submit",
+                    goal=goal(summary="Submit comp concurrently"),
+                    resource_scope=scope(),
+                    requested_capabilities=[SVC_A_WRITE],
+                    policy_set_id=policy.policy_set_id,
+                    payload=comp_content,
+                    business_operation_id=comp_op.id,
+                    call_role="compensation",
+                )
+                s.commit()
+                with lock:
+                    outcomes.append(f"submit:{t.task_id}")
+            except Exception as exc:  # noqa: BLE001
+                s.rollback()
+                with lock:
+                    errors.append(exc)
+
+    t1 = threading.Thread(target=_replay_comp)
+    t2 = threading.Thread(target=_submit_comp)
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+
+    assert errors == [], errors
+    assert any(item == "replay:False" for item in outcomes), outcomes
+    assert any(item.startswith("submit:") for item in outcomes), outcomes

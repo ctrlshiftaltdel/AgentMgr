@@ -180,14 +180,27 @@ def derive_operation_key(
         )
 
     nat = natural_id.strip() if isinstance(natural_id, str) else ""
+    expected_prefix = f"{domain}:{act}:"
     if nat:
-        natural_key = f"{domain}:{act}:{nat}"
+        natural_key = f"{expected_prefix}{nat}"
         if len(natural_key) > 255:
             raise PlanError(
                 "invalid_business_operation",
                 "derived natural_business_key exceeds 255 characters",
                 context={"field": "natural_id"},
             )
+        if explicit_operation_key is not None:
+            explicit = (
+                explicit_operation_key.strip()
+                if isinstance(explicit_operation_key, str)
+                else ""
+            )
+            if explicit != natural_key:
+                raise PlanError(
+                    "invalid_business_operation",
+                    "explicit_operation_key does not match derived natural_business_key",
+                    context={"field": "explicit_operation_key"},
+                )
         return natural_key, natural_key, "natural"
 
     if explicit_operation_key is not None:
@@ -200,6 +213,20 @@ def derive_operation_key(
             raise PlanError(
                 "invalid_business_operation",
                 "explicit_operation_key must be 1..255 characters",
+                context={"field": "explicit_operation_key"},
+            )
+        if explicit.startswith(expected_prefix):
+            if not explicit[len(expected_prefix) :]:
+                raise PlanError(
+                    "invalid_business_operation",
+                    "explicit_operation_key natural suffix must not be empty",
+                    context={"field": "explicit_operation_key"},
+                )
+            return explicit, explicit, "natural"
+        if ":" in explicit:
+            raise PlanError(
+                "invalid_business_operation",
+                "explicit_operation_key domain or action prefix does not match",
                 context={"field": "explicit_operation_key"},
             )
         return explicit, None, "generated"
