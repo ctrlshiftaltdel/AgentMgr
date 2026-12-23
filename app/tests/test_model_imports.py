@@ -40,6 +40,7 @@ MODEL_MODULES: tuple[str, ...] = (
     "app.audit.models",
     "app.db.models",
     "app.db.models.organization",
+    "app.dispatch.catalog.models",
     "app.documents.models",
     "app.expense.models",
     "app.governance.models",

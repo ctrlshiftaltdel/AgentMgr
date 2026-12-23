@@ -77,6 +77,13 @@ import app.governance.models  # noqa: E402,F401
 # workflow instances.
 import app.tasks.models  # noqa: E402,F401
 
+# Dispatch-catalog models (service modules, capabilities, applicable-company
+# links) live in their own package; importing them here registers them on
+# Base.metadata so ``alembic check`` / autogenerate can see them.  Imported
+# after organisation/identity/governance models because the tables reference
+# ``companies`` and ``employees``.
+import app.dispatch.catalog.models  # noqa: E402,F401
+
 config = context.config
 
 if config.config_file_name is not None:
