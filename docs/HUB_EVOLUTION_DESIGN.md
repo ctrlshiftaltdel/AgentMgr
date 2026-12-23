@@ -26,7 +26,7 @@ AgentMgr 管理必要性、优先级、责任人、权限、计划、审批、�
 | --- | --- | --- |
 | B1 客户端入口 | [MCP 工具](../app/api/mcp/server.py)与 [REST 提交模型](../app/api/rest/models.py)共用应用服务。现有八个工具中，提交固定为单能力、`advisory` | 保持既有参数、错误码和权限语义。另增 `hub.*` 工具及对等 REST 操作 |
 | 渠道与身份 | [Task Intake](../app/tasks/intake.py)已有动作注册表、渠道绑定和事件去重。微信 B1 的自由文本尚不能直接建单。[现有认证](../app/api/deps.py)仍使用过渡性的共享内部令牌 | 复用可信受理入口，保留 `app/intake/` 的报销解析职责。Hub 入口另行使用数据库托管的 Opaque Token（见 §4.2） |
-| 治理与执行 | [PDP](../app/governance/pdp.py)评估单项能力，[PEP](../app/governance/pep.py)复核授权，[任务服务](../app/tasks/service.py)绑定审批与 Grant。[RuntimeDispatcher](../app/tasks/execution.py)及 `app/runtime/` 仅服务于原 `managed_execution` 路线 | **废止** `managed_execution`（Hermes/Rakazo Runtime Adapter）路线，冻结既有代码待后续清理。统一改为服务目录 + 统一受控派发器驱动；修复下方 4 项现存债务 |
+| 治理与执行 | [PDP](../app/governance/pdp.py)评估单项能力，[PEP](../app/governance/pep.py)复核授权，[任务服务](../app/tasks/service.py)绑定审批与 Grant。[RuntimeDispatcher](../app/tasks/execution.py)及 `app/runtime/` 仅服务于原 `managed_execution` 路线 | **废止** `managed_execution`（Hermes/Rakazo Runtime Adapter）路线，冻结既有代码待后续清理。统一改为服务目录 + 统一受控派发器驱动 |
 | Nextcloud B2 | [连接器](../app/tasks/connectors/nextcloud.py)、[受信页面](../app/api/admin_governance.py)、写门禁与加固 #133/#144、通知 #154、[部署模板](operations/nextcloud-gateway.md) #157 已交付 | #171 验证资源接力。#117–#119 负责受控切换、试点与真实验收，原同源上线暂停 |
 | 工作流与审计 | [Outbox 模型](../app/workflow/models.py)、[服务](../app/workflow/service.py)和[追加式审计](../app/audit/models.py)可复用，但 Outbox 缺乏处理租约崩溃回收且审计保护依赖数据库角色分离 | 增补 `locked_by` / `lease_expires_at` 租约回收、分层事件路由、多渠道去重与证据关联。按[部署要求](DEPLOYMENT-REQUIREMENTS.md)验证应用角色权限 |
 
@@ -45,7 +45,7 @@ AgentMgr 管理必要性、优先级、责任人、权限、计划、审批、�
 | 编排 | 将需求转为计划与单步任务，管理依赖、取消、恢复及结果证据。 |
 | 执行 | 经统一连接器调用内部 Agent、业务 API 或上游 MCP。具体实现仅由装配层注册，核心层依赖契约。 |
 
-**工具发布。** 候选原生工具按阶段开放，先提供 `hub.services.list`、`hub.capabilities.search`，再提供 `hub.requests.submit`、`hub.requests.get`、`hub.tasks.list`、`hub.tasks.get`、`hub.tasks.cancel`、`hub.results.get`，计划能力就绪后提供 `hub.plans.get`。这些名称待契约冻结。审批和高风险确认不得委托给调用模型。
+**工具发布。** 候选原生工具按阶段开放，先提供 `hub.services.list`、`hub.capabilities.search`，再提供 `hub.requests.submit`、`hub.requests.get`、`hub.requests.provide_input`、`hub.requests.cancel`、`hub.tasks.list`、`hub.tasks.get`、`hub.tasks.cancel`、`hub.results.get`，计划能力就绪后提供 `hub.plans.get`。这些名称待契约冻结。审批和高风险确认不得委托给调用模型。
 
 动态工具采用服务命名空间，例如 `nextcloud.files.search`、`finance.expenses.submit`。发布白名单与当前企业、员工权限、令牌范围、渠道、执行环境和服务状态取交集。发现时过滤，调用时重新解析目录并复核，不能凭缓存或直接猜测工具名执行。写操作统一进入任务治理链。停用时阻止新调用，对在途操作保留证据并对账。模块故障只影响相关能力和依赖步骤。
 
@@ -94,19 +94,32 @@ flowchart TD
 | 治理属性 | 风险等级、副作用类型、所需 RBAC 权限、确认与审批要求、数据分类与字段来源 |
 | 边界与恢复 | 验证器与对账方法、幂等键支持、是否存在直连绕行路径及剩余风险说明 |
 
-- **核心安全不变量**：每项声明的能力必须经过**技术验证**（Schema、出口白名单、认证与对账契约、锁定契约哈希）与**人工治理审批**（风险、权限、门禁与绕行风险）后才可发布启用。未发布、已停用或契约漂移的能力默认拒绝（fail closed）。
+- **核心安全不变量**：每项声明的能力必须经过**技术验证**（Schema、网络出口或内部适配器白名单、认证与对账契约、锁定契约哈希）与**人工治理审批**（风险、权限、门禁与绕行风险）后才可发布启用。未发布、已停用或契约漂移的能力默认拒绝（fail closed）。
 - **诚实边界声明**：无后台执行器或存在直连绕行路径（如 Nextcloud 的 WebDAV/OCS）时，必须在该能力契约和结果中如实标明剩余风险，不虚报强制治理。
 - **过渡兼容**：B1 继续沿用 `advisory`。过渡期内，具备相应边界的在线及后台资源调用沿用 `governed_resource_access`，另存经服务端批准的驱动形态。历史 `execution_mode`、策略、决策及 Grant 保持可读，未经明确映射的旧契约不得执行。
 - **禁止自动降级**：对仍要求 `requires_managed_execution` 或已产生 `managed_execution_required` 决策的动作，未证明等效隔离、出口限制、可停止性和审计能力时拒绝新派发。即使已有同名 MCP 工具也不得直接改派。替代服务通过技术验证和人工审批后，按新策略重新决策、签发新 Grant。既有 RuntimeDispatcher 冻结维护，清点并处置在途任务后再独立移除。
+
+#### 目录与驱动契约（#167、#171）
+
+`dispatch_services` 及关联能力记录是 Hub 发布、发现、停用与版本选择的权威来源。`nextcloud_catalog` 保留 B2 专属工具契约和映射，不独立授予 Hub 调用权。#171 将经核验的条目映射到统一目录，资源策略和 ACL 仍可拒绝调用。兼容 B2 维持原有校验。
+
+| 驱动 | 发布前校验 |
+| --- | --- |
+| `internal_in_process` | 新增同名传输类型，仅接受代码预注册的适配器标识、操作及版本。禁止数据库指定导入路径、HTTP 模板、网络端点或出口策略。进程内执行不获得网络调用资格 |
+| `http_template`、`mcp_streamable_http` | 保留既有传输、模板、端点、认证、出口与 SSRF 校验，禁止混用内部标识绕过验证 |
+
+#167 以新增迁移同步模型、声明校验、摘要和 `resolve_tool_contract()`。保持旧单门禁含义，新增双门禁声明 `confirm_and_approve` 表示两者缺一不可，顺序由任务绑定的策略版本决定。旧策略无法表达新要求时拒绝发布或执行。内部契约也要经过技术验证、人工审批与版本锁定。
+
+显式映射示例为 `nextcloud.files.search` → `files_search`。按企业、服务、能力、Hub 工具名与契约版本锁定唯一上游原名和映射版本，纳入目录契约摘要。禁止按前缀推断。预览、决策与执行均校验同一映射。B2 按 ADR-011 用上游原名及完整调用参数生成 `payload_hash`，Hub 原样引用，审计关联双名和版本。映射漂移时停止派发，重新预览、评估和授权。
 
 ### 2.2 Hub 接口与可选 Analyzer
 
 | 拟新增操作 | 契约 |
 | --- | --- |
-| `hub.dispatch_request` | 接收请求幂等键和结构化动作或计划提案，Phase 5 再开放自然语言。立即返回 `request_id`、当前状态及可用的 `plan_id`、`task_id`、待答问题或下一步指引 |
-| `hub.get_request` | 按参与关系和组织边界返回计划版本、各步进度、用户可见的证据和待办。无权查看的字段不返回 |
-| `hub.provide_input` | 按 `ClarificationQuestion` 编号、请求版本和允许字段白名单补充资料，统一处理计划级澄清（建 Task 前）与任务级澄清（Task 处于 `awaiting_clarification`，走 T11）。不能借此跳过审批或确认 |
-| `hub.cancel_request` | 持久化取消请求，停止安排后续步骤，返回已发生的副作用和仍待核对的调用 |
+| `hub.requests.submit` | 接收请求幂等键和结构化动作或计划提案，Phase 5 再开放自然语言。立即返回 `request_id`、当前状态及可用的 `plan_id`、`task_id`、待答问题或下一步指引 |
+| `hub.requests.get` | 按参与关系和组织边界返回计划版本、各步进度、用户可见的证据和待办。无权查看的字段不返回 |
+| `hub.requests.provide_input` | 按 `ClarificationQuestion` 编号、请求版本和允许字段白名单补充资料，统一处理计划级澄清（建 Task 前）与任务级澄清（Task 处于 `awaiting_clarification`，走 T11）。不能借此跳过审批或确认 |
+| `hub.requests.cancel` | 持久化取消请求，停止安排后续步骤，返回已发生的副作用和仍待核对的调用 |
 
 MCP 和 REST 共享处理逻辑、授权和幂等规则。保留 `governance.request_confirmation` 的请求语义和 `governance.request_approval` 的查询语义。等待人工决定期间释放 HTTP 请求和数据库事务。客户端断开连接不触发业务取消。
 
@@ -288,7 +301,7 @@ evaluated ──T08──▶ queued
 
 - **审批与驳回**：由目录解析具备业务权限的独立审批人。受信页面重新认证，校验防重放和跨站请求保护。拒绝、撤权或无合格审批人时停止推进。
 - **澄清与确认**：澄清按 §2.2 问题契约执行，确认按 §3.4 的策略版本处理。微信消息、工具返回的 `confirm` 标记以及登录成功均不能代替人类决定。
-- **Web 确认渠道绑定（Phase 3 耦合点）**：`app/tasks/service.py::web_channel_binding_for_task()` 当前对所有 `sla.confirmation_channel == "web"` 的任务硬编码要求唯一且已核验的 `nextcloud` 员工绑定；Phase 3 扩展 Hub 受信页面时须按服务/认证来源抽象解耦，同时不得破坏既有 Nextcloud B2 精确匹配契约。
+- **Web 确认渠道绑定（P1H-A #174）**：`app/tasks/service.py::web_channel_binding_for_task()` 当前对所有 `sla.confirmation_channel == "web"` 的任务硬编码要求唯一且已核验的 `nextcloud` 员工绑定；P1H-3 前按服务与认证来源分派，同时不得破坏既有 Nextcloud B2 精确匹配契约。
 - **Outbox 租约与事件分层**：为 `outbox_events` 和 `notifications` 增补 `locked_by` 与 `lease_expires_at` 租约字段及崩溃超时回收（修复现存 `processing` 崩溃永久卡死缺陷）；按事件、收件人与多渠道去重并记录重试次数与投递结果。明确拆分**仅留审计的高频内部状态事件**（如 `worker.leased`、`task.evaluated`）与**进入 Outbox 异步投递的业务/用户通知事件**，避免队列膨胀。发送前复核绑定与可见性，审批人和发起人使用不同摘要，证据链接打开时重新鉴权。
 - **通知失败**：客户端始终可按请求号查询。微信和 Webhook 尽力投递，失败仅重试通知，超限转人工。回调核验来源、时效、事件编号和调用归属，重复或乱序事件不得重复推进计划。
 
@@ -387,7 +400,7 @@ Phase 0 独立于产品开发。Phase 1A–1D 按顺序补齐可信执行所需�
 | 1D · 幂等与历史兼容 | 落地请求键、业务键、内容摘要、任务目标与兼容映射，验证数据迁移回退 | 同键同内容去重，同键异内容报冲突。跨渠道重复、跨期新单、改版和补偿可区分。旧 B1、B2 接口及历史证据可读 |
 | 1H · 独立入口与模块验证 | 与 1D 并行建设入口和目录，防重就绪后开放受控提交 | §1.3 独立性验收通过，资源接力失败时不派发。真实切换另行批准 |
 | 2 · 单步执行与恢复 | 复用 B2 基线与测试替身，贯通两种租约、调用意图、T55 证据与 T65 守卫 | 旧 B1 拒绝多能力提交。无授权零写入，旧代次不能写结果。§7.1 执行与恢复用例通过，替身与真实环境证据分开记录 |
-| 3 · 门禁、页面与 Outbox | 同步迁移 ADR-011、PDP、状态机、受信页面、澄清、确认重签及 Outbox 租约 | 新旧任务各按绑定顺序执行。重签并发不产生双确认，旧 Grant 无效。通知执行器崩溃可回收且不增加业务写入。扩展 Hub 受信页面前须将 `app/tasks/service.py::web_channel_binding_for_task()` 从 Nextcloud 专属绑定抽象为按服务/认证来源分发，并保留既有 Nextcloud B2 精确匹配契约 |
+| 3 · 门禁、页面与 Outbox | 同步迁移 ADR-011、PDP、状态机、受信页面、澄清、确认重签及 Outbox 租约 | 新旧任务各按绑定顺序执行。重签并发不产生双确认，旧 Grant 无效。通知执行器崩溃可回收且不增加业务写入。复用 #174 的独立人类认证及渠道分派，回归 B2 精确匹配 |
 | 4 · 跨系统计划与在线接力 | 实现静态 DAG、10 步上限、锁序、预算、改版阻断、不可变输出与两阶段在线接力 | §5.3 全流程和 §7.1 在线接力用例通过。取消及改版不重做归档，未知结果阻断冲突写入，补偿需独立授权 |
 | 5 · 可选自然语言入口 | 启用 Analyzer、统一模型接口、字段白名单与歧义澄清 | 等价结构化请求与自然语言提案通过相同策略检查；提示注入、越权提案、超时、缺字段不触发未授权调用；**模型出站载荷拦截负向测试通过**（断言原始附件、OCR 全文、凭据与禁止字段不出现在模型请求中）；关闭模型后结构化入口可用 |
 
@@ -409,4 +422,4 @@ Phase 0 独立于产品开发。Phase 1A–1D 按顺序补齐可信执行所需�
 
 上线按服务模块、能力、组织和用户逐步开放。出现越权、重复写入、契约漂移或证据丢失时，先停用相关服务模块和新增派发，保留查询、审计与在途对账。回退程序版本前确认旧版本不会领取新任务。已经发生的外部写入须逐笔核对，数据库回滚不能撤销外部业务效果。
 
-**首个产品里程碑是单个员工完成一次可追溯的 Nextcloud 文件操作。** 员工能看到将要写入什么、用谁的权限执行、操作是否完成，并能在失败后安全地继续。跨系统编排和自然语言入口建立在这条链路之上。
+**首个中枢里程碑**是零 Nextcloud 配置下经独立人类审批完成内部业务闭环（#170）。**首个外部资源里程碑**是通过独立入口完成一次可追溯的 Nextcloud 文件操作（#119）。 员工能看到将要写入什么、用谁的权限执行、操作是否完成，并能在失败后安全地继续。外部试点不阻塞独立中枢的后续开发。
