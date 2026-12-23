@@ -403,6 +403,45 @@ class Task(TimestampMixin, Base):
         DateTime(timezone=True), nullable=True
     )
 
+    @property
+    def tool_contract_binding(self) -> dict[str, Any] | None:
+        """Catalog contract binding persisted in the task result document.
+
+        ``P1B-2`` intentionally adds no database migration; the authoritative
+        binding lives in the existing JSONB ``result`` document and is checked
+        against the published service catalog on every gate.
+        """
+
+        result = self.result if isinstance(self.result, dict) else {}
+        binding = result.get("tool_contract")
+        if not isinstance(binding, dict):
+            return None
+        return dict(binding)
+
+    @property
+    def tool_contract_id(self) -> str | None:
+        binding = self.tool_contract_binding or {}
+        value = binding.get("tool_contract_id")
+        return value if isinstance(value, str) else None
+
+    @property
+    def tool_contract_version(self) -> str | None:
+        binding = self.tool_contract_binding or {}
+        value = binding.get("tool_contract_version")
+        return value if isinstance(value, str) else None
+
+    @property
+    def tool_contract_hash(self) -> str | None:
+        binding = self.tool_contract_binding or {}
+        value = binding.get("tool_contract_hash")
+        return value if isinstance(value, str) else None
+
+    @property
+    def risk(self) -> str | None:
+        result = self.result if isinstance(self.result, dict) else {}
+        value = result.get("risk")
+        return value if isinstance(value, str) else None
+
     __table_args__ = (
         UniqueConstraint(
             "requester_principal_id",

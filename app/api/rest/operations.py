@@ -49,8 +49,13 @@ from app.governance.principal import (
     GovernancePrincipal,
     audit_actor_id,
 )
+from app.governance.tool_contract import FAIL_CLOSED_UNKNOWN_RISK
 from app.identity.approver_resolution import resolve_approver
 from app.tasks import service as task_service
+from app.tasks.contracts import (
+    resolve_capability_contract,
+    resolve_task_contract,
+)
 from app.tasks.errors import TaskError
 from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskConfirmation
 from app.tasks.service import (
@@ -129,6 +134,8 @@ def _task_summary(task: Task) -> dict[str, Any]:
         "decision_type": task.decision_type,
         "decision_revision": task.decision_revision,
         "summary": task.summary,
+        "risk": task.risk,
+        "tool_contract": task.tool_contract_binding,
         "requested_capabilities": list(task.requested_capabilities or []),
         "record_completeness": task.record_completeness,
         "is_terminal": task.state in TASK_TERMINAL_STATES,
@@ -150,6 +157,8 @@ def _decision_summary(decision: Any) -> dict[str, Any]:
         "policy_version": (decision.policy_version or {}).get("version"),
         "execution_mode": constraints.get("execution_mode"),
         "resource_scope": constraints.get("resource_scope"),
+        "risk": constraints.get("risk"),
+        "tool_contract": constraints.get("tool_contract"),
         "task_id": (decision.task_ref or {}).get("task_id"),
         "task_revision": (decision.task_ref or {}).get("task_revision"),
         "expires_at": decision.expires_at,
@@ -266,8 +275,12 @@ def evaluate_task(
     """
     _rate_limit(OPERATION_EVALUATE, actor)
     task: Task | None = None
+    contract = None
     if request.task_id is not None:
         task = _load_authorized_task(session, request.task_id, actor)
+        contract = resolve_task_contract(
+            session, task, capability=request.capability
+        )
         scope: Mapping[str, Any] | None = task.resource_scope
         execution_mode = task.execution_mode
         task_revision = task.state_revision
@@ -293,7 +306,18 @@ def evaluate_task(
         policy_set_id = DEFAULT_POLICY_SET_ID
         policy_version = None
         evidence_verifier = DENY_ALL_EVIDENCE
+        try:
+            contract = resolve_capability_contract(
+                session,
+                company_id=actor.governance.company_id,
+                capability=request.capability,
+            )
+        except TaskError:
+            contract = None
 
+    risk = (
+        contract.risk if contract is not None else FAIL_CLOSED_UNKNOWN_RISK
+    )
     decision = governance_service.evaluate(
         session,
         EvaluationRequest(
@@ -305,7 +329,16 @@ def evaluate_task(
             resource_scope=scope,
             priority=priority,
             execution_mode=execution_mode,
-            risk="low",
+            risk=risk,
+            tool_contract_id=(
+                contract.tool_contract_id if contract is not None else None
+            ),
+            tool_contract_version=(
+                contract.tool_contract_version if contract is not None else None
+            ),
+            tool_contract_hash=(
+                contract.tool_contract_hash if contract is not None else None
+            ),
             payload_hash=payload_hash,
             policy_set_id=policy_set_id,
             policy_version=policy_version,

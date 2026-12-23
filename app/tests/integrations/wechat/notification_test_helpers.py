@@ -27,6 +27,7 @@ from app.integrations.wechat.notification_content import (
 from app.security.approval.links import trusted_decision_path
 from app.tasks.models import Task
 from app.tasks.service import submit_task
+from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.governance.helpers import (
     make_org,
     publish_policy,
@@ -83,6 +84,12 @@ def make_notification_task_world(session: Session) -> NotificationTaskWorld:
     """Create an org + default policy + resolved principals (committed)."""
     org = make_org(session)
     policy = publish_policy(session, org)
+    publish_catalog_capabilities(
+        session,
+        company_id=org.company.id,
+        approver_employee_id=org.admin.id,
+        capabilities=(READ_CAPABILITY,),
+    )
     requester = resolve_employee_principal(session, employee_id=org.employee.id)
     owner = resolve_employee_principal(session, employee_id=org.manager.id)
     executor = resolve_employee_principal(session, employee_id=org.employee.id)

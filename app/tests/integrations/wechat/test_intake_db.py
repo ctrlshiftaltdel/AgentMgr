@@ -40,6 +40,7 @@ from app.tasks.intake import (
     submit_action,
 )
 from app.tasks.models import Task
+from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.governance.helpers import (
     Org,
     PolicyContext,
@@ -120,6 +121,12 @@ def session(engine: Engine) -> Iterator[Session]:
 @pytest.fixture()
 def org(session: Session) -> Org:
     built = make_org(session)
+    publish_catalog_capabilities(
+        session,
+        company_id=built.company.id,
+        approver_employee_id=built.admin.id,
+        capabilities=(TEST_CAPABILITY,),
+    )
     session.commit()
     return built
 

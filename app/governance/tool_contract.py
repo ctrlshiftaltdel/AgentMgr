@@ -1,0 +1,229 @@
+"""Catalog-backed tool contract lookup shared by Task, Decision, Grant and PEP.
+
+The dispatch service catalog (P1B-1) is the single source of truth for a
+capability's risk level, contract identity (``tool_contract_id``), semantic
+contract version and locked content hash.  Task submission and every later gate
+(``re-evaluate``, clarification, approval, confirmation, retry and the pre-call
+PEP check) re-read the catalog through this module instead of trusting a
+caller-supplied or hardcoded value.
+
+The catalog stores the locked hash as 64 lowercase hex characters (P1B-1
+migration ``0017``), while the governance release/grant contract serializes the
+same digest with the ``sha256:`` prefix.  :func:`normalize_tool_contract_hash`
+converts between the two representations without changing the digest; all
+comparisons in this repository normalize first.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.governance.errors import GovernanceError
+from app.governance.policies import CAPABILITY_PATTERN, RISK_LEVELS
+
+__all__ = [
+    "CATALOG_ID_PATTERN",
+    "FAIL_CLOSED_UNKNOWN_RISK",
+    "RAW_TOOL_CONTRACT_HASH_PATTERN",
+    "SEMVER_PATTERN",
+    "ToolContract",
+    "normalize_tool_contract_hash",
+    "normalized_tool_contract_hash",
+    "resolve_tool_contract",
+    "tool_contract_hash_matches",
+    "tool_contract_id_is_valid",
+    "tool_contract_version_is_valid",
+]
+
+#: Catalog tool_contract_id values use the service-key dotted lowercase form
+#: (P1B-1); the frozen Grant schema additionally uses the legacy ``cat_*``
+#: namespace for older governance-only callers.  Both are accepted so historical
+#: records remain readable while catalog-bound flows carry the catalog identity.
+CATALOG_ID_PATTERN = re.compile(
+    r"^(?:cat_[A-Za-z0-9][A-Za-z0-9_-]{3,63}"
+    r"|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*)$"
+)
+SEMVER_PATTERN = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+RAW_TOOL_CONTRACT_HASH_PATTERN = re.compile(r"^[a-f0-9]{64}$")
+_PREFIXED_HASH_PATTERN = re.compile(r"^sha256:[a-f0-9]{64}$")
+
+#: Risk used only for a task-less pre-evaluation when no published catalog
+#: contract exists yet.  It is deliberately the highest level (fail closed):
+#: evaluating an unregistered capability may never look safer than the real
+#: declaration.  Task-bound operations never use this fallback.
+FAIL_CLOSED_UNKNOWN_RISK = "critical"
+
+
+def _fail(reason: str, **context: Any) -> GovernanceError:
+    return GovernanceError(
+        "tool_contract_mismatch", context={"reason": reason, **context}
+    )
+
+
+def tool_contract_id_is_valid(value: Any) -> bool:
+    return isinstance(value, str) and bool(CATALOG_ID_PATTERN.fullmatch(value))
+
+
+def tool_contract_version_is_valid(value: Any) -> bool:
+    return isinstance(value, str) and bool(SEMVER_PATTERN.fullmatch(value))
+
+
+def normalize_tool_contract_hash(value: Any) -> str | None:
+    """Return the bare 64-hex digest, or ``None`` when malformed."""
+
+    if not isinstance(value, str):
+        return None
+    if _PREFIXED_HASH_PATTERN.fullmatch(value):
+        return value[len("sha256:") :]
+    if RAW_TOOL_CONTRACT_HASH_PATTERN.fullmatch(value):
+        return value
+    return None
+
+
+def normalized_tool_contract_hash(value: Any) -> str | None:
+    """Return the governance serialization form (``sha256:<hex>``)."""
+
+    digest = normalize_tool_contract_hash(value)
+    return f"sha256:{digest}" if digest is not None else None
+
+
+def tool_contract_hash_matches(left: Any, right: Any) -> bool:
+    left_digest = normalize_tool_contract_hash(left)
+    right_digest = normalize_tool_contract_hash(right)
+    return left_digest is not None and left_digest == right_digest
+
+
+@dataclass(frozen=True)
+class ToolContract:
+    """Resolved directory authority for one task capability."""
+
+    service_key: str
+    tool_contract_id: str
+    tool_contract_version: str
+    tool_contract_hash: str
+    risk: str
+    confirmation_policy: str | None = None
+
+    def decision_document(self) -> dict[str, str]:
+        """Shape stored in Decision ``constraints.tool_contract``."""
+
+        return {
+            "catalog_id": self.tool_contract_id,
+            "version": self.tool_contract_version,
+            "content_hash": self.tool_contract_hash,
+        }
+
+    def task_document(self) -> dict[str, str]:
+        """Shape stored in the task record's contract binding."""
+
+        return {
+            "service_key": self.service_key,
+            "tool_contract_id": self.tool_contract_id,
+            "tool_contract_version": self.tool_contract_version,
+            "tool_contract_hash": self.tool_contract_hash,
+        }
+
+
+def resolve_tool_contract(
+    session: Session,
+    *,
+    company_id: int | None,
+    capability: str,
+) -> ToolContract:
+    """Resolve one capability to its published, applicable catalog contract.
+
+    Resolution goes through the catalog dispatch gate, so unknown, unpublished,
+    suspended (including contract drift), removed, out-of-company or
+    hash-mismatched entries all fail closed with ``tool_contract_mismatch``.
+    """
+
+    if not isinstance(company_id, int) or isinstance(company_id, bool):
+        raise GovernanceError(
+            "identity_unverified",
+            context={"field": "company_id", "reason": "company_scope_missing"},
+        )
+    if not isinstance(capability, str) or not CAPABILITY_PATTERN.fullmatch(
+        capability
+    ):
+        raise _fail(
+            "malformed_capability", capability_format="invalid"
+        )
+    tool_contract_id, tool_contract_version = capability.rsplit("@", 1)
+
+    # Imported lazily: ``app.dispatch.catalog`` imports governance policy
+    # constants, and keeping this import local avoids an import cycle during
+    # standalone model-module loading.
+    from app.dispatch.catalog.models import DispatchCapability, DispatchService
+    from app.dispatch.catalog.service import check_dispatch_gate
+
+    rows = session.execute(
+        select(DispatchCapability, DispatchService)
+        .join(DispatchService, DispatchCapability.service_id == DispatchService.id)
+        .where(
+            DispatchCapability.tool_contract_id == tool_contract_id,
+            DispatchCapability.tool_contract_version == tool_contract_version,
+        )
+        .execution_options(populate_existing=True)
+    ).all()
+    if not rows:
+        raise _fail(
+            "unknown_contract",
+            tool_contract_id=tool_contract_id,
+            tool_contract_version=tool_contract_version,
+        )
+
+    allowed: list[ToolContract] = []
+    rejected: set[str] = set()
+    for capability_row, service_row in rows:
+        if capability_row.tool_contract_hash is None:
+            rejected.add("capability_not_published")
+            continue
+        decision = check_dispatch_gate(
+            session,
+            company_id=company_id,
+            service_key=service_row.service_key,
+            tool_contract_id=capability_row.tool_contract_id,
+            tool_contract_version=capability_row.tool_contract_version,
+            tool_contract_hash=capability_row.tool_contract_hash,
+        )
+        if not decision.allowed:
+            rejected.add(decision.reason_code or "catalog_rejected")
+            continue
+        risk = capability_row.risk_level
+        if not isinstance(risk, str) or risk not in RISK_LEVELS:
+            rejected.add("risk_level_unavailable")
+            continue
+        allowed.append(
+            ToolContract(
+                service_key=service_row.service_key,
+                tool_contract_id=capability_row.tool_contract_id,
+                tool_contract_version=capability_row.tool_contract_version,
+                tool_contract_hash=capability_row.tool_contract_hash,
+                risk=risk,
+                confirmation_policy=capability_row.confirmation_policy,
+            )
+        )
+
+    if len(allowed) == 1:
+        return allowed[0]
+    if len(allowed) > 1:
+        # A task capability identifies a contract id + version, not a service
+        # module; two applicable published services claiming the same contract
+        # identity are ambiguous and fail closed instead of picking one.
+        raise _fail(
+            "ambiguous_catalog_contract",
+            tool_contract_id=tool_contract_id,
+            tool_contract_version=tool_contract_version,
+            candidate_count=len(allowed),
+        )
+    raise _fail(
+        "catalog_contract_unavailable",
+        tool_contract_id=tool_contract_id,
+        tool_contract_version=tool_contract_version,
+        gate_reasons=sorted(rejected),
+    )

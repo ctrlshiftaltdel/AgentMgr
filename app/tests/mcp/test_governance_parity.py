@@ -17,6 +17,7 @@ from app.governance.models import ExecutionGrant, GovernancePolicyVersion
 from app.identity.models import EmployeeRole, Role
 from app.tasks import service as task_service
 from app.tasks.models import Task
+from app.tests.catalog_helpers import publish_catalog_capability
 from app.tests.mcp.helpers import (
     goal_payload,
     open_mcp_session,
@@ -482,6 +483,12 @@ async def test_no_approver_rejection_leaves_no_task_and_retry_is_deterministic(
                 content_hash=world.policy.content_hash,
                 created_by_employee_id=employee.id,
             )
+        )
+        publish_catalog_capability(
+            session,
+            company_id=company.id,
+            approver_employee_id=employee.id,
+            capability="expense.approve@1.0.0",
         )
         session.commit()
         lonely_id = employee.id
