@@ -70,8 +70,8 @@ def session(engine: Engine) -> Iterator[Session]:
 
 
 def _seed_org(session: Session):
-    company = Company(name="Hub Co", code="hub_co", status="active")
-    other_company = Company(name="Other Co", code="other_co", status="active")
+    company = Company(name="Hub Co", status="active")
+    other_company = Company(name="Other Co", status="active")
     session.add_all([company, other_company])
     session.flush()
     dept = Department(company_id=company.id, name="Engineering")
@@ -82,21 +82,18 @@ def _seed_org(session: Session):
         company_id=company.id,
         department_id=dept.id,
         employee_no="HUB-A1",
-        name="Admin",
         status="active",
     )
     emp = Employee(
         company_id=company.id,
         department_id=dept.id,
         employee_no="HUB-E1",
-        name="Alice",
         status="active",
     )
     other_emp = Employee(
         company_id=other_company.id,
         department_id=other_dept.id,
         employee_no="OTH-E1",
-        name="Bob",
         status="active",
     )
     session.add_all([admin, emp, other_emp])
@@ -349,7 +346,7 @@ def test_hub_token_rejects_scope_audience_expiry_revoke_rotate_and_inactive(
         )
 
     # Inactive employee -> 401.
-    emp.status = "disabled"
+    emp.status = "inactive"
     session.commit()
     with pytest.raises(AuthError):
         authenticate_hub_token(
@@ -360,7 +357,7 @@ def test_hub_token_rejects_scope_audience_expiry_revoke_rotate_and_inactive(
     emp.status = "active"
 
     # Inactive company -> 401.
-    company.status = "inactive"
+    company.status = "suspended"
     session.commit()
     with pytest.raises(AuthError):
         authenticate_hub_token(

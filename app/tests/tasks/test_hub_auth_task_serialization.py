@@ -306,7 +306,7 @@ def test_in_flight_task_is_preserved_for_reconciliation_on_revocation(
         actor=requester,
         worker_id="w-live",
         fencing_token=claim_res.lease.fencing_token,
-        evidence_refs=["evidence:hub_inflight_start"],
+        evidence_ref="evidence:hub_inflight_start",
     )
     session.commit()
 
