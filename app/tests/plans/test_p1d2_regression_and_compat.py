@@ -8,9 +8,13 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, ProgrammingError
@@ -19,6 +23,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.api.app import create_app
 from app.api.entry_security import load_entry_security_config
 from app.api.hub_app import create_hub_app
+from app.api.mcp import nextcloud_gateway
 from app.audit.models import AuditEvent
 from app.dispatch.catalog import (
     publish_capability,
@@ -29,9 +34,11 @@ from app.dispatch.catalog import (
     verify_service,
 )
 from app.governance.models import ExecutionGrant
+from app.governance.nextcloud_policy import publish_initial_policy
 from app.governance.principal import resolve_employee_principal
 from app.identity.authorization import Principal
 from app.identity.hub_tokens import issue_token
+from app.identity.models import EmployeeChannelBinding
 from app.plans import (
     BusinessOperation,
     BusinessOperationTask,
@@ -46,7 +53,7 @@ from app.plans import (
 from app.tasks import service as task_service
 from app.tasks import worker
 from app.tasks.errors import IdempotencyConflict, TaskError
-from app.tasks.models import Task, TaskEvent
+from app.tasks.models import Task, TaskConfirmation, TaskEvent
 from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.conftest import (
     alembic_config,
@@ -59,6 +66,12 @@ from app.tests.dispatch.helpers import (
     service_declaration,
 )
 from app.tests.governance.helpers import make_org, publish_policy, scope
+from app.tests.integrations.nextcloud.fake_upstream import (
+    SYNTHETIC_BASIC,
+    SYNTHETIC_UID,
+    FakeUpstream,
+)
+from app.tests.integrations.nextcloud.helpers import make_adapter
 from app.tests.tasks.helpers import EVIDENCE_REF, evidence, goal
 
 SVC_A_READ = "p1d2_a.read@1.0.0"
@@ -356,6 +369,8 @@ def test_same_key_different_content_conflicts_leave_state_clean(
         business_content=registered,
     ).operation
     session.commit()
+    before_fp = op.operation_fingerprint
+    before_content = dict(op.canonical_content)
 
     # Registration-level conflicts across business-effect fields.
     for variant in (
@@ -376,16 +391,33 @@ def test_same_key_different_content_conflicts_leave_state_clean(
                 business_content=variant,
             )
         assert exc_info.value.reason_code == "business_operation_conflict"
+        # Assert NO side effects in-transaction *before* rolling back.
+        session.refresh(op)
+        assert op.status == "open"
+        assert op.active_writer_task_id is None
+        assert op.operation_fingerprint == before_fp
+        assert op.canonical_content == before_content
+        assert list_operation_tasks(session, company_id=org.company.id, operation_id=op.id) == []
+        assert session.scalars(select(Task)).all() == []
         session.rollback()
 
     # Submit-level conflicts: divergent payload, business_content vs payload,
     # and extra top-level non-excluded field alongside payload.business_content.
     conflict_calls = [
-        {"payload": {**registered, "payee": "vendor_c"}},
-        {"business_content": registered, "payload": {**registered, "amount": 600}},
-        {"payload": {"business_content": registered, "amount": 600}},
+        (
+            {"payload": {**registered, "payee": "vendor_c"}},
+            "business_operation_fingerprint_mismatch",
+        ),
+        (
+            {"business_content": registered, "payload": {**registered, "amount": 600}},
+            "business_content_payload_mismatch",
+        ),
+        (
+            {"payload": {"business_content": registered, "amount": 600}},
+            "business_content_extra_payload_fields",
+        ),
     ]
-    for idx, kwargs in enumerate(conflict_calls):
+    for idx, (kwargs, expected_reason) in enumerate(conflict_calls):
         with pytest.raises(TaskError) as task_exc:
             task_service.submit_task(
                 session,
@@ -403,12 +435,23 @@ def test_same_key_different_content_conflicts_leave_state_clean(
                 **kwargs,
             )
         assert task_exc.value.reason_code == "task_idempotency_conflict"
+        assert task_exc.value.context.get("reason") == expected_reason
+        # Assert NO task / link / state mutation in-transaction *before* rollback.
+        session.refresh(op)
+        assert op.status == "open"
+        assert op.active_writer_task_id is None
+        assert op.operation_fingerprint == before_fp
+        assert op.canonical_content == before_content
+        assert list_operation_tasks(session, company_id=org.company.id, operation_id=op.id) == []
+        assert session.scalars(select(Task)).all() == []
         session.rollback()
 
-    # Zero tasks created; original operation stays open & unlinked.
+    # Final verification from a clean read after all conflicts.
     session.refresh(op)
     assert op.status == "open"
     assert op.active_writer_task_id is None
+    assert op.operation_fingerprint == before_fp
+    assert op.canonical_content == before_content
     assert list_operation_tasks(session, company_id=org.company.id, operation_id=op.id) == []
     assert session.scalars(select(Task)).all() == []
 
@@ -419,11 +462,46 @@ def test_cross_channel_duplicate_submission_natural_and_generated_keys(
     org, policy, svc_a, svc_b, req1, req2, owner = _world(session)
     channels = ("hub_mcp", "wechat", "rest", "nextcloud")
 
+    # 1) Isolate the `source` dimension in Layer 1: identical principal,
+    #    idempotency_key and normalized_input across 4 distinct sources MUST
+    #    produce 4 distinct request rows, and same-source replay MUST hit the
+    #    original request row.
+    shared_input = {"action": "create_draft", "amount": 880}
+    source_ids: dict[str, str] = {}
+    for source in channels:
+        created = register_or_get_request(
+            session,
+            company_id=org.company.id,
+            requester_principal_id=req1.principal_id,
+            source=source,
+            idempotency_key="req_shared_source_dim",
+            normalized_input=shared_input,
+            requester_employee_id=org.employee.id,
+        )
+        assert created.created is True
+        source_ids[source] = created.request.request_id
+    session.commit()
+    assert len(set(source_ids.values())) == len(channels)
+    for source in channels:
+        replayed = register_or_get_request(
+            session,
+            company_id=org.company.id,
+            requester_principal_id=req1.principal_id,
+            source=source,
+            idempotency_key="req_shared_source_dim",
+            normalized_input=shared_input,
+            requester_employee_id=org.employee.id,
+        )
+        assert replayed.created is False
+        assert replayed.request.request_id == source_ids[source]
+
+    # 2) Cross-channel Layer-2 deduplication for both natural keys (second
+    #    channel knows ONLY the natural_id) and generated keys (second channel
+    #    explicitly passes back the persisted operation_key).
     for mode in ("natural", "generated"):
         content = {"amount": 880, "currency": "CNY", "mode": mode}
         nat_id = "INV-XCHAN-1" if mode == "natural" else None
 
-        # Layer 1 records distinct per-channel requests cleanly.
         channel_reqs = []
         for idx, source in enumerate(channels):
             reg = register_or_get_request(
@@ -439,27 +517,43 @@ def test_cross_channel_duplicate_submission_natural_and_generated_keys(
             channel_reqs.append(reg.request)
         session.commit()
 
+        action = "draft.create" if mode == "natural" else "memo.create"
         op_a = register_or_resolve_business_operation(
             session,
             company_id=org.company.id,
             service_id=svc_a,
             business_domain="finance",
-            action="draft.create" if mode == "natural" else "memo.create",
+            action=action,
             natural_id=nat_id,
             business_content=content,
             first_request_id=channel_reqs[0].id,
         ).operation
-        op_b = register_or_resolve_business_operation(
-            session,
-            company_id=org.company.id,
-            service_id=svc_b,
-            business_domain="finance",
-            action="draft.create" if mode == "natural" else "memo.create",
-            explicit_operation_key=op_a.operation_key,
-            business_content=content,
-            first_request_id=channel_reqs[1].id,
-        ).operation
+        if mode == "natural":
+            # Second channel resolves the same business solely via natural_id.
+            op_b = register_or_resolve_business_operation(
+                session,
+                company_id=org.company.id,
+                service_id=svc_b,
+                business_domain="finance",
+                action=action,
+                natural_id=nat_id,
+                business_content=content,
+                first_request_id=channel_reqs[1].id,
+            ).operation
+        else:
+            op_b = register_or_resolve_business_operation(
+                session,
+                company_id=org.company.id,
+                service_id=svc_b,
+                business_domain="finance",
+                action=action,
+                explicit_operation_key=op_a.operation_key,
+                business_content=content,
+                first_request_id=channel_reqs[1].id,
+            ).operation
         session.commit()
+        assert op_b.operation_key == op_a.operation_key
+        assert op_b.natural_business_key == op_a.natural_business_key
 
         # First channel acquires the sole writer slot.
         winner = task_service.submit_task(
@@ -550,6 +644,16 @@ def test_cross_channel_duplicate_submission_natural_and_generated_keys(
         assert sat_exc.value.context["existing_task_id"] == winner.task_id
         session.rollback()
 
+        # Only the original winner and its request are recorded on op_a / op_b.
+        session.refresh(op_a)
+        assert op_a.active_writer_task_id == winner.task_id
+        assert op_a.first_request_id == channel_reqs[0].id
+        links_a = list_operation_tasks(session, company_id=org.company.id, operation_id=op_a.id)
+        assert [(row.task_id, row.call_role, row.request_id) for row in links_a] == [
+            (winner.task_id, "primary_write", channel_reqs[0].id)
+        ]
+        assert list_operation_tasks(session, company_id=org.company.id, operation_id=op_b.id) == []
+
 
 def test_cross_period_identical_content_runs_independently(session: Session) -> None:
     org, policy, svc_a, _svc_b, req1, req2, owner = _world(session)
@@ -579,13 +683,17 @@ def test_cross_period_identical_content_runs_independently(session: Session) -> 
     assert op_nov.operation_key != op_dec.operation_key
     assert op_nov.operation_fingerprint == op_dec.operation_fingerprint
 
+    # Same requester, owner, executor AND base goal across distinct periods:
+    # only the idempotency key and period natural_id differ, proving Layer-3
+    # goal_hash incorporates the business operation key.
+    shared_goal = goal(summary="Monthly voucher create")
     task_nov = task_service.submit_task(
         session,
         requester=req1,
         owner=owner,
         executor=req1,
         idempotency_key="idem_period_nov",
-        goal=goal(summary="Monthly voucher 2026-11"),
+        goal=shared_goal,
         resource_scope=scope(),
         requested_capabilities=[SVC_A_WRITE],
         policy_set_id=policy.policy_set_id,
@@ -595,11 +703,11 @@ def test_cross_period_identical_content_runs_independently(session: Session) -> 
     )
     task_dec = task_service.submit_task(
         session,
-        requester=req2,
+        requester=req1,
         owner=owner,
-        executor=req2,
+        executor=req1,
         idempotency_key="idem_period_dec",
-        goal=goal(summary="Monthly voucher 2026-12"),
+        goal=shared_goal,
         resource_scope=scope(),
         requested_capabilities=[SVC_A_WRITE],
         policy_set_id=policy.policy_set_id,
@@ -607,6 +715,13 @@ def test_cross_period_identical_content_runs_independently(session: Session) -> 
         business_operation_id=op_dec.id,
         call_role="primary_write",
     )
+    assert task_nov.goal_hash != task_dec.goal_hash
+    session.flush()
+    session.refresh(op_nov)
+    session.refresh(op_dec)
+    assert op_nov.status == "in_flight" and op_nov.active_writer_task_id == task_nov.task_id
+    assert op_dec.status == "in_flight" and op_dec.active_writer_task_id == task_dec.task_id
+
     release_operation_writer(
         session,
         company_id=org.company.id,
@@ -865,6 +980,10 @@ def test_replacement_and_compensation_full_history_and_guards(
         task_id=t_comp.task_id,
         outcome_status="succeeded",
     )
+    # Commit the succeeded compensation BEFORE running the reconciled=False negative
+    # assertion so rollback does NOT wipe out t_comp / comp.status="succeeded".
+    session.commit()
+
     # Parent transitions succeeded -> compensated ONLY when reconciled=True.
     with pytest.raises(PlanError) as unrec_comp:
         release_operation_writer(
@@ -887,6 +1006,21 @@ def test_replacement_and_compensation_full_history_and_guards(
         reconciled=True,
     )
     session.commit()
+
+    # Fresh session check: parent is compensated AND child compensation stays
+    # succeeded pointing at t_comp with strictly one compensation history link.
+    with Session(session.bind) as verify_sess:
+        fresh_parent = verify_sess.get(BusinessOperation, op_v2.id)
+        fresh_comp = verify_sess.get(BusinessOperation, comp.id)
+        assert fresh_parent is not None and fresh_parent.status == "compensated"
+        assert fresh_comp is not None and fresh_comp.status == "succeeded"
+        assert fresh_comp.active_writer_task_id == t_comp.task_id
+        comp_links = list_operation_tasks(
+            verify_sess, company_id=org.company.id, operation_id=comp.id
+        )
+        assert [(row.task_id, row.call_role) for row in comp_links] == [
+            (t_comp.task_id, "compensation")
+        ]
 
     # Duplicate compensation after parent is already compensated fails closed.
     with pytest.raises(TaskError) as dup_comp_after:
@@ -1049,13 +1183,8 @@ def test_legacy_b1_semantics_historical_evidence_and_entry_coexistence(
     assert leg_sat.value.reason_code == "task_already_satisfied"
     session.rollback()
 
-    # Verify historical evidence rows remain readable alongside layered rows.
-    assert session.scalar(select(Task).where(Task.task_id == legacy_task.task_id)) is not None
-    assert len(session.scalars(select(TaskEvent).where(TaskEvent.task_id == legacy_task.task_id)).all()) >= 4
-    assert len(session.scalars(select(ExecutionGrant).where(ExecutionGrant.task_id == legacy_task.task_id)).all()) == 1
-    assert len(session.scalars(select(AuditEvent).where(AuditEvent.resource_id == legacy_task.task_id)).all()) >= 1
-
-    # 2) Layered rows created in the same company remain immutable under DB triggers.
+    # 2) Create SEPARATE layered rows in the same company so the original
+    #    legacy B1 task remains completely unlinked from three-layer tables.
     req_row = register_or_get_request(
         session,
         company_id=org.company.id,
@@ -1063,6 +1192,15 @@ def test_legacy_b1_semantics_historical_evidence_and_entry_coexistence(
         source="hub_mcp",
         idempotency_key="req_hist_imm_1",
         normalized_input={"note": "immutable"},
+        requester_employee_id=org.employee.id,
+    ).request
+    unreferenced_req = register_or_get_request(
+        session,
+        company_id=org.company.id,
+        requester_principal_id=req1.principal_id,
+        source="hub_mcp",
+        idempotency_key="req_hist_unref_1",
+        normalized_input={"note": "unreferenced"},
         requester_employee_id=org.employee.id,
     ).request
     op_row = register_or_resolve_business_operation(
@@ -1075,26 +1213,43 @@ def test_legacy_b1_semantics_historical_evidence_and_entry_coexistence(
         business_content={"note": "immutable"},
         first_request_id=req_row.id,
     ).operation
-    link_row = claim_operation_writer(
+    layered_preview_task = task_service.submit_task(
         session,
-        company_id=org.company.id,
-        operation_id=op_row.id,
-        task_id=legacy_task.task_id,
+        requester=req1,
+        owner=owner,
+        executor=req1,
+        idempotency_key="idem_layered_preview_sep",
+        goal=goal(summary="Separate layered preview task"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_READ],
+        policy_set_id=policy.policy_set_id,
+        request_record_id=req_row.id,
+        business_operation_id=op_row.id,
         call_role="preview",
-        request_id=req_row.id,
     )
+    link_row = session.scalar(
+        select(BusinessOperationTask).where(
+            BusinessOperationTask.operation_id == op_row.id,
+            BusinessOperationTask.task_id == layered_preview_task.task_id,
+        )
+    )
+    assert link_row is not None
     session.commit()
 
-    # Deleting from any of the three layered tables or mutating immutable keys fails.
-    with pytest.raises((ProgrammingError, IntegrityError)):
+    # Verify DB trigger protection distinctly (SQLSTATE 23001 + trigger text),
+    # including DELETE on an UNREFERENCED request so FK ON DELETE RESTRICT
+    # cannot mask a missing trigger.
+    with pytest.raises((ProgrammingError, IntegrityError)) as link_del_exc:
         session.execute(
             text("DELETE FROM business_operation_tasks WHERE id = :lid"),
             {"lid": link_row.id},
         )
         session.flush()
+    assert getattr(link_del_exc.value.orig, "sqlstate", None) == "23001"
+    assert "business_operation_tasks is append-only" in str(link_del_exc.value)
     session.rollback()
 
-    with pytest.raises((ProgrammingError, IntegrityError)):
+    with pytest.raises((ProgrammingError, IntegrityError)) as op_upd_exc:
         session.execute(
             text(
                 "UPDATE business_operations SET operation_key = :new_key WHERE id = :oid"
@@ -1102,22 +1257,59 @@ def test_legacy_b1_semantics_historical_evidence_and_entry_coexistence(
             {"new_key": "finance:memo.create:MUTATED", "oid": op_row.id},
         )
         session.flush()
+    assert getattr(op_upd_exc.value.orig, "sqlstate", None) == "23001"
+    assert "business_operations column is immutable: operation_key" in str(op_upd_exc.value)
     session.rollback()
 
-    with pytest.raises((ProgrammingError, IntegrityError)):
+    with pytest.raises((ProgrammingError, IntegrityError)) as req_del_exc:
         session.execute(
             text("DELETE FROM requests WHERE id = :rid"),
-            {"rid": req_row.id},
+            {"rid": unreferenced_req.id},
         )
         session.flush()
+    assert getattr(req_del_exc.value.orig, "sqlstate", None) == "23001"
+    assert "requests rows cannot be deleted" in str(req_del_exc.value)
     session.rollback()
 
     assert session.get(HubRequest, req_row.id) is not None
+    assert session.get(HubRequest, unreferenced_req.id) is not None
     assert session.get(BusinessOperation, op_row.id) is not None
     assert session.get(BusinessOperationTask, link_row.id) is not None
+    # Confirm legacy B1 task remained unlinked from three-layer tables.
+    assert (
+        session.scalar(
+            select(BusinessOperationTask).where(
+                BusinessOperationTask.task_id == legacy_task.task_id
+            )
+        )
+        is None
+    )
+
+    # Verify historical evidence rows & event content remain readable after
+    # layered rows exist in the same database.
+    stored_task = session.scalar(select(Task).where(Task.task_id == legacy_task.task_id))
+    assert stored_task is not None and stored_task.state == "succeeded"
+    event_types = {
+        ev.event_type
+        for ev in session.scalars(
+            select(TaskEvent).where(TaskEvent.task_id == legacy_task.task_id)
+        ).all()
+    }
+    assert {"task.created", "execution.completed"}.issubset(event_types)
+    grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.task_id == legacy_task.task_id)
+    )
+    assert grant is not None and grant.company_id == org.company.id
+    audit_actions = {
+        ev.action
+        for ev in session.scalars(
+            select(AuditEvent).where(AuditEvent.resource_id == legacy_task.task_id)
+        ).all()
+    }
+    assert "task.event.execution.completed" in audit_actions
 
     # 3) Hub independent entry (2 discovery tools) and B1 entry (8 governance.*
-    #    tools) both coexist cleanly with layered records in the same DB.
+    #    tools + readable legacy task result/evidence) coexist cleanly.
     admin_principal = Principal(employee_id=org.admin.id, company_id=org.company.id)
     ro_token = issue_token(
         session,
@@ -1149,7 +1341,11 @@ def test_legacy_b1_semantics_historical_evidence_and_entry_coexistence(
     monkeypatch.setenv("AJAIMGR_INTERNAL_TOKEN", "p1d2-b1-internal-token")
     b1_app = create_app()
     with TestClient(b1_app, base_url="http://127.0.0.1:8000", follow_redirects=False) as b1_client:
-        b1_headers = {**JSON_HEADERS, "Authorization": "Bearer p1d2-b1-internal-token"}
+        b1_headers = {
+            **JSON_HEADERS,
+            "Authorization": "Bearer p1d2-b1-internal-token",
+            "X-Employee-Id": str(org.employee.id),
+        }
         init_res = b1_client.post("/mcp/", json=INIT_BODY, headers=b1_headers)
         assert init_res.status_code == 200, init_res.text
         b1_tools = b1_client.post(
@@ -1161,3 +1357,171 @@ def test_legacy_b1_semantics_historical_evidence_and_entry_coexistence(
         b1_names = {t["name"] for t in _parse_mcp_json(b1_tools)["result"]["tools"]}
         assert len(b1_names) == 8
         assert all(name.startswith("governance.") for name in b1_names)
+
+        # Read back legacy task result & evidence via authorized B1 MCP interface.
+        res_call = b1_client.post(
+            "/mcp/",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "governance.get_result",
+                    "arguments": {"task_id": legacy_task.task_id},
+                },
+            },
+            headers=b1_headers,
+        )
+        assert res_call.status_code == 200, res_call.text
+        call_payload = _parse_mcp_json(res_call)["result"]
+        assert call_payload.get("isError") is not True
+        result_doc = json.loads(call_payload["content"][0]["text"])
+        assert result_doc["state"] == "succeeded"
+        assert result_doc["result"]["result_ref"] == "result_p1d2_0001"
+        assert EVIDENCE_REF in result_doc["result"]["evidence_refs"]
+        assert result_doc["result"]["outcome"] == "passed"
+
+
+@pytest.mark.anyio
+async def test_legacy_b2_governed_write_coexists_with_layered_records(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify legacy B2 governed write gates remain intact alongside layered rows."""
+    org, _policy, svc_a, _svc_b, req1, _req2, _owner = _world(session)
+
+    # Seed Nextcloud B2 policy, catalog entries and verified channel binding.
+    admin = resolve_employee_principal(session, employee_id=org.admin.id)
+    publish_initial_policy(session, admin, version="1.0.0")
+    publish_catalog_capabilities(
+        session,
+        company_id=org.company.id,
+        approver_employee_id=org.admin.id,
+        capabilities=(
+            "nextcloud.files.read@1.4.0",
+            "nextcloud.files.create@1.4.0",
+            "nextcloud.files.create.preview@1.4.0",
+        ),
+    )
+    session.add(
+        EmployeeChannelBinding(
+            employee_id=org.employee.id,
+            channel_type="nextcloud",
+            external_user_id=SYNTHETIC_UID,
+            verified_at=datetime.now(UTC),
+            status="active",
+        )
+    )
+    # Seed three-layer records in the exact same company & database.
+    layered_req = register_or_get_request(
+        session,
+        company_id=org.company.id,
+        requester_principal_id=req1.principal_id,
+        source="hub_mcp",
+        idempotency_key="req_b2_coexist_1",
+        normalized_input={"note": "coexist"},
+        requester_employee_id=org.employee.id,
+    ).request
+    layered_op = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="memo.create",
+        natural_id="INV-B2-COEXIST-1",
+        business_content={"note": "coexist"},
+        first_request_id=layered_req.id,
+    ).operation
+    session.commit()
+
+    monkeypatch.setenv(
+        "AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL",
+        "https://nextcloud.example.com/apps/mcp/.well-known/oauth-protected-resource",
+    )
+    monkeypatch.setenv(
+        "AJAIMGR_TRUSTED_PAGE_OAUTH_REDIRECT_URI",
+        "https://agentmgr.example/admin/governance/oauth/callback",
+    )
+    monkeypatch.setenv("AJAIMGR_IDENTITY_HASH_SALT", "synthetic-p1d2-b2-salt-0001")
+    monkeypatch.setenv("AJAIMGR_NEXTCLOUD_B2_AUTH_BACKOFF_SECONDS", "0")
+    monkeypatch.setenv("AJAIMGR_B2_ALLOWED_HOSTS", "127.0.0.1:8000")
+
+    fake = FakeUpstream(send_set_cookie=True)
+    adapter = make_adapter(fake)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    b2_app = nextcloud_gateway.create_b2_app(adapter=adapter, session_factory=factory)
+    args = {"path": "/Team/Reports/p1d2-coexist.txt", "confirm": True}
+    try:
+        async with b2_app.router.lifespan_context(b2_app):
+            transport = httpx2.ASGITransport(app=b2_app, client=("127.0.0.1", 43210))
+            async with httpx2.AsyncClient(
+                transport=transport,
+                base_url="http://127.0.0.1:8000",
+                headers={"Authorization": SYNTHETIC_BASIC},
+            ) as http_client:
+                async with streamable_http_client(
+                    "http://127.0.0.1:8000/apps/mcp/", http_client=http_client
+                ) as streams:
+                    async with ClientSession(streams[0], streams[1]) as mcp_sess:
+                        await mcp_sess.initialize()
+                        # 1) Before confirmation: in-band gate, zero upstream forwards.
+                        gate = json.loads(
+                            (await mcp_sess.call_tool("files_mkdir", args)).content[0].text
+                        )
+                        assert gate["status"] == "awaiting_confirmation"
+                        assert [i for i in fake.received if i["rpc_method"] == "tools/call"] == []
+
+                        # 2) Confirm via trusted web channel service entry.
+                        with Session(engine) as conf_sess:
+                            actor = resolve_employee_principal(
+                                conf_sess, employee_id=org.employee.id
+                            )
+                            task_service.confirm_task(
+                                conf_sess,
+                                task_id=gate["task_id"],
+                                actor=actor,
+                                confirmation_id=gate["confirmation_id"],
+                                channel="web",
+                            )
+                            conf_sess.commit()
+
+                        # 3) Confirmed call executes exactly once.
+                        exec_res = await mcp_sess.call_tool("files_mkdir", args)
+                        assert exec_res.is_error is False, exec_res.content[0].text
+                        assert exec_res.content[0].text == "synthetic ok"
+                        assert len([i for i in fake.received if i["rpc_method"] == "tools/call"]) == 1
+
+                        # 4) Replaying confirmed call must NOT forward again.
+                        replay_doc = json.loads(
+                            (await mcp_sess.call_tool("files_mkdir", args)).content[0].text
+                        )
+                        assert replay_doc["status"] == "awaiting_confirmation"
+                        assert replay_doc["previous_attempt"] == {
+                            "task_id": gate["task_id"],
+                            "state": "succeeded",
+                        }
+                        assert len([i for i in fake.received if i["rpc_method"] == "tools/call"]) == 1
+
+                        # 5) Read back succeeded result via governance.get_result.
+                        result_view = json.loads(
+                            (
+                                await mcp_sess.call_tool(
+                                    "governance.get_result", {"task_id": gate["task_id"]}
+                                )
+                            ).content[0].text
+                        )
+                        assert result_view["state"] == "succeeded"
+                        assert result_view["result"]["outcome"] == "passed"
+    finally:
+        await adapter.aclose()
+
+    # 6) Layered records remain intact and uncorrupted in the same database.
+    with Session(engine) as verify_sess:
+        assert verify_sess.get(HubRequest, layered_req.id) is not None
+        fresh_op = verify_sess.get(BusinessOperation, layered_op.id)
+        assert fresh_op is not None and fresh_op.status == "open"
+        conf = verify_sess.scalar(
+            select(TaskConfirmation).where(
+                TaskConfirmation.confirmation_id == gate["confirmation_id"]
+            )
+        )
+        assert conf is not None and conf.status == "consumed"
