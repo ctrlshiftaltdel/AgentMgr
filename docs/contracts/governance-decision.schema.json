@@ -492,6 +492,31 @@
             {"type": "null"}
           ],
           "description": "已满足的审批引用。为 null 表示尚无审批；required_approval=true 的授权型决策必须填写本字段。"
+        },
+        "risk": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "critical"],
+          "description": "服务端按已发布服务目录判定并写入约束的风险等级；旧契约决策可省略。"
+        },
+        "tool_contract": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["catalog_id", "version", "content_hash"],
+          "description": "Decision 绑定的目录工具契约标识、语义版本与锁定摘要（与 Grant 的 tool_contract 同源）。",
+          "properties": {
+            "catalog_id": {
+              "type": "string",
+              "pattern": "^(?:cat_[A-Za-z0-9][A-Za-z0-9_-]{3,63}|[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*)$"
+            },
+            "version": {
+              "type": "string",
+              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+            },
+            "content_hash": {
+              "type": "string",
+              "pattern": "^(?:sha256:)?[a-f0-9]{64}$"
+            }
+          }
         }
       }
     },

@@ -30,6 +30,7 @@ from app.tasks import service as task_service
 from app.tasks import worker
 from app.tasks.errors import TaskError
 from app.tasks.models import Task
+from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.governance.helpers import (
     make_org,
     make_service_identity,
@@ -62,6 +63,19 @@ def _trusted(principal: GovernancePrincipal) -> TrustedActor:
 def _second_world(session: Session) -> TaskWorld:
     org_b = make_org(session)
     policy_b = publish_policy(session, org_b)
+    publish_catalog_capabilities(
+        session,
+        company_id=org_b.company.id,
+        approver_employee_id=org_b.admin.id,
+        capabilities=(
+            "expense.read@1.0.0",
+            "expense.submit@1.0.0",
+            "inventory.read@1.0.0",
+            "risk.high@1.0.0",
+            "managed.task@1.0.0",
+            "delegated.read@1.0.0",
+        ),
+    )
     actors = TaskActors(
         requester=resolve_employee_principal(session, employee_id=org_b.employee.id),
         owner=resolve_employee_principal(session, employee_id=org_b.manager.id),

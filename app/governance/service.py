@@ -171,7 +171,7 @@ class GovernanceService:
         ttl_seconds: int | None = None,
         budget: Mapping[str, Any] | None = None,
         consumption_mode: str = "single_use",
-        tool_contract_version: str = "1.0.0",
+        tool_contract_version: str | None = None,
         tool_contract_id: str | None = None,
         tool_contract_hash: str | None = None,
         confirmation_ref: Mapping[str, Any] | None = None,

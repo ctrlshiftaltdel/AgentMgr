@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.governance.policies import DEFAULT_POLICY_SET_ID
 from app.identity.seed import seed_permission_catalog
+from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.governance.helpers import (
     DEFAULT_RULES,
     Org,
@@ -100,6 +101,18 @@ def world(engine: Engine) -> Iterator[World]:
             org,
             policy_set_id=DEFAULT_POLICY_SET_ID,
             rules=_rules(),
+        )
+        publish_catalog_capabilities(
+            session,
+            company_id=org.company.id,
+            approver_employee_id=org.admin.id,
+            capabilities=(
+                "expense.read@1.0.0",
+                "expense.confirm@1.0.0",
+                "expense.approve@1.0.0",
+                "inventory.read@1.0.0",
+                "managed.task@1.0.0",
+            ),
         )
         session.commit()
         yield World(

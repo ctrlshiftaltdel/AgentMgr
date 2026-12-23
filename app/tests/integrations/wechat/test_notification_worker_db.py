@@ -52,6 +52,7 @@ from app.integrations.wechat.notification_worker import (
 )
 from app.tasks.connectors import nextcloud as connector
 from app.tasks.models import Task, TaskConfirmation, TaskEvent
+from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.governance.helpers import make_org
 from app.tests.integrations.nextcloud.fake_upstream import (
     SYNTHETIC_BASIC,
@@ -141,6 +142,20 @@ def b2_world(engine) -> B2NotifyWorld:
         org = make_org(session)
         admin = resolve_employee_principal(session, employee_id=org.admin.id)
         publish_initial_policy(session, admin, version="1.0.0")
+        publish_catalog_capabilities(
+            session,
+            company_id=org.company.id,
+            approver_employee_id=org.admin.id,
+            capabilities=(
+                "nextcloud.files.read@1.4.0",
+                "nextcloud.files.create@1.4.0",
+                "nextcloud.files.create.preview@1.4.0",
+                "nextcloud.files.delete@1.4.0",
+                "nextcloud.files.edit@1.4.0",
+                "nextcloud.files.share@1.4.0",
+                "nextcloud.files.link@1.4.0",
+            ),
+        )
         now = datetime.now(UTC)
         session.add_all(
             [

@@ -61,6 +61,7 @@ from app.security.approval.session import (
 from app.tasks.errors import ConfirmationError
 from app.tasks.models import Task, TaskConfirmation
 from app.tasks.service import confirm_task, submit_task, satisfy_confirmation
+from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.governance.helpers import Org, PolicyContext, make_org, publish_policy, scope as gov_scope
 from app.tests.tasks.helpers import goal as task_goal
 
@@ -195,6 +196,16 @@ def world(gov_db: Engine) -> GovWorld:
     with Session(gov_db) as session:
         org = make_org(session)
         policy = publish_policy(session, org, rules=_policy_rules(), hard_denies=[])
+        publish_catalog_capabilities(
+            session,
+            company_id=org.company.id,
+            approver_employee_id=org.admin.id,
+            capabilities=(
+                "nextcloud.files.create@1.4.0",
+                "nextcloud.files.delete@1.4.0",
+                "nextcloud.files.edit@1.4.0",
+            ),
+        )
         employees = {
             "requester": org.employee,
             "owner": org.manager,

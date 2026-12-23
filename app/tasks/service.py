@@ -46,6 +46,7 @@ from app.governance.pdp import (
     evaluate,
 )
 from app.governance.pep import EnforcementResult, enforce_tool_call
+from app.governance.tool_contract import tool_contract_hash_matches
 from app.governance.policies import payload_hash, validate_resource_scope
 from app.governance.principal import (
     GovernancePrincipal,
@@ -59,6 +60,11 @@ from app.identity.models import EmployeeChannelBinding
 from app.security.approval.identity import channel_identity_ref_for_binding
 from app.tasks import priority as scheduling
 from app.tasks import verification
+from app.tasks.contracts import (
+    bind_task_contract,
+    resolve_capability_contract,
+    resolve_task_contract,
+)
 from app.tasks.errors import (
     ConfirmationError,
     DependencyError,
@@ -2288,6 +2294,11 @@ def submit_task(
             context={"existing_task_id": necessity.existing_task_id},
         )
 
+    primary_capability = capabilities[0]
+    contract = resolve_capability_contract(
+        session, company_id=company_id, capability=primary_capability
+    )
+
     task = Task(
         company_id=company_id,
         task_id=_new_id("task_"),
@@ -2340,6 +2351,7 @@ def submit_task(
             "inputs_satisfied": True,
         },
     )
+    bind_task_contract(task, contract)
     completeness, incomplete_reason = _record_completeness(task)
     task.record_completeness = completeness
     task.incomplete_reason = incomplete_reason
@@ -2418,7 +2430,10 @@ def submit_task(
             resource_scope=scope,
             priority=level,
             execution_mode=execution_mode,
-            risk="low",
+            risk=contract.risk,
+            tool_contract_id=contract.tool_contract_id,
+            tool_contract_version=contract.tool_contract_version,
+            tool_contract_hash=contract.tool_contract_hash,
             confirmation_ref=confirmation_ref,
             approval_ref=approval_ref,
             payload_hash=payload_hash_value,
@@ -2532,6 +2547,7 @@ def _reapply_decision_after_reassignment(
     already evaluated, so only the downstream T04-T08 edge is applied.
     """
     record = _decision_record(session, task)
+    contract = resolve_task_contract(session, task)
     executor = resolve_principal(
         session,
         task.executor_principal_id or "",
@@ -2548,7 +2564,10 @@ def _reapply_decision_after_reassignment(
             resource_scope=task.resource_scope,
             priority=task.priority,
             execution_mode=task.execution_mode,
-            risk="low",
+            risk=contract.risk,
+            tool_contract_id=contract.tool_contract_id,
+            tool_contract_version=contract.tool_contract_version,
+            tool_contract_hash=contract.tool_contract_hash,
             confirmation_ref=task.confirmation_ref,
             approval_ref=_approval_document(task),
             payload_hash=task.payload_hash,
@@ -2879,6 +2898,7 @@ def _issue_grant_and_queue(
             "a persisted decision is required before queueing",
             context={"field": "decision_id"},
         )
+    contract = resolve_task_contract(session, task)
     confirmation_ref = None
     if task.confirmation_ref:
         row = _confirmation_row(
@@ -2949,7 +2969,9 @@ def _issue_grant_and_queue(
             consumption_mode=clamp.consumption_mode,
             confirmation_ref=confirmation_ref,
             approval_ref=approval_ref,
-            tool_contract_version="1.0.0",
+            tool_contract_id=contract.tool_contract_id,
+            tool_contract_version=contract.tool_contract_version,
+            tool_contract_hash=contract.tool_contract_hash,
             now=now,
         )
     except GovernanceError as exc:
@@ -3048,6 +3070,22 @@ def assign_task(
             "assignment is only allowed before execution",
             context={"state": task.state},
         )
+    prospective_change = (
+        (owner is not None and owner.principal_id != task.owner_principal_id)
+        or (assignee is not None and assignee.principal_id != task.assignee_principal_id)
+        or (
+            executor is not None
+            and (
+                executor.principal_id != task.executor_principal_id
+                or executor.principal_type != task.executor_principal_type
+            )
+        )
+    )
+    if prospective_change:
+        # Responsibility changes invalidate prior authority and trigger a
+        # re-evaluation; prove the catalog contract is still usable before
+        # mutating the task row so a denial leaves no partial assignment.
+        resolve_task_contract(session, task)
     changed = False
     if owner is not None:
         _require_actor(owner)
@@ -4728,6 +4766,7 @@ def _fresh_retry_decision(
             "the task has no capability to re-evaluate",
             context={"field": "requested_capabilities"},
         )
+    contract = resolve_task_contract(session, task, capability=capability)
     executor = resolve_principal(
         session,
         task.executor_principal_id or "",
@@ -4755,7 +4794,10 @@ def _fresh_retry_decision(
             resource_scope=task.resource_scope,
             priority=task.priority,
             execution_mode=task.execution_mode,
-            risk="low",
+            risk=contract.risk,
+            tool_contract_id=contract.tool_contract_id,
+            tool_contract_version=contract.tool_contract_version,
+            tool_contract_hash=contract.tool_contract_hash,
             confirmation_ref=_live_confirmation_ref(session, task, now=now),
             approval_ref=_live_approval_ref(task, now=now),
             payload_hash=task.payload_hash,
@@ -4795,7 +4837,9 @@ def _fresh_retry_decision(
         consumption_mode=clamp.consumption_mode,
         confirmation_ref=_live_confirmation_ref(session, task, now=now),
         approval_ref=_live_approval_ref(task, now=now),
-        tool_contract_version="1.0.0",
+        tool_contract_id=contract.tool_contract_id,
+        tool_contract_version=contract.tool_contract_version,
+        tool_contract_hash=contract.tool_contract_hash,
         now=now,
     )
     # The decision and grant are returned rather than bound here: the task is
@@ -5906,6 +5950,7 @@ def provide_clarification(
             "the clarification did not supply every required input",
             context={"missing_inputs": list(missing)},
         )
+    contract = resolve_task_contract(session, task)
     if resource_scope is not None:
         scope = _normalized_scope(resource_scope)
         task.resource_scope = scope
@@ -5953,7 +5998,10 @@ def provide_clarification(
             resource_scope=task.resource_scope,
             priority=task.priority,
             execution_mode=task.execution_mode,
-            risk="low",
+            risk=contract.risk,
+            tool_contract_id=contract.tool_contract_id,
+            tool_contract_version=contract.tool_contract_version,
+            tool_contract_hash=contract.tool_contract_hash,
             confirmation_ref=task.confirmation_ref,
             approval_ref=_approval_document(task),
             payload_hash=task.payload_hash,
@@ -6872,6 +6920,7 @@ def confirm_task(
             "confirmation is not expected in this state",
             context={"state": task.state},
         )
+    contract = resolve_task_contract(session, task)
     row = _confirmation_for_task(session, task, confirmation_id)
     try:
         row = satisfy_confirmation(
@@ -6935,7 +6984,10 @@ def confirm_task(
             resource_scope=task.resource_scope,
             priority=task.priority,
             execution_mode=task.execution_mode,
-            risk="low",
+            risk=contract.risk,
+            tool_contract_id=contract.tool_contract_id,
+            tool_contract_version=contract.tool_contract_version,
+            tool_contract_hash=contract.tool_contract_hash,
             confirmation_ref=task.confirmation_ref,
             approval_ref=_approval_document(task),
             payload_hash=task.payload_hash,
@@ -7127,6 +7179,7 @@ def record_approval(
         if task.requested_capabilities
         else None
     )
+    contract = resolve_task_contract(session, task)
     if not _approver_has_live_business_authority(
         session,
         actor,
@@ -7245,7 +7298,10 @@ def record_approval(
             resource_scope=task.resource_scope,
             priority=task.priority,
             execution_mode=task.execution_mode,
-            risk="low",
+            risk=contract.risk,
+            tool_contract_id=contract.tool_contract_id,
+            tool_contract_version=contract.tool_contract_version,
+            tool_contract_hash=contract.tool_contract_hash,
             confirmation_ref=(
                 task.confirmation_ref if task.confirmation_ref else None
             ),
@@ -7384,7 +7440,9 @@ def recheck_execution(
     call_id: str,
     payload_hash_value: str | None = None,
     resource_scope: Mapping[str, Any] | None = None,
-    tool_contract_version: str = "1.0.0",
+    tool_contract_version: str | None = None,
+    tool_contract_id: str | None = None,
+    tool_contract_hash: str | None = None,
     channel: str | None = None,
     confirmation_id: str | None = None,
     worker_id: str | None = None,
@@ -7459,6 +7517,34 @@ def recheck_execution(
         now=timestamp,
     )
 
+    contract = resolve_task_contract(session, task, capability=capability)
+    resolved_contract_version = (
+        contract.tool_contract_version
+        if tool_contract_version is None
+        else tool_contract_version
+    )
+    if resolved_contract_version != contract.tool_contract_version:
+        raise TaskError(
+            "tool_contract_mismatch",
+            "the requested tool contract version differs from the catalog contract",
+            context={"field": "tool_contract_version"},
+        )
+    if tool_contract_id is not None and tool_contract_id != contract.tool_contract_id:
+        raise TaskError(
+            "tool_contract_mismatch",
+            "the requested tool contract id differs from the catalog contract",
+            context={"field": "tool_contract_id"},
+        )
+    if tool_contract_hash is not None and not tool_contract_hash_matches(
+        tool_contract_hash, contract.tool_contract_hash
+    ):
+        raise TaskError(
+            "tool_contract_mismatch",
+            "the requested tool contract hash differs from the catalog contract",
+            context={"field": "tool_contract_hash"},
+        )
+    effective_contract_id = tool_contract_id or contract.tool_contract_id
+    effective_contract_hash = tool_contract_hash or contract.tool_contract_hash
     bound_confirmation = confirmation_id or (
         (task.confirmation_ref or {}).get("confirmation_id")
     )
@@ -7474,7 +7560,9 @@ def recheck_execution(
             call_id=call_id,
             resource_scope=resource_scope or task.resource_scope,
             payload_hash=payload_hash_value or task.payload_hash,
-            tool_contract_version=tool_contract_version,
+            tool_contract_version=resolved_contract_version,
+            tool_contract_id=effective_contract_id,
+            tool_contract_hash=effective_contract_hash,
             evidence_verifier=TaskEvidenceVerifier(session, task_id=task.task_id),
             now=timestamp,
         )
