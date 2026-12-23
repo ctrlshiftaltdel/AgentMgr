@@ -76,19 +76,24 @@ def test_migration_0019_immutability_and_delete_triggers(test_db_url: str) -> No
                     "(request_id, company_id, requester_principal_id, source, "
                     "idempotency_key, input_hash, normalized_input) "
                     "VALUES ('req_trig_0001', :cid, 'emp_1', 'hub_mcp', 'idem_1', "
-                    "repeat('a', 64), '{\"x\":1}'::jsonb) RETURNING id"
+                    "repeat('a', 64), CAST(:norm_input AS jsonb)) RETURNING id"
                 ),
-                {"cid": company_id},
+                {"cid": company_id, "norm_input": '{"x":1}'},
             )
             op_id = conn.scalar(
                 text(
                     "INSERT INTO business_operations "
                     "(operation_id, company_id, service_id, operation_key, "
                     "key_origin, business_domain, action, operation_fingerprint, canonical_content) "
-                    "VALUES ('op_trig_0001', :cid, :sid, 'finance:draft:1', "
-                    "'natural', 'finance', 'draft', repeat('b', 64), '{\"a\":1}'::jsonb) RETURNING id"
+                    "VALUES ('op_trig_0001', :cid, :sid, :op_key, "
+                    "'natural', 'finance', 'draft', repeat('b', 64), CAST(:content AS jsonb)) RETURNING id"
                 ),
-                {"cid": company_id, "sid": svc_id},
+                {
+                    "cid": company_id,
+                    "sid": svc_id,
+                    "op_key": "finance:draft:1",
+                    "content": '{"a":1}',
+                },
             )
             conn.execute(
                 text(

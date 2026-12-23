@@ -90,6 +90,7 @@ def _publish_service(session: Session, *, company_id: int, approver_id: int, key
 
 def _world(session: Session):
     org = make_org(session)
+    other_org = make_org(session)
     policy = publish_policy(session, org)
     publish_catalog_capability(
         session,
@@ -105,18 +106,18 @@ def _world(session: Session):
     )
     other_svc = _publish_service(
         session,
-        company_id=org.other_company.id,
-        approver_id=org.other_admin.id,
+        company_id=other_org.company.id,
+        approver_id=other_org.admin.id,
         key_prefix="svc_other",
     )
     requester = resolve_employee_principal(session, employee_id=org.employee.id)
     owner = resolve_employee_principal(session, employee_id=org.manager.id)
     session.commit()
-    return org, policy, svc_a, svc_b, other_svc, requester, owner
+    return org, other_org, policy, svc_a, svc_b, other_svc, requester, owner
 
 
 def test_request_idempotency_replay_conflict_and_company_isolation(session: Session) -> None:
-    org, _policy, _svc_a, _svc_b, _other_svc, requester, _owner = _world(session)
+    org, other_org, _policy, _svc_a, _svc_b, _other_svc, requester, _owner = _world(session)
 
     r1 = register_or_get_request(
         session,
@@ -159,7 +160,7 @@ def test_request_idempotency_replay_conflict_and_company_isolation(session: Sess
     # Different company is completely isolated.
     other = register_or_get_request(
         session,
-        company_id=org.other_company.id,
+        company_id=other_org.company.id,
         requester_principal_id=requester.principal_id,
         source="hub_mcp",
         idempotency_key="req_idem_1",
@@ -172,7 +173,7 @@ def test_request_idempotency_replay_conflict_and_company_isolation(session: Sess
 def test_concurrent_request_registration_serializes_cleanly(
     engine: Engine, session: Session
 ) -> None:
-    org, _policy, _svc_a, _svc_b, _other_svc, requester, _owner = _world(session)
+    org, _other_org, _policy, _svc_a, _svc_b, _other_svc, requester, _owner = _world(session)
     barrier = threading.Barrier(2)
     results: list[tuple[bool, str]] = []
     lock = threading.Lock()
@@ -207,7 +208,7 @@ def test_concurrent_request_registration_serializes_cleanly(
 def test_natural_key_cross_service_conflict_and_generated_key(
     engine: Engine, session: Session
 ) -> None:
-    org, _policy, svc_a, svc_b, other_svc, _requester, _owner = _world(session)
+    org, _other_org, _policy, svc_a, svc_b, other_svc, _requester, _owner = _world(session)
 
     # Company mismatch on service is rejected.
     with pytest.raises(PlanError) as mismatch:
@@ -315,7 +316,7 @@ def test_natural_key_cross_service_conflict_and_generated_key(
 
 
 def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session) -> None:
-    org, policy, svc_a, _svc_b, _other_svc, requester, owner = _world(session)
+    org, _other_org, policy, svc_a, _svc_b, _other_svc, requester, owner = _world(session)
 
     req = register_or_get_request(
         session,
