@@ -1,5 +1,14 @@
 """Managed Execution dispatcher: claim, preflight, submit, bind and drive.
 
+.. warning::
+   **FROZEN (ADR-013 / Issue #165 · P1B-3):** This dispatcher and the legacy
+   ``managed_execution`` Runtime Adapter track are frozen for maintenance and
+   in-flight reconciliation only pending physical removal in ``POST-1``.  New
+   capabilities must use the unified service catalog and controlled dispatcher.
+   Actions requiring ``requires_managed_execution`` or carrying
+   ``managed_execution_required`` decisions are strictly forbidden from
+   downgrading to non-managed execution or same-name MCP/HTTP tools.
+
 This module is the production caller that connects the task/ExecutionGrant core
 to the frozen :class:`app.runtime.contract.RuntimeAdapter` protocol.  It only
 ever claims ``execution_mode="managed_execution"`` work; advisory and governed
@@ -208,6 +217,10 @@ from app.tasks import worker
 from app.tasks.errors import TaskError, TaskStateConflict
 from app.tasks.models import Task, TaskAttempt, TaskLease
 
+#: Freeze marker (ADR-013 / Issue #165 · P1B-3).
+RUNTIME_DISPATCHER_FROZEN = True
+RUNTIME_FREEZE_ADR = "ADR-013"
+
 __all__ = [
     "DECISION_BINDING_MISMATCH",
     "GRANT_DOCUMENT_INVALID",
@@ -217,12 +230,14 @@ __all__ = [
     "RUNTIME_CANCEL_RECONCILE",
     "RUNTIME_CANCEL_REQUESTED",
     "RUNTIME_CAPABILITY_UNVERIFIED",
+    "RUNTIME_DISPATCHER_FROZEN",
     "RUNTIME_DRIVE_DEADLINE",
     "RUNTIME_DRIVE_OBSERVATION_CAP",
     "RUNTIME_EXECUTION_FAILED",
     "RUNTIME_EXECUTION_LOST",
     "RUNTIME_EXECUTION_TIMED_OUT",
     "RUNTIME_FACT_REFUSED",
+    "RUNTIME_FREEZE_ADR",
     "RUNTIME_HANDLE_MISMATCH",
     "RUNTIME_PROMPT_INVALID",
     "RUNTIME_PROMPT_TOO_LARGE",

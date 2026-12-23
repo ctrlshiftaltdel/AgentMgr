@@ -1,5 +1,10 @@
 """Trusted launcher for Hermes managed execution (Issue #97, Task 9).
 
+.. warning::
+   **FROZEN (ADR-013 / Issue #165 · P1B-3):** This launcher belongs to the
+   frozen legacy ``managed_execution`` track and is retained only for
+   maintenance and in-flight task disposition pending ``POST-1``.
+
 The launcher is the production entry point for the #96
 :class:`~app.tasks.execution.RuntimeDispatcher` with the real Hermes managed
 adapter.  It:

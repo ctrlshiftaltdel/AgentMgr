@@ -9,9 +9,12 @@ Callers that acquire a ``Task`` lock for dispatch or execution recheck
 (``start_attempt``, ``recheck_execution``) must **first** read the bound
 ``hub_authorization`` unlocked, lock the ``HubToken`` or
 ``EmployeeChannelBinding`` row ``FOR UPDATE``, and only **then** lock ``Task``.
-Callers that already hold a ``Task`` lock (``worker.claim_task``,
-``_issue_grant_and_queue``, ``_fresh_retry_decision``) perform only an unlocked
-fresh read (``populate_existing=True``) to avoid reverse lock-order deadlocks.
+``worker.claim_task`` follows the same ``AuthorizationSource -> Task`` lock
+order using ``FOR UPDATE SKIP LOCKED`` and keyset-paginated refill so a busy
+source or task never blocks unrelated candidates.  Callers that already hold a
+``Task`` lock (``_issue_grant_and_queue``, ``_fresh_retry_decision``) perform
+only an unlocked fresh read (``populate_existing=True``) to avoid reverse
+lock-order deadlocks.
 
 Plaintext tokens, token hashes and secrets are never persisted in tasks or
 audits.
@@ -22,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -45,8 +48,10 @@ from app.tasks.models import TASK_TERMINAL_STATES, Task
 
 __all__ = [
     "HUB_AUTH_RESULT_KEY",
+    "AuthSourceLockAttempt",
     "AuthorizationHaltReport",
     "auth_source_identity",
+    "contract_declaration_is_read_only",
     "derive_required_auth_scopes",
     "extract_task_auth_source",
     "halt_tasks_for_revoked_token",
@@ -57,25 +62,14 @@ __all__ = [
     "normalize_task_auth_source",
     "peek_task_auth_source_unlocked",
     "reauthorize_task_auth_source",
+    "resolve_required_auth_scopes",
+    "try_lock_auth_source_row",
     "verify_locked_auth_source",
 ]
 
 HUB_AUTH_RESULT_KEY = "hub_authorization"
 
-_READ_ONLY_OPERATIONS: frozenset[str] = frozenset(
-    {
-        "read",
-        "get",
-        "list",
-        "search",
-        "preview",
-        "query",
-        "status",
-        "check",
-        "describe",
-        "view",
-    }
-)
+_PROVEN_READ_ONLY_SIDE_EFFECTS: frozenset[str] = frozenset({"read_only", "none"})
 
 _FORBIDDEN_KEY_FRAGMENTS: tuple[str, ...] = (
     "plaintext",
@@ -128,6 +122,14 @@ class AuthorizationHaltReport:
     skipped_terminal_task_ids: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class AuthSourceLockAttempt:
+    """Outcome of a non-blocking ``FOR UPDATE SKIP LOCKED`` lock attempt."""
+
+    status: Literal["locked", "busy", "missing"]
+    row: HubToken | EmployeeChannelBinding | None
+
+
 def auth_source_identity(
     auth_source: Mapping[str, Any] | None,
 ) -> tuple[str, int] | None:
@@ -136,22 +138,79 @@ def auth_source_identity(
     return _source_identity(auth_source)
 
 
-def _capability_operation(capability: str) -> str:
-    head = capability.split("@", 1)[0].strip().lower()
-    if "." in head:
-        return head.rsplit(".", 1)[1]
-    return head
+def contract_declaration_is_read_only(
+    declaration: Mapping[str, Any] | None,
+    *,
+    driver_kind: str | None = None,
+) -> bool:
+    """Return ``True`` only when a locked catalog declaration proves read-only.
+
+    Fails closed (returns ``False``) whenever side effects are empty or contain
+    anything outside ``{"read_only", "none"}``, when a confirmation/approval
+    gate or compensation hook is declared, or when the request method is not
+    safe for the declared driver.
+    """
+
+    if not isinstance(declaration, Mapping):
+        return False
+    risk = declaration.get("risk")
+    if not isinstance(risk, Mapping):
+        return False
+    side_effects = risk.get("side_effects")
+    if not isinstance(side_effects, (list, tuple)) or not side_effects:
+        return False
+    if not all(
+        isinstance(item, str) and item in _PROVEN_READ_ONLY_SIDE_EFFECTS
+        for item in side_effects
+    ):
+        return False
+    if declaration.get("confirmation_policy") != "none":
+        return False
+    if declaration.get("compensation") is not None:
+        return False
+    request_template = declaration.get("request_template")
+    if not isinstance(request_template, Mapping):
+        return False
+    method = request_template.get("method")
+    if not isinstance(method, str):
+        return False
+    if driver_kind == "mcp_streamable_http":
+        return method in {"GET", "POST"}
+    return method == "GET"
 
 
 def derive_required_auth_scopes(
     capabilities: Sequence[str],
     *,
+    contract_declarations: Mapping[str, Mapping[str, Any]] | None = None,
+    driver_kinds: Mapping[str, str | None] | None = None,
     explicit_required_scopes: Sequence[str] | None = None,
 ) -> tuple[str, ...]:
-    """Derive the server-side minimum Hub scopes required for a task's action."""
+    """Derive the server-side minimum Hub scopes from locked catalog contracts.
 
-    caps = [str(item).strip() for item in capabilities if str(item).strip()]
-    if caps and all(_capability_operation(c) in _READ_ONLY_OPERATIONS for c in caps):
+    Never infers read-only access from capability names.  Unless every
+    requested capability has a supplied catalog declaration proven read-only by
+    :func:`contract_declaration_is_read_only`, this fails closed to
+    ``("hub.write",)``.
+    """
+
+    caps = list(
+        dict.fromkeys(
+            str(item).strip() for item in capabilities if str(item).strip()
+        )
+    )
+    if (
+        caps
+        and contract_declarations is not None
+        and all(
+            cap in contract_declarations
+            and contract_declaration_is_read_only(
+                contract_declarations[cap],
+                driver_kind=(driver_kinds or {}).get(cap),
+            )
+            for cap in caps
+        )
+    ):
         base: set[str] = {"hub.read"}
     else:
         base = {"hub.write"}
@@ -165,6 +224,65 @@ def derive_required_auth_scopes(
                 context={"reason": "invalid_auth_source_scopes"},
             ) from None
     return tuple(sorted(base))
+
+
+def resolve_required_auth_scopes(
+    session: Session,
+    *,
+    company_id: int | None,
+    capabilities: Sequence[str],
+    explicit_required_scopes: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve minimum Hub scopes from published catalog contracts (fail closed)."""
+
+    from app.dispatch.catalog.models import DispatchCapability, DispatchService
+    from app.tasks.contracts import resolve_capability_contract
+
+    caps = list(
+        dict.fromkeys(
+            str(item).strip() for item in capabilities if str(item).strip()
+        )
+    )
+    if not _is_int(company_id) or not caps:
+        return derive_required_auth_scopes(
+            caps,
+            contract_declarations=None,
+            explicit_required_scopes=explicit_required_scopes,
+        )
+
+    contract_declarations: dict[str, Mapping[str, Any]] = {}
+    driver_kinds: dict[str, str | None] = {}
+    for cap in caps:
+        try:
+            contract = resolve_capability_contract(
+                session, company_id=int(company_id), capability=cap
+            )
+        except TaskError:
+            # Unresolved / suspended / ambiguous capability fails closed to hub.write.
+            continue
+        row = session.execute(
+            select(DispatchCapability, DispatchService)
+            .join(DispatchService, DispatchCapability.service_id == DispatchService.id)
+            .where(
+                DispatchService.service_key == contract.service_key,
+                DispatchCapability.tool_contract_id == contract.tool_contract_id,
+                DispatchCapability.tool_contract_version == contract.tool_contract_version,
+                DispatchCapability.tool_contract_hash == contract.tool_contract_hash,
+                DispatchCapability.lifecycle_status == "PUBLISHED",
+                DispatchService.lifecycle_status == "PUBLISHED",
+            )
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if row is not None:
+            cap_row, svc_row = row
+            contract_declarations[cap] = cap_row.declaration
+            driver_kinds[cap] = svc_row.driver_kind
+    return derive_required_auth_scopes(
+        caps,
+        contract_declarations=contract_declarations,
+        driver_kinds=driver_kinds,
+        explicit_required_scopes=explicit_required_scopes,
+    )
 
 
 def normalize_task_auth_source(
@@ -395,6 +513,58 @@ def lock_auth_source_row(
     """Lock the bound ``HubToken`` or ``EmployeeChannelBinding`` row."""
 
     return _fetch_auth_source_row(session, auth_source, for_update=True)
+
+
+def try_lock_auth_source_row(
+    session: Session, auth_source: Mapping[str, Any]
+) -> AuthSourceLockAttempt:
+    """Try to lock an authorization source row without blocking.
+
+    Distinguishes a row currently locked by another transaction (``busy``) from
+    a row that does not exist (``missing``) so claimers can skip busy sources
+    without falsely treating them as revoked or missing.
+    """
+
+    kind = auth_source.get("source_kind")
+    if kind == "hub_token":
+        token_id = auth_source.get("token_id")
+        if not _is_int(token_id):
+            return AuthSourceLockAttempt("missing", None)
+        row = session.scalar(
+            select(HubToken)
+            .where(HubToken.token_id == int(token_id))
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if row is not None:
+            session.refresh(row)
+            return AuthSourceLockAttempt("locked", row)
+        with session.no_autoflush:
+            exists = session.scalar(
+                select(HubToken.token_id).where(HubToken.token_id == int(token_id))
+            )
+        return AuthSourceLockAttempt("busy" if exists is not None else "missing", None)
+    if kind == "channel_binding":
+        binding_id = auth_source.get("channel_binding_id")
+        if not _is_int(binding_id):
+            return AuthSourceLockAttempt("missing", None)
+        row = session.scalar(
+            select(EmployeeChannelBinding)
+            .where(EmployeeChannelBinding.id == int(binding_id))
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if row is not None:
+            session.refresh(row)
+            return AuthSourceLockAttempt("locked", row)
+        with session.no_autoflush:
+            exists = session.scalar(
+                select(EmployeeChannelBinding.id).where(
+                    EmployeeChannelBinding.id == int(binding_id)
+                )
+            )
+        return AuthSourceLockAttempt("busy" if exists is not None else "missing", None)
+    return AuthSourceLockAttempt("missing", None)
 
 
 def verify_locked_auth_source(
@@ -984,14 +1154,17 @@ def reauthorize_task_auth_source(
         if old_source is not None
         else tuple(normalized.get("scopes") or ())
     )
-    original_required = (
-        tuple(
-            old_source.get("required_scopes")
-            or derive_required_auth_scopes(task.requested_capabilities or ())
-        )
-        if old_source is not None
-        else derive_required_auth_scopes(task.requested_capabilities or ())
+    live_required = resolve_required_auth_scopes(
+        session,
+        company_id=task.company_id,
+        capabilities=task.requested_capabilities or (),
     )
+    stored_required = (
+        tuple(old_source.get("required_scopes") or ())
+        if old_source is not None
+        else ()
+    )
+    original_required = tuple(sorted(set(stored_required) | set(live_required)))
     if original_ceiling:
         narrowed_scopes = sorted(set(normalized.get("scopes") or ()) & set(original_ceiling))
     else:

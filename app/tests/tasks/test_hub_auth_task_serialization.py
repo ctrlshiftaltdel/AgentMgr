@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import threading
+import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
@@ -15,6 +16,14 @@ from sqlalchemy.orm import Session
 
 from app.audit.models import AuditEvent
 from app.db.models.organization import Company
+from app.dispatch.catalog import (
+    publish_capability,
+    publish_service,
+    register_capability,
+    register_service,
+    verify_capability,
+    verify_service,
+)
 from app.governance.models import ExecutionGrant
 from app.governance.principal import (
     resolve_employee_principal,
@@ -39,6 +48,11 @@ from app.tests.conftest import (
     alembic_config,
     reset_business_state,
     seed_permission_catalog_if_schema_present,
+)
+from app.tests.dispatch.helpers import (
+    FakeResolver,
+    capability_declaration,
+    service_declaration,
 )
 from app.tests.governance.helpers import (
     DEFAULT_RULES,
@@ -84,6 +98,51 @@ def session(engine: Engine) -> Iterator[Session]:
             sess.rollback()
             reset_business_state(engine)
             seed_permission_catalog_if_schema_present(engine)
+
+
+def _publish_custom_catalog_capability(
+    session: Session,
+    *,
+    company_id: int,
+    approver_employee_id: int,
+    capability: str,
+    declaration_overrides: dict[str, object],
+) -> None:
+    tool_contract_id, tool_contract_version = capability.rsplit("@", 1)
+    resolver = FakeResolver()
+    service = register_service(
+        session,
+        service_declaration(service_key=f"hub_custom_{uuid.uuid4().hex[:10]}"),
+        actor_id=approver_employee_id,
+    )
+    service = verify_service(
+        session, service.id, actor_id=approver_employee_id, resolver=resolver
+    )
+    service = publish_service(
+        session,
+        service.id,
+        approver_employee_id=approver_employee_id,
+        company_ids=[company_id],
+        expected_contract_hash=service.contract_hash,
+    )
+    cap_row = register_capability(
+        session,
+        service_id=service.id,
+        tool_contract_id=tool_contract_id,
+        tool_contract_version=tool_contract_version,
+        declaration=capability_declaration(**declaration_overrides),
+        actor_id=approver_employee_id,
+    )
+    cap_row = verify_capability(
+        session, cap_row.id, actor_id=approver_employee_id, resolver=resolver
+    )
+    publish_capability(
+        session,
+        cap_row.id,
+        approver_employee_id=approver_employee_id,
+        company_ids=[company_id],
+        expected_contract_hash=cap_row.tool_contract_hash,
+    )
 
 
 def _setup_world(session: Session):
@@ -649,11 +708,19 @@ def test_write_task_rejects_readonly_reauthorize_and_narrows_read_scope_ceiling(
         approver_employee_id=org.admin.id,
         capability=READ_CAP,
     )
-    publish_catalog_capability(
+    _publish_custom_catalog_capability(
         session,
         company_id=org.company.id,
         approver_employee_id=org.admin.id,
         capability=write_cap,
+        declaration_overrides={
+            "request_template": {
+                "method": "POST",
+                "path": "/expenses/{claim_id}",
+                "headers": {"Accept": "application/json"},
+            },
+            "risk": {"level": "medium", "side_effects": ["write"]},
+        },
     )
     requester = resolve_employee_principal(session, employee_id=org.employee.id)
     owner = resolve_employee_principal(session, employee_id=org.manager.id)
@@ -1057,3 +1124,282 @@ def test_token_expiring_during_row_lock_wait_fails_closed(
         "reason_code": "identity_unverified",
         "reason": "token_expired",
     }
+
+
+def test_readonly_named_capability_with_write_contract_rejects_readonly_token_submit_and_reauthorize(
+    session: Session,
+) -> None:
+    check_cap = "invoice.check@1.0.0"
+    org = make_org(session)
+    rules = copy.deepcopy(DEFAULT_RULES)
+    rules.append(
+        {
+            "rule_id": "invoice_check_no_gate",
+            "capability": check_cap,
+            "required_permissions": [],
+            "allowed_scope_types": ["self"],
+            "ttl_seconds": 900,
+            "max_calls": 1,
+            "max_runtime_seconds": 300,
+        }
+    )
+    policy = publish_policy(session, org, rules=rules)
+    _publish_custom_catalog_capability(
+        session,
+        company_id=org.company.id,
+        approver_employee_id=org.admin.id,
+        capability=check_cap,
+        declaration_overrides={
+            "request_template": {
+                "method": "POST",
+                "path": "/invoices/{claim_id}/check",
+                "headers": {"Accept": "application/json"},
+            },
+            "risk": {"level": "low", "side_effects": ["write"]},
+        },
+    )
+    requester = resolve_employee_principal(session, employee_id=org.employee.id)
+    owner = resolve_employee_principal(session, employee_id=org.manager.id)
+    admin = resolve_employee_principal(session, employee_id=org.admin.id)
+    session.commit()
+
+    ro_token = _issue(session, org, scopes=("hub.read",))
+    rw_token = _issue(session, org, scopes=("hub.read", "hub.write"))
+
+    with pytest.raises(TaskError) as submit_denied:
+        task_service.submit_task(
+            session,
+            requester=requester,
+            owner=owner,
+            executor=requester,
+            idempotency_key="idem_hub_invoice_check_ro",
+            goal=goal(summary="Read-only name with write contract rejected for RO token"),
+            resource_scope=scope(),
+            requested_capabilities=[check_cap],
+            policy_set_id=policy.policy_set_id,
+            execution_mode="advisory",
+            auth_source=_token_auth_source(ro_token),
+        )
+    assert submit_denied.value.reason_code == "identity_unverified"
+    assert submit_denied.value.context.get("reason") == "scope_denied"
+    session.rollback()
+
+    task = task_service.submit_task(
+        session,
+        requester=requester,
+        owner=owner,
+        executor=requester,
+        idempotency_key="idem_hub_invoice_check_rw",
+        goal=goal(summary="Read-only name with write contract allowed for RW token"),
+        resource_scope=scope(),
+        requested_capabilities=[check_cap],
+        policy_set_id=policy.policy_set_id,
+        execution_mode="advisory",
+        auth_source=_token_auth_source(rw_token),
+    )
+    session.commit()
+    assert task.result["hub_authorization"]["required_scopes"] == ["hub.write"]
+
+    revoke_token(
+        session,
+        principal=Principal(employee_id=org.admin.id, company_id=org.company.id),
+        token_id=rw_token.token_id,
+        reason="manual_revoke",
+    )
+    halt_tasks_for_revoked_token(session, token_id=rw_token.token_id, actor=admin)
+    session.commit()
+
+    with pytest.raises(TaskError) as reauth_denied:
+        reauthorize_task_auth_source(
+            session,
+            task_id=task.task_id,
+            actor=requester,
+            new_auth_source=_token_auth_source(ro_token),
+        )
+    assert reauth_denied.value.reason_code == "identity_unverified"
+    assert reauth_denied.value.context.get("reason") == "scope_denied"
+    session.rollback()
+
+    # Even if persisted required_scopes is stripped, live catalog re-resolution
+    # derives ("hub.write",) and still refuses a read-only token.
+    stripped = dict(task.result or {})
+    stripped_auth = dict(stripped["hub_authorization"])
+    stripped_auth.pop("required_scopes", None)
+    stripped["hub_authorization"] = stripped_auth
+    task.result = stripped
+    session.commit()
+
+    with pytest.raises(TaskError) as live_reauth_denied:
+        reauthorize_task_auth_source(
+            session,
+            task_id=task.task_id,
+            actor=requester,
+            new_auth_source=_token_auth_source(ro_token),
+        )
+    assert live_reauth_denied.value.reason_code == "identity_unverified"
+    assert live_reauth_denied.value.context.get("reason") == "scope_denied"
+    session.rollback()
+
+
+def test_claim_task_skips_locked_task_without_blocking(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, policy, requester, owner, _admin = _setup_world(session)
+    task_1 = task_service.submit_task(
+        session,
+        requester=requester,
+        owner=owner,
+        executor=requester,
+        idempotency_key="idem_skip_locked_task_1",
+        goal=goal(summary="Locked task row one"),
+        resource_scope=scope(),
+        requested_capabilities=[READ_CAP],
+        policy_set_id=policy.policy_set_id,
+        execution_mode="advisory",
+    )
+    session.commit()
+    task_2 = task_service.submit_task(
+        session,
+        requester=requester,
+        owner=owner,
+        executor=requester,
+        idempotency_key="idem_skip_locked_task_2",
+        goal=goal(summary="Unlocked task row two"),
+        resource_scope=scope(),
+        requested_capabilities=[READ_CAP],
+        policy_set_id=policy.policy_set_id,
+        execution_mode="advisory",
+    )
+    session.commit()
+    assert (task_1.created_at, task_1.id) < (task_2.created_at, task_2.id)
+
+    monkeypatch.setattr(worker, "CLAIM_SCAN_LIMIT", 1)
+    lock_held = threading.Event()
+    claim_done = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def _hold_task_lock() -> None:
+        with Session(engine) as s1:
+            try:
+                s1.scalar(
+                    select(Task).where(Task.task_id == task_1.task_id).with_for_update()
+                )
+                lock_held.set()
+                claim_done.wait(timeout=10)
+            finally:
+                lock_held.set()
+                s1.rollback()
+
+    def _claim_other() -> None:
+        try:
+            lock_held.wait(timeout=5)
+            with Session(engine) as s2:
+                actor = resolve_employee_principal(s2, employee_id=org.employee.id)
+                claimed = worker.claim_task(s2, worker_id="w-skip-task", actor=actor)
+                outcome["claimed_task_id"] = claimed.task.task_id if claimed else None
+                s2.commit()
+        except Exception as exc:  # pragma: no cover - surfaced in assertion
+            outcome["error"] = repr(exc)
+        finally:
+            claim_done.set()
+
+    t_lock = threading.Thread(target=_hold_task_lock)
+    t_claim = threading.Thread(target=_claim_other)
+    t_lock.start()
+    t_claim.start()
+    t_claim.join(timeout=10)
+    assert claim_done.is_set()
+    assert outcome == {"claimed_task_id": task_2.task_id}
+    t_lock.join(timeout=10)
+
+    session.expire_all()
+    assert (
+        session.scalar(select(Task.state).where(Task.task_id == task_1.task_id))
+        == "queued"
+    )
+
+
+@pytest.mark.parametrize("scan_limit", [1, 25])
+def test_claim_task_skips_locked_auth_source_without_blocking(
+    engine: Engine,
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    scan_limit: int,
+) -> None:
+    org, policy, requester, owner, _admin = _setup_world(session)
+    token_1 = _issue(session, org, scopes=("hub.read",))
+    token_2 = _issue(session, org, scopes=("hub.read",))
+    task_1 = _submit_bound(
+        session,
+        org,
+        policy,
+        requester,
+        owner,
+        key=f"idem_skip_locked_src_1_{scan_limit}",
+        auth_source=_token_auth_source(token_1),
+        summary="Task bound to busy token",
+    )
+    task_2 = _submit_bound(
+        session,
+        org,
+        policy,
+        requester,
+        owner,
+        key=f"idem_skip_locked_src_2_{scan_limit}",
+        auth_source=_token_auth_source(token_2),
+        summary="Task bound to free token",
+    )
+    assert (task_1.created_at, task_1.id) < (task_2.created_at, task_2.id)
+
+    monkeypatch.setattr(worker, "CLAIM_SCAN_LIMIT", scan_limit)
+    lock_held = threading.Event()
+    claim_done = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def _hold_token_lock() -> None:
+        with Session(engine) as s1:
+            try:
+                s1.scalar(
+                    select(HubToken)
+                    .where(HubToken.token_id == token_1.token_id)
+                    .with_for_update()
+                )
+                lock_held.set()
+                claim_done.wait(timeout=10)
+            finally:
+                lock_held.set()
+                s1.rollback()
+
+    def _claim_other() -> None:
+        try:
+            lock_held.wait(timeout=5)
+            with Session(engine) as s2:
+                actor = resolve_employee_principal(s2, employee_id=org.employee.id)
+                claimed = worker.claim_task(s2, worker_id="w-skip-src", actor=actor)
+                outcome["claimed_task_id"] = claimed.task.task_id if claimed else None
+                s2.commit()
+        except Exception as exc:  # pragma: no cover - surfaced in assertion
+            outcome["error"] = repr(exc)
+        finally:
+            claim_done.set()
+
+    t_lock = threading.Thread(target=_hold_token_lock)
+    t_claim = threading.Thread(target=_claim_other)
+    t_lock.start()
+    t_claim.start()
+    t_claim.join(timeout=10)
+    assert claim_done.is_set()
+    assert outcome == {"claimed_task_id": task_2.task_id}
+    t_lock.join(timeout=10)
+
+    # Busy source must leave task_1 queued (never escalated as revoked/missing)
+    # and claimable once the lock is released.
+    session.expire_all()
+    assert (
+        session.scalar(select(Task.state).where(Task.task_id == task_1.task_id))
+        == "queued"
+    )
+    later = worker.claim_task(session, worker_id="w-after-release", actor=requester)
+    assert later is not None
+    assert later.task.task_id == task_1.task_id
+    session.commit()

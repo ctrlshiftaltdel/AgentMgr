@@ -19,7 +19,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.governance import grants, pdp, pep, policies
+from app.governance import grants, managed_guard, pdp, pep, policies
 from app.governance.models import ExecutionGrant, GovernancePolicyVersion
 from app.governance.pdp import (
     ApprovalEvidenceVerifier,
@@ -31,6 +31,7 @@ from app.governance.principal import GovernancePrincipal
 
 __all__ = [
     "GovernanceService",
+    "check_no_managed_downgrade",
     "create_policy_draft",
     "enforce_tool_call",
     "evaluate",
@@ -212,6 +213,9 @@ class GovernanceService:
     def enforce_tool_call(self, **kwargs: Any) -> EnforcementResult:
         return pep.enforce_tool_call(self.session, **kwargs)
 
+    def check_no_managed_downgrade(self, **kwargs: Any) -> None:
+        managed_guard.check_no_managed_downgrade(self.session, **kwargs)
+
 
 # Module-level conveniences.  They keep the same no-commit contract as the
 # class: the caller owns the transaction boundary.
@@ -239,6 +243,10 @@ def issue_grant(session: Session, **kwargs: Any) -> ExecutionGrant:
 
 def enforce_tool_call(session: Session, **kwargs: Any) -> EnforcementResult:
     return pep.enforce_tool_call(session, **kwargs)
+
+
+def check_no_managed_downgrade(session: Session, **kwargs: Any) -> None:
+    managed_guard.check_no_managed_downgrade(session, **kwargs)
 
 
 def create_policy_draft(session: Session, document: Mapping[str, Any], **kwargs: Any) -> GovernancePolicyVersion:

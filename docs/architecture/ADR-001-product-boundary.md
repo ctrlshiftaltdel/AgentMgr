@@ -1,6 +1,6 @@
 # ADR-001：产品边界、执行模式与信任边界
 
-> [ADR-012](ADR-012-independent-hub-entry.md) · 入口和身份隔离以新决策为准。旧执行模式的替代与禁止降级由 #165 单独处理。
+> [ADR-012](ADR-012-independent-hub-entry.md) · 入口和身份隔离以新决策为准。[ADR-013](ADR-013-unified-service-dispatch-and-no-managed-downgrade.md) · 拟取代本文 §2.2 的固定三模式划分与并行 Runtime Adapter 轨道，冻结 `app/runtime/` 与 `RuntimeDispatcher`（`POST-1` 再物理移除），并规定 `requires_managed_execution` / `managed_execution_required` 禁止降级（Issue #165）。
 
 - 状态：Proposed（Phase 0 契约冻结候选；产品负责人确认是独立门禁）
 - 日期：2026-10-20

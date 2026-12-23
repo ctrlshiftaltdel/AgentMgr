@@ -30,6 +30,7 @@ from app.governance.errors import (
     GRANT_REVOCATION_REASONS,
     GovernanceError,
 )
+from app.governance.managed_guard import assert_no_managed_downgrade_for_decision
 from app.governance.models import (
     ExecutionGrant,
     GovernanceDecisionRecord,
@@ -49,6 +50,7 @@ from app.governance.policies import (
     CAPABILITY_PATTERN,
     EXECUTION_MODES,
     get_active,
+    parse_policy_document,
     scope_is_subset,
     validate_resource_scope,
 )
@@ -490,6 +492,11 @@ def issue_grant(
     if decision_mode not in EXECUTION_MODES:
         raise GovernanceError("execution_mode_mismatch")
     mode = execution_mode or decision_mode
+    assert_no_managed_downgrade_for_decision(
+        decision_type=record.decision_type,
+        decision_execution_mode=decision_mode,
+        requested_execution_mode=mode,
+    )
     if mode != decision_mode:
         raise GovernanceError("execution_mode_mismatch")
 
@@ -700,6 +707,16 @@ def issue_grant(
         and record.policy_content_hash != policy_row.content_hash
     ):
         raise GovernanceError("policy_version_invalid")
+    policy_doc = parse_policy_document(policy_row.document)
+    for cap in granted_capabilities:
+        rule = policy_doc.rule_for(cap)
+        if rule is not None and rule.requires_managed_execution:
+            assert_no_managed_downgrade_for_decision(
+                decision_type=record.decision_type,
+                decision_execution_mode=decision_mode,
+                requested_execution_mode=mode,
+                rule_requires_managed_execution=True,
+            )
 
     key = _normalize_idempotency_key(idempotency_key)
     replay = {
