@@ -18,6 +18,8 @@ jobs:
         with:
           fetch-depth: 0
       - name: Line endings and whitespace check
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           # Tracked text files must be stored with LF only (.gitattributes).
           if git ls-files --eol | grep -E '^i/(crlf|mixed)'; then
@@ -25,12 +27,22 @@ jobs:
             exit 1
           fi
           # The change itself must not add trailing whitespace or conflict markers.
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff --check "origin/${{ github.base_ref }}...HEAD"
+          # Its output is suppressed: an offending line may hold a secret that must not reach the log.
+          whitespace_error() {
+            echo "::error::Trailing whitespace or conflict markers were introduced by this change (git diff --check). Run it locally to see the offending lines; they are not printed here."
+          }
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            if ! git diff --check "origin/${GITHUB_BASE_REF}...HEAD" > /dev/null; then
+              whitespace_error
+              exit 1
+            fi
           else
-            before="${{ github.event.before }}"
-            git rev-parse --verify --quiet "$before^{commit}" || before=HEAD^
-            git diff --check "$before" HEAD
+            before="$PUSH_BEFORE"
+            git rev-parse --verify --quiet "${before}^{commit}" > /dev/null 2>&1 || before=HEAD^
+            if ! git diff --check "$before" HEAD > /dev/null; then
+              whitespace_error
+              exit 1
+            fi
           fi
       - name: Privacy scanner unit tests
         run: python3 -m unittest discover -s tests -p 'test_check_privacy.py' -v
