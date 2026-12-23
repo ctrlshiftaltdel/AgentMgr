@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
-from sqlalchemy import DateTime, cast, func, or_, select
+from sqlalchemy import DateTime, and_, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
@@ -186,7 +186,6 @@ def claim_task(
     only ever leases work it can execute.  ``None`` keeps the unfiltered scan
     used by the generic worker pool.
     """
-    timestamp = now or _utcnow()
     if not worker_id:
         raise TaskError(
             "required_input_missing",
@@ -235,15 +234,94 @@ def claim_task(
             Task.execution_mode == "managed_execution",
         )
     )
-    candidates = list(
-        session.scalars(
-            candidate_query.order_by(Task.created_at, Task.id)
-            .limit(CLAIM_SCAN_LIMIT)
-            .with_for_update(skip_locked=True)
-        )
-    )
+    # Lock AuthorizationSource BEFORE Task (global lock DAG:
+    # AuthorizationSource -> Task -> TaskLease) using non-blocking SKIP LOCKED
+    # and keyset-paginated refill so a busy source or task never blocks
+    # unrelated candidates or degrades window scanning.
+    target_count = max(1, CLAIM_SCAN_LIMIT)
+    max_rounds = max(64, target_count)
+    cursor: tuple[datetime, int] | None = None
+    candidates: list[Task] = []
+    seen_task_ids: set[int] = set()
+    peeked_sources: dict[int, dict[str, Any] | None] = {}
+    locked_sources: dict[tuple[str, int], Any] = {}
+    busy_sources: set[tuple[str, int]] = set()
+    for _round in range(max_rounds):
+        remaining = target_count - len(candidates)
+        if remaining <= 0:
+            break
+        with session.no_autoflush:
+            peek_stmt = select(Task.id, Task.created_at, Task.result).where(
+                *candidate_query._where_criteria
+            )
+            if cursor is not None:
+                cursor_created_at, cursor_id = cursor
+                peek_stmt = peek_stmt.where(
+                    or_(
+                        Task.created_at > cursor_created_at,
+                        and_(
+                            Task.created_at == cursor_created_at,
+                            Task.id > cursor_id,
+                        ),
+                    )
+                )
+            peeked_rows = list(
+                session.execute(
+                    peek_stmt.order_by(Task.created_at, Task.id)
+                    .limit(remaining)
+                    .execution_options(populate_existing=True)
+                ).all()
+            )
+        if not peeked_rows:
+            break
+        cursor = (peeked_rows[-1][1], peeked_rows[-1][0])
+        new_sources: dict[tuple[str, int], dict[str, Any]] = {}
+        for row_id, _created_at, row_result in peeked_rows:
+            src = service.extract_task_auth_source(row_result)
+            peeked_sources[row_id] = src
+            key = service.auth_source_identity(src)
+            if (
+                src is not None
+                and key is not None
+                and key not in locked_sources
+                and key not in busy_sources
+                and key not in new_sources
+            ):
+                new_sources[key] = src
+        for key in sorted(new_sources):
+            attempt = service.try_lock_auth_source_row(session, new_sources[key])
+            if attempt.status == "busy":
+                busy_sources.add(key)
+            else:
+                locked_sources[key] = attempt.row
+        eligible_ids: list[int] = []
+        for row_id, _created_at, _row_result in peeked_rows:
+            if row_id in seen_task_ids:
+                continue
+            src_key = service.auth_source_identity(peeked_sources.get(row_id))
+            if src_key is not None and src_key in busy_sources:
+                continue
+            eligible_ids.append(row_id)
+        if eligible_ids:
+            batch = list(
+                session.scalars(
+                    candidate_query.where(Task.id.in_(eligible_ids))
+                    .order_by(Task.created_at, Task.id)
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+            )
+            for item in batch:
+                if item.id not in seen_task_ids:
+                    seen_task_ids.add(item.id)
+                    candidates.append(item)
+        if len(peeked_rows) < remaining:
+            break
     if not candidates:
         return None
+    # Sample clock AFTER acquiring source + task locks so tokens that expire
+    # while waiting on a row lock fail closed.
+    timestamp = now or _utcnow()
     leased = set(
         session.scalars(
             select(TaskLease.task_id).where(
@@ -285,6 +363,38 @@ def claim_task(
             task.owner_account_status = status
         if service.dependency_blockers(session, task.task_id):
             continue
+        current_src = service.extract_task_auth_source(task.result)
+        peeked_src = peeked_sources.get(task.id)
+        if service.auth_source_identity(current_src) != service.auth_source_identity(peeked_src):
+            # Auth source changed concurrently; skip without locking out of order.
+            continue
+        if current_src is not None:
+            current_key = service.auth_source_identity(current_src)
+            try:
+                service.verify_locked_auth_source(
+                    session,
+                    task_company_id=task.company_id,
+                    task_requester_employee_id=task.requester_employee_id,
+                    auth_source=current_src,
+                    locked_row=locked_sources.get(current_key) if current_key is not None else None,
+                    now=timestamp,
+                )
+            except TaskError as exc:
+                auth_reason = str(exc.context.get("reason") or exc.reason_code)
+                if actor is not None:
+                    service.escalate_task(
+                        session,
+                        task_id=task.task_id,
+                        actor=actor,
+                        reason_code="identity_unverified",
+                        now=timestamp,
+                    )
+                    task.result = {
+                        **dict(task.result or {}),
+                        "authorization_status": "awaiting_authorization",
+                        "authorization_revoked_reason": auth_reason,
+                    }
+                continue
         if service._requeue_would_exceed_runtime(  # noqa: SLF001 - same domain
             session,
             task,
@@ -395,18 +505,43 @@ def claim_specific_task(
     * the accountable owner's live account status and the task's
       ``execution_mode`` are re-checked (no escalation / mode upgrade).
     """
-    timestamp = now or _utcnow()
     if not worker_id:
         raise TaskError(
             "required_input_missing",
             "worker_id is required",
             context={"field": "worker_id"},
         )
-    task = session.scalar(
-        select(Task).where(Task.task_id == task_id).with_for_update()
+    peeked_auth = service.peek_task_auth_source_unlocked(session, task_id)
+    locked_auth_row = (
+        service.lock_auth_source_row(session, peeked_auth)
+        if peeked_auth is not None
+        else None
     )
+    task_stmt = select(Task).where(Task.task_id == task_id).with_for_update()
+    if peeked_auth is not None:
+        # Refresh only Hub-bound tasks; non-Hub callers (e.g. B2) may hold
+        # unflushed metadata on task.result such as governed_bypass_possible.
+        task_stmt = task_stmt.execution_options(populate_existing=True)
+    task = session.scalar(task_stmt)
+    timestamp = now or _utcnow()
     if task is None:
         raise TaskNotFound(task_id)
+    current_auth = service.extract_task_auth_source(task.result)
+    if service.auth_source_identity(peeked_auth) != service.auth_source_identity(current_auth):
+        raise TaskError(
+            "identity_unverified",
+            "task authorization source changed concurrently",
+            context={"reason": "auth_source_changed_concurrently"},
+        )
+    if current_auth is not None:
+        service.verify_locked_auth_source(
+            session,
+            task_company_id=task.company_id,
+            task_requester_employee_id=task.requester_employee_id,
+            auth_source=current_auth,
+            locked_row=locked_auth_row,
+            now=timestamp,
+        )
     if task.company_id is None:
         _audit(
             session,
