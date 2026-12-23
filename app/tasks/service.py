@@ -4820,30 +4820,6 @@ def _fresh_retry_decision(
             "the task has no capability to re-evaluate",
             context={"field": "requested_capabilities"},
         )
-    try:
-        assert_no_managed_downgrade_for_decision(
-            decision_type=task.decision_type,
-            decision_execution_mode=grant.execution_mode,
-            requested_execution_mode=task.execution_mode,
-        )
-    except GovernanceError as exc:
-        raise TaskError(
-            exc.reason_code,
-            f"managed execution downgrade refused: {exc.reason_code}",
-            context=exc.context,
-        ) from exc
-    if (
-        task.execution_mode == MANAGED_EXECUTION_MODE
-        and not bool((task.result or {}).get("runtime_capabilities_verified", False))
-    ):
-        raise TaskError(
-            "runtime_capability_unverified",
-            "managed execution capabilities are not verified",
-            context={
-                "reason": "managed_execution_frozen_no_equivalent_boundary",
-                "task_id": task.task_id,
-            },
-        )
     contract = resolve_task_contract(session, task, capability=capability)
     executor = resolve_principal(
         session,

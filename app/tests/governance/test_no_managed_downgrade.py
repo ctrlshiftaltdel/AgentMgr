@@ -6,11 +6,13 @@ entries, PDP, Grant store, PEP, task submission/retry and worker claim paths.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import copy
 from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.api.rest import operations as rest_operations
@@ -32,7 +34,7 @@ from app.governance.managed_guard import check_no_managed_downgrade
 from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
 from app.governance.pdp import EvaluationRequest, evaluate
 from app.governance.pep import enforce_tool_call
-from app.governance.policies import create_draft, publish
+from app.governance.policies import DEFAULT_POLICY_SET_ID, create_draft, publish
 from app.governance.principal import (
     resolve_employee_principal,
     resolve_service_principal,
@@ -42,6 +44,10 @@ from app.tasks import service as task_service
 from app.tasks import worker
 from app.tasks.errors import TaskError
 from app.tasks.models import Task
+from app.tests.conftest import (
+    reset_business_state,
+    seed_permission_catalog_if_schema_present,
+)
 from app.tests.dispatch.helpers import (
     FakeResolver,
     capability_declaration,
@@ -66,6 +72,20 @@ MANAGED_CAPABILITY = "managed.task@1.0.0"
 EXPENSE_READ = "expense.read@1.0.0"
 
 
+@pytest.fixture()
+def session(engine: Engine) -> Iterator[Session]:
+    """Isolated session cleaned with TRUNCATE to satisfy FK and audit triggers."""
+    reset_business_state(engine)
+    seed_permission_catalog_if_schema_present(engine)
+    with Session(engine) as sess:
+        try:
+            yield sess
+        finally:
+            sess.rollback()
+            reset_business_state(engine)
+            seed_permission_catalog_if_schema_present(engine)
+
+
 def _publish_mcp_capability(
     session: Session,
     *,
@@ -82,7 +102,7 @@ def _publish_mcp_capability(
             service_key=service_key,
             transport_protocol="mcp_streamable_http",
             driver_kind="mcp_streamable_http",
-            endpoint_url="https://mcp.example.com/v1",
+            endpoint_url="https://api.example.com/v1",
         ),
         actor_id=approver_employee_id,
     )
@@ -144,9 +164,12 @@ def _publish_policy_version(
 
 
 def _setup_managed_world(
-    session: Session, org: Org
+    session: Session,
+    org: Org,
+    *,
+    policy_set_id: str | None = None,
 ) -> tuple[PolicyContext, dict[str, str]]:
-    policy = publish_policy(session, org)
+    policy = publish_policy(session, org, policy_set_id=policy_set_id)
     contract = _publish_mcp_capability(
         session,
         company_id=org.company.id,
@@ -244,6 +267,10 @@ def test_same_name_mcp_tool_cannot_downgrade_managed_requirement(
                 execution_mode=requested_mode,
             )
         assert exc_info.value.reason_code == "execution_mode_mismatch"
+        assert (
+            exc_info.value.context.get("reason")
+            == "managed_execution_downgrade_forbidden"
+        )
 
     grant = issue_grant(
         session,
@@ -306,7 +333,9 @@ def test_same_name_mcp_tool_cannot_downgrade_managed_requirement(
 def test_task_submit_and_b1_submit_refuse_managed_downgrade(
     session: Session, org: Org
 ) -> None:
-    policy, _contract = _setup_managed_world(session, org)
+    policy, _contract = _setup_managed_world(
+        session, org, policy_set_id=DEFAULT_POLICY_SET_ID
+    )
     requester = resolve_employee_principal(session, employee_id=org.employee.id)
     owner = resolve_employee_principal(session, employee_id=org.manager.id)
 
@@ -459,6 +488,19 @@ def test_retry_refuses_downgrade_when_policy_tightens_to_managed(
         rules=tightened_rules,
     )
 
+    # Retrying against the retired policy version fails closed first.
+    with pytest.raises(TaskError) as retired_exc:
+        task_service.retry_task(
+            session,
+            task_id=task.task_id,
+            actor=owner,
+            action_safely_retryable=True,
+        )
+    assert retired_exc.value.reason_code == "task_retry_requires_fresh_authorization"
+
+    # Re-targeting the task to the tightened policy version refuses downgrade.
+    task.policy_version = "2.0.0"
+    session.flush()
     with pytest.raises(TaskError) as exc_info:
         task_service.retry_task(
             session,

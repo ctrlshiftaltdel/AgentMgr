@@ -492,13 +492,13 @@ def issue_grant(
     if decision_mode not in EXECUTION_MODES:
         raise GovernanceError("execution_mode_mismatch")
     mode = execution_mode or decision_mode
-    if mode != decision_mode:
-        raise GovernanceError("execution_mode_mismatch")
     assert_no_managed_downgrade_for_decision(
         decision_type=record.decision_type,
         decision_execution_mode=decision_mode,
         requested_execution_mode=mode,
     )
+    if mode != decision_mode:
+        raise GovernanceError("execution_mode_mismatch")
 
     granted_capabilities = _capabilities(capabilities, constraints)
     scope = validate_resource_scope(
