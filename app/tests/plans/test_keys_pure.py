@@ -80,6 +80,41 @@ def test_canonical_operation_fingerprint_excludes_execution_metadata() -> None:
     )
     assert fp_changed != fp_a
 
+    # Nested business objects (including keys named "order") MUST be preserved.
+    nested_a, nested_fp_a = canonical_operation_fingerprint(
+        {
+            "invoice": {"order": {"amount": 500, "currency": "CNY"}},
+            "execution_order": 1,
+            "plan_revision": 1,
+            "call_id": "call_a",
+        }
+    )
+    nested_b, nested_fp_b = canonical_operation_fingerprint(
+        {
+            "invoice": {"order": {"amount": 500, "currency": "CNY"}},
+            "execution_order": 9,
+            "plan_revision": 2,
+            "call_id": "call_b",
+        }
+    )
+    nested_c, nested_fp_c = canonical_operation_fingerprint(
+        {
+            "invoice": {"order": {"amount": 600, "currency": "CNY"}},
+            "execution_order": 1,
+        }
+    )
+    assert nested_fp_a == nested_fp_b
+    assert nested_a == nested_b == {"invoice": {"order": {"amount": 500, "currency": "CNY"}}}
+    assert nested_fp_c != nested_fp_a
+    assert nested_c["invoice"]["order"]["amount"] == 600
+
+    # Top-level business key "order" is also preserved (never treated as metadata).
+    top_a, top_fp_a = canonical_operation_fingerprint({"order": {"amount": 500}})
+    top_b, top_fp_b = canonical_operation_fingerprint({"order": {"amount": 600}})
+    assert top_fp_a != top_fp_b
+    assert top_a["order"]["amount"] == 500
+    assert top_b["order"]["amount"] == 600
+
     with pytest.raises(PlanError) as exc_info:
         canonical_operation_fingerprint({"nested": {"token_hash": "abc"}})
     assert exc_info.value.reason_code == "invalid_business_operation"

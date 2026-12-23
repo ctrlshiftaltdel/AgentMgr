@@ -52,7 +52,6 @@ EXCLUDED_FINGERPRINT_KEYS: frozenset[str] = frozenset(
         "idempotency_key",
         "execution_order",
         "step_order",
-        "order",
         "handoff_url",
         "approval_url",
         "confirmation_url",
@@ -83,18 +82,27 @@ def _reject_credential_keys(value: Any, *, reason_code: str) -> None:
             _reject_credential_keys(item, reason_code=reason_code)
 
 
-def _strip_excluded_keys(value: Any) -> Any:
+def _clone_json_value(value: Any) -> Any:
     if isinstance(value, Mapping):
-        cleaned: dict[str, Any] = {}
-        for key, item in value.items():
-            key_str = str(key)
-            if key_str in EXCLUDED_FINGERPRINT_KEYS:
-                continue
-            cleaned[key_str] = _strip_excluded_keys(item)
-        return cleaned
+        return {str(key): _clone_json_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_strip_excluded_keys(item) for item in value]
+        return [_clone_json_value(item) for item in value]
     return value
+
+
+def _strip_excluded_keys(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip explicit execution-metadata keys at the top level only.
+
+    Nested business sub-objects (e.g. ``invoice.order.amount``) are preserved
+    verbatim so business payload changes can never collapse to the same digest.
+    """
+    cleaned: dict[str, Any] = {}
+    for key, item in value.items():
+        key_str = str(key)
+        if key_str in EXCLUDED_FINGERPRINT_KEYS:
+            continue
+        cleaned[key_str] = _clone_json_value(item)
+    return cleaned
 
 
 def canonical_request_input_hash(normalized_input: Mapping[str, Any]) -> str:

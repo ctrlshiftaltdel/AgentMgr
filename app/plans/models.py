@@ -15,6 +15,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     Text,
@@ -131,6 +132,7 @@ class HubRequest(Base):
 
     __table_args__ = (
         UniqueConstraint("request_id", name="uq_requests_request_id"),
+        UniqueConstraint("id", "company_id", name="uq_requests_id_company"),
         UniqueConstraint(
             "company_id",
             "requester_principal_id",
@@ -202,25 +204,9 @@ class BusinessOperation(Base):
     action: Mapped[str] = mapped_column(Text, nullable=False)
     operation_fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
     canonical_content: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
-    parent_operation_id: Mapped[int | None] = mapped_column(
-        BigInteger,
-        ForeignKey(
-            "business_operations.id",
-            ondelete="RESTRICT",
-            name="fk_business_operations_parent_operation_id",
-        ),
-        nullable=True,
-    )
+    parent_operation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     relation_kind: Mapped[str | None] = mapped_column(Text, nullable=True)
-    first_request_id: Mapped[int | None] = mapped_column(
-        BigInteger,
-        ForeignKey(
-            "requests.id",
-            ondelete="RESTRICT",
-            name="fk_business_operations_first_request_id_requests",
-        ),
-        nullable=True,
-    )
+    first_request_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     active_writer_task_id: Mapped[str | None] = mapped_column(
         Text,
         ForeignKey(
@@ -241,7 +227,24 @@ class BusinessOperation(Base):
     )
 
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["parent_operation_id", "company_id"],
+            ["business_operations.id", "business_operations.company_id"],
+            ondelete="RESTRICT",
+            name="fk_business_operations_parent_company",
+        ),
+        ForeignKeyConstraint(
+            ["first_request_id", "company_id"],
+            ["requests.id", "requests.company_id"],
+            ondelete="RESTRICT",
+            name="fk_business_operations_first_request_company",
+        ),
         UniqueConstraint("operation_id", name="uq_business_operations_operation_id"),
+        UniqueConstraint(
+            "id",
+            "company_id",
+            name="uq_business_operations_id_company",
+        ),
         UniqueConstraint(
             "company_id",
             "service_id",
@@ -318,24 +321,8 @@ class BusinessOperationTask(Base):
         ),
         nullable=False,
     )
-    operation_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey(
-            "business_operations.id",
-            ondelete="RESTRICT",
-            name="fk_business_operation_tasks_operation_id",
-        ),
-        nullable=False,
-    )
-    request_id: Mapped[int | None] = mapped_column(
-        BigInteger,
-        ForeignKey(
-            "requests.id",
-            ondelete="RESTRICT",
-            name="fk_business_operation_tasks_request_id_requests",
-        ),
-        nullable=True,
-    )
+    operation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    request_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     task_id: Mapped[str] = mapped_column(
         Text,
         ForeignKey(
@@ -353,6 +340,18 @@ class BusinessOperationTask(Base):
     )
 
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["operation_id", "company_id"],
+            ["business_operations.id", "business_operations.company_id"],
+            ondelete="RESTRICT",
+            name="fk_business_operation_tasks_operation_company",
+        ),
+        ForeignKeyConstraint(
+            ["request_id", "company_id"],
+            ["requests.id", "requests.company_id"],
+            ondelete="RESTRICT",
+            name="fk_business_operation_tasks_request_company",
+        ),
         UniqueConstraint("task_id", name="uq_business_operation_tasks_task_id"),
         UniqueConstraint(
             "operation_id",

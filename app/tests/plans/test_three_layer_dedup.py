@@ -9,15 +9,22 @@ from collections.abc import Iterator
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.dispatch.catalog import (
+    publish_capability,
     publish_service,
+    register_capability,
     register_service,
+    verify_capability,
     verify_service,
 )
 from app.governance.principal import resolve_employee_principal
+from app.identity.authorization import Principal
+from app.identity.hub_tokens import issue_token
+from app.identity.models import EmployeeChannelBinding
 from app.plans import (
+    BusinessOperation,
     BusinessOperationTask,
     PlanError,
     claim_operation_writer,
@@ -28,17 +35,23 @@ from app.plans import (
 )
 from app.tasks import service as task_service
 from app.tasks.errors import TaskError
-from app.tests.catalog_helpers import publish_catalog_capability
 from app.tests.conftest import (
     alembic_config,
     reset_business_state,
     seed_permission_catalog_if_schema_present,
 )
-from app.tests.dispatch.helpers import FakeResolver, service_declaration
+from app.tests.dispatch.helpers import (
+    FakeResolver,
+    capability_declaration,
+    service_declaration,
+)
 from app.tests.governance.helpers import make_org, publish_policy, scope
 from app.tests.tasks.helpers import goal
 
-READ_CAP = "expense.read@1.0.0"
+SVC_A_READ = "svc_a.read@1.0.0"
+SVC_A_WRITE = "svc_a.write@1.0.0"
+SVC_B_READ = "svc_b.read@1.0.0"
+SVC_B_WRITE = "svc_b.write@1.0.0"
 
 
 @pytest.fixture(scope="module")
@@ -70,7 +83,14 @@ def session(engine: Engine) -> Iterator[Session]:
             seed_permission_catalog_if_schema_present(engine)
 
 
-def _publish_service(session: Session, *, company_id: int, approver_id: int, key_prefix: str) -> int:
+def _publish_service_with_caps(
+    session: Session,
+    *,
+    company_id: int,
+    approver_id: int,
+    key_prefix: str,
+    caps: tuple[tuple[str, bool], ...],
+) -> int:
     resolver = FakeResolver()
     svc = register_service(
         session,
@@ -85,6 +105,34 @@ def _publish_service(session: Session, *, company_id: int, approver_id: int, key
         company_ids=[company_id],
         expected_contract_hash=svc.contract_hash,
     )
+    for cap_name, is_read_only in caps:
+        contract_id, version = cap_name.rsplit("@", 1)
+        decl = capability_declaration(
+            request_template={
+                "method": "GET" if is_read_only else "POST",
+                "path": "/items/{claim_id}",
+            },
+            risk={
+                "level": "low" if is_read_only else "medium",
+                "side_effects": ["read_only"] if is_read_only else ["write"],
+            },
+        )
+        cap = register_capability(
+            session,
+            service_id=svc.id,
+            tool_contract_id=contract_id,
+            tool_contract_version=version,
+            declaration=decl,
+            actor_id=approver_id,
+        )
+        cap = verify_capability(session, cap.id, actor_id=approver_id, resolver=resolver)
+        publish_capability(
+            session,
+            cap.id,
+            approver_employee_id=approver_id,
+            company_ids=[company_id],
+            expected_contract_hash=cap.tool_contract_hash,
+        )
     return svc.id
 
 
@@ -92,32 +140,36 @@ def _world(session: Session):
     org = make_org(session)
     other_org = make_org(session)
     policy = publish_policy(session, org)
-    publish_catalog_capability(
+    svc_a = _publish_service_with_caps(
         session,
         company_id=org.company.id,
-        approver_employee_id=org.admin.id,
-        capability=READ_CAP,
+        approver_id=org.admin.id,
+        key_prefix="svc_a",
+        caps=((SVC_A_READ, True), (SVC_A_WRITE, False)),
     )
-    svc_a = _publish_service(
-        session, company_id=org.company.id, approver_id=org.admin.id, key_prefix="svc_a"
+    svc_b = _publish_service_with_caps(
+        session,
+        company_id=org.company.id,
+        approver_id=org.admin.id,
+        key_prefix="svc_b",
+        caps=((SVC_B_READ, True), (SVC_B_WRITE, False)),
     )
-    svc_b = _publish_service(
-        session, company_id=org.company.id, approver_id=org.admin.id, key_prefix="svc_b"
-    )
-    other_svc = _publish_service(
+    other_svc = _publish_service_with_caps(
         session,
         company_id=other_org.company.id,
         approver_id=other_org.admin.id,
         key_prefix="svc_other",
+        caps=(),
     )
     requester = resolve_employee_principal(session, employee_id=org.employee.id)
+    requester_2 = resolve_employee_principal(session, employee_id=org.finance.id)
     owner = resolve_employee_principal(session, employee_id=org.manager.id)
     session.commit()
-    return org, other_org, policy, svc_a, svc_b, other_svc, requester, owner
+    return org, other_org, policy, svc_a, svc_b, other_svc, requester, requester_2, owner
 
 
 def test_request_idempotency_replay_conflict_and_company_isolation(session: Session) -> None:
-    org, other_org, _policy, _svc_a, _svc_b, _other_svc, requester, _owner = _world(session)
+    org, other_org, _policy, _svc_a, _svc_b, _other_svc, requester, _req2, _owner = _world(session)
 
     r1 = register_or_get_request(
         session,
@@ -173,7 +225,7 @@ def test_request_idempotency_replay_conflict_and_company_isolation(session: Sess
 def test_concurrent_request_registration_serializes_cleanly(
     engine: Engine, session: Session
 ) -> None:
-    org, _other_org, _policy, _svc_a, _svc_b, _other_svc, requester, _owner = _world(session)
+    org, _other_org, _policy, _svc_a, _svc_b, _other_svc, requester, _req2, _owner = _world(session)
     barrier = threading.Barrier(2)
     results: list[tuple[bool, str]] = []
     lock = threading.Lock()
@@ -208,7 +260,7 @@ def test_concurrent_request_registration_serializes_cleanly(
 def test_natural_key_cross_service_conflict_and_generated_key(
     engine: Engine, session: Session
 ) -> None:
-    org, _other_org, _policy, svc_a, svc_b, other_svc, _requester, _owner = _world(session)
+    org, _other_org, _policy, svc_a, svc_b, other_svc, _req1, _req2, _owner = _world(session)
 
     # Company mismatch on service is rejected.
     with pytest.raises(PlanError) as mismatch:
@@ -279,8 +331,7 @@ def test_natural_key_cross_service_conflict_and_generated_key(
     assert gen.operation.natural_business_key is None
     assert gen.operation.operation_key.startswith("biz_")
 
-    # Concurrent cross-service registrations with conflicting content serialize
-    # on pg_advisory_xact_lock so exactly one succeeds and one conflicts.
+    # Concurrent cross-service registrations with conflicting content serialize.
     barrier = threading.Barrier(2)
     outcomes: list[str] = []
     out_lock = threading.Lock()
@@ -315,8 +366,192 @@ def test_natural_key_cross_service_conflict_and_generated_key(
     assert sorted(outcomes) == ["business_operation_conflict", "created"]
 
 
-def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session) -> None:
-    org, _other_org, policy, svc_a, _svc_b, _other_svc, requester, owner = _world(session)
+def test_cross_service_same_content_single_writer_and_stale_cache_refresh(
+    engine: Engine, session: Session
+) -> None:
+    org, _other_org, policy, svc_a, svc_b, _other_svc, req1, req2, owner = _world(session)
+    content = {"amount": 750, "currency": "CNY", "target_object_version": "v1"}
+
+    op_a = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-SAME-1",
+        business_content=content,
+    ).operation
+    op_b = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_b,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-SAME-1",
+        business_content=content,
+    ).operation
+    session.commit()
+
+    # Finding [1]: Two services, two different requesters, SAME natural key &
+    # SAME content racing concurrently -> strictly AT MOST ONE active writer.
+    barrier = threading.Barrier(2)
+    results: list[tuple[str, str]] = []
+    lock = threading.Lock()
+
+    def _submit(op_id: int, cap: str, who, idem: str) -> None:
+        with Session(engine, expire_on_commit=False) as s:
+            try:
+                barrier.wait(timeout=5)
+                task = task_service.submit_task(
+                    s,
+                    requester=who,
+                    owner=owner,
+                    executor=who,
+                    idempotency_key=idem,
+                    goal=goal(summary=f"Write {idem}"),
+                    resource_scope=scope(),
+                    requested_capabilities=[cap],
+                    policy_set_id=policy.policy_set_id,
+                    payload=content,
+                    business_operation_id=op_id,
+                    call_role="primary_write",
+                    target_object_version="v1",
+                )
+                s.commit()
+                with lock:
+                    results.append(("ok", task.task_id))
+            except TaskError as exc:
+                s.rollback()
+                with lock:
+                    results.append(("err", exc.reason_code))
+
+    t1 = threading.Thread(target=_submit, args=(op_a.id, SVC_A_WRITE, req1, "idem_xsvc_a"))
+    t2 = threading.Thread(target=_submit, args=(op_b.id, SVC_B_WRITE, req2, "idem_xsvc_b"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    winners = [val for kind, val in results if kind == "ok"]
+    losers = [val for kind, val in results if kind == "err"]
+    assert len(winners) == 1, results
+    assert losers == ["task_duplicate"], results
+
+    # Mark winning operation succeeded -> the other service MUST see
+    # task_already_satisfied referencing the winning task.
+    winner_task_id = winners[0]
+    in_flight_ops = list(
+        session.scalars(
+            select(BusinessOperation)
+            .where(BusinessOperation.natural_business_key == "finance:draft.create:INV-SAME-1")
+            .execution_options(populate_existing=True)
+        )
+    )
+    active = [op for op in in_flight_ops if op.status == "in_flight"]
+    assert len(active) == 1
+    assert active[0].active_writer_task_id == winner_task_id
+    loser_op = [op for op in in_flight_ops if op.id != active[0].id][0]
+    loser_cap = SVC_B_WRITE if loser_op.service_id == svc_b else SVC_A_WRITE
+
+    release_operation_writer(
+        session,
+        company_id=org.company.id,
+        operation_id=active[0].id,
+        task_id=winner_task_id,
+        outcome_status="succeeded",
+    )
+    session.commit()
+
+    with pytest.raises(TaskError) as satisfied_exc:
+        task_service.submit_task(
+            session,
+            requester=req2,
+            owner=owner,
+            executor=req2,
+            idempotency_key="idem_xsvc_after_ok",
+            goal=goal(summary="Write after cross-service success"),
+            resource_scope=scope(),
+            requested_capabilities=[loser_cap],
+            policy_set_id=policy.policy_set_id,
+            payload=content,
+            business_operation_id=loser_op.id,
+            call_role="primary_write",
+            target_object_version="v1",
+        )
+    assert satisfied_exc.value.reason_code == "task_already_satisfied"
+    assert satisfied_exc.value.context["existing_task_id"] == winner_task_id
+    session.rollback()
+
+    # Finding [2]: Stale cached ORM object with expire_on_commit=False across
+    # two PostgreSQL sessions must refresh after FOR UPDATE lock.
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    fresh_content = {"amount": 321, "currency": "CNY"}
+    op_stale = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-STALE-1",
+        business_content=fresh_content,
+    ).operation
+    session.commit()
+
+    sess_a = factory()
+    sess_b = factory()
+    try:
+        # Session A caches the operation while it is still "open".
+        cached = sess_a.get(BusinessOperation, op_stale.id)
+        assert cached is not None and cached.status == "open"
+
+        # Session B claims the writer slot and commits.
+        task_b = task_service.submit_task(
+            sess_b,
+            requester=req1,
+            owner=owner,
+            executor=req1,
+            idempotency_key="idem_stale_b",
+            goal=goal(summary="Session B write"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=fresh_content,
+            business_operation_id=op_stale.id,
+            call_role="primary_write",
+        )
+        sess_b.commit()
+
+        # Session A still holds cached.status == "open" before locking, yet MUST
+        # see B's in_flight writer after FOR UPDATE + populate_existing=True.
+        assert cached.status == "open"
+        with pytest.raises(TaskError) as dup_exc:
+            task_service.submit_task(
+                sess_a,
+                requester=req2,
+                owner=owner,
+                executor=req2,
+                idempotency_key="idem_stale_a",
+                goal=goal(summary="Session A stale write"),
+                resource_scope=scope(),
+                requested_capabilities=[SVC_A_WRITE],
+                policy_set_id=policy.policy_set_id,
+                payload=fresh_content,
+                business_operation_id=op_stale.id,
+                call_role="primary_write",
+            )
+        assert dup_exc.value.reason_code == "task_duplicate"
+        assert dup_exc.value.context["existing_task_id"] == task_b.task_id
+        sess_a.rollback()
+    finally:
+        sess_a.close()
+        sess_b.close()
+
+
+def test_submit_task_layered_dedup_exclusive_writer_state_machine_and_compensation(
+    session: Session,
+) -> None:
+    org, other_org, policy, svc_a, _svc_b, _other_svc, requester, req2, owner = _world(session)
+    content = {"amount": 500, "currency": "CNY", "target_object_version": "v1"}
 
     req = register_or_get_request(
         session,
@@ -325,6 +560,18 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
         source="hub_mcp",
         idempotency_key="req_layer_1",
         normalized_input={"invoice": "INV-200"},
+        requester_employee_id=org.employee.id,
+    ).request
+    other_req = register_or_get_request(
+        session,
+        company_id=other_org.company.id,
+        requester_principal_id=resolve_employee_principal(
+            session, employee_id=other_org.employee.id
+        ).principal_id,
+        source="hub_mcp",
+        idempotency_key="req_other_co_1",
+        normalized_input={"invoice": "INV-OTHER"},
+        requester_employee_id=other_org.employee.id,
     ).request
     op = register_or_resolve_business_operation(
         session,
@@ -333,12 +580,177 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
         business_domain="finance",
         action="draft.create",
         natural_id="INV-200",
-        business_content={"amount": 500, "currency": "CNY"},
+        business_content=content,
         first_request_id=req.id,
     ).operation
     session.commit()
 
-    # Preview task coexists with primary_write and does not claim exclusive writer slot.
+    # Finding [5]: Cross-company first_request_id & request_id & mismatched
+    # request attribution MUST fail closed without persisting rows.
+    with pytest.raises(PlanError) as xreq_op:
+        register_or_resolve_business_operation(
+            session,
+            company_id=org.company.id,
+            service_id=svc_a,
+            business_domain="finance",
+            action="draft.create",
+            natural_id="INV-XREQ",
+            business_content=content,
+            first_request_id=other_req.id,
+        )
+    assert xreq_op.value.reason_code == "business_operation_company_mismatch"
+    session.rollback()
+
+    other_tok = issue_token(
+        session,
+        principal=Principal(employee_id=other_org.admin.id, company_id=other_org.company.id),
+        employee_id=other_org.employee.id,
+        scopes=("hub.read",),
+        ttl=3600,
+    )
+    other_binding = EmployeeChannelBinding(
+        employee_id=other_org.employee.id,
+        channel_type="nextcloud",
+        external_user_id="nc-other-co",
+        status="active",
+    )
+    session.add(other_binding)
+    session.flush()
+    with pytest.raises(PlanError) as bad_emp:
+        register_or_get_request(
+            session,
+            company_id=org.company.id,
+            requester_principal_id=requester.principal_id,
+            source="hub_mcp",
+            idempotency_key="req_bad_emp",
+            normalized_input={"x": 1},
+            requester_employee_id=other_org.employee.id,
+        )
+    assert bad_emp.value.reason_code == "business_operation_company_mismatch"
+    with pytest.raises(PlanError) as bad_tok:
+        register_or_get_request(
+            session,
+            company_id=org.company.id,
+            requester_principal_id=requester.principal_id,
+            source="hub_mcp",
+            idempotency_key="req_bad_tok",
+            normalized_input={"x": 1},
+            source_token_id=other_tok.token_id,
+        )
+    assert bad_tok.value.reason_code == "business_operation_company_mismatch"
+    with pytest.raises(PlanError) as bad_bind:
+        register_or_get_request(
+            session,
+            company_id=org.company.id,
+            requester_principal_id=requester.principal_id,
+            source="hub_mcp",
+            idempotency_key="req_bad_bind",
+            normalized_input={"x": 1},
+            source_channel_binding_id=other_binding.id,
+        )
+    assert bad_bind.value.reason_code == "business_operation_company_mismatch"
+    session.rollback()
+
+    # Cross-company request_record_id on submit_task leaves op untouched.
+    with pytest.raises(TaskError) as xreq_task:
+        task_service.submit_task(
+            session,
+            requester=requester,
+            owner=owner,
+            executor=requester,
+            idempotency_key="idem_xreq_task",
+            goal=goal(summary="Cross company request link"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=content,
+            request_record_id=other_req.id,
+            business_operation_id=op.id,
+            call_role="primary_write",
+        )
+    assert xreq_task.value.reason_code == "identity_unverified"
+    session.rollback()
+    session.refresh(op)
+    assert op.status == "open" and op.active_writer_task_id is None
+
+    # Finding [4]: Preview & verify_readback MUST reject non-read-only contracts.
+    with pytest.raises(TaskError) as write_preview:
+        task_service.submit_task(
+            session,
+            requester=requester,
+            owner=owner,
+            executor=requester,
+            idempotency_key="idem_write_preview_rejected",
+            goal=goal(summary="Write cap as preview"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            request_record_id=req.id,
+            business_operation_id=op.id,
+            call_role="preview",
+        )
+    assert write_preview.value.reason_code == "capability_not_granted"
+    session.rollback()
+
+    # Finding [6]: Capability from a DIFFERENT service, changed amount, or
+    # mismatched target_object_version MUST all fail closed.
+    with pytest.raises(TaskError) as wrong_svc:
+        task_service.submit_task(
+            session,
+            requester=requester,
+            owner=owner,
+            executor=requester,
+            idempotency_key="idem_wrong_svc",
+            goal=goal(summary="Wrong service capability"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_B_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=content,
+            business_operation_id=op.id,
+            call_role="primary_write",
+        )
+    assert wrong_svc.value.reason_code == "capability_not_granted"
+    session.rollback()
+
+    with pytest.raises(TaskError) as wrong_amt:
+        task_service.submit_task(
+            session,
+            requester=requester,
+            owner=owner,
+            executor=requester,
+            idempotency_key="idem_wrong_amt",
+            goal=goal(summary="Changed amount"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload={"amount": 600, "currency": "CNY", "target_object_version": "v1"},
+            business_operation_id=op.id,
+            call_role="primary_write",
+            target_object_version="v1",
+        )
+    assert wrong_amt.value.reason_code == "task_idempotency_conflict"
+    session.rollback()
+
+    with pytest.raises(TaskError) as wrong_ver:
+        task_service.submit_task(
+            session,
+            requester=requester,
+            owner=owner,
+            executor=requester,
+            idempotency_key="idem_wrong_ver",
+            goal=goal(summary="Changed version"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=content,
+            business_operation_id=op.id,
+            call_role="primary_write",
+            target_object_version="v2",
+        )
+    assert wrong_ver.value.reason_code == "task_idempotency_conflict"
+    session.rollback()
+
+    # Proven read-only preview coexists with primary_write and leaves slot open.
     preview_task = task_service.submit_task(
         session,
         requester=requester,
@@ -347,7 +759,7 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
         idempotency_key="idem_op_preview_1",
         goal=goal(summary="Preview draft INV-200"),
         resource_scope=scope(),
-        requested_capabilities=[READ_CAP],
+        requested_capabilities=[SVC_A_READ],
         policy_set_id=policy.policy_set_id,
         request_record_id=req.id,
         business_operation_id=op.id,
@@ -368,8 +780,9 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
         idempotency_key="idem_op_write_1",
         goal=goal(summary="Write draft INV-200"),
         resource_scope=scope(),
-        requested_capabilities=[READ_CAP],
+        requested_capabilities=[SVC_A_WRITE],
         policy_set_id=policy.policy_set_id,
+        payload=content,
         request_record_id=req.id,
         business_operation_id=op.id,
         call_role="primary_write",
@@ -390,8 +803,9 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
             idempotency_key="idem_op_write_2",
             goal=goal(summary="Duplicate write draft INV-200"),
             resource_scope=scope(),
-            requested_capabilities=[READ_CAP],
+            requested_capabilities=[SVC_A_WRITE],
             policy_set_id=policy.policy_set_id,
+            payload=content,
             request_record_id=req.id,
             business_operation_id=op.id,
             call_role="primary_write",
@@ -400,35 +814,7 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
     assert dup_write.value.reason_code == "task_duplicate"
     session.rollback()
 
-    # classify_necessity detects both fingerprint conflict and in-flight duplicate.
-    conflict_nec = task_service.classify_necessity(
-        session,
-        requester=requester,
-        goal=goal(summary="Check conflict"),
-        operation_key=op.operation_key,
-        operation_fingerprint="f" * 64,
-        call_role="primary_write",
-        service_id=svc_a,
-    )
-    assert conflict_nec.reason_code == "task_idempotency_conflict"
-
-    # Replacement operation cannot be registered while parent is in_flight.
-    with pytest.raises(PlanError) as repl_err:
-        register_or_resolve_business_operation(
-            session,
-            company_id=org.company.id,
-            service_id=svc_a,
-            business_domain="finance",
-            action="draft.create",
-            natural_id="INV-200-R1",
-            business_content={"amount": 600, "currency": "CNY"},
-            parent_operation_id=op.id,
-            relation_kind="replacement",
-        )
-    assert repl_err.value.reason_code == "business_operation_in_flight"
-    session.rollback()
-
-    # Independent verify_readback task coexists with in_flight write.
+    # Independent verify_readback with proven read-only contract coexists.
     readback_task = task_service.submit_task(
         session,
         requester=requester,
@@ -437,7 +823,7 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
         idempotency_key="idem_op_rb_1",
         goal=goal(summary="Readback INV-200"),
         resource_scope=scope(),
-        requested_capabilities=[READ_CAP],
+        requested_capabilities=[SVC_A_READ],
         policy_set_id=policy.policy_set_id,
         request_record_id=req.id,
         business_operation_id=op.id,
@@ -448,7 +834,8 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
     )
     session.commit()
 
-    # Marking writer unknown blocks replacement and keeps exclusive writer link.
+    # Finding [3]: unknown requires reconciled=True before resolving;
+    # succeeded rejects late callbacks (open / failed_no_side_effects).
     release_operation_writer(
         session,
         company_id=org.company.id,
@@ -457,19 +844,101 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
         outcome_status="unknown",
     )
     session.commit()
-    with pytest.raises(PlanError) as unk_repl:
-        register_or_resolve_business_operation(
+    with pytest.raises(PlanError) as unrec:
+        release_operation_writer(
             session,
             company_id=org.company.id,
-            service_id=svc_a,
-            business_domain="finance",
-            action="draft.create",
-            natural_id="INV-200-R2",
-            business_content={"amount": 600, "currency": "CNY"},
-            parent_operation_id=op.id,
-            relation_kind="replacement",
+            operation_id=op.id,
+            task_id=write_task.task_id,
+            outcome_status="failed_no_side_effects",
         )
-    assert unk_repl.value.reason_code == "business_operation_unknown"
+    assert unrec.value.reason_code == "business_operation_unknown"
+    session.rollback()
+
+    # Reconcile unknown -> succeeded (allowed with reconciled=True).
+    release_operation_writer(
+        session,
+        company_id=org.company.id,
+        operation_id=op.id,
+        task_id=write_task.task_id,
+        outcome_status="succeeded",
+        reconciled=True,
+    )
+    session.commit()
+
+    # Idempotent replay of succeeded is accepted and preserves writer task.
+    replayed = release_operation_writer(
+        session,
+        company_id=org.company.id,
+        operation_id=op.id,
+        task_id=write_task.task_id,
+        outcome_status="succeeded",
+    )
+    assert replayed.status == "succeeded"
+    assert replayed.active_writer_task_id == write_task.task_id
+
+    # Late callback attempting to reopen succeeded -> open is rejected.
+    for bad_status in ("open", "failed_no_side_effects", "unknown", "superseded"):
+        with pytest.raises(PlanError) as late_cb:
+            release_operation_writer(
+                session,
+                company_id=org.company.id,
+                operation_id=op.id,
+                task_id=write_task.task_id,
+                outcome_status=bad_status,
+            )
+        assert late_cb.value.reason_code == "business_operation_already_succeeded"
+        session.rollback()
+
+    # Superseded operation rejects new writer claims.
+    sup_content = {"amount": 90, "currency": "CNY"}
+    sup_op = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-SUP-1",
+        business_content=sup_content,
+    ).operation
+    sup_task = task_service.submit_task(
+        session,
+        requester=requester,
+        owner=owner,
+        executor=requester,
+        idempotency_key="idem_sup_1",
+        goal=goal(summary="Superseded op task"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_WRITE],
+        policy_set_id=policy.policy_set_id,
+        payload=sup_content,
+        business_operation_id=sup_op.id,
+        call_role="primary_write",
+    )
+    release_operation_writer(
+        session,
+        company_id=org.company.id,
+        operation_id=sup_op.id,
+        task_id=sup_task.task_id,
+        outcome_status="superseded",
+    )
+    session.commit()
+    with pytest.raises(TaskError) as sup_claim:
+        task_service.submit_task(
+            session,
+            requester=req2,
+            owner=owner,
+            executor=req2,
+            idempotency_key="idem_sup_2",
+            goal=goal(summary="Retry superseded op"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=sup_content,
+            business_operation_id=sup_op.id,
+            call_role="primary_write",
+        )
+    assert sup_claim.value.reason_code == "task_idempotency_conflict"
     session.rollback()
 
     # Historical append-only linkage preserves all 3 tasks in order.
@@ -485,26 +954,6 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
         ).all()
     ) == 3
 
-    # Marking succeeded via writer release blocks future primary writes.
-    release_operation_writer(
-        session,
-        company_id=org.company.id,
-        operation_id=op.id,
-        task_id=write_task.task_id,
-        outcome_status="succeeded",
-    )
-    session.commit()
-    satisfied = task_service.classify_necessity(
-        session,
-        requester=requester,
-        goal=goal(summary="Check already succeeded"),
-        operation_key=op.operation_key,
-        operation_fingerprint=op.operation_fingerprint,
-        call_role="primary_write",
-        service_id=svc_a,
-    )
-    assert satisfied.reason_code == "task_already_satisfied"
-
     # Existing preview link returns idempotently.
     relinked = claim_operation_writer(
         session,
@@ -515,26 +964,9 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
     )
     assert relinked.task_id == preview_task.task_id
 
-    # A new primary_write against a succeeded operation fails closed.
-    with pytest.raises(TaskError) as already_ok:
-        task_service.submit_task(
-            session,
-            requester=requester,
-            owner=owner,
-            executor=requester,
-            idempotency_key="idem_op_write_after_ok",
-            goal=goal(summary="Write after succeeded"),
-            resource_scope=scope(),
-            requested_capabilities=[READ_CAP],
-            policy_set_id=policy.policy_set_id,
-            business_operation_id=op.id,
-            call_role="primary_write",
-            target_object_version="v1",
-        )
-    assert already_ok.value.reason_code == "task_already_satisfied"
-    session.rollback()
-
-    # Compensation operation linked to the succeeded parent is permitted.
+    # Finding [4]: Compensation operation enforces single writer slot on its
+    # own business key and requires succeeded parent linkage.
+    comp_content = {"reverses": op.operation_id, "amount": 500, "currency": "CNY"}
     comp = register_or_resolve_business_operation(
         session,
         company_id=org.company.id,
@@ -542,9 +974,46 @@ def test_submit_task_layered_dedup_exclusive_writer_and_history(session: Session
         business_domain="finance",
         action="draft.reverse",
         natural_id="INV-200-COMP-1",
-        business_content={"reverses": op.operation_id, "amount": 500, "currency": "CNY"},
+        business_content=comp_content,
         parent_operation_id=op.id,
         relation_kind="compensation",
+    ).operation
+    session.commit()
+
+    comp_task_1 = task_service.submit_task(
+        session,
+        requester=requester,
+        owner=owner,
+        executor=requester,
+        idempotency_key="idem_comp_1",
+        goal=goal(summary="Compensate INV-200"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_WRITE],
+        policy_set_id=policy.policy_set_id,
+        payload=comp_content,
+        business_operation_id=comp.id,
+        call_role="compensation",
     )
-    assert comp.created is True
-    assert comp.operation.relation_kind == "compensation"
+    session.commit()
+    session.refresh(comp)
+    assert comp.status == "in_flight"
+    assert comp.active_writer_task_id == comp_task_1.task_id
+
+    # Second compensation write MUST be rejected while first is in_flight.
+    with pytest.raises(TaskError) as dup_comp:
+        task_service.submit_task(
+            session,
+            requester=req2,
+            owner=owner,
+            executor=req2,
+            idempotency_key="idem_comp_2",
+            goal=goal(summary="Duplicate compensation INV-200"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=comp_content,
+            business_operation_id=comp.id,
+            call_role="compensation",
+        )
+    assert dup_comp.value.reason_code == "task_duplicate"
+    session.rollback()

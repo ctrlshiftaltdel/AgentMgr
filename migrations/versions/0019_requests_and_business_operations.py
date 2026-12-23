@@ -266,6 +266,11 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name="pk_requests"),
         sa.UniqueConstraint("request_id", name="uq_requests_request_id"),
         sa.UniqueConstraint(
+            "id",
+            "company_id",
+            name="uq_requests_id_company",
+        ),
+        sa.UniqueConstraint(
             "company_id",
             "requester_principal_id",
             "source",
@@ -358,16 +363,16 @@ def upgrade() -> None:
             name="fk_business_operations_service_id_dispatch_services",
         ),
         sa.ForeignKeyConstraint(
-            ["parent_operation_id"],
-            ["business_operations.id"],
+            ["parent_operation_id", "company_id"],
+            ["business_operations.id", "business_operations.company_id"],
             ondelete="RESTRICT",
-            name="fk_business_operations_parent_operation_id",
+            name="fk_business_operations_parent_company",
         ),
         sa.ForeignKeyConstraint(
-            ["first_request_id"],
-            ["requests.id"],
+            ["first_request_id", "company_id"],
+            ["requests.id", "requests.company_id"],
             ondelete="RESTRICT",
-            name="fk_business_operations_first_request_id_requests",
+            name="fk_business_operations_first_request_company",
         ),
         sa.ForeignKeyConstraint(
             ["active_writer_task_id"],
@@ -377,6 +382,11 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("id", name="pk_business_operations"),
         sa.UniqueConstraint("operation_id", name="uq_business_operations_operation_id"),
+        sa.UniqueConstraint(
+            "id",
+            "company_id",
+            name="uq_business_operations_id_company",
+        ),
         sa.UniqueConstraint(
             "company_id",
             "service_id",
@@ -473,16 +483,16 @@ def upgrade() -> None:
             name="fk_business_operation_tasks_company_id_companies",
         ),
         sa.ForeignKeyConstraint(
-            ["operation_id"],
-            ["business_operations.id"],
+            ["operation_id", "company_id"],
+            ["business_operations.id", "business_operations.company_id"],
             ondelete="RESTRICT",
-            name="fk_business_operation_tasks_operation_id",
+            name="fk_business_operation_tasks_operation_company",
         ),
         sa.ForeignKeyConstraint(
-            ["request_id"],
-            ["requests.id"],
+            ["request_id", "company_id"],
+            ["requests.id", "requests.company_id"],
             ondelete="RESTRICT",
-            name="fk_business_operation_tasks_request_id_requests",
+            name="fk_business_operation_tasks_request_company",
         ),
         sa.ForeignKeyConstraint(
             ["task_id"],

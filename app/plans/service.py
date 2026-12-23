@@ -4,9 +4,12 @@ Enforces the cross-table lock ordering defined in ``docs/HUB_EVOLUTION_DESIGN.md
 
     Plan -> Step -> BusinessOperation -> AuthorizationSource -> Task -> TaskLease
 
-Natural-key conflict checks spanning multiple services/revisions serialize on a
-transaction-scoped PostgreSQL advisory lock (``pg_advisory_xact_lock`` with
-``hashtextextended``) keyed by ``(company_id, natural_business_key)``.
+Natural-key conflict and single-writer checks spanning multiple services or
+revisions serialize on a transaction-scoped PostgreSQL advisory lock
+(``pg_advisory_xact_lock`` with ``hashtextextended``) keyed by
+``(company_id, natural_business_key)``, followed by ordered ``FOR UPDATE`` row
+locks with ``populate_existing=True`` so callers with ``expire_on_commit=False``
+always evaluate fresh state.
 """
 
 from __future__ import annotations
@@ -18,11 +21,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.db.models.organization import Employee
 from app.dispatch.catalog.models import DispatchService, DispatchServiceCompany
+from app.governance.principal import principal_ref
+from app.identity.models import EmployeeChannelBinding, HubToken
 from app.plans.errors import PlanError
 from app.plans.keys import (
     CALL_ROLES,
@@ -42,19 +48,29 @@ from app.tasks.models import Task
 __all__ = [
     "BusinessOperationResolution",
     "RequestRegistration",
+    "SIDE_EFFECT_CALL_ROLES",
     "claim_operation_writer",
     "list_operation_tasks",
+    "lock_business_operation_scope",
     "register_or_get_request",
     "register_or_resolve_business_operation",
     "release_operation_writer",
+    "validate_request_company",
 ]
 
 _SOURCE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _CONFLICT_CHECK_STATUSES: frozenset[str] = frozenset(
     {"open", "in_flight", "unknown", "succeeded"}
 )
-_RELEASE_CLEAR_WRITER_STATUSES: frozenset[str] = frozenset(
-    {"failed_no_side_effects", "open", "superseded"}
+SIDE_EFFECT_CALL_ROLES: frozenset[str] = frozenset({"primary_write", "compensation"})
+_CLEAR_WRITER_STATUSES: frozenset[str] = frozenset(
+    {"failed_no_side_effects", "superseded"}
+)
+_IN_FLIGHT_ALLOWED_OUTCOMES: frozenset[str] = frozenset(
+    {"succeeded", "failed_no_side_effects", "unknown", "superseded"}
+)
+_RECONCILED_UNKNOWN_OUTCOMES: frozenset[str] = frozenset(
+    {"succeeded", "failed_no_side_effects", "superseded"}
 )
 
 
@@ -68,6 +84,272 @@ def _is_int(value: Any) -> bool:
 
 def _new_id(prefix: str) -> str:
     return prefix + uuid.uuid4().hex[:24]
+
+
+def _acquire_natural_key_lock(
+    session: Session, *, company_id: int, natural_business_key: str
+) -> None:
+    lock_key = f"bizop:{company_id}:{natural_business_key}"
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": lock_key},
+    )
+
+
+def validate_request_company(
+    session: Session, *, company_id: int, request_id: int
+) -> HubRequest:
+    """Verify ``request_id`` exists and belongs to ``company_id``."""
+
+    if not _is_int(request_id) or request_id <= 0:
+        raise PlanError(
+            "invalid_request",
+            "request_id must be a positive integer",
+            context={"field": "request_id"},
+        )
+    req = session.scalar(
+        select(HubRequest)
+        .where(HubRequest.id == request_id)
+        .execution_options(populate_existing=True)
+    )
+    if req is None:
+        raise PlanError(
+            "invalid_request",
+            "request record not found",
+            context={"field": "request_id"},
+        )
+    if req.company_id != company_id:
+        raise PlanError(
+            "business_operation_company_mismatch",
+            "request record belongs to a different company",
+            context={"request_id": req.request_id, "field": "request_id"},
+        )
+    return req
+
+
+def _validate_request_attribution(
+    session: Session,
+    *,
+    company_id: int,
+    principal: str,
+    requester_employee_id: int | None,
+    source_channel_binding_id: int | None,
+    source_token_id: int | None,
+) -> None:
+    resolved_employee_id: int | None = None
+
+    if requester_employee_id is not None:
+        if not _is_int(requester_employee_id) or requester_employee_id <= 0:
+            raise PlanError(
+                "invalid_request",
+                "requester_employee_id must be a positive integer",
+                context={"field": "requester_employee_id"},
+            )
+        employee = session.scalar(
+            select(Employee)
+            .where(Employee.id == requester_employee_id)
+            .execution_options(populate_existing=True)
+        )
+        if employee is None:
+            raise PlanError(
+                "invalid_request",
+                "requester employee not found",
+                context={"field": "requester_employee_id"},
+            )
+        if employee.company_id != company_id:
+            raise PlanError(
+                "business_operation_company_mismatch",
+                "requester employee belongs to a different company",
+                context={"field": "requester_employee_id"},
+            )
+        if principal != principal_ref("prin", employee.id):
+            raise PlanError(
+                "invalid_request",
+                "requester_principal_id does not match requester_employee_id",
+                context={"field": "requester_employee_id"},
+            )
+        resolved_employee_id = employee.id
+
+    if source_token_id is not None:
+        if not _is_int(source_token_id) or source_token_id <= 0:
+            raise PlanError(
+                "invalid_request",
+                "source_token_id must be a positive integer",
+                context={"field": "source_token_id"},
+            )
+        token = session.scalar(
+            select(HubToken)
+            .where(HubToken.token_id == source_token_id)
+            .execution_options(populate_existing=True)
+        )
+        if token is None:
+            raise PlanError(
+                "invalid_request",
+                "source token not found",
+                context={"field": "source_token_id"},
+            )
+        if token.company_id != company_id:
+            raise PlanError(
+                "business_operation_company_mismatch",
+                "source token belongs to a different company",
+                context={"field": "source_token_id"},
+            )
+        if principal != principal_ref("prin", token.employee_id):
+            raise PlanError(
+                "invalid_request",
+                "requester_principal_id does not match source token owner",
+                context={"field": "source_token_id"},
+            )
+        if resolved_employee_id is not None and token.employee_id != resolved_employee_id:
+            raise PlanError(
+                "invalid_request",
+                "source token owner does not match requester employee",
+                context={"field": "source_token_id"},
+            )
+        resolved_employee_id = token.employee_id
+
+    if source_channel_binding_id is not None:
+        if not _is_int(source_channel_binding_id) or source_channel_binding_id <= 0:
+            raise PlanError(
+                "invalid_request",
+                "source_channel_binding_id must be a positive integer",
+                context={"field": "source_channel_binding_id"},
+            )
+        binding = session.scalar(
+            select(EmployeeChannelBinding)
+            .where(EmployeeChannelBinding.id == source_channel_binding_id)
+            .execution_options(populate_existing=True)
+        )
+        if binding is None:
+            raise PlanError(
+                "invalid_request",
+                "source channel binding not found",
+                context={"field": "source_channel_binding_id"},
+            )
+        binding_emp = session.scalar(
+            select(Employee)
+            .where(Employee.id == binding.employee_id)
+            .execution_options(populate_existing=True)
+        )
+        if binding_emp is None:
+            raise PlanError(
+                "invalid_request",
+                "source channel binding employee not found",
+                context={"field": "source_channel_binding_id"},
+            )
+        if binding_emp.company_id != company_id:
+            raise PlanError(
+                "business_operation_company_mismatch",
+                "source channel binding belongs to a different company",
+                context={"field": "source_channel_binding_id"},
+            )
+        if principal != principal_ref("prin", binding.employee_id):
+            raise PlanError(
+                "invalid_request",
+                "requester_principal_id does not match channel binding owner",
+                context={"field": "source_channel_binding_id"},
+            )
+        if resolved_employee_id is not None and binding.employee_id != resolved_employee_id:
+            raise PlanError(
+                "invalid_request",
+                "source channel binding owner does not match requester employee",
+                context={"field": "source_channel_binding_id"},
+            )
+
+
+def lock_business_operation_scope(
+    session: Session,
+    *,
+    company_id: int,
+    operation_id: int,
+    include_parent: bool = False,
+) -> tuple[BusinessOperation, list[BusinessOperation], BusinessOperation | None]:
+    """Lock target operation, same-natural-key siblings, and optional parent.
+
+    Acquires the transaction-scoped natural-key advisory lock *before* locking
+    any ``BusinessOperation`` rows in ascending ``id`` order, and refreshes ORM
+    state via ``populate_existing=True``.
+    """
+
+    meta = session.execute(
+        select(
+            BusinessOperation.company_id,
+            BusinessOperation.natural_business_key,
+            BusinessOperation.parent_operation_id,
+        ).where(BusinessOperation.id == operation_id)
+    ).one_or_none()
+    if meta is None:
+        raise PlanError(
+            "business_operation_not_found",
+            "business operation not found",
+            context={"operation_id": operation_id},
+        )
+    op_company_id, natural_key, parent_op_id = meta
+    if op_company_id != company_id:
+        raise PlanError(
+            "business_operation_company_mismatch",
+            "business operation belongs to a different company",
+            context={"operation_id": operation_id},
+        )
+
+    if natural_key is not None:
+        _acquire_natural_key_lock(
+            session, company_id=company_id, natural_business_key=natural_key
+        )
+
+    id_clauses = [BusinessOperation.id == operation_id]
+    if include_parent and parent_op_id is not None:
+        id_clauses.append(BusinessOperation.id == parent_op_id)
+    if natural_key is not None:
+        locked_rows = list(
+            session.scalars(
+                select(BusinessOperation)
+                .where(
+                    or_(
+                        *id_clauses,
+                        (
+                            (BusinessOperation.company_id == company_id)
+                            & (BusinessOperation.natural_business_key == natural_key)
+                        ),
+                    )
+                )
+                .order_by(BusinessOperation.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+    else:
+        locked_rows = list(
+            session.scalars(
+                select(BusinessOperation)
+                .where(or_(*id_clauses))
+                .order_by(BusinessOperation.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+
+    by_id = {row.id: row for row in locked_rows}
+    target = by_id.get(operation_id)
+    if target is None:
+        raise PlanError(
+            "business_operation_not_found",
+            "business operation not found",
+            context={"operation_id": operation_id},
+        )
+    siblings = (
+        [
+            row
+            for row in locked_rows
+            if row.company_id == company_id
+            and row.natural_business_key == natural_key
+            and row.id != target.id
+        ]
+        if natural_key is not None
+        else []
+    )
+    parent = by_id.get(parent_op_id) if (include_parent and parent_op_id is not None) else None
+    return target, siblings, parent
 
 
 @dataclass(frozen=True)
@@ -133,6 +415,15 @@ def register_or_get_request(
             context={"field": "idempotency_key"},
         )
 
+    _validate_request_attribution(
+        session,
+        company_id=company_id,
+        principal=principal,
+        requester_employee_id=requester_employee_id,
+        source_channel_binding_id=source_channel_binding_id,
+        source_token_id=source_token_id,
+    )
+
     input_hash = canonical_request_input_hash(normalized_input)
     timestamp = now or _utcnow()
 
@@ -145,6 +436,7 @@ def register_or_get_request(
             HubRequest.idempotency_key == idem,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if existing is not None:
         if existing.input_hash != input_hash:
@@ -184,6 +476,7 @@ def register_or_get_request(
                 HubRequest.idempotency_key == idem,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if existing is None:
             raise
@@ -249,6 +542,11 @@ def register_or_resolve_business_operation(
             context={"service_id": service_id, "company_id": company_id},
         )
 
+    if first_request_id is not None:
+        validate_request_company(
+            session, company_id=company_id, request_id=first_request_id
+        )
+
     if (parent_operation_id is None) != (relation_kind is None):
         raise PlanError(
             "invalid_business_operation",
@@ -266,6 +564,7 @@ def register_or_resolve_business_operation(
             select(BusinessOperation)
             .where(BusinessOperation.id == parent_operation_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if parent is None:
             raise PlanError(
@@ -292,6 +591,40 @@ def register_or_resolve_business_operation(
                     "cannot replace an operation with unknown side effects",
                     context={"parent_operation_id": parent.operation_id},
                 )
+            if parent.status == "succeeded":
+                raise PlanError(
+                    "business_operation_already_succeeded",
+                    "cannot replace an operation that has already succeeded",
+                    context={"parent_operation_id": parent.operation_id},
+                )
+            if parent.status == "compensated":
+                raise PlanError(
+                    "business_operation_conflict",
+                    "cannot replace an operation that has already been compensated",
+                    context={"parent_operation_id": parent.operation_id},
+                )
+        elif relation_kind == "compensation":
+            if parent.status == "in_flight":
+                raise PlanError(
+                    "business_operation_in_flight",
+                    "cannot register compensation while parent write is in flight",
+                    context={"parent_operation_id": parent.operation_id},
+                )
+            if parent.status == "unknown":
+                raise PlanError(
+                    "business_operation_unknown",
+                    "cannot register compensation before reconciling unknown parent",
+                    context={"parent_operation_id": parent.operation_id},
+                )
+            if parent.status != "succeeded":
+                raise PlanError(
+                    "business_operation_conflict",
+                    "compensation requires a succeeded parent business operation",
+                    context={
+                        "parent_operation_id": parent.operation_id,
+                        "parent_status": parent.status,
+                    },
+                )
 
     cleaned_content, fingerprint = canonical_operation_fingerprint(business_content)
     operation_key, natural_business_key, key_origin = derive_operation_key(
@@ -303,10 +636,8 @@ def register_or_resolve_business_operation(
     timestamp = now or _utcnow()
 
     if natural_business_key is not None:
-        lock_key = f"bizop:{company_id}:{natural_business_key}"
-        session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
-            {"lock_key": lock_key},
+        _acquire_natural_key_lock(
+            session, company_id=company_id, natural_business_key=natural_business_key
         )
         same_natural = list(
             session.scalars(
@@ -317,13 +648,13 @@ def register_or_resolve_business_operation(
                 )
                 .order_by(BusinessOperation.id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
         )
         for row in same_natural:
-            if (
-                row.status in _CONFLICT_CHECK_STATUSES
-                and row.operation_fingerprint != fingerprint
-            ):
+            if row.status not in _CONFLICT_CHECK_STATUSES:
+                continue
+            if row.operation_fingerprint != fingerprint:
                 raise PlanError(
                     "business_operation_conflict",
                     "natural business key already registered with different content",
@@ -333,6 +664,37 @@ def register_or_resolve_business_operation(
                         "status": row.status,
                     },
                 )
+            if row.service_id != service_id:
+                if row.status == "succeeded":
+                    raise PlanError(
+                        "business_operation_already_succeeded",
+                        "natural business key already succeeded on another service",
+                        context={
+                            "operation_id": row.operation_id,
+                            "service_id": row.service_id,
+                            "existing_task_id": row.active_writer_task_id,
+                        },
+                    )
+                if row.status == "in_flight":
+                    raise PlanError(
+                        "business_operation_in_flight",
+                        "natural business key already has an in-flight write on another service",
+                        context={
+                            "operation_id": row.operation_id,
+                            "service_id": row.service_id,
+                            "existing_task_id": row.active_writer_task_id,
+                        },
+                    )
+                if row.status == "unknown":
+                    raise PlanError(
+                        "business_operation_unknown",
+                        "natural business key has unknown side effects on another service",
+                        context={
+                            "operation_id": row.operation_id,
+                            "service_id": row.service_id,
+                            "existing_task_id": row.active_writer_task_id,
+                        },
+                    )
 
     existing = session.scalar(
         select(BusinessOperation)
@@ -342,6 +704,7 @@ def register_or_resolve_business_operation(
             BusinessOperation.operation_key == operation_key,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if existing is not None:
         if existing.operation_fingerprint != fingerprint:
@@ -384,6 +747,7 @@ def register_or_resolve_business_operation(
                 BusinessOperation.operation_key == operation_key,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if existing is None:
             raise
@@ -426,26 +790,23 @@ def claim_operation_writer(
             context={"field": "verification_round"},
         )
 
-    operation = session.scalar(
-        select(BusinessOperation)
-        .where(BusinessOperation.id == operation_id)
-        .with_for_update()
-    )
-    if operation is None:
-        raise PlanError(
-            "business_operation_not_found",
-            "business operation not found",
-            context={"operation_id": operation_id},
-        )
-    if operation.company_id != company_id:
-        raise PlanError(
-            "business_operation_company_mismatch",
-            "business operation belongs to a different company",
-            context={"operation_id": operation.operation_id},
+    if request_id is not None:
+        validate_request_company(
+            session, company_id=company_id, request_id=request_id
         )
 
+    operation, siblings, parent_op = lock_business_operation_scope(
+        session,
+        company_id=company_id,
+        operation_id=operation_id,
+        include_parent=(call_role == "compensation"),
+    )
+
     task = session.scalar(
-        select(Task).where(Task.task_id == task_id).with_for_update()
+        select(Task)
+        .where(Task.task_id == task_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if task is None:
         raise PlanError(
@@ -461,10 +822,12 @@ def claim_operation_writer(
         )
 
     existing_link = session.scalar(
-        select(BusinessOperationTask).where(
+        select(BusinessOperationTask)
+        .where(
             BusinessOperationTask.operation_id == operation.id,
             BusinessOperationTask.task_id == task_id,
         )
+        .execution_options(populate_existing=True)
     )
     if existing_link is not None:
         if existing_link.call_role != call_role:
@@ -476,7 +839,42 @@ def claim_operation_writer(
         return existing_link
 
     timestamp = now or _utcnow()
-    if call_role == "primary_write":
+    if call_role in SIDE_EFFECT_CALL_ROLES:
+        if call_role == "compensation":
+            if operation.relation_kind != "compensation" or parent_op is None:
+                raise PlanError(
+                    "invalid_business_operation",
+                    "compensation call_role requires a compensation operation linked to a parent",
+                    context={"operation_id": operation.operation_id},
+                )
+            if parent_op.company_id != company_id:
+                raise PlanError(
+                    "business_operation_company_mismatch",
+                    "parent business operation belongs to a different company",
+                    context={"parent_operation_id": parent_op.operation_id},
+                )
+            if parent_op.status == "compensated":
+                raise PlanError(
+                    "business_operation_already_succeeded",
+                    "parent business operation has already been compensated",
+                    context={"parent_operation_id": parent_op.operation_id},
+                )
+            if parent_op.status != "succeeded":
+                raise PlanError(
+                    "business_operation_conflict",
+                    "parent business operation must be succeeded before compensation",
+                    context={
+                        "parent_operation_id": parent_op.operation_id,
+                        "parent_status": parent_op.status,
+                    },
+                )
+        elif operation.relation_kind == "compensation":
+            raise PlanError(
+                "invalid_business_operation",
+                "compensation operation must be submitted with call_role='compensation'",
+                context={"operation_id": operation.operation_id},
+            )
+
         if operation.status == "succeeded":
             raise PlanError(
                 "business_operation_already_succeeded",
@@ -495,10 +893,19 @@ def claim_operation_writer(
                     "existing_task_id": operation.active_writer_task_id,
                 },
             )
+        if operation.status in {"superseded", "compensated"}:
+            raise PlanError(
+                "business_operation_conflict",
+                f"business operation is {operation.status} and cannot accept new writes",
+                context={
+                    "operation_id": operation.operation_id,
+                    "status": operation.status,
+                },
+            )
         if operation.status == "in_flight" and operation.active_writer_task_id != task_id:
             raise PlanError(
                 "business_operation_in_flight",
-                "another primary write task is currently in flight",
+                "another side-effecting task is currently in flight",
                 context={
                     "operation_id": operation.operation_id,
                     "existing_task_id": operation.active_writer_task_id,
@@ -516,6 +923,55 @@ def claim_operation_writer(
                     "existing_task_id": operation.active_writer_task_id,
                 },
             )
+
+        # Cross-service natural-key single-writer enforcement.
+        for sibling in siblings:
+            if sibling.status not in _CONFLICT_CHECK_STATUSES:
+                continue
+            if sibling.operation_fingerprint != operation.operation_fingerprint:
+                raise PlanError(
+                    "business_operation_conflict",
+                    "natural business key already registered with different content",
+                    context={
+                        "operation_id": sibling.operation_id,
+                        "service_id": sibling.service_id,
+                        "status": sibling.status,
+                    },
+                )
+            if sibling.status == "succeeded":
+                raise PlanError(
+                    "business_operation_already_succeeded",
+                    "natural business key already succeeded on another service",
+                    context={
+                        "operation_id": sibling.operation_id,
+                        "service_id": sibling.service_id,
+                        "existing_task_id": sibling.active_writer_task_id,
+                    },
+                )
+            if sibling.status == "unknown":
+                raise PlanError(
+                    "business_operation_unknown",
+                    "natural business key has unknown side effects on another service",
+                    context={
+                        "operation_id": sibling.operation_id,
+                        "service_id": sibling.service_id,
+                        "existing_task_id": sibling.active_writer_task_id,
+                    },
+                )
+            if sibling.status == "in_flight" or (
+                sibling.active_writer_task_id is not None
+                and sibling.active_writer_task_id != task_id
+            ):
+                raise PlanError(
+                    "business_operation_in_flight",
+                    "natural business key already has an active writer on another service",
+                    context={
+                        "operation_id": sibling.operation_id,
+                        "service_id": sibling.service_id,
+                        "existing_task_id": sibling.active_writer_task_id,
+                    },
+                )
+
         operation.active_writer_task_id = task_id
         operation.status = "in_flight"
         operation.updated_at = timestamp
@@ -542,9 +998,15 @@ def release_operation_writer(
     operation_id: int,
     task_id: str,
     outcome_status: str,
+    reconciled: bool = False,
     now: datetime | None = None,
 ) -> BusinessOperation:
-    """Record the outcome of the active primary write task on a BusinessOperation."""
+    """Record the outcome of the active side-effecting task on a BusinessOperation.
+
+    Enforces a strict monotonic state machine so late callbacks cannot reopen
+    terminal/succeeded operations and ``unknown`` requires explicit reconciliation
+    (``reconciled=True``).
+    """
 
     if outcome_status not in BUSINESS_OPERATION_STATUSES or outcome_status == "in_flight":
         raise PlanError(
@@ -556,6 +1018,7 @@ def release_operation_writer(
         select(BusinessOperation)
         .where(BusinessOperation.id == operation_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if operation is None:
         raise PlanError(
@@ -575,8 +1038,68 @@ def release_operation_writer(
             "caller task does not hold the active writer slot",
             context={"operation_id": operation.operation_id, "task_id": task_id},
         )
+
+    current = operation.status
+    # Idempotent replay of the exact current state never mutates or clears slot.
+    if current == outcome_status:
+        return operation
+
+    if current == "in_flight":
+        if outcome_status not in _IN_FLIGHT_ALLOWED_OUTCOMES:
+            raise PlanError(
+                "business_operation_writer_conflict",
+                f"invalid transition from in_flight to {outcome_status}",
+                context={
+                    "operation_id": operation.operation_id,
+                    "current_status": current,
+                    "outcome_status": outcome_status,
+                },
+            )
+    elif current == "unknown":
+        if not reconciled:
+            raise PlanError(
+                "business_operation_unknown",
+                "unknown business operation requires reconciled=True before resolving",
+                context={
+                    "operation_id": operation.operation_id,
+                    "current_status": current,
+                    "outcome_status": outcome_status,
+                },
+            )
+        if outcome_status not in _RECONCILED_UNKNOWN_OUTCOMES:
+            raise PlanError(
+                "business_operation_writer_conflict",
+                f"invalid reconciled transition from unknown to {outcome_status}",
+                context={
+                    "operation_id": operation.operation_id,
+                    "current_status": current,
+                    "outcome_status": outcome_status,
+                },
+            )
+    elif current == "succeeded":
+        if not (outcome_status == "compensated" and reconciled):
+            raise PlanError(
+                "business_operation_already_succeeded",
+                "succeeded business operation cannot transition to another outcome",
+                context={
+                    "operation_id": operation.operation_id,
+                    "current_status": current,
+                    "outcome_status": outcome_status,
+                },
+            )
+    else:
+        raise PlanError(
+            "business_operation_writer_conflict",
+            f"cannot transition business operation from {current} to {outcome_status}",
+            context={
+                "operation_id": operation.operation_id,
+                "current_status": current,
+                "outcome_status": outcome_status,
+            },
+        )
+
     operation.status = outcome_status
-    if outcome_status in _RELEASE_CLEAR_WRITER_STATUSES:
+    if outcome_status in _CLEAR_WRITER_STATUSES:
         operation.active_writer_task_id = None
     operation.updated_at = now or _utcnow()
     session.flush()
@@ -592,7 +1115,9 @@ def list_operation_tasks(
     """Return all task links for an operation in chronological order."""
 
     operation = session.scalar(
-        select(BusinessOperation).where(BusinessOperation.id == operation_id)
+        select(BusinessOperation)
+        .where(BusinessOperation.id == operation_id)
+        .execution_options(populate_existing=True)
     )
     if operation is None:
         raise PlanError(
@@ -611,5 +1136,6 @@ def list_operation_tasks(
             select(BusinessOperationTask)
             .where(BusinessOperationTask.operation_id == operation.id)
             .order_by(BusinessOperationTask.id)
+            .execution_options(populate_existing=True)
         )
     )
