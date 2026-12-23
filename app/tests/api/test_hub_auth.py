@@ -197,7 +197,7 @@ def _assert_no_token_leak(session: Session, plaintext: str, body_text: str) -> N
     assert digest not in body_text
     events = list(session.scalars(select(AuditEvent)))
     for event in events:
-        rendered = f"{event.resource_id!r} {event.details!r}"
+        rendered = f"{event.request_id!r} {event.resource_id!r} {event.details!r}"
         assert plaintext not in rendered
         assert digest not in rendered
 
@@ -220,10 +220,14 @@ def test_unified_rest_and_mcp_hub_token_auth_and_no_leak(
         # Exempt health endpoint works without auth.
         assert client.get("/health").status_code == 200
 
-        # REST authenticates cleanly.
+        # REST authenticates cleanly; external X-Request-Id must NOT enter audits.
+        external_req_id_marker = "synth-secret-req-id-marker"
         resp = client.get(
             "/api/v1/whoami",
-            headers={"Authorization": f"Bearer {issued.plaintext_token}"},
+            headers={
+                "Authorization": f"Bearer {issued.plaintext_token}",
+                "X-Request-Id": external_req_id_marker,
+            },
         )
         assert resp.status_code == 200
         assert resp.json() == {
@@ -233,6 +237,13 @@ def test_unified_rest_and_mcp_hub_token_auth_and_no_leak(
             "scopes": ["hub.read", "hub.write"],
         }
         _assert_no_token_leak(session, issued.plaintext_token, resp.text)
+
+        # Unauthenticated request carrying synthetic X-Request-Id marker.
+        bad_req_id_resp = client.get(
+            "/api/v1/whoami",
+            headers={"X-Request-Id": external_req_id_marker},
+        )
+        assert bad_req_id_resp.status_code == 401
 
         # MCP authenticates via the exact same middleware & opaque token.
         mcp_resp = client.post(
@@ -344,6 +355,11 @@ def test_unified_rest_and_mcp_hub_token_auth_and_no_leak(
     )
     for audit in audits:
         assert "spoofed-value-marker" not in repr(audit.details)
+        assert audit.request_id is not None and audit.request_id.startswith("hubreq_")
+    all_events = list(session.scalars(select(AuditEvent)))
+    for event in all_events:
+        rendered = f"{event.request_id!r} {event.resource_id!r} {event.details!r}"
+        assert "synth-secret-req-id-marker" not in rendered
     _assert_no_token_leak(session, issued.plaintext_token, "")
 
 

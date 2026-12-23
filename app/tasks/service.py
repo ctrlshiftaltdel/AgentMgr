@@ -63,6 +63,8 @@ from app.tasks import verification
 from app.tasks.auth_source import (
     HUB_AUTH_RESULT_KEY,
     AuthorizationHaltReport,
+    auth_source_identity,
+    derive_required_auth_scopes,
     extract_task_auth_source,
     halt_tasks_for_revoked_token,
     halt_tasks_for_unbound_channel,
@@ -70,6 +72,7 @@ from app.tasks.auth_source import (
     load_task_with_locked_auth_source,
     lock_auth_source_row,
     normalize_task_auth_source,
+    peek_task_auth_source_unlocked,
     reauthorize_task_auth_source,
     verify_locked_auth_source,
 )
@@ -2038,6 +2041,7 @@ def submit_task(
     correlation_id: str | None = None,
     runtime_capabilities_verified: bool = False,
     auth_source: Mapping[str, Any] | None = None,
+    required_auth_scopes: Sequence[str] | None = None,
     now: datetime | None = None,
 ) -> Task:
     """Create, evaluate and (when admissible) queue one task.
@@ -2318,15 +2322,33 @@ def submit_task(
     )
     normalized_auth_source: dict[str, Any] | None = None
     if auth_source is not None:
-        normalized_auth_source = normalize_task_auth_source(auth_source)
+        if execution_mode == "managed_execution":
+            raise TaskError(
+                "unsupported_execution_mode",
+                "hub-authorized tasks cannot use the frozen legacy managed_execution runtime track",
+                context={
+                    "reason": "hub_auth_legacy_managed_track_forbidden",
+                    "execution_mode": execution_mode,
+                },
+            )
+        derived_required = derive_required_auth_scopes(
+            capabilities, explicit_required_scopes=required_auth_scopes
+        )
+        normalized_auth_source = normalize_task_auth_source(
+            auth_source,
+            required_scopes=derived_required,
+            scope_ceiling=auth_source.get("scopes"),
+        )
         locked_auth_row = lock_auth_source_row(session, normalized_auth_source)
+        auth_now = now or _utcnow()
         verify_locked_auth_source(
             session,
             task_company_id=company_id,
             task_requester_employee_id=requester.employee_id,
             auth_source=normalized_auth_source,
             locked_row=locked_auth_row,
-            now=timestamp,
+            required_scopes=derived_required,
+            now=auth_now,
         )
 
     initial_result: dict[str, Any] = {
@@ -3511,12 +3533,12 @@ def start_attempt(
     ``boundary`` is an optional pass-through into the task event payload and
     audit details (e.g. ``b2_pep``); omitting it keeps the previous behaviour.
     """
-    timestamp = now or _utcnow()
     boundary_fields = _boundary_fields(boundary)
     _require_actor(actor)
     task = load_task_with_locked_auth_source(
-        session, task_id=task_id, now=timestamp
+        session, task_id=task_id, now=now
     )
+    timestamp = now or _utcnow()
     _require_execution_producer(session, actor, task, operation="start_attempt")
     if is_terminal(task.state):
         _reject_terminal(
@@ -7514,11 +7536,11 @@ def recheck_execution(
     confirmation is consumed at most once, in the same transaction as the
     successful enforcement.
     """
-    timestamp = now or _utcnow()
     _require_actor(actor)
     task = load_task_with_locked_auth_source(
-        session, task_id=task_id, now=timestamp
+        session, task_id=task_id, now=now
     )
+    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,

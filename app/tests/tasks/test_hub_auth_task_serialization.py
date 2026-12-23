@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.audit.models import AuditEvent
+from app.db.models.organization import Company
 from app.governance.models import ExecutionGrant
-from app.governance.principal import resolve_employee_principal
+from app.governance.principal import (
+    resolve_employee_principal,
+    resolve_service_principal,
+)
 from app.identity.authorization import Principal
 from app.identity.hub_tokens import hash_token, issue_token, revoke_token, rotate_token
 from app.identity.models import EmployeeChannelBinding, HubToken
@@ -26,6 +32,7 @@ from app.tasks.auth_source import (
     reauthorize_task_auth_source,
 )
 from app.tasks.errors import TaskError
+from app.tasks.execution import DispatcherConfig, RuntimeDispatcher
 from app.tasks.models import Task
 from app.tests.catalog_helpers import publish_catalog_capability
 from app.tests.conftest import (
@@ -33,7 +40,14 @@ from app.tests.conftest import (
     reset_business_state,
     seed_permission_catalog_if_schema_present,
 )
-from app.tests.governance.helpers import make_org, publish_policy, scope
+from app.tests.governance.helpers import (
+    DEFAULT_RULES,
+    make_org,
+    make_service_identity,
+    publish_policy,
+    scope,
+)
+from app.tests.tasks.fake_runtime import FakeRuntimeAdapter
 from app.tests.tasks.helpers import goal
 
 READ_CAP = "expense.read@1.0.0"
@@ -609,3 +623,452 @@ def test_concurrent_dispatch_wins_serializes_without_deadlock(
         assert fresh_task.attempt == 1
         assert fresh_token is not None
         assert fresh_token.revoked_at is not None
+
+
+def test_write_task_rejects_readonly_reauthorize_and_narrows_read_scope_ceiling(
+    session: Session,
+) -> None:
+    write_cap = "expense.write@1.0.0"
+    org = make_org(session)
+    rules = copy.deepcopy(DEFAULT_RULES)
+    rules.append(
+        {
+            "rule_id": "write_no_gate",
+            "capability": write_cap,
+            "required_permissions": [],
+            "allowed_scope_types": ["self"],
+            "ttl_seconds": 900,
+            "max_calls": 1,
+            "max_runtime_seconds": 300,
+        }
+    )
+    policy = publish_policy(session, org, rules=rules)
+    publish_catalog_capability(
+        session,
+        company_id=org.company.id,
+        approver_employee_id=org.admin.id,
+        capability=READ_CAP,
+    )
+    publish_catalog_capability(
+        session,
+        company_id=org.company.id,
+        approver_employee_id=org.admin.id,
+        capability=write_cap,
+    )
+    requester = resolve_employee_principal(session, employee_id=org.employee.id)
+    owner = resolve_employee_principal(session, employee_id=org.manager.id)
+    admin = resolve_employee_principal(session, employee_id=org.admin.id)
+    session.commit()
+
+    rw_token = _issue(session, org, scopes=("hub.read", "hub.write"))
+    ro_token = _issue(session, org, scopes=("hub.read",))
+
+    # Write task cannot even be submitted with a read-only token.
+    with pytest.raises(TaskError) as submit_denied:
+        task_service.submit_task(
+            session,
+            requester=requester,
+            owner=owner,
+            executor=requester,
+            idempotency_key="idem_hub_write_ro_submit",
+            goal=goal(summary="Write rejected with read-only token"),
+            resource_scope=scope(),
+            requested_capabilities=[write_cap],
+            policy_set_id=policy.policy_set_id,
+            execution_mode="advisory",
+            auth_source=_token_auth_source(ro_token),
+        )
+    assert submit_denied.value.reason_code == "identity_unverified"
+    assert submit_denied.value.context.get("reason") == "scope_denied"
+    session.rollback()
+
+    # Valid write task submitted with rw_token persists required_scopes=["hub.write"].
+    write_task = task_service.submit_task(
+        session,
+        requester=requester,
+        owner=owner,
+        executor=requester,
+        idempotency_key="idem_hub_write_rw_1",
+        goal=goal(summary="Write task bound to rw token"),
+        resource_scope=scope(),
+        requested_capabilities=[write_cap],
+        policy_set_id=policy.policy_set_id,
+        execution_mode="advisory",
+        auth_source=_token_auth_source(rw_token),
+    )
+    session.commit()
+    assert write_task.result["hub_authorization"]["required_scopes"] == ["hub.write"]
+
+    revoke_token(
+        session,
+        principal=Principal(employee_id=org.admin.id, company_id=org.company.id),
+        token_id=rw_token.token_id,
+        reason="manual_revoke",
+    )
+    halt_tasks_for_revoked_token(
+        session, token_id=rw_token.token_id, actor=admin
+    )
+    session.commit()
+
+    # Re-authorizing a write task with a read-only token is refused.
+    with pytest.raises(TaskError) as reauth_denied:
+        reauthorize_task_auth_source(
+            session,
+            task_id=write_task.task_id,
+            actor=requester,
+            new_auth_source=_token_auth_source(ro_token),
+        )
+    assert reauth_denied.value.reason_code == "identity_unverified"
+    assert reauth_denied.value.context.get("reason") == "scope_denied"
+    session.rollback()
+
+    # Even if the stored binding is tampered to swap in ro_token, redispatch fails.
+    tampered = dict(write_task.result or {})
+    tampered["hub_authorization"] = {
+        **dict(tampered["hub_authorization"]),
+        "token_id": ro_token.token_id,
+        "scopes": ["hub.read"],
+    }
+    write_task.result = tampered
+    session.commit()
+    with pytest.raises(TaskError) as redispatch_denied:
+        task_service.takeover_task(
+            session, task_id=write_task.task_id, actor=owner, action="redispatch"
+        )
+    assert redispatch_denied.value.reason_code == "identity_unverified"
+    assert redispatch_denied.value.context.get("reason") == "scope_denied"
+    session.rollback()
+
+    # Read task re-authorized with a broader rw token is narrowed to original ceiling.
+    read_t1 = _issue(session, org, scopes=("hub.read",))
+    read_task = _submit_bound(
+        session,
+        org,
+        policy,
+        requester,
+        owner,
+        key="idem_hub_read_ceiling_1",
+        auth_source=_token_auth_source(read_t1),
+        summary="Read task ceiling preserved",
+    )
+    revoke_token(
+        session,
+        principal=Principal(employee_id=org.admin.id, company_id=org.company.id),
+        token_id=read_t1.token_id,
+        reason="manual_revoke",
+    )
+    halt_tasks_for_revoked_token(
+        session, token_id=read_t1.token_id, actor=admin
+    )
+    session.commit()
+
+    broad_token = _issue(session, org, scopes=("hub.read", "hub.write"))
+    reauthorize_task_auth_source(
+        session,
+        task_id=read_task.task_id,
+        actor=requester,
+        new_auth_source=_token_auth_source(broad_token),
+    )
+    session.commit()
+    session.refresh(read_task)
+    assert read_task.result["hub_authorization"]["scopes"] == ["hub.read"]
+    assert read_task.result["hub_authorization"]["scope_ceiling"] == ["hub.read"]
+
+
+def test_employee_company_transfer_blocks_token_claim_and_dispatch(
+    session: Session,
+) -> None:
+    org, policy, requester, owner, _admin = _setup_world(session)
+    other_company = Company(name="Transferred Co", status="active")
+    session.add(other_company)
+    session.commit()
+
+    issued = _issue(session, org)
+    task = _submit_bound(
+        session,
+        org,
+        policy,
+        requester,
+        owner,
+        key="idem_hub_emp_transfer_1",
+        auth_source=_token_auth_source(issued),
+        summary="Task invalidated after requester moves company",
+    )
+
+    # Employee moves to another company while staying active (old company also active).
+    org.employee.company_id = other_company.id
+    session.commit()
+
+    claimed = worker.claim_task(session, worker_id="w-transfer", actor=owner)
+    session.commit()
+    assert claimed is None
+    session.refresh(task)
+    assert task.state == "needs_human"
+    assert task.result["authorization_revoked_reason"] == "employee_company_mismatch"
+
+
+def test_concurrent_revoke_halt_vs_claim_and_start_same_tx_no_deadlock(
+    engine: Engine, session: Session
+) -> None:
+    org, policy, requester, owner, _admin = _setup_world(session)
+    issued = _issue(session, org)
+    task = _submit_bound(
+        session,
+        org,
+        policy,
+        requester,
+        owner,
+        key="idem_hub_same_tx_race_1",
+        auth_source=_token_auth_source(issued),
+        summary="Concurrent revoke+halt vs same-tx claim+start_attempt",
+    )
+
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+    outcomes: dict[str, object] = {}
+
+    def _revoke_and_halt() -> None:
+        try:
+            with Session(engine) as s1:
+                admin_p = resolve_employee_principal(s1, employee_id=org.admin.id)
+                barrier.wait(timeout=5)
+                revoke_token(
+                    s1,
+                    principal=Principal(employee_id=org.admin.id, company_id=org.company.id),
+                    token_id=issued.token_id,
+                    reason="manual_revoke",
+                )
+                report = halt_tasks_for_revoked_token(
+                    s1, token_id=issued.token_id, actor=admin_p
+                )
+                s1.commit()
+                outcomes["halt"] = {
+                    "halted": report.halted_task_ids,
+                    "in_flight": report.in_flight_task_ids,
+                }
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _claim_and_start_same_tx() -> None:
+        try:
+            with Session(engine) as s2:
+                actor = resolve_employee_principal(s2, employee_id=org.employee.id)
+                barrier.wait(timeout=5)
+                claim = worker.claim_task(s2, worker_id="w-same-tx", actor=actor)
+                if claim is None:
+                    s2.commit()
+                    outcomes["worker"] = "skipped_or_halted"
+                    return
+                task_service.start_attempt(
+                    s2,
+                    task_id=claim.task.task_id,
+                    actor=actor,
+                    worker_id="w-same-tx",
+                    fencing_token=claim.lease.fencing_token,
+                    execution_ref="exec_same_tx_race",
+                )
+                s2.commit()
+                outcomes["worker"] = "dispatched"
+        except TaskError as exc:
+            outcomes["worker"] = f"rejected:{exc.reason_code}"
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_revoke_and_halt)
+    t2 = threading.Thread(target=_claim_and_start_same_tx)
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+
+    assert not errors, f"unexpected concurrent errors (possible deadlock): {errors!r}"
+    assert not any(isinstance(e, OperationalError) for e in errors)
+
+    with Session(engine) as verify_s:
+        fresh_task = verify_s.scalar(select(Task).where(Task.task_id == task.task_id))
+        assert fresh_task is not None
+        if outcomes.get("worker") == "dispatched":
+            assert fresh_task.state == "dispatched"
+            assert fresh_task.attempt == 1
+            assert outcomes["halt"]["in_flight"] == (task.task_id,)
+        else:
+            assert fresh_task.state == "needs_human"
+            assert fresh_task.attempt == 0
+
+
+def test_hub_auth_task_rejected_from_legacy_managed_execution_and_adapter_zero_submits(
+    session: Session,
+) -> None:
+    managed_cap = "managed.task@1.0.0"
+    org = make_org(session)
+    policy = publish_policy(session, org)
+    publish_catalog_capability(
+        session,
+        company_id=org.company.id,
+        approver_employee_id=org.admin.id,
+        capability=managed_cap,
+    )
+    identity = make_service_identity(session, owner=org.admin)
+    service_p = resolve_service_principal(session, identity.id)
+    requester = resolve_employee_principal(session, employee_id=org.employee.id)
+    owner = resolve_employee_principal(session, employee_id=org.manager.id)
+    session.commit()
+
+    issued = _issue(session, org, scopes=("hub.read", "hub.write"))
+
+    # submit_task refuses combining Hub auth_source with frozen managed_execution.
+    with pytest.raises(TaskError) as exc_info:
+        task_service.submit_task(
+            session,
+            requester=requester,
+            owner=owner,
+            executor=service_p,
+            idempotency_key="idem_hub_managed_reject",
+            goal=goal(summary="Hub task cannot use legacy managed track"),
+            resource_scope=scope(),
+            requested_capabilities=[managed_cap],
+            policy_set_id=policy.policy_set_id,
+            execution_mode="managed_execution",
+            runtime_capabilities_verified=True,
+            auth_source=_token_auth_source(issued),
+        )
+    assert exc_info.value.reason_code == "unsupported_execution_mode"
+    assert (
+        exc_info.value.context.get("reason")
+        == "hub_auth_legacy_managed_track_forbidden"
+    )
+    session.rollback()
+
+    # Defense in depth: even a pre-existing managed task with hub_authorization
+    # attached directly in DB never calls adapter.submit_task.
+    task = task_service.submit_task(
+        session,
+        requester=requester,
+        owner=owner,
+        executor=service_p,
+        idempotency_key="idem_hub_managed_tamper",
+        goal=goal(summary="Pre-existing managed task with hub auth"),
+        resource_scope=scope(),
+        requested_capabilities=[managed_cap],
+        policy_set_id=policy.policy_set_id,
+        execution_mode="managed_execution",
+        runtime_capabilities_verified=True,
+    )
+    task.result = {
+        **dict(task.result or {}),
+        "hub_authorization": _token_auth_source(issued),
+    }
+    task.result["hub_authorization"]["expires_at"] = issued.expires_at.isoformat()
+    session.commit()
+
+    adapter = FakeRuntimeAdapter()
+    dispatcher = RuntimeDispatcher(
+        adapter,
+        DispatcherConfig(
+            worker_id="w-legacy-guard",
+            poll_interval=0.0,
+            max_status_observations=5,
+        ),
+        service_principal=service_p,
+        session=session,
+    )
+    result = dispatcher.dispatch_once()
+    assert result.outcome == "rejected"
+    assert result.detail == "hub_auth_legacy_managed_track_forbidden"
+    assert adapter.submit_calls == []
+
+
+def test_token_expiring_during_row_lock_wait_fails_closed(
+    engine: Engine, session: Session
+) -> None:
+    org, policy, requester, owner, _admin = _setup_world(session)
+    # Token expires very shortly after lock acquisition begins.
+    now = _utcnow()
+    issued = issue_token(
+        session,
+        principal=Principal(employee_id=org.admin.id, company_id=org.company.id),
+        employee_id=org.employee.id,
+        scopes=("hub.read",),
+        ttl=60,
+        now=now,
+    )
+    session.commit()
+    token_row = session.scalar(
+        select(HubToken).where(HubToken.token_id == issued.token_id)
+    )
+    assert token_row is not None
+    # Override expires_at directly to avoid waiting 60s in CI while keeping TTL valid.
+    token_row.expires_at = _utcnow() + timedelta(milliseconds=150)
+    issued_source = {
+        "source_kind": "hub_token",
+        "company_id": issued.company_id,
+        "employee_id": issued.employee_id,
+        "token_id": issued.token_id,
+        "audience": issued.audience,
+        "scopes": list(issued.scopes),
+        "expires_at": token_row.expires_at,
+    }
+    session.commit()
+
+    task = _submit_bound(
+        session,
+        org,
+        policy,
+        requester,
+        owner,
+        key="idem_hub_expire_on_wait",
+        auth_source=issued_source,
+        summary="Token expires while start_attempt waits for row lock",
+    )
+    claim_res = worker.claim_task(session, worker_id="w-expire", actor=requester)
+    assert claim_res is not None
+    fencing = claim_res.lease.fencing_token
+    session.commit()
+
+    lock_held = threading.Event()
+    dispatch_result: dict[str, object] = {}
+
+    def _hold_token_lock() -> None:
+        with Session(engine) as s1:
+            s1.scalar(
+                select(HubToken)
+                .where(HubToken.token_id == issued.token_id)
+                .with_for_update()
+            )
+            lock_held.set()
+            threading.Event().wait(0.45)
+            s1.rollback()
+
+    def _attempt_dispatch() -> None:
+        lock_held.wait(timeout=5)
+        with Session(engine) as s2:
+            try:
+                actor = resolve_employee_principal(s2, employee_id=org.employee.id)
+                task_service.start_attempt(
+                    s2,
+                    task_id=task.task_id,
+                    actor=actor,
+                    worker_id="w-expire",
+                    fencing_token=fencing,
+                    execution_ref="exec_expire_on_wait",
+                )
+                s2.commit()
+                dispatch_result["outcome"] = "dispatched"
+            except TaskError as exc:
+                s2.rollback()
+                dispatch_result["outcome"] = "rejected"
+                dispatch_result["reason_code"] = exc.reason_code
+                dispatch_result["reason"] = exc.context.get("reason")
+
+    t_lock = threading.Thread(target=_hold_token_lock)
+    t_disp = threading.Thread(target=_attempt_dispatch)
+    t_lock.start()
+    t_disp.start()
+    t_lock.join(timeout=10)
+    t_disp.join(timeout=10)
+
+    assert dispatch_result == {
+        "outcome": "rejected",
+        "reason_code": "identity_unverified",
+        "reason": "token_expired",
+    }

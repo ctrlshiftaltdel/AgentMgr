@@ -23,10 +23,11 @@ REST routes and Hub Streamable HTTP MCP apps.  It follows ADR-012 strictly:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
+import uuid
 
 from fastapi import Depends, Header, Request
 from sqlalchemy import func, select, text
@@ -35,7 +36,7 @@ from sqlalchemy.orm import Session
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.api.deps import _extract_bearer, get_request_id
+from app.api.deps import _extract_bearer
 from app.api.errors import AuthError, ForbiddenError, error_body
 from app.audit.models import AuditEvent
 from app.audit.service import record_event
@@ -123,6 +124,20 @@ def find_forged_identity_headers(
         if name in FORBIDDEN_IDENTITY_HEADERS:
             found.add(name)
     return tuple(sorted(found))
+
+
+def _server_request_id(scope: MutableMapping[str, Any] | None = None) -> str:
+    """Return a server-minted correlation ID (never trusts external X-Request-Id)."""
+
+    if scope is not None:
+        state = scope.setdefault("state", {})
+        existing = state.get("hub_request_id")
+        if isinstance(existing, str) and existing:
+            return existing
+        minted = f"hubreq_{uuid.uuid4().hex[:24]}"
+        state["hub_request_id"] = minted
+        return minted
+    return f"hubreq_{uuid.uuid4().hex[:24]}"
 
 
 def _header_values(
@@ -592,9 +607,7 @@ class HubAuthMiddleware:
 
         raw_headers = scope.get("headers") or ()
         authorization = _header_value(raw_headers, "authorization")
-        request_id = _header_value(raw_headers, "x-request-id")
-        if request_id is not None:
-            request_id = request_id.strip() or None
+        request_id = _server_request_id(scope)
 
         session = self._session_factory()
         try:
@@ -643,9 +656,9 @@ def require_hub_actor(
         request: Request,
         session: Session = Depends(get_session),
         authorization: str | None = Header(default=None),
-        request_id: str | None = Depends(get_request_id),
     ) -> HubActor:
         raw_headers = request.scope.get("headers") or ()
+        request_id = _server_request_id(request.scope)
         forged = find_forged_identity_headers(raw_headers)
         if forged:
             _record_hub_auth_rejection(
@@ -715,9 +728,7 @@ def get_hub_actor_from_mcp_context(
         raise AuthError()
     raw_headers = request.scope.get("headers") or ()
     authorization = _header_value(raw_headers, "authorization")
-    request_id = _header_value(raw_headers, "x-request-id")
-    if request_id is not None:
-        request_id = request_id.strip() or None
+    request_id = _server_request_id(request.scope)
     return authenticate_hub_token(
         session,
         authorization=authorization,

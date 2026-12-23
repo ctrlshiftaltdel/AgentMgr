@@ -6,12 +6,14 @@ import pytest
 
 from app.api.hub_auth import (
     FORBIDDEN_IDENTITY_HEADERS,
+    _server_request_id,
     find_forged_identity_headers,
     has_duplicate_authorization_headers,
     has_required_scopes,
     narrow_scopes,
 )
 from app.tasks.auth_source import (
+    derive_required_auth_scopes,
     extract_task_auth_source,
     normalize_task_auth_source,
 )
@@ -128,3 +130,45 @@ def test_normalize_task_auth_source_rejects_invalid_or_secret_fields(
     with pytest.raises(TaskError) as exc_info:
         normalize_task_auth_source(bad_source)
     assert exc_info.value.reason_code == "identity_unverified"
+
+
+def test_derive_required_auth_scopes() -> None:
+    assert derive_required_auth_scopes(["expense.read@1.0.0"]) == ("hub.read",)
+    assert derive_required_auth_scopes(["expense.list@1.0.0", "expense.get@1.0.0"]) == (
+        "hub.read",
+    )
+    assert derive_required_auth_scopes(["expense.submit@1.0.0"]) == ("hub.write",)
+    assert derive_required_auth_scopes(
+        ["expense.read@1.0.0", "expense.submit@1.0.0"]
+    ) == ("hub.write",)
+    assert derive_required_auth_scopes([]) == ("hub.write",)
+    assert derive_required_auth_scopes(
+        ["expense.read@1.0.0"], explicit_required_scopes=["hub.admin"]
+    ) == ("hub.admin", "hub.read")
+
+
+def test_normalize_task_auth_source_preserves_required_and_ceiling() -> None:
+    normalized = normalize_task_auth_source(
+        {
+            "source_kind": "hub_token",
+            "company_id": 1,
+            "employee_id": 2,
+            "token_id": 3,
+            "audience": "hub",
+            "scopes": ["hub.read", "hub.write"],
+        },
+        required_scopes=["hub.write"],
+        scope_ceiling=["hub.read", "hub.write"],
+    )
+    assert normalized["required_scopes"] == ["hub.write"]
+    assert normalized["scope_ceiling"] == ["hub.read", "hub.write"]
+
+
+def test_server_request_id_mints_and_reuses_per_scope() -> None:
+    scope: dict = {}
+    first = _server_request_id(scope)
+    second = _server_request_id(scope)
+    assert first == second
+    assert first.startswith("hubreq_")
+    assert len(first) == len("hubreq_") + 24
+    assert _server_request_id(None) != first

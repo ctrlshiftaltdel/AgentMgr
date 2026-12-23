@@ -46,6 +46,8 @@ from app.tasks.models import TASK_TERMINAL_STATES, Task
 __all__ = [
     "HUB_AUTH_RESULT_KEY",
     "AuthorizationHaltReport",
+    "auth_source_identity",
+    "derive_required_auth_scopes",
     "extract_task_auth_source",
     "halt_tasks_for_revoked_token",
     "halt_tasks_for_unbound_channel",
@@ -59,6 +61,21 @@ __all__ = [
 ]
 
 HUB_AUTH_RESULT_KEY = "hub_authorization"
+
+_READ_ONLY_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "read",
+        "get",
+        "list",
+        "search",
+        "preview",
+        "query",
+        "status",
+        "check",
+        "describe",
+        "view",
+    }
+)
 
 _FORBIDDEN_KEY_FRAGMENTS: tuple[str, ...] = (
     "plaintext",
@@ -111,7 +128,51 @@ class AuthorizationHaltReport:
     skipped_terminal_task_ids: tuple[str, ...]
 
 
-def normalize_task_auth_source(auth_source: Mapping[str, Any]) -> dict[str, Any]:
+def auth_source_identity(
+    auth_source: Mapping[str, Any] | None,
+) -> tuple[str, int] | None:
+    """Return canonical ``(source_kind, source_id)`` key for deterministic locking."""
+
+    return _source_identity(auth_source)
+
+
+def _capability_operation(capability: str) -> str:
+    head = capability.split("@", 1)[0].strip().lower()
+    if "." in head:
+        return head.rsplit(".", 1)[1]
+    return head
+
+
+def derive_required_auth_scopes(
+    capabilities: Sequence[str],
+    *,
+    explicit_required_scopes: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Derive the server-side minimum Hub scopes required for a task's action."""
+
+    caps = [str(item).strip() for item in capabilities if str(item).strip()]
+    if caps and all(_capability_operation(c) in _READ_ONLY_OPERATIONS for c in caps):
+        base: set[str] = {"hub.read"}
+    else:
+        base = {"hub.write"}
+    if explicit_required_scopes:
+        try:
+            base.update(normalize_scopes(explicit_required_scopes))
+        except ValueError:
+            raise TaskError(
+                "identity_unverified",
+                "required auth scopes are invalid",
+                context={"reason": "invalid_auth_source_scopes"},
+            ) from None
+    return tuple(sorted(base))
+
+
+def normalize_task_auth_source(
+    auth_source: Mapping[str, Any],
+    *,
+    required_scopes: Sequence[str] | None = None,
+    scope_ceiling: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Validate and return a sanitized task ``hub_authorization`` document."""
 
     if not isinstance(auth_source, Mapping):
@@ -152,6 +213,46 @@ def normalize_task_auth_source(auth_source: Mapping[str, Any]) -> dict[str, Any]
     else:
         scopes = []
 
+    raw_required = (
+        required_scopes
+        if required_scopes is not None
+        else auth_source.get("required_scopes")
+    )
+    normalized_required: list[str] | None = None
+    if raw_required is not None:
+        raw_req_seq = tuple(raw_required)
+        if raw_req_seq:
+            try:
+                normalized_required = list(normalize_scopes(raw_req_seq))
+            except ValueError:
+                raise TaskError(
+                    "identity_unverified",
+                    "auth_source required_scopes are invalid",
+                    context={"reason": "invalid_auth_source_scopes"},
+                ) from None
+        else:
+            normalized_required = []
+
+    raw_ceiling = (
+        scope_ceiling
+        if scope_ceiling is not None
+        else auth_source.get("scope_ceiling")
+    )
+    normalized_ceiling: list[str] | None = None
+    if raw_ceiling is not None:
+        raw_ceil_seq = tuple(raw_ceiling)
+        if raw_ceil_seq:
+            try:
+                normalized_ceiling = list(normalize_scopes(raw_ceil_seq))
+            except ValueError:
+                raise TaskError(
+                    "identity_unverified",
+                    "auth_source scope_ceiling is invalid",
+                    context={"reason": "invalid_auth_source_scopes"},
+                ) from None
+        else:
+            normalized_ceiling = []
+
     if kind == "hub_token":
         token_id = auth_source.get("token_id")
         audience = auth_source.get("audience")
@@ -169,6 +270,10 @@ def normalize_task_auth_source(auth_source: Mapping[str, Any]) -> dict[str, Any]
             "audience": AUDIENCE_HUB,
             "scopes": scopes,
         }
+        if normalized_required is not None:
+            result["required_scopes"] = normalized_required
+        if normalized_ceiling is not None:
+            result["scope_ceiling"] = normalized_ceiling
         expires_at = auth_source.get("expires_at")
         if expires_at is not None:
             if isinstance(expires_at, datetime):
@@ -196,7 +301,7 @@ def normalize_task_auth_source(auth_source: Mapping[str, Any]) -> dict[str, Any]
                 "channel_binding auth_source requires channel_binding_id and channel_type",
                 context={"reason": "invalid_auth_source"},
             )
-        return {
+        chan_result: dict[str, Any] = {
             "source_kind": "channel_binding",
             "company_id": int(company_id),
             "employee_id": int(employee_id),
@@ -204,6 +309,11 @@ def normalize_task_auth_source(auth_source: Mapping[str, Any]) -> dict[str, Any]
             "channel_binding_id": int(channel_binding_id),
             "scopes": scopes,
         }
+        if normalized_required is not None:
+            chan_result["required_scopes"] = normalized_required
+        if normalized_ceiling is not None:
+            chan_result["scope_ceiling"] = normalized_ceiling
+        return chan_result
 
     raise TaskError(
         "identity_unverified",
@@ -302,6 +412,11 @@ def verify_locked_auth_source(
     timestamp = _aware(now or _utcnow())
     kind = auth_source.get("source_kind")
     bound_scopes = set(auth_source.get("scopes") or ())
+    effective_required = set(required_scopes) | set(
+        auth_source.get("required_scopes") or ()
+    )
+    ceiling_raw = auth_source.get("scope_ceiling")
+    ceiling: set[str] | None = set(ceiling_raw) if ceiling_raw is not None else None
 
     if kind == "hub_token":
         token_id = auth_source.get("token_id")
@@ -369,6 +484,15 @@ def verify_locked_auth_source(
                 "task authorization source is no longer valid",
                 context={**ctx_base, "reason": "employee_inactive"},
             )
+        if (
+            employee.company_id != task_company_id
+            or employee.company_id != locked_row.company_id
+        ):
+            raise TaskError(
+                "identity_unverified",
+                "task authorization source is no longer valid",
+                context={**ctx_base, "reason": "employee_company_mismatch"},
+            )
         company = session.scalar(
             select(Company)
             .where(Company.id == locked_row.company_id)
@@ -381,13 +505,23 @@ def verify_locked_auth_source(
                 context={**ctx_base, "reason": "company_inactive"},
             )
         live_scopes = set(locked_row.scopes or ())
+        if ceiling is not None and not bound_scopes.issubset(ceiling):
+            raise TaskError(
+                "identity_unverified",
+                "task authorization source is no longer valid",
+                context={**ctx_base, "reason": "scope_exceeds_ceiling"},
+            )
         if not bound_scopes.issubset(live_scopes):
             raise TaskError(
                 "identity_unverified",
                 "task authorization source is no longer valid",
                 context={**ctx_base, "reason": "scope_narrowed"},
             )
-        if required_scopes and not set(required_scopes).issubset(bound_scopes):
+        if effective_required and (
+            not effective_required.issubset(bound_scopes)
+            or not effective_required.issubset(live_scopes)
+            or (ceiling is not None and not effective_required.issubset(ceiling))
+        ):
             raise TaskError(
                 "identity_unverified",
                 "task authorization source is no longer valid",
@@ -459,7 +593,16 @@ def verify_locked_auth_source(
                 "task channel authorization binding is no longer valid",
                 context={**ctx_base, "reason": "company_inactive"},
             )
-        if required_scopes and not set(required_scopes).issubset(bound_scopes):
+        if ceiling is not None and not bound_scopes.issubset(ceiling):
+            raise TaskError(
+                "identity_unverified",
+                "task channel authorization binding is no longer valid",
+                context={**ctx_base, "reason": "scope_exceeds_ceiling"},
+            )
+        if effective_required and (
+            not effective_required.issubset(bound_scopes)
+            or (ceiling is not None and not effective_required.issubset(ceiling))
+        ):
             raise TaskError(
                 "identity_unverified",
                 "task channel authorization binding is no longer valid",
@@ -528,6 +671,7 @@ def load_task_with_locked_auth_source(
             context={"reason": "auth_source_changed_concurrently"},
         )
     if current is not None:
+        effective_now = _aware(now) if now is not None else _utcnow()
         verify_locked_auth_source(
             session,
             task_company_id=task.company_id,
@@ -535,7 +679,7 @@ def load_task_with_locked_auth_source(
             auth_source=current,
             locked_row=locked_row,
             required_scopes=required_scopes,
-            now=now,
+            now=effective_now,
         )
     return task
 
@@ -667,7 +811,6 @@ def halt_tasks_for_revoked_token(
 ) -> AuthorizationHaltReport:
     """Halt non-started tasks and preserve in-flight tasks for a revoked token."""
 
-    timestamp = _aware(now or _utcnow())
     if actor.company_id is None:
         raise TaskError(
             "identity_unverified",
@@ -688,6 +831,7 @@ def halt_tasks_for_revoked_token(
         )
     if token is not None:
         session.refresh(token)
+    timestamp = _aware(now) if now is not None else _utcnow()
     _require_halt_authority(
         session,
         actor=actor,
@@ -724,7 +868,6 @@ def halt_tasks_for_unbound_channel(
 ) -> AuthorizationHaltReport:
     """Halt non-started tasks and preserve in-flight tasks for an unbound channel."""
 
-    timestamp = _aware(now or _utcnow())
     if actor.company_id is None:
         raise TaskError(
             "identity_unverified",
@@ -747,6 +890,7 @@ def halt_tasks_for_unbound_channel(
             },
         )
     session.refresh(binding)
+    timestamp = _aware(now) if now is not None else _utcnow()
     employee = session.scalar(
         select(Employee)
         .where(Employee.id == binding.employee_id)
@@ -800,10 +944,10 @@ def reauthorize_task_auth_source(
 
     from app.tasks.service import _has_open_attempt, _load_task
 
-    timestamp = _aware(now or _utcnow())
     normalized = normalize_task_auth_source(new_auth_source)
     locked_row = lock_auth_source_row(session, normalized)
     task = _load_task(session, task_id, for_update=True)
+    timestamp = _aware(now) if now is not None else _utcnow()
 
     if task.state != "needs_human" or task.attempt != 0 or _has_open_attempt(session, task):
         raise TaskError(
@@ -834,16 +978,41 @@ def reauthorize_task_auth_source(
             context={"reason": "reauthorize_source_mismatch"},
         )
 
+    old_source = extract_task_auth_source(task.result)
+    original_ceiling = (
+        tuple(old_source.get("scope_ceiling") or old_source.get("scopes") or ())
+        if old_source is not None
+        else tuple(normalized.get("scopes") or ())
+    )
+    original_required = (
+        tuple(
+            old_source.get("required_scopes")
+            or derive_required_auth_scopes(task.requested_capabilities or ())
+        )
+        if old_source is not None
+        else derive_required_auth_scopes(task.requested_capabilities or ())
+    )
+    if original_ceiling:
+        narrowed_scopes = sorted(set(normalized.get("scopes") or ()) & set(original_ceiling))
+    else:
+        narrowed_scopes = list(normalized.get("scopes") or ())
+    normalized = {
+        **normalized,
+        "scopes": narrowed_scopes,
+        "required_scopes": sorted(set(original_required)),
+        "scope_ceiling": sorted(set(original_ceiling)),
+    }
+
     verify_locked_auth_source(
         session,
         task_company_id=task.company_id,
         task_requester_employee_id=task.requester_employee_id,
         auth_source=normalized,
         locked_row=locked_row,
+        required_scopes=original_required,
         now=timestamp,
     )
 
-    old_source = extract_task_auth_source(task.result)
     updated_result = dict(task.result or {})
     updated_result.pop("authorization_revoked_reason", None)
     updated_result[HUB_AUTH_RESULT_KEY] = normalized

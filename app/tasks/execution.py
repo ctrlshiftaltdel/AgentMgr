@@ -1646,6 +1646,22 @@ class RuntimeDispatcher:
                 detail=RUNTIME_PROMPT_INVALID,
             )
 
+        if task_service.extract_task_auth_source(task.result) is not None:
+            # P1C-2 / ADR-013: Hub-authorized tasks must never submit through
+            # the frozen legacy RuntimeDispatcher before locking auth source.
+            self._record_failure(
+                task,
+                lease,
+                outcome="rejected",
+                reason="hub_auth_legacy_managed_track_forbidden",
+                now=timestamp,
+            )
+            return DispatcherResult(
+                outcome="rejected",
+                task_id=task.task_id,
+                detail="hub_auth_legacy_managed_track_forbidden",
+            )
+
         submission = self._adapter.submit_task(
             task.task_id, prompt, idempotency_key, runtime_grant
         )
