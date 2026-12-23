@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -21,6 +21,7 @@ from app.api.hub_auth import (
     HubAuthMiddleware,
     authenticate_hub_channel,
     authenticate_hub_token,
+    get_hub_actor_from_mcp_context,
     require_hub_actor,
 )
 from app.audit.models import AuditEvent
@@ -121,6 +122,18 @@ def _build_hub_test_app(engine: Engine) -> FastAPI:
     def _ping() -> dict[str, str]:
         return {"status": "ok"}
 
+    @mcp_server.tool(name="hub.whoami")
+    def _mcp_whoami(ctx: Context) -> dict[str, int | None]:
+        with factory() as sess:
+            actor = get_hub_actor_from_mcp_context(
+                ctx, sess, required_scopes=("hub.read",)
+            )
+            return {
+                "employee_id": actor.employee_id,
+                "company_id": actor.company_id,
+                "token_id": actor.auth_source.token_id,
+            }
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         async with mcp_server.session_manager.run():
@@ -202,7 +215,7 @@ def test_unified_rest_and_mcp_hub_token_auth_and_no_leak(
     session.commit()
 
     app = _build_hub_test_app(engine)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost:8000") as client:
         # Exempt health endpoint works without auth.
         assert client.get("/health").status_code == 200
 
@@ -231,6 +244,26 @@ def test_unified_rest_and_mcp_hub_token_auth_and_no_leak(
         )
         assert mcp_resp.status_code == 200
         _assert_no_token_leak(session, issued.plaintext_token, mcp_resp.text)
+
+        # MCP tool call re-verifies token via get_hub_actor_from_mcp_context.
+        mcp_tool_resp = client.post(
+            "/mcp/",
+            headers={
+                "Authorization": f"Bearer {issued.plaintext_token}",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "hub.whoami", "arguments": {}},
+            },
+        )
+        assert mcp_tool_resp.status_code == 200
+        assert f'"employee_id": {emp.id}' in mcp_tool_resp.text
+        assert f'"company_id": {company.id}' in mcp_tool_resp.text
+        assert f'"token_id": {issued.token_id}' in mcp_tool_resp.text
+        _assert_no_token_leak(session, issued.plaintext_token, mcp_tool_resp.text)
 
         # Internal shared token is rejected on Hub surfaces (no token-shape fallback).
         bad_internal = client.get(
@@ -273,6 +306,17 @@ def test_unified_rest_and_mcp_hub_token_auth_and_no_leak(
             assert forged_mcp.status_code == 401
             assert forged_mcp.json() == bad_internal.json()
 
+    # Duplicate Authorization headers are rejected uniformly with 401.
+    with pytest.raises(AuthError):
+        authenticate_hub_token(
+            session,
+            authorization=f"Bearer {issued.plaintext_token}",
+            headers=[
+                (b"authorization", f"Bearer {issued.plaintext_token}".encode()),
+                (b"authorization", b"Bearer second-token"),
+            ],
+        )
+
     audits = list(
         session.scalars(
             select(AuditEvent).where(
@@ -280,7 +324,13 @@ def test_unified_rest_and_mcp_hub_token_auth_and_no_leak(
             )
         )
     )
-    assert any(a.details.get("reason") == "forged_identity_header" for a in audits)
+    forged_audits = [
+        a for a in audits if a.details.get("reason") == "forged_identity_header"
+    ]
+    assert len(forged_audits) == 1
+    assert any(
+        a.details.get("reason") == "duplicate_authorization_header" for a in audits
+    )
     for audit in audits:
         assert "spoofed-value-marker" not in repr(audit.details)
     _assert_no_token_leak(session, issued.plaintext_token, "")

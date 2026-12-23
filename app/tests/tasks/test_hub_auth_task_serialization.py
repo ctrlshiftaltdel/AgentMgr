@@ -146,12 +146,26 @@ def test_revoked_token_halts_queued_task_and_revokes_grant(session: Session) -> 
     assert task.state == "queued"
     assert task.grant_id is not None
 
+    # Active token cannot be halted before revocation or expiry.
+    with pytest.raises(TaskError) as still_active:
+        halt_tasks_for_revoked_token(
+            session, token_id=issued.token_id, actor=admin
+        )
+    assert still_active.value.reason_code == "task_invalid_transition"
+
     revoke_token(
         session,
         principal=Principal(employee_id=org.admin.id, company_id=org.company.id),
         token_id=issued.token_id,
         reason="manual_revoke",
     )
+    # Unauthorized same-company colleague cannot halt another employee's token tasks.
+    with pytest.raises(TaskError) as unauthorized_halt:
+        halt_tasks_for_revoked_token(
+            session, token_id=issued.token_id, actor=owner
+        )
+    assert unauthorized_halt.value.reason_code == "task_unauthorized_actor"
+
     report = halt_tasks_for_revoked_token(
         session, token_id=issued.token_id, actor=admin
     )
@@ -228,6 +242,7 @@ def test_old_task_does_not_inherit_rotated_token_and_allows_explicit_reauthorize
         auth_source=_token_auth_source(t1),
         summary="Task bound to token before rotation",
     )
+    old_grant_id = task.grant_id
     t2 = rotate_token(
         session,
         presented_token=t1.plaintext_token,
@@ -241,6 +256,14 @@ def test_old_task_does_not_inherit_rotated_token_and_allows_explicit_reauthorize
     assert claimed is None
     session.refresh(task)
     assert task.state == "needs_human"
+
+    # Redispatch before re-authorization is refused while bound to rotated T1.
+    with pytest.raises(TaskError) as stale_redispatch:
+        task_service.takeover_task(
+            session, task_id=task.task_id, actor=owner, action="redispatch"
+        )
+    assert stale_redispatch.value.reason_code == "identity_unverified"
+    session.rollback()
 
     # Cross-principal re-authorization is refused.
     with pytest.raises(TaskError) as bad_actor:
@@ -273,6 +296,35 @@ def test_old_task_does_not_inherit_rotated_token_and_allows_explicit_reauthorize
     session.refresh(task)
     assert task.result["hub_authorization"]["token_id"] == t2.token_id
     assert task.result["authorization_status"] == "reauthorized"
+    assert "authorization_revoked_reason" not in task.result
+
+    # Full recovery loop: redispatch issues a fresh grant, claim and dispatch succeed.
+    task_service.takeover_task(
+        session, task_id=task.task_id, actor=owner, action="redispatch"
+    )
+    session.commit()
+    session.refresh(task)
+    assert task.state == "queued"
+    assert task.grant_id is not None and task.grant_id != old_grant_id
+    new_grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == task.grant_id)
+    )
+    assert new_grant is not None and new_grant.status == "active"
+
+    claim = worker.claim_task(session, worker_id="w-rot-ok", actor=requester)
+    assert claim is not None and claim.task.task_id == task.task_id
+    task_service.start_attempt(
+        session,
+        task_id=task.task_id,
+        actor=requester,
+        worker_id="w-rot-ok",
+        fencing_token=claim.lease.fencing_token,
+        execution_ref="exec_reauth_t2_ok",
+    )
+    session.commit()
+    session.refresh(task)
+    assert task.state == "dispatched"
+    assert task.attempt == 1
 
 
 def test_in_flight_task_is_preserved_for_reconciliation_on_revocation(
@@ -328,6 +380,22 @@ def test_in_flight_task_is_preserved_for_reconciliation_on_revocation(
     assert task.attempt == 1
     assert task.result["authorization_status"] == "reconcile_only"
 
+    # Further execution recheck is refused after revocation while task remains running.
+    with pytest.raises(TaskError) as recheck_err:
+        task_service.recheck_execution(
+            session,
+            task_id=task.task_id,
+            actor=requester,
+            capability=READ_CAP,
+            call_id="call_after_revoke_1",
+        )
+    assert recheck_err.value.reason_code == "identity_unverified"
+    assert recheck_err.value.context.get("reason") == "token_revoked"
+    session.rollback()
+    session.refresh(task)
+    assert task.state == "running"
+    assert task.attempt == 1
+
 
 def test_channel_unbind_halts_queued_task_and_revokes_grant(session: Session) -> None:
     org, policy, requester, owner, admin = _setup_world(session)
@@ -358,8 +426,22 @@ def test_channel_unbind_halts_queued_task_and_revokes_grant(session: Session) ->
         },
         summary="Channel-bound task before unbind",
     )
+    # Active channel binding cannot be halted before unbinding.
+    with pytest.raises(TaskError) as still_active:
+        halt_tasks_for_unbound_channel(
+            session, channel_binding_id=binding.id, actor=admin
+        )
+    assert still_active.value.reason_code == "task_invalid_transition"
+
     binding.status = "revoked"
     session.commit()
+
+    # Unauthorized same-company colleague cannot halt another employee's channel tasks.
+    with pytest.raises(TaskError) as unauthorized_halt:
+        halt_tasks_for_unbound_channel(
+            session, channel_binding_id=binding.id, actor=owner
+        )
+    assert unauthorized_halt.value.reason_code == "task_unauthorized_actor"
 
     report = halt_tasks_for_unbound_channel(
         session, channel_binding_id=binding.id, actor=admin

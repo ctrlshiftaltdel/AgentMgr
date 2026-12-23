@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import Depends, Header, Request
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 from starlette.responses import JSONResponse
@@ -37,6 +37,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api.deps import _extract_bearer, get_request_id
 from app.api.errors import AuthError, ForbiddenError, error_body
+from app.audit.models import AuditEvent
 from app.audit.service import record_event
 from app.db.models.organization import Company
 from app.db.session import SessionLocal, get_session
@@ -52,6 +53,7 @@ from app.identity.channel_routing import (
 )
 from app.identity.hub_tokens import (
     AUDIENCE_HUB,
+    REJECTION_DEDUPE_WINDOW_SECONDS,
     normalize_scopes,
     verify_token,
 )
@@ -68,6 +70,7 @@ __all__ = [
     "authenticate_hub_token",
     "find_forged_identity_headers",
     "get_hub_actor_from_mcp_context",
+    "has_duplicate_authorization_headers",
     "has_required_scopes",
     "narrow_scopes",
     "require_hub_actor",
@@ -122,14 +125,15 @@ def find_forged_identity_headers(
     return tuple(sorted(found))
 
 
-def _header_value(
+def _header_values(
     headers: Mapping[str, str] | Iterable[tuple[str | bytes, str | bytes]] | None,
     target_name: str,
-) -> str | None:
+) -> list[str]:
     if headers is None:
-        return None
+        return []
     target = target_name.lower()
     items = headers.items() if isinstance(headers, Mapping) else headers
+    values: list[str] = []
     for raw_name, raw_value in items:
         name = (
             raw_name.decode("latin-1") if isinstance(raw_name, bytes) else str(raw_name)
@@ -140,8 +144,24 @@ def _header_value(
                 if isinstance(raw_value, bytes)
                 else str(raw_value)
             )
-            return value
-    return None
+            values.append(value)
+    return values
+
+
+def _header_value(
+    headers: Mapping[str, str] | Iterable[tuple[str | bytes, str | bytes]] | None,
+    target_name: str,
+) -> str | None:
+    values = _header_values(headers, target_name)
+    return values[0] if values else None
+
+
+def has_duplicate_authorization_headers(
+    headers: Mapping[str, str] | Iterable[tuple[str | bytes, str | bytes]] | None,
+) -> bool:
+    """Return True when multiple ``Authorization`` headers are present."""
+
+    return len(_header_values(headers, "authorization")) > 1
 
 
 def _open_side_session(session: Session) -> Session:
@@ -171,6 +191,26 @@ def _record_hub_auth_rejection(
     except Exception:  # noqa: BLE001
         return
     try:
+        if actor_id is None:
+            stmt = (
+                select(AuditEvent.id)
+                .where(
+                    AuditEvent.action == HUB_AUTH_AUDIT_ACTION_REJECTED,
+                    AuditEvent.resource_type == HUB_AUTH_AUDIT_RESOURCE_TYPE,
+                    AuditEvent.actor_id.is_(None),
+                    AuditEvent.details["reason"].astext == reason,
+                    AuditEvent.created_at
+                    >= func.now()
+                    - text(f"interval '{REJECTION_DEDUPE_WINDOW_SECONDS} seconds'"),
+                )
+                .limit(1)
+            )
+            if token_id is None:
+                stmt = stmt.where(AuditEvent.resource_id.is_(None))
+            else:
+                stmt = stmt.where(AuditEvent.resource_id == str(token_id))
+            if audit_session.scalar(stmt) is not None:
+                return
         payload: dict[str, Any] = {"reason": reason}
         if details:
             payload.update(details)
@@ -298,6 +338,14 @@ def authenticate_hub_token(
             reason="forged_identity_header",
             request_id=request_id,
             details={"headers": list(forged)},
+        )
+        raise AuthError()
+
+    if has_duplicate_authorization_headers(headers):
+        _record_hub_auth_rejection(
+            session,
+            reason="duplicate_authorization_header",
+            request_id=request_id,
         )
         raise AuthError()
 
@@ -605,6 +653,14 @@ def require_hub_actor(
                 reason="forged_identity_header",
                 request_id=request_id,
                 details={"headers": list(forged)},
+            )
+            raise AuthError()
+
+        if has_duplicate_authorization_headers(raw_headers):
+            _record_hub_auth_rejection(
+                session,
+                reason="duplicate_authorization_header",
+                request_id=request_id,
             )
             raise AuthError()
 

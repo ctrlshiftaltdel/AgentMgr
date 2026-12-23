@@ -7,6 +7,7 @@ import pytest
 from app.api.hub_auth import (
     FORBIDDEN_IDENTITY_HEADERS,
     find_forged_identity_headers,
+    has_duplicate_authorization_headers,
     has_required_scopes,
     narrow_scopes,
 )
@@ -37,6 +38,24 @@ def test_find_forged_identity_headers_allows_safe_headers() -> None:
         }
     ) == ()
     assert find_forged_identity_headers(None) == ()
+
+
+def test_has_duplicate_authorization_headers() -> None:
+    assert has_duplicate_authorization_headers(None) is False
+    assert has_duplicate_authorization_headers({"Authorization": "Bearer a"}) is False
+    assert has_duplicate_authorization_headers([("Authorization", "Bearer a")]) is False
+    assert (
+        has_duplicate_authorization_headers(
+            [("Authorization", "Bearer a"), ("authorization", "Bearer b")]
+        )
+        is True
+    )
+    assert (
+        has_duplicate_authorization_headers(
+            [(b"Authorization", b"Bearer a"), (b"authorization", b"Bearer b")]
+        )
+        is True
+    )
 
 
 def test_scope_helpers() -> None:

@@ -29,8 +29,16 @@ from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
 from app.db.models.organization import Company, Employee
-from app.governance.principal import GovernancePrincipal
-from app.identity.hub_tokens import AUDIENCE_HUB, normalize_scopes
+from app.governance.principal import (
+    GovernancePrincipal,
+    is_system_recovery_principal,
+)
+from app.identity.authorization import Principal, has_permission
+from app.identity.hub_tokens import (
+    AUDIENCE_HUB,
+    HUB_TOKEN_PERMISSION,
+    normalize_scopes,
+)
 from app.identity.models import EmployeeChannelBinding, HubToken
 from app.tasks.errors import TaskError
 from app.tasks.models import TASK_TERMINAL_STATES, Task
@@ -626,6 +634,30 @@ def _halt_tasks_for_source(
     )
 
 
+def _require_halt_authority(
+    session: Session,
+    *,
+    actor: GovernancePrincipal,
+    company_id: int,
+    owner_employee_id: int,
+) -> None:
+    if is_system_recovery_principal(actor, company_id=company_id):
+        return
+    if actor.employee_id is not None and actor.employee_id == owner_employee_id:
+        return
+    if actor.employee_id is not None and has_permission(
+        session,
+        Principal(employee_id=actor.employee_id, company_id=company_id),
+        *HUB_TOKEN_PERMISSION,
+    ):
+        return
+    raise TaskError(
+        "task_unauthorized_actor",
+        "actor is not authorized to halt tasks for this authorization source",
+        context={"reason": "halt_unauthorized_actor"},
+    )
+
+
 def halt_tasks_for_revoked_token(
     session: Session,
     *,
@@ -656,7 +688,21 @@ def halt_tasks_for_revoked_token(
         )
     if token is not None:
         session.refresh(token)
-    reason = token.revocation_reason or "revoked"
+    _require_halt_authority(
+        session,
+        actor=actor,
+        company_id=token.company_id,
+        owner_employee_id=token.employee_id,
+    )
+    is_revoked = token.revoked_at is not None
+    is_expired = timestamp >= _aware(token.expires_at)
+    if not (is_revoked or is_expired):
+        raise TaskError(
+            "task_invalid_transition",
+            "hub token is still active; revoke or expire it before halting tasks",
+            context={"reason": "token_still_active", "token_id": token.token_id},
+        )
+    reason = token.revocation_reason or ("token_expired" if is_expired else "revoked")
     return _halt_tasks_for_source(
         session,
         source_kind="hub_token",
@@ -713,6 +759,21 @@ def halt_tasks_for_unbound_channel(
             context={
                 "reason": "channel_binding_not_found_or_cross_company",
                 "channel_binding_id": channel_binding_id,
+            },
+        )
+    _require_halt_authority(
+        session,
+        actor=actor,
+        company_id=employee.company_id,
+        owner_employee_id=binding.employee_id,
+    )
+    if binding.status == "active" and binding.verified_at is not None:
+        raise TaskError(
+            "task_invalid_transition",
+            "channel binding is still active; unbind it before halting tasks",
+            context={
+                "reason": "channel_binding_still_active",
+                "channel_binding_id": binding.id,
             },
         )
     return _halt_tasks_for_source(
@@ -783,11 +844,11 @@ def reauthorize_task_auth_source(
     )
 
     old_source = extract_task_auth_source(task.result)
-    task.result = {
-        **dict(task.result or {}),
-        HUB_AUTH_RESULT_KEY: normalized,
-        "authorization_status": "reauthorized",
-    }
+    updated_result = dict(task.result or {})
+    updated_result.pop("authorization_revoked_reason", None)
+    updated_result[HUB_AUTH_RESULT_KEY] = normalized
+    updated_result["authorization_status"] = "reauthorized"
+    task.result = updated_result
     record_event(
         session,
         actor_id=actor.employee_id,
