@@ -456,12 +456,12 @@ def claim_specific_task(
         if peeked_auth is not None
         else None
     )
-    task = session.scalar(
-        select(Task)
-        .where(Task.task_id == task_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
+    task_stmt = select(Task).where(Task.task_id == task_id).with_for_update()
+    if peeked_auth is not None:
+        # Refresh only Hub-bound tasks; non-Hub callers (e.g. B2) may hold
+        # unflushed metadata on task.result such as governed_bypass_possible.
+        task_stmt = task_stmt.execution_options(populate_existing=True)
+    task = session.scalar(task_stmt)
     timestamp = now or _utcnow()
     if task is None:
         raise TaskNotFound(task_id)

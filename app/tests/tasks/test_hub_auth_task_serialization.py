@@ -972,7 +972,7 @@ def test_hub_auth_task_rejected_from_legacy_managed_execution_and_adapter_zero_s
         service_principal=service_p,
         session=session,
     )
-    result = dispatcher.dispatch_once()
+    result = dispatcher.run_once()
     assert result.outcome == "rejected"
     assert result.detail == "hub_auth_legacy_managed_track_forbidden"
     assert adapter.submit_calls == []
@@ -982,33 +982,18 @@ def test_token_expiring_during_row_lock_wait_fails_closed(
     engine: Engine, session: Session
 ) -> None:
     org, policy, requester, owner, _admin = _setup_world(session)
-    # Token expires very shortly after lock acquisition begins.
-    now = _utcnow()
+    # Issue a valid 60s-TTL token whose expires_at falls ~500ms from now
+    # (never updating the immutable expires_at column enforced by trigger).
     issued = issue_token(
         session,
         principal=Principal(employee_id=org.admin.id, company_id=org.company.id),
         employee_id=org.employee.id,
         scopes=("hub.read",),
         ttl=60,
-        now=now,
+        now=_utcnow() - timedelta(seconds=59, milliseconds=500),
     )
     session.commit()
-    token_row = session.scalar(
-        select(HubToken).where(HubToken.token_id == issued.token_id)
-    )
-    assert token_row is not None
-    # Override expires_at directly to avoid waiting 60s in CI while keeping TTL valid.
-    token_row.expires_at = _utcnow() + timedelta(milliseconds=150)
-    issued_source = {
-        "source_kind": "hub_token",
-        "company_id": issued.company_id,
-        "employee_id": issued.employee_id,
-        "token_id": issued.token_id,
-        "audience": issued.audience,
-        "scopes": list(issued.scopes),
-        "expires_at": token_row.expires_at,
-    }
-    session.commit()
+    issued_source = _token_auth_source(issued)
 
     task = _submit_bound(
         session,
@@ -1036,7 +1021,7 @@ def test_token_expiring_during_row_lock_wait_fails_closed(
                 .with_for_update()
             )
             lock_held.set()
-            threading.Event().wait(0.45)
+            threading.Event().wait(0.85)
             s1.rollback()
 
     def _attempt_dispatch() -> None:

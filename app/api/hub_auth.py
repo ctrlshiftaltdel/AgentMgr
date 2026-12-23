@@ -346,6 +346,7 @@ def authenticate_hub_token(
 ) -> HubActor:
     """Authenticate a Hub Opaque Token for MCP or REST requests."""
 
+    request_id = request_id or _server_request_id(None)
     forged = find_forged_identity_headers(headers)
     if forged:
         _record_hub_auth_rejection(
