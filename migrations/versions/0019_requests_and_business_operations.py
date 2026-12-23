@@ -1,6 +1,6 @@
 """requests, business_operations, and business_operation_tasks tables
 
-Revision ID: 0019_requests_and_business_operations
+Revision ID: 0019_requests_and_ops
 Revises: 0018_hub_tokens
 Create Date: 2026-12-23
 
@@ -46,7 +46,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
-revision = "0019_requests_and_business_operations"
+revision = "0019_requests_and_ops"
 down_revision = "0018_hub_tokens"
 branch_labels = None
 depends_on = None

@@ -1,6 +1,6 @@
 """ORM models for three-layer deduplication (Issue #168 / P1D-1).
 
-Matches migration ``0019_requests_and_business_operations`` column-for-column,
+Matches migration ``0019_requests_and_ops`` column-for-column,
 constraint-for-constraint and index-for-index.  Explicitly imports every
 referenced model module so standalone import satisfies ``test_model_imports.py``.
 """

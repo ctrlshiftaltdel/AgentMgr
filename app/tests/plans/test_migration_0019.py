@@ -15,7 +15,7 @@ from app.tests.conftest import (
 )
 
 PREV_REV = "0018_hub_tokens"
-TARGET_REV = "0019_requests_and_business_operations"
+TARGET_REV = "0019_requests_and_ops"
 NEW_TABLES = {"requests", "business_operations", "business_operation_tasks"}
 
 
