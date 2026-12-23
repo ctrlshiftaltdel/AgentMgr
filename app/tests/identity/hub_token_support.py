@@ -202,7 +202,7 @@ def org(engine: Engine) -> Iterator[Org]:
         with Session(engine) as session:
             # TRUNCATE does not fire the row-level DELETE trigger and (without
             # RESTART IDENTITY) keeps token_id monotonic across tests.
-            session.execute(text("TRUNCATE TABLE hub_tokens"))
+            session.execute(text("TRUNCATE TABLE hub_tokens CASCADE"))
             session.execute(delete(Employee).where(Employee.company_id.in_(company_ids)))
             session.execute(
                 delete(Department).where(Department.company_id.in_(company_ids))

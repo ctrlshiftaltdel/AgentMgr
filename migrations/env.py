@@ -84,6 +84,11 @@ import app.tasks.models  # noqa: E402,F401
 # ``companies`` and ``employees``.
 import app.dispatch.catalog.models  # noqa: E402,F401
 
+# Plan/deduplication models (requests, business_operations,
+# business_operation_tasks) live in their own package; imported after
+# tasks and dispatch-catalog models because they reference both.
+import app.plans.models  # noqa: E402,F401
+
 config = context.config
 
 if config.config_file_name is not None:

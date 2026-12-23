@@ -261,7 +261,7 @@ def _run_lifecycle_flow(engine: Engine) -> None:
 
         company_id = company.id
         try:
-            session.execute(text("TRUNCATE TABLE hub_tokens"))
+            session.execute(text("TRUNCATE TABLE hub_tokens CASCADE"))
             session.execute(delete(Employee).where(Employee.company_id == company_id))
             session.execute(delete(Department).where(Department.company_id == company_id))
             session.execute(delete(Company).where(Company.id == company_id))

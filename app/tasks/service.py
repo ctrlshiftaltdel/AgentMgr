@@ -30,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1904,15 +1904,22 @@ def classify_necessity(
     goal: Mapping[str, Any] | None,
     provided_inputs: Sequence[str] | None = None,
     goal_hash: str | None = None,
+    operation_key: str | None = None,
+    operation_fingerprint: str | None = None,
+    call_role: str | None = None,
+    service_id: int | None = None,
+    natural_business_key: str | None = None,
 ) -> NecessityResult:
     """Classify a submission before creating anything.
 
     * ``missing_input``      -- the goal declares required inputs that were not
                                 supplied (or the goal itself is incomplete);
     * ``already_satisfied``  -- the same requester already has a ``succeeded``
-                                task with an identical goal;
+                                task with an identical goal (or a succeeded
+                                primary write on the same business operation);
     * ``duplicate``          -- the same requester already has a live task with
-                                an identical goal;
+                                an identical goal (or an active/unknown/conflicting
+                                business operation);
     * ``new``                -- safe to create.
     """
     inputs = {str(item) for item in (provided_inputs or ())}
@@ -1932,6 +1939,63 @@ def classify_necessity(
             missing_inputs=missing,
             reason_code="required_input_missing",
         )
+    if (operation_key is not None or natural_business_key is not None) and requester.company_id is not None:
+        from app.plans.models import BusinessOperation
+        from app.plans.service import SIDE_EFFECT_CALL_ROLES
+
+        if natural_business_key is not None:
+            # Cross-service natural-key check: never filter by service_id.
+            op_stmt = select(BusinessOperation).where(
+                BusinessOperation.company_id == requester.company_id,
+                or_(
+                    BusinessOperation.natural_business_key == natural_business_key,
+                    BusinessOperation.operation_key == operation_key,
+                ),
+            )
+        else:
+            op_stmt = select(BusinessOperation).where(
+                BusinessOperation.company_id == requester.company_id,
+                BusinessOperation.operation_key == operation_key,
+            )
+        op_rows = list(
+            session.scalars(
+                op_stmt.execution_options(populate_existing=True)
+            ).all()
+        )
+        check_side_effects = call_role is None or call_role in SIDE_EFFECT_CALL_ROLES
+        for op_row in op_rows:
+            if (
+                operation_fingerprint is not None
+                and op_row.status in {"open", "in_flight", "unknown", "succeeded"}
+                and op_row.operation_fingerprint != operation_fingerprint
+            ):
+                return NecessityResult(
+                    NecessityDecision.DUPLICATE,
+                    existing_task_id=op_row.active_writer_task_id,
+                    reason_code="task_idempotency_conflict",
+                )
+            if check_side_effects:
+                if op_row.status == "succeeded":
+                    return NecessityResult(
+                        NecessityDecision.ALREADY_SATISFIED,
+                        existing_task_id=op_row.active_writer_task_id,
+                        reason_code="task_already_satisfied",
+                    )
+                if (
+                    op_row.status in {"in_flight", "unknown"}
+                    or op_row.active_writer_task_id is not None
+                ):
+                    return NecessityResult(
+                        NecessityDecision.DUPLICATE,
+                        existing_task_id=op_row.active_writer_task_id,
+                        reason_code="task_duplicate",
+                    )
+                if op_row.status in {"superseded", "compensated"}:
+                    return NecessityResult(
+                        NecessityDecision.DUPLICATE,
+                        existing_task_id=op_row.active_writer_task_id,
+                        reason_code="task_idempotency_conflict",
+                    )
     fingerprint = goal_hash or payload_hash(normalized_goal)
 
     succeeded = session.scalar(
@@ -2049,6 +2113,13 @@ def submit_task(
     runtime_capabilities_verified: bool = False,
     auth_source: Mapping[str, Any] | None = None,
     required_auth_scopes: Sequence[str] | None = None,
+    request_record_id: int | None = None,
+    business_operation_id: int | None = None,
+    business_content: Mapping[str, Any] | None = None,
+    call_role: str | None = None,
+    target_object_version: str | None = None,
+    verification_target: str | None = None,
+    verification_round: int | None = None,
     now: datetime | None = None,
 ) -> Task:
     """Create, evaluate and (when admissible) queue one task.
@@ -2230,15 +2301,249 @@ def submit_task(
         )
     company_id = next(iter(participant_companies))
 
-    execution_payload = dict(
-        payload
-        if payload is not None
-        else {
-            "goal": normalized_goal,
-            "resource_scope": scope,
-            "requested_capabilities": list(capabilities),
-            "execution_mode": execution_mode,
-        }
+    # Layer-2 business-operation locking MUST happen before AuthorizationSource
+    # and Task locks (global DAG: BusinessOperation -> AuthorizationSource ->
+    # Task -> TaskLease).
+    locked_operation = None
+    effective_call_role: str | None = None
+    derived_execution_payload: dict[str, Any] | None = None
+    if request_record_id is not None:
+        from app.plans.errors import PlanError
+        from app.plans.service import validate_request_company
+
+        try:
+            validate_request_company(
+                session, company_id=company_id, request_id=request_record_id
+            )
+        except PlanError as exc:
+            raise TaskError(
+                "identity_unverified"
+                if exc.reason_code == "business_operation_company_mismatch"
+                else "required_input_missing",
+                str(exc),
+                context={"reason": exc.reason_code, **exc.context},
+            ) from exc
+
+    if business_operation_id is not None:
+        from app.plans.errors import PlanError
+        from app.plans.keys import (
+            EXCLUDED_FINGERPRINT_KEYS,
+            build_layered_task_goal,
+            canonical_operation_fingerprint,
+        )
+        from app.plans.service import (
+            SIDE_EFFECT_CALL_ROLES,
+            lock_business_operation_scope,
+        )
+
+        effective_call_role = call_role or "primary_write"
+        try:
+            locked_operation, _siblings, locked_parent = lock_business_operation_scope(
+                session,
+                company_id=company_id,
+                operation_id=business_operation_id,
+                include_parent=True,
+            )
+        except PlanError as exc:
+            code = (
+                "identity_unverified"
+                if exc.reason_code == "business_operation_company_mismatch"
+                else "required_input_missing"
+            )
+            raise TaskError(
+                code,
+                str(exc),
+                context={"reason": exc.reason_code, **exc.context},
+            ) from exc
+
+        if effective_call_role == "compensation":
+            if (
+                locked_operation.relation_kind != "compensation"
+                or locked_parent is None
+            ):
+                raise TaskError(
+                    "required_input_missing",
+                    "compensation call_role requires a compensation operation linked to a parent",
+                    context={"operation_id": locked_operation.operation_id},
+                )
+            if locked_parent.status == "compensated":
+                raise TaskError(
+                    "task_already_satisfied",
+                    "parent business operation has already been compensated",
+                    context={"parent_operation_id": locked_parent.operation_id},
+                )
+            if locked_parent.status != "succeeded":
+                raise TaskError(
+                    "task_idempotency_conflict",
+                    "parent business operation must be succeeded before compensation",
+                    context={
+                        "parent_operation_id": locked_parent.operation_id,
+                        "parent_status": locked_parent.status,
+                    },
+                )
+        elif (
+            effective_call_role == "primary_write"
+            and locked_operation.relation_kind == "compensation"
+        ):
+            raise TaskError(
+                "required_input_missing",
+                "compensation operation must be submitted with call_role='compensation'",
+                context={"operation_id": locked_operation.operation_id},
+            )
+        elif (
+            effective_call_role == "primary_write"
+            and locked_operation.relation_kind == "replacement"
+            and (locked_parent is None or locked_parent.status != "superseded")
+        ):
+            raise TaskError(
+                "task_idempotency_conflict",
+                "replacement operation requires its parent operation to be superseded",
+                context={
+                    "operation_id": locked_operation.operation_id,
+                    "parent_status": (
+                        locked_parent.status if locked_parent is not None else None
+                    ),
+                },
+            )
+
+        if effective_call_role in SIDE_EFFECT_CALL_ROLES:
+            if payload is None and business_content is None:
+                raise TaskError(
+                    "required_input_missing",
+                    "business_content or payload is required for side-effecting business operation submission",
+                    context={"field": "payload"},
+                )
+            if payload is None:
+                assert business_content is not None
+                try:
+                    _cleaned_bc, recomputed_fp = canonical_operation_fingerprint(
+                        business_content
+                    )
+                except PlanError as exc:
+                    raise TaskError(
+                        "required_input_missing",
+                        str(exc),
+                        context={"reason": exc.reason_code, **exc.context},
+                    ) from exc
+                derived_execution_payload = dict(business_content)
+            else:
+                derived_execution_payload = dict(payload)
+                if "business_content" in derived_execution_payload:
+                    nested = derived_execution_payload["business_content"]
+                    if not isinstance(nested, Mapping):
+                        raise TaskError(
+                            "required_input_missing",
+                            "payload.business_content must be a mapping",
+                            context={"field": "payload.business_content"},
+                        )
+                    extra_keys = sorted(
+                        str(k)
+                        for k in derived_execution_payload
+                        if k != "business_content"
+                        and str(k) not in EXCLUDED_FINGERPRINT_KEYS
+                    )
+                    if extra_keys:
+                        raise TaskError(
+                            "task_idempotency_conflict",
+                            "payload contains non-metadata fields outside payload.business_content",
+                            context={
+                                "operation_id": locked_operation.operation_id,
+                                "reason": "business_content_extra_payload_fields",
+                                "fields": extra_keys,
+                            },
+                        )
+                    payload_source: Mapping[str, Any] = nested
+                else:
+                    payload_source = derived_execution_payload
+                try:
+                    _cleaned_sub, recomputed_fp = canonical_operation_fingerprint(
+                        payload_source
+                    )
+                except PlanError as exc:
+                    raise TaskError(
+                        "required_input_missing",
+                        str(exc),
+                        context={"reason": exc.reason_code, **exc.context},
+                    ) from exc
+                if business_content is not None:
+                    try:
+                        _cleaned_arg, arg_fp = canonical_operation_fingerprint(
+                            business_content
+                        )
+                    except PlanError as exc:
+                        raise TaskError(
+                            "required_input_missing",
+                            str(exc),
+                            context={"reason": exc.reason_code, **exc.context},
+                        ) from exc
+                    if arg_fp != recomputed_fp:
+                        raise TaskError(
+                            "task_idempotency_conflict",
+                            "business_content conflicts with execution payload",
+                            context={
+                                "operation_id": locked_operation.operation_id,
+                                "reason": "business_content_payload_mismatch",
+                            },
+                        )
+            if recomputed_fp != locked_operation.operation_fingerprint:
+                raise TaskError(
+                    "task_idempotency_conflict",
+                    "submitted business content fingerprint does not match registered business operation",
+                    context={
+                        "operation_id": locked_operation.operation_id,
+                        "reason": "business_operation_fingerprint_mismatch",
+                    },
+                )
+            registered_version = (
+                locked_operation.canonical_content.get("target_object_version")
+                if isinstance(locked_operation.canonical_content, Mapping)
+                else None
+            )
+            if (
+                target_object_version is not None
+                and registered_version is not None
+                and str(registered_version) != str(target_object_version)
+            ):
+                raise TaskError(
+                    "task_idempotency_conflict",
+                    "target_object_version does not match registered business operation",
+                    context={
+                        "operation_id": locked_operation.operation_id,
+                        "reason": "target_object_version_mismatch",
+                    },
+                )
+
+        try:
+            normalized_goal = build_layered_task_goal(
+                base_goal=normalized_goal,
+                operation_key=locked_operation.operation_key,
+                operation_fingerprint=locked_operation.operation_fingerprint,
+                call_role=effective_call_role,
+                target_object_version=target_object_version,
+                verification_target=verification_target,
+                verification_round=verification_round,
+            )
+        except PlanError as exc:
+            raise TaskError(
+                "required_input_missing",
+                str(exc),
+                context={"reason": exc.reason_code, **exc.context},
+            ) from exc
+        goal_hash = payload_hash(normalized_goal)
+
+    execution_payload = (
+        derived_execution_payload
+        if derived_execution_payload is not None
+        else dict(
+            payload
+            if payload is not None
+            else {
+                "goal": normalized_goal,
+                "resource_scope": scope,
+                "requested_capabilities": list(capabilities),
+                "execution_mode": execution_mode,
+            }
+        )
     )
     payload_hash_value = payload_hash(execution_payload)
     request_hash = _request_fingerprint(
@@ -2303,6 +2608,23 @@ def submit_task(
         goal=normalized_goal,
         provided_inputs=provided_inputs,
         goal_hash=goal_hash,
+        operation_key=(
+            locked_operation.operation_key if locked_operation is not None else None
+        ),
+        operation_fingerprint=(
+            locked_operation.operation_fingerprint
+            if locked_operation is not None
+            else None
+        ),
+        call_role=effective_call_role,
+        service_id=(
+            locked_operation.service_id if locked_operation is not None else None
+        ),
+        natural_business_key=(
+            locked_operation.natural_business_key
+            if locked_operation is not None
+            else None
+        ),
     )
     if necessity.outcome == NecessityDecision.MISSING_INPUT:
         raise TaskError(
@@ -2317,8 +2639,13 @@ def submit_task(
             context={"existing_task_id": necessity.existing_task_id},
         )
     if necessity.outcome == NecessityDecision.DUPLICATE:
+        duplicate_code = (
+            "task_idempotency_conflict"
+            if necessity.reason_code == "task_idempotency_conflict"
+            else "task_duplicate"
+        )
         raise TaskError(
-            "task_duplicate",
+            duplicate_code,
             "an equivalent task is already in flight",
             context={"existing_task_id": necessity.existing_task_id},
         )
@@ -2327,6 +2654,56 @@ def submit_task(
     contract = resolve_capability_contract(
         session, company_id=company_id, capability=primary_capability
     )
+    if locked_operation is not None and effective_call_role is not None:
+        from app.dispatch.catalog.models import DispatchCapability, DispatchService
+        from app.tasks.auth_source import contract_declaration_is_read_only
+
+        for cap_name in capabilities:
+            resolved_contract = (
+                contract
+                if cap_name == primary_capability
+                else resolve_capability_contract(
+                    session, company_id=company_id, capability=cap_name
+                )
+            )
+            cap_service = session.scalar(
+                select(DispatchService).where(
+                    DispatchService.service_key == resolved_contract.service_key
+                )
+            )
+            if cap_service is None or cap_service.id != locked_operation.service_id:
+                raise TaskError(
+                    "capability_not_granted",
+                    "requested capability does not belong to the business operation service",
+                    context={
+                        "operation_id": locked_operation.operation_id,
+                        "capability": cap_name,
+                        "reason": "business_operation_service_mismatch",
+                    },
+                )
+            if effective_call_role in {"preview", "verify_readback"}:
+                cap_row = session.scalar(
+                    select(DispatchCapability).where(
+                        DispatchCapability.service_id == cap_service.id,
+                        DispatchCapability.tool_contract_id
+                        == resolved_contract.tool_contract_id,
+                        DispatchCapability.tool_contract_version
+                        == resolved_contract.tool_contract_version,
+                    )
+                )
+                if cap_row is None or not contract_declaration_is_read_only(
+                    cap_row.declaration, driver_kind=cap_service.driver_kind
+                ):
+                    raise TaskError(
+                        "capability_not_granted",
+                        "preview/verify_readback requires a proven read-only capability contract",
+                        context={
+                            "operation_id": locked_operation.operation_id,
+                            "capability": cap_name,
+                            "call_role": effective_call_role,
+                            "reason": "read_only_contract_required",
+                        },
+                    )
     normalized_auth_source: dict[str, Any] | None = None
     if auth_source is not None:
         if execution_mode == "managed_execution":
@@ -2474,6 +2851,37 @@ def submit_task(
                 context={"existing_task_id": duplicate},
             ) from None
         raise
+
+    if locked_operation is not None and effective_call_role is not None:
+        from app.plans.errors import PlanError
+        from app.plans.service import claim_operation_writer
+
+        try:
+            claim_operation_writer(
+                session,
+                company_id=company_id,
+                operation_id=locked_operation.id,
+                task_id=task.task_id,
+                call_role=effective_call_role,
+                request_id=request_record_id,
+                target_object_version=target_object_version,
+                verification_round=verification_round,
+                now=timestamp,
+            )
+        except PlanError as exc:
+            if exc.reason_code == "business_operation_already_succeeded":
+                mapped_code = "task_already_satisfied"
+            elif exc.reason_code == "business_operation_conflict":
+                mapped_code = "task_idempotency_conflict"
+            elif exc.reason_code == "business_operation_company_mismatch":
+                mapped_code = "identity_unverified"
+            else:
+                mapped_code = "task_duplicate"
+            raise TaskError(
+                mapped_code,
+                str(exc),
+                context={"reason": exc.reason_code, **exc.context},
+            ) from exc
 
     ctx = _base_context(session, task, requester, now=timestamp)
     _perform_transition(
