@@ -25,7 +25,14 @@ from sqlalchemy.orm import Session
 
 from app.db.models.organization import Company, Department, Employee
 from app.identity.authorization import Principal
-from app.identity.hub_tokens import IssuedHubToken, issue_token
+from app.identity.hub_tokens import (
+    REJECTION_REASON_CODES,
+    VERIFY_REASON_CODES,
+    HubTokenRejectedError,
+    IssuedHubToken,
+    TokenVerificationDecision,
+    issue_token,
+)
 from app.identity.models import EmployeeRole, Role
 from app.identity.seed import seed_permission_catalog
 
@@ -231,3 +238,24 @@ def issue(
         if commit:
             session.commit()
         return result
+
+
+def assert_rejection_code(err: HubTokenRejectedError) -> str:
+    """Assert a captured rejection uses a declared stable reason code."""
+
+    assert isinstance(err, HubTokenRejectedError)
+    assert err.code in REJECTION_REASON_CODES, err.code
+    return err.code
+
+
+def assert_verify_decision(
+    decision: TokenVerificationDecision,
+) -> TokenVerificationDecision:
+    """Assert a verification decision is internally consistent and uses a declared code."""
+
+    assert isinstance(decision, TokenVerificationDecision)
+    if decision.allowed:
+        assert decision.reason_code is None
+    else:
+        assert decision.reason_code in VERIFY_REASON_CODES, decision.reason_code
+    return decision

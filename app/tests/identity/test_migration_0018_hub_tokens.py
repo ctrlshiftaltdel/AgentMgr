@@ -22,7 +22,12 @@ from app.identity.hub_tokens import (
 )
 from app.identity.models import EmployeeRole, Role
 from app.identity.seed import seed_permission_catalog
-from app.tests.identity.hub_token_support import BASE_NOW, alembic_config, engine
+from app.tests.identity.hub_token_support import (
+    BASE_NOW,
+    alembic_config,
+    assert_verify_decision,
+    engine,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -216,8 +221,10 @@ def _run_lifecycle_flow(engine: Engine) -> None:
             session,
             presented_token=issued.plaintext_token,
             audience="hub",
+            used_audit="caller",
             now=BASE_NOW + timedelta(seconds=10),
         )
+        assert_verify_decision(allowed)
         assert allowed.allowed is True
         assert allowed.token_id == issued.token_id
         session.commit()
@@ -244,8 +251,10 @@ def _run_lifecycle_flow(engine: Engine) -> None:
             session,
             presented_token=rotated.plaintext_token,
             audience="hub",
+            used_audit="caller",
             now=BASE_NOW + timedelta(seconds=40),
         )
+        assert_verify_decision(denied)
         assert denied.allowed is False
         assert denied.reason_code == "revoked"
         session.commit()

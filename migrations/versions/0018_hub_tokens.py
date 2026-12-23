@@ -30,6 +30,20 @@ once and irreversible; there is no cleanup/delete path).
 table in reverse order, leaving the ``0017_dispatch_service_catalog`` schema
 intact.  Dropping the table discards any token rows (no production data exists
 before merge).
+
+Operational notes:
+
+* **Future columns are frozen by default.**  ``hub_tokens_guard`` inspects
+  ``pg_attribute`` at trigger time and freezes *every* schema column except the
+  three revocation columns.  Any column added to ``hub_tokens`` by a later
+  migration is therefore automatically immutable; if a future migration needs
+  a mutable column it must update the exclusion list in ``hub_tokens_guard``
+  in that same migration.
+* **Role separation is a deployment prerequisite.**  The runtime application
+  role must not own ``hub_tokens`` / the trigger functions and must not hold
+  DDL privileges; otherwise it could ``TRUNCATE`` the table (which does not
+  fire the row-level ``BEFORE DELETE`` trigger) or ``DISABLE TRIGGER`` to
+  bypass both guards (hard rule 3: runtime and DDL roles are separate).
 """
 
 from __future__ import annotations

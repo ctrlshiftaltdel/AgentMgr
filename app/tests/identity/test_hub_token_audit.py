@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import logging
 import secrets
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from alembic import command
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -42,6 +44,8 @@ from app.tests.identity.hub_token_support import (
     BASE_NOW,
     Org,
     alembic_config,
+    assert_rejection_code,
+    assert_verify_decision,
     engine,
     issue,
     org,
@@ -113,6 +117,7 @@ def _verify(
     presented: str,
     *,
     audience: str = "hub",
+    used_audit: str = "caller",
     now: Any = None,
     request_id: str | None = None,
 ):
@@ -121,11 +126,36 @@ def _verify(
             session,
             presented_token=presented,
             audience=audience,
+            used_audit=used_audit,  # type: ignore[arg-type]
             now=now or BASE_NOW + timedelta(seconds=10),
             request_id=request_id,
         )
+        assert_verify_decision(decision)
         session.commit()
         return decision
+
+
+def _used_count(engine: Engine, token_id: int) -> int:
+    with Session(engine) as session:
+        return int(
+            session.scalar(
+                select(func.count())
+                .select_from(AuditEvent)
+                .where(
+                    AuditEvent.action == AUDIT_ACTION_USED,
+                    AuditEvent.resource_type == AUDIT_RESOURCE_TYPE,
+                    AuditEvent.resource_id == str(token_id),
+                )
+            )
+            or 0
+        )
+
+
+def _assert_no_service_objects(session: Session) -> None:
+    for obj in (
+        list(session.new) + list(session.dirty) + list(session.deleted)
+    ):
+        assert not isinstance(obj, (HubToken, AuditEvent)), type(obj)
 
 
 # --- five event types + actor attribution -------------------------------------
@@ -250,8 +280,10 @@ def test_five_audit_events_are_written_with_identifiers_only(
 
 def test_rejection_audit_actor_attribution(engine: Engine, org: Org) -> None:
     # Issue rejection: verified principal is recorded as actor.
-    with pytest.raises(HubTokenRejectedError):
+    with pytest.raises(HubTokenRejectedError) as issue_exc:
         issue(engine, org, ttl=59)
+    assert_rejection_code(issue_exc.value)
+    assert issue_exc.value.code == "invalid_ttl"
     issue_rows = [
         row
         for row in _hub_audit_rows(engine)
@@ -283,6 +315,7 @@ def test_rejection_audit_actor_attribution(engine: Engine, org: Org) -> None:
                 reason="manual",
                 now=BASE_NOW + timedelta(seconds=2),
             )
+    assert_rejection_code(excinfo.value)
     assert excinfo.value.code == "already_revoked"
     revoke_rows = [
         row
@@ -325,6 +358,7 @@ def test_rejection_audit_actor_attribution(engine: Engine, org: Org) -> None:
                 audience="hub",
                 now=BASE_NOW + timedelta(seconds=4),
             )
+    assert_rejection_code(rotate_exc.value)
     assert rotate_exc.value.code == "revoked"
     rotate_rows = [
         row
@@ -363,11 +397,14 @@ def test_zero_plaintext_or_digest_across_all_lifecycle_paths(
         try:
             issue(engine, org, **kwargs)
         except HubTokenRejectedError as exc:
+            assert_rejection_code(exc)
             exceptions.append(exc)
         else:  # pragma: no cover - defensive
             raise AssertionError("issue should have been rejected")
 
-    def expect_rotate_error(presented: str, **kwargs: Any) -> None:
+    def expect_rotate_error(
+        presented: str, *, code: str | None = None, **kwargs: Any
+    ) -> None:
         try:
             with Session(engine) as session:
                 rotate_token(
@@ -377,11 +414,20 @@ def test_zero_plaintext_or_digest_across_all_lifecycle_paths(
                     **kwargs,
                 )
         except HubTokenRejectedError as exc:
+            assert_rejection_code(exc)
+            if code is not None:
+                assert exc.code == code
             exceptions.append(exc)
         else:  # pragma: no cover - defensive
             raise AssertionError("rotation should have been rejected")
 
-    def expect_revoke_error(principal: Principal, token_id: int, **kwargs: Any) -> None:
+    def expect_revoke_error(
+        principal: Principal,
+        token_id: int,
+        *,
+        code: str | None = None,
+        **kwargs: Any,
+    ) -> None:
         try:
             with Session(engine) as session:
                 revoke_token(
@@ -392,6 +438,9 @@ def test_zero_plaintext_or_digest_across_all_lifecycle_paths(
                     **kwargs,
                 )
         except HubTokenRejectedError as exc:
+            assert_rejection_code(exc)
+            if code is not None:
+                assert exc.code == code
             exceptions.append(exc)
         else:  # pragma: no cover - defensive
             raise AssertionError("revocation should have been rejected")
@@ -495,6 +544,7 @@ def test_zero_plaintext_or_digest_across_all_lifecycle_paths(
     ).reason_code == "audience_mismatch"
     expect_rotate_error(
         audience_token.plaintext_token,
+        code="audience_mismatch",
         audience="other",
         now=BASE_NOW + timedelta(seconds=10),
     )
@@ -517,7 +567,9 @@ def test_zero_plaintext_or_digest_across_all_lifecycle_paths(
         engine, employee_token.plaintext_token, now=BASE_NOW + timedelta(seconds=10)
     ).reason_code == "employee_inactive"
     expect_rotate_error(
-        employee_token.plaintext_token, now=BASE_NOW + timedelta(seconds=10)
+        employee_token.plaintext_token,
+        code="employee_inactive",
+        now=BASE_NOW + timedelta(seconds=10),
     )
 
     # --- company inactive (last, while the company is suspended) ------------
@@ -532,7 +584,9 @@ def test_zero_plaintext_or_digest_across_all_lifecycle_paths(
         engine, company_token.plaintext_token, now=BASE_NOW + timedelta(seconds=10)
     ).reason_code == "company_inactive"
     expect_rotate_error(
-        company_token.plaintext_token, now=BASE_NOW + timedelta(seconds=10)
+        company_token.plaintext_token,
+        code="company_inactive",
+        now=BASE_NOW + timedelta(seconds=10),
     )
 
     # --- unknown / malformed tokens -----------------------------------------
@@ -619,8 +673,10 @@ def test_rejection_audit_survives_caller_rollback(engine: Engine, org: Org) -> N
             session,
             presented_token=issued.plaintext_token,
             audience="hub",
+            used_audit="caller",
             now=BASE_NOW + timedelta(seconds=2),
         )
+        assert_verify_decision(decision)
         assert decision.reason_code == "revoked"
         session.rollback()
     assert (
@@ -639,7 +695,7 @@ def test_rejection_audit_survives_caller_rollback(engine: Engine, org: Org) -> N
         engine, org, scopes=["expense.read"], now=BASE_NOW
     )
     with Session(engine) as session:
-        with pytest.raises(HubTokenRejectedError):
+        with pytest.raises(HubTokenRejectedError) as rotate_exc:
             rotate_token(
                 session,
                 presented_token=rotate_target.plaintext_token,
@@ -647,6 +703,8 @@ def test_rejection_audit_survives_caller_rollback(engine: Engine, org: Org) -> N
                 scopes=["expense.read", "invoice.read"],
                 now=BASE_NOW + timedelta(seconds=10),
             )
+        assert_rejection_code(rotate_exc.value)
+        assert rotate_exc.value.code == "scope_not_subset"
         session.rollback()
     assert (
         _reject_count(
@@ -661,7 +719,7 @@ def test_rejection_audit_survives_caller_rollback(engine: Engine, org: Org) -> N
 
     # issue rejection (verified actor)
     with Session(engine) as session:
-        with pytest.raises(HubTokenRejectedError):
+        with pytest.raises(HubTokenRejectedError) as issue_exc:
             issue_token(
                 session,
                 principal=org.admin,
@@ -670,6 +728,8 @@ def test_rejection_audit_survives_caller_rollback(engine: Engine, org: Org) -> N
                 ttl=59,
                 now=BASE_NOW,
             )
+        assert_rejection_code(issue_exc.value)
+        assert issue_exc.value.code == "invalid_ttl"
         session.rollback()
     assert (
         _reject_count(
@@ -684,7 +744,7 @@ def test_rejection_audit_survives_caller_rollback(engine: Engine, org: Org) -> N
 
     # revoke rejection (verified actor)
     with Session(engine) as session:
-        with pytest.raises(HubTokenRejectedError):
+        with pytest.raises(HubTokenRejectedError) as revoke_exc:
             revoke_token(
                 session,
                 principal=org.admin,
@@ -692,6 +752,8 @@ def test_rejection_audit_survives_caller_rollback(engine: Engine, org: Org) -> N
                 reason="manual",
                 now=BASE_NOW + timedelta(seconds=3),
             )
+        assert_rejection_code(revoke_exc.value)
+        assert revoke_exc.value.code == "already_revoked"
         session.rollback()
     assert (
         _reject_count(
@@ -699,6 +761,435 @@ def test_rejection_audit_survives_caller_rollback(engine: Engine, org: Org) -> N
             operation="revoke",
             reason="already_revoked",
             token_id=issued.token_id,
+            match_token_id=True,
+        )
+        == 1
+    )
+
+
+@dataclass
+class _EntryRejectCase:
+    operation: str
+    reason: str
+    trigger: Callable[[Session], None]
+    audit_count: Callable[[], int]
+    expected_after_attempts: tuple[int, ...]
+
+
+def _entry_reject_case(
+    engine: Engine, org: Org, entrypoint: str
+) -> _EntryRejectCase:
+    if entrypoint == "verify":
+        issued = issue(engine, org, now=BASE_NOW)
+        with Session(engine) as session:
+            revoke_token(
+                session,
+                principal=org.admin,
+                token_id=issued.token_id,
+                reason="manual",
+                now=BASE_NOW + timedelta(seconds=1),
+            )
+            session.commit()
+
+        def verify_trigger(session: Session) -> None:
+            decision = verify_token(
+                session,
+                presented_token=issued.plaintext_token,
+                audience="hub",
+                used_audit="caller",
+                now=BASE_NOW + timedelta(seconds=2),
+            )
+            assert_verify_decision(decision)
+            assert decision.allowed is False
+            assert decision.reason_code == "revoked"
+
+        def verify_count() -> int:
+            return _reject_count(
+                engine,
+                operation="verify",
+                reason="revoked",
+                token_id=issued.token_id,
+                match_token_id=True,
+            )
+
+        return _EntryRejectCase(
+            "verify", "revoked", verify_trigger, verify_count, (1, 1)
+        )
+
+    if entrypoint == "rotate":
+        issued = issue(engine, org, scopes=["expense.read"], now=BASE_NOW)
+
+        def rotate_trigger(session: Session) -> None:
+            with pytest.raises(HubTokenRejectedError) as excinfo:
+                rotate_token(
+                    session,
+                    presented_token=issued.plaintext_token,
+                    audience="hub",
+                    scopes=["expense.read", "invoice.read"],
+                    now=BASE_NOW + timedelta(seconds=10),
+                )
+            assert_rejection_code(excinfo.value)
+            assert excinfo.value.code == "scope_not_subset"
+
+        def rotate_count() -> int:
+            return _reject_count(
+                engine,
+                operation="rotate",
+                reason="scope_not_subset",
+                token_id=issued.token_id,
+                match_token_id=True,
+            )
+
+        return _EntryRejectCase(
+            "rotate", "scope_not_subset", rotate_trigger, rotate_count, (1, 1)
+        )
+
+    if entrypoint == "issue":
+
+        def issue_trigger(session: Session) -> None:
+            with pytest.raises(HubTokenRejectedError) as excinfo:
+                issue_token(
+                    session,
+                    principal=org.admin,
+                    employee_id=org.target_id,
+                    scopes=["expense.read"],
+                    ttl=59,
+                    now=BASE_NOW,
+                )
+            assert_rejection_code(excinfo.value)
+            assert excinfo.value.code == "invalid_ttl"
+
+        def issue_count() -> int:
+            return _reject_count(
+                engine,
+                operation="issue",
+                reason="invalid_ttl",
+                actor_id=org.admin_id,
+                match_actor_id=True,
+            )
+
+        return _EntryRejectCase(
+            "issue", "invalid_ttl", issue_trigger, issue_count, (1, 2)
+        )
+
+    if entrypoint == "revoke":
+        issued = issue(engine, org, now=BASE_NOW)
+
+        def revoke_trigger(session: Session) -> None:
+            with pytest.raises(HubTokenRejectedError) as excinfo:
+                revoke_token(
+                    session,
+                    principal=org.admin,
+                    token_id=issued.token_id,
+                    reason="rotated",
+                    now=BASE_NOW + timedelta(seconds=30),
+                )
+            assert_rejection_code(excinfo.value)
+            assert excinfo.value.code == "invalid_revocation_reason"
+
+        def revoke_count() -> int:
+            return _reject_count(
+                engine,
+                operation="revoke",
+                reason="invalid_revocation_reason",
+                actor_id=org.admin_id,
+                match_actor_id=True,
+            )
+
+        return _EntryRejectCase(
+            "revoke",
+            "invalid_revocation_reason",
+            revoke_trigger,
+            revoke_count,
+            (1, 2),
+        )
+    raise AssertionError(f"unknown entrypoint: {entrypoint}")
+
+
+@pytest.mark.parametrize("entrypoint", ["verify", "issue", "rotate", "revoke"])
+def test_rejection_isolated_from_caller_pending_write_and_transaction(
+    engine: Engine, org: Org, entrypoint: str
+) -> None:
+    case = _entry_reject_case(engine, org, entrypoint)
+    pending_name = f"P1C-1 pending {entrypoint} {secrets.token_hex(6)}"
+    # autoflush=False keeps the pending row in session.new for the whole check;
+    # with autoflush the caller's own SELECTs would flush it inside the caller
+    # transaction (still uncommitted, but no longer pending in session.new).
+    with Session(engine, autoflush=False) as caller:
+        pending = Company(name=pending_name)
+        caller.add(pending)
+        for expected_total in case.expected_after_attempts:
+            case.trigger(caller)
+            # (b) caller's pending write is still pending: neither committed
+            # nor rolled back by the service.
+            assert pending in caller.new
+            # (d) the service left no HubToken / audit object in the caller.
+            _assert_no_service_objects(caller)
+            # (a) the rejection audit is visible from a fresh session.
+            assert case.audit_count() == expected_total
+            with Session(engine) as observer:
+                assert (
+                    observer.scalar(
+                        select(func.count())
+                        .select_from(Company)
+                        .where(Company.name == pending_name)
+                    )
+                    == 0
+                )
+        assert caller.is_active
+        # (c) caller rollback discards its pending write.
+        caller.rollback()
+    with Session(engine) as observer:
+        assert (
+            observer.scalar(
+                select(func.count())
+                .select_from(Company)
+                .where(Company.name == pending_name)
+            )
+            == 0
+        )
+    # Rejection audits survive the caller rollback (independent short transaction).
+    assert case.audit_count() == case.expected_after_attempts[-1]
+
+
+@pytest.mark.parametrize("entrypoint", ["verify", "issue", "rotate", "revoke"])
+def test_caller_pending_write_commits_after_rejection(
+    engine: Engine, org: Org, entrypoint: str
+) -> None:
+    case = _entry_reject_case(engine, org, entrypoint)
+    pending_name = f"P1C-1 pending commit {entrypoint} {secrets.token_hex(6)}"
+    try:
+        with Session(engine, autoflush=False) as caller:
+            pending = Company(name=pending_name)
+            caller.add(pending)
+            case.trigger(caller)
+            assert pending in caller.new
+            _assert_no_service_objects(caller)
+            assert case.audit_count() == 1
+            # (c) another case: caller commits its pending write after rejection.
+            caller.commit()
+        with Session(engine) as observer:
+            assert (
+                observer.scalar(
+                    select(func.count())
+                    .select_from(Company)
+                    .where(Company.name == pending_name)
+                )
+                == 1
+            )
+        assert case.audit_count() == 1
+    finally:
+        with Session(engine) as cleanup:
+            cleanup.execute(delete(Company).where(Company.name == pending_name))
+            cleanup.commit()
+
+
+# --- verify used-audit modes --------------------------------------------------
+
+
+def test_verify_used_audit_immediate_survives_caller_rollback_and_keeps_pending(
+    engine: Engine, org: Org
+) -> None:
+    issued = issue(engine, org, now=BASE_NOW)
+    pending_name = f"P1C-1 used immediate {secrets.token_hex(6)}"
+    with Session(engine, autoflush=False) as caller:
+        pending = Company(name=pending_name)
+        caller.add(pending)
+        decision = verify_token(
+            caller,
+            presented_token=issued.plaintext_token,
+            audience="hub",
+            used_audit="immediate",
+            now=BASE_NOW + timedelta(seconds=10),
+            request_id="req-used-immediate",
+        )
+        assert_verify_decision(decision)
+        assert decision.allowed is True
+        assert pending in caller.new
+        _assert_no_service_objects(caller)
+        # Immediate mode: the used audit is committed in its own short session.
+        assert _used_count(engine, issued.token_id) == 1
+        with Session(engine) as observer:
+            assert (
+                observer.scalar(
+                    select(func.count())
+                    .select_from(Company)
+                    .where(Company.name == pending_name)
+                )
+                == 0
+            )
+        caller.rollback()
+    assert _used_count(engine, issued.token_id) == 1
+    with Session(engine) as observer:
+        assert (
+            observer.scalar(
+                select(func.count())
+                .select_from(Company)
+                .where(Company.name == pending_name)
+            )
+            == 0
+        )
+    with Session(engine) as session:
+        event = session.scalar(
+            select(AuditEvent).where(
+                AuditEvent.action == AUDIT_ACTION_USED,
+                AuditEvent.resource_id == str(issued.token_id),
+            )
+        )
+        assert event is not None
+        assert event.actor_id == org.target_id
+        assert event.request_id == "req-used-immediate"
+        assert event.details["token_id"] == issued.token_id
+        serialized = _serialize(event)
+        assert issued.plaintext_token not in serialized
+        assert hash_token(issued.plaintext_token) not in serialized
+
+
+def test_verify_used_audit_caller_mode_requires_caller_commit(
+    engine: Engine, org: Org
+) -> None:
+    issued = issue(engine, org, now=BASE_NOW)
+    with Session(engine) as caller:
+        decision = verify_token(
+            caller,
+            presented_token=issued.plaintext_token,
+            audience="hub",
+            used_audit="caller",
+            now=BASE_NOW + timedelta(seconds=10),
+            request_id="req-used-caller-rollback",
+        )
+        assert_verify_decision(decision)
+        assert decision.allowed is True
+        # Flushed but uncommitted: not visible to another session.
+        assert _used_count(engine, issued.token_id) == 0
+        caller.rollback()
+    # Caller rollback drops the usage audit in caller mode.
+    assert _used_count(engine, issued.token_id) == 0
+
+    with Session(engine) as caller:
+        decision = verify_token(
+            caller,
+            presented_token=issued.plaintext_token,
+            audience="hub",
+            used_audit="caller",
+            now=BASE_NOW + timedelta(seconds=11),
+            request_id="req-used-caller-commit",
+        )
+        assert_verify_decision(decision)
+        assert decision.allowed is True
+        assert _used_count(engine, issued.token_id) == 0
+        caller.commit()
+    assert _used_count(engine, issued.token_id) == 1
+
+
+# --- authenticated rejections are recorded every time -------------------------
+
+
+def test_authenticated_rejections_are_not_deduped_within_window(
+    engine: Engine, org: Org
+) -> None:
+    for _ in range(2):
+        with pytest.raises(HubTokenRejectedError) as excinfo:
+            with Session(engine) as session:
+                issue_token(
+                    session,
+                    principal=org.admin,
+                    employee_id=org.target_id,
+                    scopes=["expense.read"],
+                    ttl=59,
+                    now=BASE_NOW,
+                )
+        assert_rejection_code(excinfo.value)
+        assert excinfo.value.code == "invalid_ttl"
+    assert (
+        _reject_count(
+            engine,
+            operation="issue",
+            reason="invalid_ttl",
+            actor_id=org.admin_id,
+            match_actor_id=True,
+        )
+        == 2
+    )
+
+    issued = issue(engine, org, now=BASE_NOW)
+    for reason in ("Bad Reason", "Still Bad"):
+        with pytest.raises(HubTokenRejectedError) as excinfo:
+            with Session(engine) as session:
+                revoke_token(
+                    session,
+                    principal=org.admin,
+                    token_id=issued.token_id,
+                    reason=reason,
+                    now=BASE_NOW + timedelta(seconds=30),
+                )
+        assert_rejection_code(excinfo.value)
+        assert excinfo.value.code == "invalid_revocation_reason"
+    assert (
+        _reject_count(
+            engine,
+            operation="revoke",
+            reason="invalid_revocation_reason",
+            actor_id=org.admin_id,
+            match_actor_id=True,
+        )
+        == 2
+    )
+
+    with Session(engine) as session:
+        revoke_token(
+            session,
+            principal=org.admin,
+            token_id=issued.token_id,
+            reason="manual",
+            now=BASE_NOW + timedelta(seconds=31),
+        )
+        session.commit()
+    for offset in (32, 33):
+        with pytest.raises(HubTokenRejectedError) as excinfo:
+            with Session(engine) as session:
+                revoke_token(
+                    session,
+                    principal=org.admin,
+                    token_id=issued.token_id,
+                    reason="manual",
+                    now=BASE_NOW + timedelta(seconds=offset),
+                )
+        assert_rejection_code(excinfo.value)
+        assert excinfo.value.code == "already_revoked"
+    assert (
+        _reject_count(
+            engine,
+            operation="revoke",
+            reason="already_revoked",
+            token_id=issued.token_id,
+            match_token_id=True,
+            actor_id=org.admin_id,
+            match_actor_id=True,
+        )
+        == 2
+    )
+
+    # Unauthenticated verify / rotate rejections keep the 60s dedupe.
+    rotate_target = issue(engine, org, scopes=["expense.read"], now=BASE_NOW)
+    for _ in range(2):
+        with pytest.raises(HubTokenRejectedError) as excinfo:
+            with Session(engine) as session:
+                rotate_token(
+                    session,
+                    presented_token=rotate_target.plaintext_token,
+                    audience="hub",
+                    scopes=["expense.read", "invoice.read"],
+                    now=BASE_NOW + timedelta(seconds=10),
+                )
+        assert_rejection_code(excinfo.value)
+        assert excinfo.value.code == "scope_not_subset"
+    assert (
+        _reject_count(
+            engine,
+            operation="rotate",
+            reason="scope_not_subset",
+            token_id=rotate_target.token_id,
             match_token_id=True,
         )
         == 1
@@ -954,6 +1445,7 @@ def test_audit_write_failure_still_rejects_and_denies(
                 audience="hub",
                 now=BASE_NOW + timedelta(seconds=3),
             )
+    assert_rejection_code(rotate_exc.value)
     assert rotate_exc.value.code == "revoked"
 
     # issue rejection still raises the typed code.
@@ -967,6 +1459,7 @@ def test_audit_write_failure_still_rejects_and_denies(
                 ttl=59,
                 now=BASE_NOW,
             )
+    assert_rejection_code(issue_exc.value)
     assert issue_exc.value.code == "invalid_ttl"
 
     # revoke rejection still raises the typed code.
@@ -979,6 +1472,7 @@ def test_audit_write_failure_still_rejects_and_denies(
                 reason="manual",
                 now=BASE_NOW + timedelta(seconds=4),
             )
+    assert_rejection_code(revoke_exc.value)
     assert revoke_exc.value.code == "already_revoked"
 
     # Token row unchanged and no new tokens created by any rejection.
@@ -1024,6 +1518,7 @@ def test_rejection_dedupe_query_failure_still_rejects(
                 audience="hub",
                 now=BASE_NOW + timedelta(seconds=3),
             )
+    assert_rejection_code(excinfo.value)
     assert excinfo.value.code == "revoked"
 
 

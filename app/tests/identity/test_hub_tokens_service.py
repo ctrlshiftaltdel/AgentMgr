@@ -13,9 +13,10 @@ from typing import Any
 
 import pytest
 from alembic import command
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.dml import Update
 
 from app.audit.models import AuditEvent
 from app.db.models.organization import Company, Employee
@@ -40,6 +41,8 @@ from app.tests.identity.hub_token_support import (
     BASE_NOW,
     Org,
     alembic_config,
+    assert_rejection_code,
+    assert_verify_decision,
     engine,
     issue,
     org,
@@ -120,6 +123,7 @@ def _rejection_audits(
 def _issue_reject(engine: Engine, org: Org, **kwargs: Any) -> HubTokenRejectedError:
     with pytest.raises(HubTokenRejectedError) as excinfo:
         issue(engine, org, **kwargs)
+    assert_rejection_code(excinfo.value)
     return excinfo.value
 
 
@@ -331,9 +335,11 @@ def test_verify_token_allowed_returns_fields_and_writes_used_audit(
             session,
             presented_token=issued.plaintext_token,
             audience="hub",
+            used_audit="caller",
             now=BASE_NOW + timedelta(seconds=10),
             request_id="req-verify-1",
         )
+        assert_verify_decision(decision)
         assert decision.allowed is True
         assert decision.reason_code is None
         assert decision.token_id == issued.token_id
@@ -363,16 +369,43 @@ def test_verify_token_allowed_returns_fields_and_writes_used_audit(
     assert hash_token(issued.plaintext_token) not in serialized
 
 
+def test_verify_requires_used_audit_mode(engine: Engine, org: Org) -> None:
+    issued = issue(engine, org, now=BASE_NOW)
+    with Session(engine) as session:
+        with pytest.raises(TypeError):
+            verify_token(
+                session,
+                presented_token=issued.plaintext_token,
+                audience="hub",
+            )
+        with pytest.raises(ValueError):
+            verify_token(
+                session,
+                presented_token=issued.plaintext_token,
+                audience="hub",
+                used_audit="bogus",  # type: ignore[arg-type]
+            )
+
+
 def _verify(
-    engine: Engine, presented: str, *, audience: str = "hub", now: Any = None
+    engine: Engine,
+    presented: str,
+    *,
+    audience: str = "hub",
+    now: Any = None,
+    used_audit: str = "caller",
+    request_id: str | None = None,
 ):
     with Session(engine) as session:
         decision = verify_token(
             session,
             presented_token=presented,
             audience=audience,
+            used_audit=used_audit,  # type: ignore[arg-type]
             now=now or BASE_NOW + timedelta(seconds=10),
+            request_id=request_id,
         )
+        assert_verify_decision(decision)
         session.commit()
         return decision
 
@@ -561,7 +594,10 @@ def test_rotate_token_inherits_scopes_and_expiry_and_revokes_old(
     assert new.scopes == old.scopes
     assert new.expires_at == old.expires_at
     assert new.issued_at == rotated_at
-    assert new.issued_by_employee_id == org.target_id
+    # Rotation inherits the original issuer (the authorisation source) from the
+    # rotated row; the holder stays the actor / revoker of the old row.
+    assert old.issued_by_employee_id == org.admin_id
+    assert new.issued_by_employee_id == org.admin_id
     assert new.company_id == org.company_id
     assert new.employee_id == org.target_id
 
@@ -576,6 +612,7 @@ def test_rotate_token_inherits_scopes_and_expiry_and_revokes_old(
     assert new_row is not None
     assert new_row.token_hash == hash_token(new.plaintext_token)
     assert new_row.rotated_from_token_id == old.token_id
+    assert new_row.issued_by_employee_id == org.admin_id
     assert new_row.revoked_at is None
     assert list(new_row.scopes) == ["expense.read", "invoice.read"]
 
@@ -593,6 +630,8 @@ def test_rotate_token_inherits_scopes_and_expiry_and_revokes_old(
     assert rotated[0].request_id == "req-rotate-1"
     assert rotated[0].details["rotated_from_token_id"] == old.token_id
     assert rotated[0].details["token_id"] == new.token_id
+    assert rotated[0].details["issued_by_employee_id"] == org.admin_id
+    assert rotated[0].details["employee_id"] == org.target_id
     assert revoked[0].resource_id == str(old.token_id)
     assert revoked[0].actor_id == org.target_id
     assert revoked[0].details["revocation_reason"] == "rotated"
@@ -661,6 +700,62 @@ def test_rotate_token_allows_ttl_exactly_remaining(engine: Engine, org: Org) -> 
     assert new.expires_at == old.expires_at
 
 
+def test_rotate_audience_mismatch_denied(engine: Engine, org: Org) -> None:
+    issued = issue(engine, org, now=BASE_NOW)
+    before = _snapshot(engine, issued.token_id)
+    err = _assert_rotate_denied(
+        engine,
+        org,
+        token_id=issued.token_id,
+        before=before,
+        presented=issued.plaintext_token,
+        audience="other",
+        now=BASE_NOW + timedelta(seconds=10),
+    )
+    assert err.code == "audience_mismatch"
+    assert _token_count(engine) == 1
+
+
+def test_rotate_employee_inactive_denied(engine: Engine, org: Org) -> None:
+    issued = issue(engine, org, now=BASE_NOW)
+    before = _snapshot(engine, issued.token_id)
+    with Session(engine) as session:
+        employee = session.get(Employee, org.target_id)
+        assert employee is not None
+        employee.status = "inactive"
+        session.commit()
+    err = _assert_rotate_denied(
+        engine,
+        org,
+        token_id=issued.token_id,
+        before=before,
+        presented=issued.plaintext_token,
+        now=BASE_NOW + timedelta(seconds=10),
+    )
+    assert err.code == "employee_inactive"
+    assert _token_count(engine) == 1
+
+
+def test_rotate_company_inactive_denied(engine: Engine, org: Org) -> None:
+    issued = issue(engine, org, now=BASE_NOW)
+    before = _snapshot(engine, issued.token_id)
+    with Session(engine) as session:
+        company = session.get(Company, org.company_id)
+        assert company is not None
+        company.status = "suspended"
+        session.commit()
+    err = _assert_rotate_denied(
+        engine,
+        org,
+        token_id=issued.token_id,
+        before=before,
+        presented=issued.plaintext_token,
+        now=BASE_NOW + timedelta(seconds=10),
+    )
+    assert err.code == "company_inactive"
+    assert _token_count(engine) == 1
+
+
 # --- rotation (negative) ------------------------------------------------------
 
 
@@ -682,6 +777,7 @@ def _assert_rotate_denied(
                 **kwargs,
             )
     err = excinfo.value
+    assert_rejection_code(err)
     assert err.code in str(err)
     assert "hub token operation rejected:" in str(err)
     after = _snapshot(engine, token_id) if before is not None else None
@@ -690,6 +786,18 @@ def _assert_rotate_denied(
     rendered = f"{err!r} {err} {err.args!r} {vars(err)!r}"
     assert presented not in rendered
     assert hash_token(presented) not in rendered
+    if before is not None:
+        rows = _rejection_audits(
+            engine,
+            reason=err.code,
+            operation="rotate",
+            token_id=token_id,
+            match_token_id=True,
+        )
+        assert len(rows) == 1
+        assert rows[0].actor_id is None
+        assert rows[0].details["company_id"] == org.company_id
+        assert rows[0].details["employee_id"] == org.target_id
     return err
 
 
@@ -703,6 +811,7 @@ def test_rotate_unknown_token_denied(engine: Engine, org: Org) -> None:
         presented=presented,
         now=BASE_NOW,
     )
+    assert_rejection_code(err)
     assert err.code == "unknown_token"
     assert _token_count(engine) == 0
     rows = _rejection_audits(
@@ -731,6 +840,7 @@ def test_rotate_malformed_token_denied_without_hashing(
                 audience="hub",
                 now=BASE_NOW,
             )
+    assert_rejection_code(excinfo.value)
     assert excinfo.value.code == "unknown_token"
 
 
@@ -814,6 +924,39 @@ def test_rotate_empty_scopes_denied(engine: Engine, org: Org) -> None:
     )
     assert err.code == "invalid_scopes"
     assert _token_count(engine) == 1
+
+
+@pytest.mark.parametrize(
+    "scopes",
+    [
+        ["Bad.Scope"],
+        ["expense read"],
+        ["报销"],
+        ["a" * 65],
+        [f"scope_{index}" for index in range(33)],
+    ],
+)
+def test_rotate_non_empty_malformed_scopes_denied(
+    engine: Engine, org: Org, scopes: Any
+) -> None:
+    issued = issue(engine, org, scopes=["expense.read"], now=BASE_NOW)
+    before = _snapshot(engine, issued.token_id)
+    err = _assert_rotate_denied(
+        engine,
+        org,
+        token_id=issued.token_id,
+        before=before,
+        presented=issued.plaintext_token,
+        scopes=scopes,
+        now=BASE_NOW + timedelta(seconds=10),
+    )
+    assert err.code == "invalid_scopes"
+    assert _token_count(engine) == 1
+    context = repr(err.context)
+    for value in scopes:
+        if isinstance(value, str) and len(value) >= 4:
+            assert value not in context
+            assert value not in str(err)
 
 
 def test_rotate_invalid_ttl_denied(engine: Engine, org: Org) -> None:
@@ -921,9 +1064,10 @@ def test_revoke_by_token_owner_without_permission(engine: Engine, org: Org) -> N
 @pytest.mark.parametrize(
     ("principal_name", "expected_code"),
     [
-        ("other_admin", "permission_denied"),
+        ("other_admin", "unknown_token"),
         ("no_perm", "permission_denied"),
         ("inactive_admin", "revoker_inactive"),
+        ("principal_mismatch", "principal_mismatch"),
     ],
 )
 def test_revoke_unauthorized_subject_denied(
@@ -938,6 +1082,10 @@ def test_revoke_unauthorized_subject_denied(
         principal = Principal(
             employee_id=org.inactive_admin_id, company_id=org.company_id
         )
+    elif principal_name == "principal_mismatch":
+        principal = Principal(
+            employee_id=org.admin_id, company_id=org.other_company_id
+        )
     else:
         principal = getattr(org, principal_name)
     with pytest.raises(HubTokenRejectedError) as excinfo:
@@ -950,17 +1098,25 @@ def test_revoke_unauthorized_subject_denied(
                 now=BASE_NOW + timedelta(seconds=30),
             )
     err = excinfo.value
+    assert_rejection_code(err)
     assert err.code == expected_code
     assert _snapshot(engine, issued.token_id) == before
-    rows = _rejection_audits(
-        engine,
-        reason=expected_code,
-        operation="revoke",
-        token_id=issued.token_id,
-        match_token_id=True,
-    )
+    # Before the row is located and authorisation is confirmed, the requested
+    # caller-supplied id is never written as the audit resource_id.
+    rows = [
+        row
+        for row in _rejection_audits(
+            engine,
+            reason=expected_code,
+            operation="revoke",
+            token_id=None,
+            match_token_id=True,
+        )
+        if row.actor_id == principal.employee_id
+    ]
     assert len(rows) == 1
-    assert rows[0].actor_id == principal.employee_id
+    assert rows[0].resource_id is None
+    assert rows[0].details["requested_token_id"] == issued.token_id
 
 
 def test_revoke_already_revoked_denied(engine: Engine, org: Org) -> None:
@@ -985,6 +1141,7 @@ def test_revoke_already_revoked_denied(engine: Engine, org: Org) -> None:
                 reason="other_reason",
                 now=first_at + timedelta(seconds=5),
             )
+    assert_rejection_code(excinfo.value)
     assert excinfo.value.code == "already_revoked"
     assert _snapshot(engine, issued.token_id) == before
     rows = _rejection_audits(
@@ -1010,6 +1167,7 @@ def test_revoke_expired_token_denied(engine: Engine, org: Org) -> None:
                 reason="manual",
                 now=BASE_NOW + timedelta(seconds=60),
             )
+    assert_rejection_code(excinfo.value)
     assert excinfo.value.code == "expired"
     assert _snapshot(engine, issued.token_id) == before
     rows = _rejection_audits(
@@ -1038,17 +1196,23 @@ def test_revoke_invalid_reason_denied(
                 reason=reason,
                 now=BASE_NOW + timedelta(seconds=30),
             )
+    assert_rejection_code(excinfo.value)
     assert excinfo.value.code == "invalid_revocation_reason"
     assert _snapshot(engine, issued.token_id) == before
-    rows = _rejection_audits(
-        engine,
-        reason="invalid_revocation_reason",
-        operation="revoke",
-        token_id=issued.token_id,
-        match_token_id=True,
-    )
+    rows = [
+        row
+        for row in _rejection_audits(
+            engine,
+            reason="invalid_revocation_reason",
+            operation="revoke",
+            token_id=None,
+            match_token_id=True,
+        )
+        if row.actor_id == org.admin_id
+    ]
     assert len(rows) == 1
-    assert rows[0].actor_id == org.admin_id
+    assert rows[0].resource_id is None
+    assert rows[0].details["requested_token_id"] == issued.token_id
     if reason:
         assert reason not in str(rows[0].details)
 
@@ -1063,6 +1227,7 @@ def test_revoke_unknown_token_denied(engine: Engine, org: Org) -> None:
                 reason="manual",
                 now=BASE_NOW,
             )
+    assert_rejection_code(excinfo.value)
     assert excinfo.value.code == "unknown_token"
     rows = [
         row
@@ -1076,6 +1241,312 @@ def test_revoke_unknown_token_denied(engine: Engine, org: Org) -> None:
         if row.actor_id == org.admin_id
     ]
     assert len(rows) == 1
+    assert rows[0].resource_id is None
+    assert rows[0].details["requested_token_id"] == 2_000_000_222
+
+
+class _ZeroRowcountResult:
+    rowcount = 0
+
+
+class _ZeroRowcountSession(Session):
+    """Force the conditional ``UPDATE hub_tokens`` to report ``rowcount == 0``.
+
+    Used to exercise the defensive ``concurrent_update`` branch (unreachable in
+    normal PostgreSQL row-lock semantics because the row is locked with
+    ``SELECT ... FOR UPDATE`` right before the conditional update).
+    """
+
+    def execute(self, statement, *args, **kwargs):  # type: ignore[override]
+        table = getattr(statement, "table", None)
+        if (
+            isinstance(statement, Update)
+            and getattr(table, "name", None) == HubToken.__tablename__
+        ):
+            return _ZeroRowcountResult()
+        return super().execute(statement, *args, **kwargs)
+
+
+def _revoke_denied(
+    engine: Engine,
+    principal: Principal,
+    target_id: int,
+    *,
+    expected_code: str,
+    row_exists: bool,
+) -> HubTokenRejectedError:
+    with Session(engine) as session:
+        with pytest.raises(HubTokenRejectedError) as excinfo:
+            revoke_token(
+                session,
+                principal=principal,
+                token_id=target_id,
+                reason="manual",
+                now=BASE_NOW + timedelta(seconds=30),
+            )
+        err = excinfo.value
+        assert_rejection_code(err)
+        assert err.code == expected_code
+        # The rejected caller transaction is still open here: if the service had
+        # locked any row for this unauthorised caller, NOWAIT would fail.
+        if row_exists:
+            with engine.connect() as connection:
+                with connection.begin():
+                    connection.execute(
+                        text(
+                            "SELECT token_id FROM hub_tokens "
+                            "WHERE token_id = :id FOR UPDATE NOWAIT"
+                        ),
+                        {"id": target_id},
+                    )
+    return err
+
+
+def _single_revoke_reject_audit(
+    engine: Engine,
+    *,
+    principal: Principal,
+    reason: str,
+    requested_token_id: int,
+) -> Any:
+    rows = [
+        row
+        for row in _rejection_audits(
+            engine,
+            reason=reason,
+            operation="revoke",
+            token_id=None,
+            match_token_id=True,
+        )
+        if row.actor_id == principal.employee_id
+        and row.details.get("requested_token_id") == requested_token_id
+    ]
+    assert len(rows) == 1
+    assert rows[0].resource_id is None
+    return rows[0]
+
+
+def test_revoke_other_org_admin_cannot_enumerate_tokens(
+    engine: Engine, org: Org
+) -> None:
+    # Tokens in org A (foreign to org B admin) and in org B (same org, other owner).
+    foreign_token = issue(engine, org, now=BASE_NOW)
+    foreign_owned = issue(
+        engine,
+        org,
+        principal=org.other_admin,
+        employee_id=org.foreign_target_id,
+        now=BASE_NOW,
+    )
+    before = _snapshot(engine, foreign_token.token_id)
+    errors = [
+        _revoke_denied(
+            engine,
+            org.other_admin,
+            foreign_token.token_id,
+            expected_code="unknown_token",
+            row_exists=True,
+        ),
+        _revoke_denied(
+            engine,
+            org.other_admin,
+            2_000_000_777,
+            expected_code="unknown_token",
+            row_exists=False,
+        ),
+    ]
+    # Same subject class cannot distinguish "foreign org token exists" from
+    # "no such token": identical code, message and exception context.
+    assert {err.code for err in errors} == {"unknown_token"}
+    assert len({str(err) for err in errors}) == 1
+    assert len({repr(err.context) for err in errors}) == 1
+    assert _snapshot(engine, foreign_token.token_id) == before
+    assert _snapshot(engine, foreign_owned.token_id) is not None
+    for requested in (foreign_token.token_id, 2_000_000_777):
+        _single_revoke_reject_audit(
+            engine,
+            principal=org.other_admin,
+            reason="unknown_token",
+            requested_token_id=requested,
+        )
+
+
+def test_revoke_non_admin_cannot_enumerate_tokens(
+    engine: Engine, org: Org
+) -> None:
+    org_token = issue(engine, org, now=BASE_NOW)
+    admin_token = issue(engine, org, employee_id=org.admin_id, now=BASE_NOW)
+    other_org_token = issue(
+        engine,
+        org,
+        principal=org.other_admin,
+        employee_id=org.foreign_target_id,
+        now=BASE_NOW,
+    )
+    before = _snapshot(engine, org_token.token_id)
+    before_admin = _snapshot(engine, admin_token.token_id)
+    before_other = _snapshot(engine, other_org_token.token_id)
+
+    # Same-org user without permission: foreign existing, missing, another's.
+    for principal, cases in (
+        (
+            org.no_perm,
+            [
+                (other_org_token.token_id, True),
+                (2_000_000_778, False),
+                (org_token.token_id, True),
+            ],
+        ),
+        (
+            org.target,
+            [
+                (other_org_token.token_id, True),
+                (2_000_000_778, False),
+                (admin_token.token_id, True),
+            ],
+        ),
+    ):
+        errors = [
+            _revoke_denied(
+                engine,
+                principal,
+                target_id,
+                expected_code="permission_denied",
+                row_exists=exists,
+            )
+            for target_id, exists in cases
+        ]
+        assert {err.code for err in errors} == {"permission_denied"}
+        assert len({str(err) for err in errors}) == 1
+        assert len({repr(err.context) for err in errors}) == 1
+        for target_id, _exists in cases:
+            _single_revoke_reject_audit(
+                engine,
+                principal=principal,
+                reason="permission_denied",
+                requested_token_id=target_id,
+            )
+
+    assert _snapshot(engine, org_token.token_id) == before
+    assert _snapshot(engine, admin_token.token_id) == before_admin
+    assert _snapshot(engine, other_org_token.token_id) == before_other
+
+
+def test_rotate_concurrent_update_branch_audits_without_caller_rollback(
+    engine: Engine, org: Org
+) -> None:
+    old = issue(engine, org, ttl=3600, now=BASE_NOW)
+    before = _snapshot(engine, old.token_id)
+    pending_name = f"P1C-1 pending rotate {secrets.token_hex(6)}"
+    with _ZeroRowcountSession(
+        engine, expire_on_commit=False, autoflush=False
+    ) as session:
+        pending = Company(name=pending_name)
+        session.add(pending)
+        with pytest.raises(HubTokenRejectedError) as excinfo:
+            rotate_token(
+                session,
+                presented_token=old.plaintext_token,
+                audience="hub",
+                now=BASE_NOW + timedelta(seconds=60),
+            )
+        err = excinfo.value
+        assert_rejection_code(err)
+        assert err.code == "concurrent_update"
+        assert pending in session.new
+        assert not any(
+            isinstance(obj, HubToken)
+            for obj in list(session.new)
+            + list(session.dirty)
+            + list(session.deleted)
+        )
+        rows = _rejection_audits(
+            engine,
+            reason="concurrent_update",
+            operation="rotate",
+            token_id=old.token_id,
+            match_token_id=True,
+        )
+        assert len(rows) == 1
+        assert rows[0].actor_id is None
+        session.rollback()
+    assert _snapshot(engine, old.token_id) == before
+    assert _token_count(engine) == 1
+    with Session(engine) as observer:
+        assert (
+            observer.scalar(
+                select(func.count())
+                .select_from(Company)
+                .where(Company.name == pending_name)
+            )
+            == 0
+        )
+
+
+def test_revoke_concurrent_update_branch_audits_without_caller_rollback(
+    engine: Engine, org: Org
+) -> None:
+    issued = issue(engine, org, now=BASE_NOW)
+    before = _snapshot(engine, issued.token_id)
+    with _ZeroRowcountSession(engine, expire_on_commit=False) as session:
+        with pytest.raises(HubTokenRejectedError) as excinfo:
+            revoke_token(
+                session,
+                principal=org.admin,
+                token_id=issued.token_id,
+                reason="manual",
+                now=BASE_NOW + timedelta(seconds=30),
+            )
+        err = excinfo.value
+        assert_rejection_code(err)
+        assert err.code == "concurrent_update"
+        rows = _rejection_audits(
+            engine,
+            reason="concurrent_update",
+            operation="revoke",
+            token_id=issued.token_id,
+            match_token_id=True,
+        )
+        assert len(rows) == 1
+        assert rows[0].actor_id == org.admin_id
+        session.rollback()
+    assert _snapshot(engine, issued.token_id) == before
+    assert _token_count(engine) == 1
+
+
+def test_rotate_twice_preserves_original_issuer_and_holder_actor(
+    engine: Engine, org: Org
+) -> None:
+    first = issue(engine, org, ttl=7200, now=BASE_NOW)
+    with Session(engine) as session:
+        second = rotate_token(
+            session,
+            presented_token=first.plaintext_token,
+            audience="hub",
+            now=BASE_NOW + timedelta(seconds=60),
+        )
+        session.commit()
+    with Session(engine) as session:
+        third = rotate_token(
+            session,
+            presented_token=second.plaintext_token,
+            audience="hub",
+            now=BASE_NOW + timedelta(seconds=120),
+        )
+        session.commit()
+    assert second.issued_by_employee_id == org.admin_id
+    assert third.issued_by_employee_id == org.admin_id
+    assert third.rotated_from_token_id == second.token_id
+    assert second.rotated_from_token_id == first.token_id
+    rows = [
+        row
+        for row in _hub_audits(engine)
+        if row.action == AUDIT_ACTION_ROTATED
+        and row.resource_id in {str(second.token_id), str(third.token_id)}
+    ]
+    assert len(rows) == 2
+    assert all(row.actor_id == org.target_id for row in rows)
+    assert all(row.details["issued_by_employee_id"] == org.admin_id for row in rows)
 
 
 # --- concurrency: deterministic stale read ------------------------------------
@@ -1092,8 +1563,10 @@ def test_stale_verify_then_concurrent_revoke_blocks_rotate(
             reader,
             presented_token=issued.plaintext_token,
             audience="hub",
+            used_audit="caller",
             now=BASE_NOW + timedelta(seconds=10),
         )
+        assert_verify_decision(first)
         assert first.allowed is True
 
         # Another session revokes and commits while the reader's view is stale.
@@ -1115,6 +1588,7 @@ def test_stale_verify_then_concurrent_revoke_blocks_rotate(
                 audience="hub",
                 now=rotated_at,
             )
+        assert_rejection_code(excinfo.value)
         assert excinfo.value.code == "revoked"
 
     assert _token_count(engine) == 1
@@ -1134,8 +1608,10 @@ def test_concurrent_rotate_then_stale_revoke_is_rejected(
             reader,
             presented_token=issued.plaintext_token,
             audience="hub",
+            used_audit="caller",
             now=BASE_NOW + timedelta(seconds=10),
         )
+        assert_verify_decision(first)
         assert first.allowed is True
 
         new = rotate_token(
@@ -1155,6 +1631,7 @@ def test_concurrent_rotate_then_stale_revoke_is_rejected(
                 reason="manual",
                 now=rotated_at + timedelta(seconds=5),
             )
+        assert_rejection_code(excinfo.value)
         assert excinfo.value.code == "already_revoked"
 
         # A second rotation of the old token is also refused.
@@ -1165,6 +1642,7 @@ def test_concurrent_rotate_then_stale_revoke_is_rejected(
                 audience="hub",
                 now=rotated_at + timedelta(seconds=6),
             )
+        assert_rejection_code(second.value)
         assert second.value.code == "revoked"
 
     # Exactly old (revoked as rotated) + new (active) exist: never "old revoked
