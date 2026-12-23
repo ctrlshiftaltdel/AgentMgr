@@ -107,16 +107,26 @@ sequenceDiagram
     B2->>B2: 原子消费 state 并核对 flow cookie / redirect_uri / TTL
     B2->>Nextcloud: POST /apps/mcp/oauth/token 换取 access_token (丢弃 refresh_token)
     B2->>Nextcloud: POST /apps/mcp/ initialize 核验 X-User-Id 绑定等于 handoff 主体
-    B2->>Nextcloud: 执行只读或写预览 (无 confirm, 剥离 Set-Cookie)
-    Nextcloud-->>B2: 返回读取结果或 plan + plan_state (零写入副作用)
-    B2->>Hub: 原子条件绑定 PENDING -> BOUND (task_id + 最终 payload_hash, Hub 不见令牌)
-    B2->>B2: finally 释放 access_token 内存引用并提示手动 Revoke
+    B2->>Hub: 服务端内网复核 handoff_id (PENDING 未过期) + 实时员工/组织 + Hub Token 未撤销
+    Hub->>Hub: 按 ADR-012 对本次读取/预览独立执行 PDP / Grant / 执行前复核
+    alt 复核或 PDP/Grant 拒绝 (如等待期间 Hub Token 撤销或 handoff 过期)
+        Hub-->>B2: 拒绝放行 (零业务工具调用)
+        B2->>B2: finally 释放 access_token 内存引用并提示手动 Revoke
+        B2-->>Browser: 返回稳定错误码 (零上游业务工具调用)
+    else 复核与 Grant 通过
+        Hub-->>B2: 放行本次读取/预览调用 (含独立 Grant 与 call_id)
+        B2->>Nextcloud: 执行只读或写预览 (无 confirm, 剥离 Set-Cookie)
+        Nextcloud-->>B2: 返回读取结果或 plan + plan_state (零写入副作用)
+        B2->>Hub: 原子条件绑定 PENDING -> BOUND (task_id + 最终 payload_hash, Hub 不见令牌)
+        B2->>B2: finally 释放 access_token 内存引用并提示手动 Revoke
+    end
     Note over B2,Hub: 写执行阶段按 §3.4 执行: 人工门禁 -> 再次打开 B2 接力重认证 -> 先 COMMIT 再单次发包
     Client->>Hub: 携 Hub Opaque Token 查询状态与结果
     Hub-->>Client: 返回脱敏状态、门禁链接或受控证据引用
 ```
 
 - **凭据持有人**：Client 仅持 Hub Opaque Token；Browser 仅持 Nextcloud 浏览器会话与一次性 `flow` cookie；隔离 B2 仅在当次同步请求栈内短暂接触 `access_token`（`finally` 释放，零持久化、丢弃 `refresh_token`）；**Hub 全程零接触 Nextcloud 凭据**。
+- **回调后/工具调用前授权复核**：用户停留在浏览器授权页期间 Hub Token 可能被撤销、`handoff_id` 可能过期或员工/组织状态变化；因此在 `initialize` 校验 `X-User-Id` 之后、任何 Nextcloud 读取/预览业务工具调用之前，B2 必须重新向 Hub 核对待办与实时 Hub `AuthorizationSource`，并按 ADR-012 对本次读取/预览独立完成 PDP / Grant / 执行前复核。任一失败即刻释放 `access_token`，上游业务工具调用次数必须为 **0**（见 `TH-39-9`）。
 - **一次性绑定校验**：`handoff_id` 与 `intent_hash` 原子条件更新 `PENDING → BOUND`；主体、组织、`payload_hash` 或 `handoff_id` 任一不匹配、过期或重放即拒绝。
 - **若采用兼容路径 A-Legacy**（客户端直连 B2 自行维持单一 OAuth 会话）：仅限已有 B2 客户端；若要求**新客户端**配置 B2 地址，则属须所有者单独批准的架构偏差。
 
@@ -151,7 +161,7 @@ sequenceDiagram
     Hub->>Hub: 立即丢弃 refresh_token 且剥离 Set-Cookie
     Hub->>Nextcloud: POST /apps/mcp/ initialize (Bearer access_token)
     Nextcloud-->>Hub: 200 + X-User-Id (核对同组织同员工活跃绑定)
-    Hub->>Hub: 校验 PDP / Grant 并执行只读工具调用
+    Hub->>Hub: 复核 handoff TTL 与实时 Hub 授权 (未撤销/员工活跃), 独立校验 PDP / Grant / 执行前复核后执行只读调用
     Hub->>Nextcloud: POST /apps/mcp/ tools/call (readonly, 无 Hub Token)
     Nextcloud-->>Hub: 200 JSON-RPC 结果 (剥离 Set-Cookie)
     Hub->>Hub: finally 立即释放 access_token 内存引用并记脱敏审计
@@ -187,7 +197,7 @@ sequenceDiagram
     Hub->>Nextcloud: POST /apps/mcp/oauth/token 换取 access_token
     Nextcloud-->>Hub: 返回 access_token + refresh_token
     Hub->>Hub: 丢弃 refresh_token 并用 initialize 核对 X-User-Id 绑定
-    Hub->>Hub: 预览作为独立只读调用 (*.preview) 经 PDP 放行
+    Hub->>Hub: 复核 handoff TTL 与实时 Hub 授权 (未撤销/员工活跃), 预览作为独立只读调用 (*.preview) 经 PDP / Grant / 执行前复核放行
     Hub->>Nextcloud: POST /apps/mcp/ tools/call (无 confirm 字段)
     Nextcloud-->>Hub: 200 返回 plan (requiresConfirmation=true) + 可选 plan_state (零副作用)
     Hub->>Hub: 核对预览符合 intent_hash / 组织 / 主体 / 资源范围
@@ -215,7 +225,7 @@ sequenceDiagram
     participant Nextcloud as Nextcloud
 
     Note over Browser,Hub: 阶段一: 独立人类决策 (#174 /decisions/, 按任务绑定的 policy_version 执行)
-    Browser->>Hub: 当前/Phase 2 为 先确认(900s)->后审批(3600s); Phase 3 新策略为 先审批->后确认
+    Browser->>Hub: 当前/Phase 2 为 先确认(900s)->后审批(3600s)，Phase 3 新策略为 先审批->后确认
     Hub->>DB: 校验 CSRF / 职责分离 / payload_hash / 任务版本并落库
 
     Note over Browser,Hub: 阶段二: 等待后重新在线认证 (Hub 不持久化任何 Nextcloud 凭据)
@@ -237,10 +247,14 @@ sequenceDiagram
     Hub->>DB: recheck_execution (复核 ACL/策略版本/Grant/门禁未过期/SoD + 消费 web 确认 + 持久化调用意图)
     Hub->>DB: COMMIT 提交事务并释放数据库连接
 
-    alt 本地复核或 COMMIT 失败
-        DB-->>Hub: 回滚 (未提交发送意图)
+    alt 本地复核失败或已确认 COMMIT 明确失败 (事务回滚)
+        DB-->>Hub: 回滚 (确认未消费, 未提交发送意图)
         Hub->>Hub: 释放 access_token, 零上游发送, 返回稳定错误码
-    else COMMIT 成功 (随后脱离 DB 事务做单次发送)
+    else COMMIT 响应丢失或连接中断 (提交结果不明)
+        DB--xHub: 无法确认事务是否已提交及确认是否已消费
+        Hub->>Hub: 当前进程立即停止发送并释放 access_token (零上游发送)
+        Hub->>DB: 恢复连接后按 call_id 核对持久化调用意图与确认消费记录 (未查清前禁止重新派发)
+    else COMMIT 明确成功 (随后脱离 DB 事务做单次发送)
         Hub->>Nextcloud: POST /apps/mcp/ tools/call (confirm=true + plan_state, readonly=False, 零重试)
         alt 成功返回
             Nextcloud-->>Hub: 200 报告写入成功 (剥离 Set-Cookie)
@@ -327,7 +341,8 @@ sequenceDiagram
 | --- | --- | --- |
 | 用户取消授权 / `state` 重放或过期 / `flow` cookie 不符 | 否 | 拒绝请求，保持原待办状态不变，零上游调用 |
 | 令牌端点失败 / 429 / 节流（`x-nextcloud-bruteforce-throttled`） | 否 | 稳定错误码拒绝，**不自动重试**（防放大爆破节流） |
-| 本地复核 / `COMMIT` 提交失败（未发出上游请求） | 否 | 事务回滚，**零上游发送**，释放内存令牌 |
+| 本地复核失败 / 已确认 `COMMIT` 明确失败（事务回滚，未发出上游请求） | 否 | 事务确认回滚、确认未消费，**零上游发送**，释放内存令牌 |
+| **`COMMIT` 响应丢失或连接中断（提交结果不明）** | **上游无发送，但库内提交状态未知** | 当前进程立即停止并**零上游发送**、释放内存令牌；重连后按 `call_id` 核对持久化调用意图与确认消费记录，**未查清前禁止重新派发**（见 `TH-40-9`） |
 | **可证明未执行的明确前置拒绝**（如未知工具 `-32602`、权限/模块未发布、只读/预览调用业务拒绝） | **否**（仅限只读或具备明确未执行证明者） | 解析 MCP 结果层判定失败，禁止误判 HTTP 200 为成功 |
 | **已发送写调用返回 `isError=true` 或 JSON-RPC 错误（缺少无副作用证明）** | **未知**（可能已发生部分写入） | 按设计 §5.2 撤销 Grant、保留 `BOUND` 进入 `UNKNOWN` / `RECONCILING`、冻结冲突写入并人工对账，**严禁自动重放**（见 `TH-40-10`） |
 | 上游返回 `PlanChanged`（`requiresConfirmation=true`） | 否（明确零写入） | 旧任务转终态（`upstream_plan_changed`），旧确认已消费作废，须重新预览绑定 |
@@ -351,6 +366,7 @@ sequenceDiagram
 | TH-39-6 | 预览后篡改参数或 `plan_state` | `PENDING -> BOUND` / 写执行 | 校验 `intent_hash` 与 JCS `payload_hash` 全量一致 | 预览后修改路径/参数/`plan_state` 再提交绑定或执行 | 拒绝（`payload_hash_mismatch`），旧门禁不可复用 | 未实现（设计门槛） |
 | TH-39-7 | 过期 `handoff_id` / `state` / 确认或审批门禁 | 接力全流程 | 绑定前校验短时 TTL，发包前复核确认与审批有效期 | 推进时钟超过 `state_ttl` / `handoff` TTL / 确认 900s / 审批 3600s | 拒绝且不消费过期门禁、零上游发送 | 未实现（设计门槛） |
 | TH-39-8 | 重复提交 `PENDING -> BOUND`（不同任务或摘要） | 状态转换 | 原子条件更新；相同返回原记录，不同一律拒绝 | 并发提交相同 `handoff_id` 绑定两个不同 `payload_hash` | 仅首个成功，第二个拒绝 | 未实现（设计门槛） |
+| TH-39-9 | **浏览器等待授权期间 Hub Token 被撤销或 `handoff_id` 过期** | 回调后 / 工具调用前复核 | `initialize` 后、任何业务工具调用前重核待办、主体与实时 Hub 授权，并独立执行 PDP / Grant / 执行前复核 | 发起接力后、回调前撤销 Hub Token 或推进时钟过 `handoff` TTL，再完成 OAuth 回调 | 拒绝并立即释放 `access_token`，**业务工具调用次数为 0**，零 `BOUND` 绑定 | 未实现（设计门槛） |
 
 ### 5.2 TH-40：Hub 暂持上游令牌时被复用、泄漏或写结果失真
 
@@ -364,7 +380,7 @@ sequenceDiagram
 | TH-40-6 | 写请求失败自动重试放大 | 转发层 | `readonly=False` 严禁自动重试 | 模拟写调用 500/超时 | 恰好发送 1 次上游请求，进入 `UNKNOWN` | 未实现（设计门槛） |
 | TH-40-7 | 上游凭据进入后台 Worker / 任务表 | 调度边界 | 严禁写入 `tasks`、`outbox_events`、`worker` 上下文 | 提交绑定任务并检查序列化与 Worker 领取 | 数据库与 Worker 参数零上游凭据字段 | 未实现（设计门槛） |
 | TH-40-8 | 响应透传上游 `Set-Cookie` | 网关响应头 | 无条件剥离 `Set-Cookie`，仅保留必要 `WWW-Authenticate` | 模拟上游返回 `Set-Cookie` 与 401 挑战 | 返回给客户端无 `Set-Cookie`，401 保留 `WWW-Authenticate` | 未实现（设计门槛） |
-| TH-40-9 | 撤权后或提交失败后仍发起发送 | 派发复核 / 事务边界 | 发包前实时核验 + 先 `COMMIT` 再发包 | 撤权后再触发执行；注入 `COMMIT` 异常 | 拒绝发送，上游写请求次数为 0 | 未实现（设计门槛） |
+| TH-40-9 | 撤权、提交前失败或 `COMMIT` 响应丢失后仍发起发送或盲目重派 | 派发复核 / 事务边界 | 发包前实时核验 + 先 `COMMIT` 再发包 + 区分确认回滚与提交结果不明 | 分别模拟：(a) 撤权后再触发；(b) 提交前注入异常确认回滚；(c) 数据库已提交后断连丢失 `COMMIT` 响应 | (a)(b) 零发送且 (b) 确认未消费；(c) 当前进程零发送，重连后按 `call_id` 核对持久化意图与确认消费记录，未查清前拒绝重新派发 | 未实现（设计门槛） |
 | TH-40-10 | **部分写入后返回工具错误**（`isError=true` / JSON-RPC error） | 结果分类与对账 | 缺少明确未执行证明的写工具错误一律按 `UNKNOWN` 处理 | 模拟写工具在执行副作用后返回 HTTP 200 + `isError=true` 或 JSON-RPC error | 任务保留 `BOUND` 并进入 `UNKNOWN` / `RECONCILING`、撤销 Grant、冻结冲突写入、**严禁自动重放** | 未实现（设计门槛） |
 
 ## 6. 所有者审阅决策清单
