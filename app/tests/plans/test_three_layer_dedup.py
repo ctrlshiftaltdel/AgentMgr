@@ -1710,3 +1710,131 @@ def test_superseded_key_blocked_across_services_for_natural_and_generated_keys(
         )
     assert pre_b_claim.value.reason_code == "business_operation_conflict"
     session.rollback()
+
+
+def test_cross_service_replacement_reusing_parent_key_rejected_without_superseding_parent(
+    session: Session,
+) -> None:
+    """Finding 5035155192: replacement reusing parent's key must fail closed before superseding parent."""
+    org, _other_org, policy, svc_a, svc_b, _other_svc, _req1, req2, owner = _world(session)
+
+    cases = (
+        ("natural", "INV-REP-SAMEKEY-1", "draft.create"),
+        ("generated", None, "memo.create"),
+    )
+    for label, nat_id, action in cases:
+        content = {"amount": 320, "currency": "CNY", "case": label}
+        old_a = register_or_resolve_business_operation(
+            session,
+            company_id=org.company.id,
+            service_id=svc_a,
+            business_domain="finance",
+            action=action,
+            natural_id=nat_id,
+            business_content=content,
+        ).operation
+        session.commit()
+        assert old_a.status == "open"
+
+        # Service B tries to replace A while reusing A's exact business key.
+        with pytest.raises(PlanError) as same_key_exc:
+            register_or_resolve_business_operation(
+                session,
+                company_id=org.company.id,
+                service_id=svc_b,
+                business_domain="finance",
+                action=action,
+                explicit_operation_key=old_a.operation_key,
+                business_content=content,
+                parent_operation_id=old_a.id,
+                relation_kind="replacement",
+            )
+        assert same_key_exc.value.reason_code == "invalid_business_operation"
+        session.rollback()
+
+        if nat_id is not None:
+            with pytest.raises(PlanError) as same_nat_exc:
+                register_or_resolve_business_operation(
+                    session,
+                    company_id=org.company.id,
+                    service_id=svc_b,
+                    business_domain="finance",
+                    action=action,
+                    natural_id=nat_id,
+                    business_content=content,
+                    parent_operation_id=old_a.id,
+                    relation_kind="replacement",
+                )
+            assert same_nat_exc.value.reason_code == "invalid_business_operation"
+            session.rollback()
+
+        # Parent A MUST stay open and zero row may exist for B on A's key.
+        session.refresh(old_a)
+        assert old_a.status == "open"
+        assert old_a.active_writer_task_id is None
+        assert (
+            session.scalar(
+                select(BusinessOperation).where(
+                    BusinessOperation.company_id == org.company.id,
+                    BusinessOperation.service_id == svc_b,
+                    BusinessOperation.operation_key == old_a.operation_key,
+                )
+            )
+            is None
+        )
+
+        # Registering a legitimate replacement with a DISTINCT new key succeeds.
+        rep_nat = f"{nat_id}-V2" if nat_id is not None else None
+        rep_b_reg = register_or_resolve_business_operation(
+            session,
+            company_id=org.company.id,
+            service_id=svc_b,
+            business_domain="finance",
+            action=action,
+            natural_id=rep_nat,
+            business_content=content,
+            parent_operation_id=old_a.id,
+            relation_kind="replacement",
+        )
+        assert rep_b_reg.created is True
+        rep_b = rep_b_reg.operation
+        session.commit()
+
+        session.refresh(old_a)
+        assert old_a.status == "superseded"
+        assert rep_b.status == "open"
+
+        # Idempotent replay of the valid replacement stays intact.
+        rep_b_replay = register_or_resolve_business_operation(
+            session,
+            company_id=org.company.id,
+            service_id=svc_b,
+            business_domain="finance",
+            action=action,
+            natural_id=rep_nat,
+            explicit_operation_key=None if rep_nat is not None else rep_b.operation_key,
+            business_content=content,
+            parent_operation_id=old_a.id,
+            relation_kind="replacement",
+        )
+        assert rep_b_replay.created is False
+        assert rep_b_replay.operation.id == rep_b.id
+
+        # Service B's replacement claims its own writer slot cleanly.
+        rep_task = task_service.submit_task(
+            session,
+            requester=req2,
+            owner=owner,
+            executor=req2,
+            idempotency_key=f"idem_rep_samekey_ok_{label}",
+            goal=goal(summary=f"Distinct key replacement {label}"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_B_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=content,
+            business_operation_id=rep_b.id,
+            call_role="primary_write",
+        )
+        session.commit()
+        session.refresh(rep_b)
+        assert rep_b.status == "in_flight" and rep_b.active_writer_task_id == rep_task.task_id

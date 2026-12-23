@@ -787,6 +787,25 @@ def register_or_resolve_business_operation(
             and _matches_key(row, parent_op_key, parent_nat_key)
         ]
         if relation_kind == "replacement":
+            if (
+                operation_key == parent.operation_key
+                or (
+                    effective_natural_key is not None
+                    and parent.natural_business_key is not None
+                    and effective_natural_key == parent.natural_business_key
+                )
+                or _lock_key_for_op(operation_key, effective_natural_key)
+                == _lock_key_for_op(parent.operation_key, parent.natural_business_key)
+            ):
+                raise PlanError(
+                    "invalid_business_operation",
+                    "replacement operation must use a new business operation key distinct from its parent",
+                    context={
+                        "parent_operation_id": parent.operation_id,
+                        "operation_key": operation_key,
+                        "reason": "replacement_must_use_new_key",
+                    },
+                )
             if parent.status == "in_flight":
                 raise PlanError(
                     "business_operation_in_flight",
