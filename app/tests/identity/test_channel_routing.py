@@ -510,7 +510,6 @@ def admin_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
         follow_redirects=False,
     ) as test_client:
         yield test_client
-        yield test_client
 
 
 def test_admin_bind_sets_verified_at_and_enables_resolution(

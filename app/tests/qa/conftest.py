@@ -234,7 +234,6 @@ def admin_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
         follow_redirects=False,
     ) as test_client:
         yield test_client
-        yield test_client
 
 
 @pytest.fixture()
