@@ -31,6 +31,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -154,9 +155,121 @@ class EmployeeChannelBinding(TimestampMixin, Base):
     )
 
 
+class HubToken(Base):
+    """Hub Opaque Token：仅存 SHA-256 摘要与独立标识（P1C-1，Issue #160）。
+
+    表结构与迁移 ``0018_hub_tokens`` 一一对应：
+
+    * ``token_hash`` 是令牌明文的 SHA-256 十六进制小写摘要（64 位），全局唯一；
+      **明文从不落库**，本 ORM 对象只承载摘要与结构化绑定字段；
+    * ``company_id`` / ``employee_id`` / ``audience``（固定 ``'hub'``）/
+      ``scopes``（非空、去重、按字典序的 JSONB 字符串数组）显式绑定令牌归属；
+    * ``issued_by_employee_id`` / ``issued_at`` / ``expires_at`` 记录签发，
+      ``rotated_from_token_id`` 记录轮换来源（可空、唯一）；
+    * ``revoked_at`` / ``revocation_reason`` / ``revoked_by_employee_id`` 记录
+      单向撤销（三者由数据库 CHECK 与触发器约束：要么都未写，要么已写且不可再改）。
+
+    数据库层触发器拒绝任何 ``DELETE``、冻结身份 / 绑定 / 签发列、并保证撤销
+    只能写入一次；行在过期 / 撤销后永久保留，本模型不提供删除路径。
+    """
+
+    __tablename__ = "hub_tokens"
+
+    token_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=True
+    )
+    token_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    company_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    employee_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("employees.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    audience: Mapped[str] = mapped_column(Text, nullable=False)
+    scopes: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    issued_by_employee_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("employees.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    issued_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    rotated_from_token_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("hub_tokens.token_id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revocation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    revoked_by_employee_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("employees.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_hub_tokens_token_hash"),
+        UniqueConstraint(
+            "rotated_from_token_id",
+            name="uq_hub_tokens_rotated_from_token_id",
+        ),
+        CheckConstraint(
+            "token_hash ~ '^[a-f0-9]{64}$'",
+            name="token_hash_format",
+        ),
+        CheckConstraint("audience = 'hub'", name="audience_hub"),
+        CheckConstraint(
+            "jsonb_typeof(scopes) = 'array'",
+            name="scopes_array",
+        ),
+        CheckConstraint(
+            "NOT jsonb_path_exists(scopes, "
+            "'$[*] ? (@.type() != \"string\")')",
+            name="scopes_strings",
+        ),
+        CheckConstraint(
+            "jsonb_array_length(scopes) BETWEEN 1 AND 32",
+            name="scopes_count",
+        ),
+        CheckConstraint(
+            "expires_at > issued_at",
+            name="expires_after_issued",
+        ),
+        CheckConstraint(
+            "revocation_reason IS NULL OR "
+            "revocation_reason ~ '^[a-z][a-z0-9_]{0,63}$'",
+            name="revocation_reason_format",
+        ),
+        CheckConstraint(
+            "(revoked_at IS NULL) = (revocation_reason IS NULL)",
+            name="revocation_reason_paired",
+        ),
+        CheckConstraint(
+            "revoked_by_employee_id IS NULL OR revoked_at IS NOT NULL",
+            name="revoked_by_requires_revoked",
+        ),
+        Index("ix_hub_tokens_company_employee", "company_id", "employee_id"),
+        Index("ix_hub_tokens_company_id", "company_id"),
+        Index("ix_hub_tokens_employee_id", "employee_id"),
+        Index("ix_hub_tokens_issued_by_employee_id", "issued_by_employee_id"),
+        Index("ix_hub_tokens_revoked_by_employee_id", "revoked_by_employee_id"),
+    )
+
+
 __all__ = [
     "EmployeeChannelBinding",
     "EmployeeRole",
+    "HubToken",
     "Permission",
     "Role",
     "RolePermission",

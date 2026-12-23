@@ -49,12 +49,13 @@ from sqlalchemy.orm import Session  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-#: Every business table created by migrations ``0001``..``0017``, listed
+#: Every business table created by migrations ``0001``..``0018``, listed
 #: children first.  ``alembic_version`` is deliberately excluded -- it must
 #: survive a reset so the schema stays at head.  ``invoice_verifications``
 #: (0010) is not part of this reset: the modules that create verification rows
 #: clean them up per test (``app/tests/integrations`` and ``app/tests/api``).
 BUSINESS_TABLES: tuple[str, ...] = (
+    "hub_tokens",
     "dispatch_capability_companies",
     "dispatch_capabilities",
     "dispatch_service_companies",
