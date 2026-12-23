@@ -215,7 +215,9 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv(TOKEN_ENV, TEST_TOKEN)
     from app.api.app import create_app
 
-    with TestClient(create_app(), raise_server_exceptions=False) as test_client:
+    with TestClient(
+        create_app(), base_url="http://127.0.0.1:8000", raise_server_exceptions=False
+    ) as test_client:
         yield test_client
 
 
@@ -226,8 +228,12 @@ def admin_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     from app.api.app import create_app
 
     with TestClient(
-        create_app(), raise_server_exceptions=False, follow_redirects=False
+        create_app(),
+        base_url="http://127.0.0.1:8000",
+        raise_server_exceptions=False,
+        follow_redirects=False,
     ) as test_client:
+        yield test_client
         yield test_client
 
 

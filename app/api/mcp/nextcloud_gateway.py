@@ -122,6 +122,7 @@ from mcp_types import (
 )
 from pydantic import Field, TypeAdapter
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
@@ -175,6 +176,8 @@ from app.governance.principal import (
     GovernancePrincipal,
 )
 from app.identity.channel_routing import record_rejection_audit
+from app.identity.hub_tokens import hash_token
+from app.identity.models import HubToken
 from app.integrations.nextcloud import (
     NextcloudConfigError,
     NextcloudCredentials,
@@ -1113,11 +1116,13 @@ class NextcloudGateway:
         adapter: NextcloudMcpAdapter | None = None,
         clock: Callable[[], float] = time.monotonic,
         security_config: EntrySecurityConfig | None = None,
+        session_factory: Callable[[], Session] | None = None,
     ) -> None:
         self._adapter = adapter
         self._owns_adapter = adapter is None
         self._clock = clock
         self._security_config = security_config or load_entry_security_config("b2")
+        self._session_factory = session_factory
         self._fingerprint_secret = secrets.token_bytes(32)
         self._auth_guard = AuthFailureGuard(clock)
         self._call_quota = CallQuota(clock)
@@ -1211,6 +1216,24 @@ class NextcloudGateway:
             candidate.encode("utf-8"), configured.encode("utf-8")
         )
 
+    def _is_issued_hub_token(
+        self, session: Session, authorization: str | None
+    ) -> bool:
+        """Whether the Bearer token matches any stored Hub token digest.
+
+        Checks the stored ``hub_tokens.token_hash`` index without guessing by
+        token shape, rejecting active, revoked and expired Hub tokens alike
+        before any credential can reach the Nextcloud upstream (TH-37).
+        """
+        candidate = _extract_bearer(authorization)
+        if candidate is None:
+            return False
+        digest = hash_token(candidate)
+        matched = session.scalar(
+            select(HubToken.token_id).where(HubToken.token_hash == digest).limit(1)
+        )
+        return matched is not None
+
     def _failure_keys(
         self, client_addr: str | None, authorization: str | None
     ) -> tuple[str, str]:
@@ -1273,6 +1296,27 @@ class NextcloudGateway:
             await _respond_unauthorized(scope, receive, send, config, CODE_UNAUTHORIZED)
             return
 
+        session_factory = self._session_factory or SessionLocal
+        try:
+            with session_factory() as check_session:
+                is_hub_token = self._is_issued_hub_token(check_session, authorization)
+        except Exception as exc:  # noqa: BLE001 - fail closed without calling upstream
+            logger.error("nextcloud B2 hub-token refusal check failed: %s", type(exc).__name__)
+            await _respond(
+                scope,
+                receive,
+                send,
+                _ResponseOverride(500, "internal_error", "internal server error"),
+            )
+            return
+        if is_hub_token:
+            # Refuse any issued Hub Opaque Token (active, revoked or expired)
+            # locally by stored digest before touching the upstream adapter.
+            self._auth_guard.record_failure(source_keys, config)
+            self._record_identity_refusal()
+            await _respond_unauthorized(scope, receive, send, config, CODE_UNAUTHORIZED)
+            return
+
         try:
             adapter = self._require_adapter()
         except ServiceUnavailableError:
@@ -1287,7 +1331,7 @@ class NextcloudGateway:
             return
 
         try:
-            with SessionLocal() as session:
+            with session_factory() as session:
                 try:
                     actor = await resolve_actor_from_nextcloud(
                         session,
@@ -2058,10 +2102,14 @@ def build_nextcloud_gateway(
     adapter: NextcloudMcpAdapter | None = None,
     clock: Callable[[], float] = time.monotonic,
     security_config: EntrySecurityConfig | None = None,
+    session_factory: Callable[[], Session] | None = None,
 ) -> NextcloudGateway:
     """Build one gateway (one per application instance, like the B1 server)."""
     return NextcloudGateway(
-        adapter=adapter, clock=clock, security_config=security_config
+        adapter=adapter,
+        clock=clock,
+        security_config=security_config,
+        session_factory=session_factory,
     )
 
 
@@ -2081,6 +2129,7 @@ def create_b2_app(
     adapter: NextcloudMcpAdapter | None = None,
     clock: Callable[[], float] = time.monotonic,
     security_config: EntrySecurityConfig | None = None,
+    session_factory: Callable[[], Session] | None = None,
 ) -> Any:
     """Build the isolated B2 ASGI application (``/apps/mcp/`` + ``/health``)."""
     from contextlib import asynccontextmanager
@@ -2089,7 +2138,10 @@ def create_b2_app(
 
     config = security_config or load_entry_security_config("b2")
     gateway = build_nextcloud_gateway(
-        adapter=adapter, clock=clock, security_config=config
+        adapter=adapter,
+        clock=clock,
+        security_config=config,
+        session_factory=session_factory,
     )
 
     @asynccontextmanager

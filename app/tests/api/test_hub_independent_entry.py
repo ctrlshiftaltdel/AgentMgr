@@ -36,8 +36,9 @@ from app.dispatch.catalog import (
     verify_capability,
     verify_service,
 )
+from datetime import UTC, datetime, timedelta
 from app.identity.authorization import Principal
-from app.identity.hub_tokens import issue_token
+from app.identity.hub_tokens import issue_token, revoke_token
 from app.identity.models import EmployeeRole, Role
 from app.tests.conftest import (
     alembic_config,
@@ -419,12 +420,35 @@ async def test_hub_token_rejected_on_isolated_b2_app(
     engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     co_a, _co_b, admin_a, emp_a, _svc_a, _svc_b = _seed_hub_world(session)
-    hub_tok = issue_token(
+    admin_principal = Principal(employee_id=admin_a.id, company_id=co_a.id)
+    active_tok = issue_token(
         session,
-        principal=Principal(employee_id=admin_a.id, company_id=co_a.id),
+        principal=admin_principal,
         employee_id=emp_a.id,
         scopes=("hub.read",),
         ttl=3600,
+    )
+    revoked_tok = issue_token(
+        session,
+        principal=admin_principal,
+        employee_id=emp_a.id,
+        scopes=("hub.read",),
+        ttl=3600,
+    )
+    revoke_token(
+        session,
+        principal=admin_principal,
+        token_id=revoked_tok.token_id,
+        reason="security_test",
+    )
+    past = datetime.now(UTC) - timedelta(hours=2)
+    expired_tok = issue_token(
+        session,
+        principal=admin_principal,
+        employee_id=emp_a.id,
+        scopes=("hub.read",),
+        ttl=60,
+        now=past,
     )
     session.commit()
 
@@ -433,8 +457,12 @@ async def test_hub_token_rejected_on_isolated_b2_app(
         "https://nextcloud.example/apps/mcp/.well-known/oauth-protected-resource",
     )
 
-    class _RejectingAdapter:
+    class _CountingRejectingAdapter:
+        def __init__(self) -> None:
+            self.verify_calls = 0
+
         async def verify_identity(self, *_a, **_kw):
+            self.verify_calls += 1
             from app.integrations.nextcloud import NextcloudUpstreamError
 
             raise NextcloudUpstreamError("upstream_unauthorized", status=401)
@@ -442,23 +470,141 @@ async def test_hub_token_rejected_on_isolated_b2_app(
         async def aclose(self) -> None:
             return None
 
-    b2_app = nextcloud_gateway.create_b2_app(adapter=_RejectingAdapter())
+    adapter = _CountingRejectingAdapter()
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    b2_app = nextcloud_gateway.create_b2_app(adapter=adapter, session_factory=factory)
     async with b2_app.router.lifespan_context(b2_app):
+        # Active, revoked AND expired Hub Opaque Tokens must ALL be refused
+        # locally by stored digest with zero calls to the upstream adapter.
+        for idx, tok in enumerate((active_tok, revoked_tok, expired_tok), start=1):
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=b2_app, client=(f"203.0.113.{20 + idx}", 1234)),
+                base_url=B2_BASE,
+            ) as client:
+                res = await client.post(
+                    "/apps/mcp/",
+                    json=INIT_BODY,
+                    headers={
+                        **JSON_HEADERS,
+                        "Authorization": f"Bearer {tok.plaintext_token}",
+                    },
+                )
+                assert res.status_code == 401
+        assert adapter.verify_calls == 0
+
+        # Non-Hub resource credential must still reach upstream verification.
         async with httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=b2_app, client=("203.0.113.20", 1234)),
+            transport=httpx2.ASGITransport(app=b2_app, client=("203.0.113.30", 1234)),
             base_url=B2_BASE,
         ) as client:
-            res = await client.post(
+            normal_res = await client.post(
                 "/apps/mcp/",
                 json=INIT_BODY,
                 headers={
                     **JSON_HEADERS,
-                    "Authorization": f"Bearer {hub_tok.plaintext_token}",
+                    "Authorization": "Bearer non-hub-nextcloud-credential",
                 },
             )
-            assert res.status_code == 401
-            # Hub token must never leak into audits.
-            all_audits = " ".join(
-                json.dumps(ev.details or {}) for ev in session.scalars(select(AuditEvent))
+            assert normal_res.status_code == 401
+        assert adapter.verify_calls == 1
+
+    # No Hub token plaintext may ever leak into audits.
+    all_audits = " ".join(
+        json.dumps(ev.details or {}) for ev in session.scalars(select(AuditEvent))
+    )
+    for tok in (active_tok, revoked_tok, expired_tok):
+        assert tok.plaintext_token not in all_audits
+
+
+@pytest.mark.anyio
+async def test_b1_factory_enforces_entry_security_and_trusted_proxy_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    b1_host = "b1.example.internal"
+    trusted_proxy_ip = "198.51.100.10"
+    untrusted_peer_ip = "203.0.113.99"
+    b1_token = "b1-entry-security-test-token"
+    monkeypatch.setenv("AJAIMGR_B1_ALLOWED_HOSTS", b1_host)
+    monkeypatch.setenv("AJAIMGR_B1_ALLOWED_ORIGINS", f"https://{b1_host}")
+    monkeypatch.setenv("AJAIMGR_B1_TRUSTED_PROXIES", f"{trusted_proxy_ip}/32")
+    monkeypatch.setenv("AJAIMGR_INTERNAL_TOKEN", b1_token)
+
+    b1_app = create_app()
+    b1_base = f"http://{b1_host}"
+    async with b1_app.router.lifespan_context(b1_app):
+        # Untrusted peer: cross-surface Host, bad Origin, confusing paths,
+        # spoofed proxy headers, AND direct /mcp/ without proxy headers.
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=b1_app, client=(untrusted_peer_ip, 5000)),
+            base_url=b1_base,
+            follow_redirects=False,
+        ) as untrusted:
+            assert (
+                await untrusted.get("/health", headers={"Host": "127.0.0.1:8100"})
+            ).status_code == 421
+            assert (
+                await untrusted.post("/mcp/", headers={"Host": "hub.example.internal"})
+            ).status_code == 421
+            assert (
+                await untrusted.get("/health", headers={"Origin": "https://hub.example.internal"})
+            ).status_code == 403
+            assert (await untrusted.get("/health//")).status_code == 400
+            assert (await untrusted.post("/mcp//")).status_code == 400
+            assert (
+                await untrusted.get("/health", headers={"X-Forwarded-For": "203.0.113.5"})
+            ).status_code == 403
+            direct_mcp = await untrusted.post(
+                "/mcp/",
+                json=INIT_BODY,
+                headers={
+                    **JSON_HEADERS,
+                    "Authorization": f"Bearer {b1_token}",
+                    "X-Employee-Id": "1",
+                },
             )
-            assert hub_tok.plaintext_token not in all_audits
+            assert direct_mcp.status_code == 403
+            assert direct_mcp.json()["error"]["code"] == "untrusted_proxy_context"
+
+        # Trusted proxy peer: /mcp/ exposes all 8 governance.* tools and
+        # legacy /admin/governance/oauth/callback stays mounted without 3xx.
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=b1_app, client=(trusted_proxy_ip, 5001)),
+            base_url=b1_base,
+            follow_redirects=False,
+        ) as trusted:
+            proxy_headers = {
+                **JSON_HEADERS,
+                "Authorization": f"Bearer {b1_token}",
+                "X-Forwarded-For": "203.0.113.5",
+                "X-Forwarded-Host": b1_host,
+            }
+            init_res = await trusted.post("/mcp/", json=INIT_BODY, headers=proxy_headers)
+            assert init_res.status_code == 200, init_res.text
+            tools_res = await trusted.post(
+                "/mcp/",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                headers=proxy_headers,
+            )
+            assert tools_res.status_code == 200, tools_res.text
+            if "text/event-stream" in tools_res.headers.get("content-type", ""):
+                data_lines = [
+                    line[len("data:") :].strip()
+                    for line in tools_res.text.splitlines()
+                    if line.startswith("data:") and line[len("data:") :].strip()
+                ]
+                assert data_lines, tools_res.text
+                tools_payload = json.loads(data_lines[-1])
+            else:
+                tools_payload = tools_res.json()
+            tool_names = {t["name"] for t in tools_payload["result"]["tools"]}
+            assert len(tool_names) == 8
+            assert all(name.startswith("governance.") for name in tool_names)
+
+            cb_res = await trusted.get(
+                "/admin/governance/oauth/callback",
+                headers={
+                    "X-Forwarded-For": "203.0.113.5",
+                    "X-Forwarded-Host": b1_host,
+                },
+            )
+            assert cb_res.status_code not in {301, 302, 303, 307, 308, 404}

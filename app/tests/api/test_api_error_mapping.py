@@ -102,7 +102,7 @@ def test_storage_error_maps_to_400_without_leak() -> None:
     def _boom() -> None:
         raise PathTraversalError("..%2f escape attempt")
 
-    with TestClient(app) as test_client:
+    with TestClient(app, base_url="http://127.0.0.1:8000") as test_client:
         response = test_client.get("/__boom_storage")
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "bad_request"
@@ -120,7 +120,9 @@ def test_unexpected_error_returns_generic_500_without_leak() -> None:
             "psycopg failed on postgresql://user:secret@localhost/db Traceback SELECT 1"
         )
 
-    with TestClient(app, raise_server_exceptions=False) as test_client:
+    with TestClient(
+        app, base_url="http://127.0.0.1:8000", raise_server_exceptions=False
+    ) as test_client:
         response = test_client.get("/__boom_internal")
     assert response.status_code == 500
     assert response.json()["error"]["code"] == "internal_error"

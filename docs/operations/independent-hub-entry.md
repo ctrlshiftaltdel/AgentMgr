@@ -11,8 +11,9 @@
 | **B2（可选 Nextcloud）** | `app.api.mcp.nextcloud_gateway:b2_asgi_app`（factory） | `127.0.0.1:8200` | `/apps/mcp/`、`/health`、`/health/` | `AJAIMGR_ENABLE_NEXTCLOUD_B2=true`、`AJAIMGR_B2_ALLOWED_HOSTS`、`AJAIMGR_B2_ALLOWED_ORIGINS`、`AJAIMGR_B2_TRUSTED_PROXIES` | Nextcloud 上游逐请求回验（**默认关闭**） |
 
 > **关键约束**：
-> - `app.api.app:create_app()`（B1）默认**不构造、不挂载** B2。
+> - `app.api.app:create_app()`（B1）默认**不构造、不挂载** B2，且在全部 B1 路由（`/health`、`/health/db`、`/claims`、`/governance/...`、`/admin/...`、`/mcp/`）外层挂载 `EntrySecurityMiddleware`；B1 `/mcp/` 在内部令牌与员工头解析前还会校验直接对端是否属于 `AJAIMGR_B1_TRUSTED_PROXIES`（未配置时仅允许回环地址）。
 > - `app.api.hub_app:create_hub_app()`（Hub）**不构造、不挂载** B1 或 B2，无 `/admin/`、无 `/claims/`、无 `/governance/`、无 `/apps/mcp/`、无 `/health/db`。
+> - B2 在调用 Nextcloud 上游回验前，先按 `hub_tokens.token_hash` 本地拒绝一切已签发的 Hub Opaque Token（含有效、已撤销与已过期记录），确保 Hub 凭据绝不出域至资源端。
 > - `P1H-1` 阶段 Hub 仅发布只读发现工具（`hub.services.list`、`hub.capabilities.search`），不开放写入工具。
 
 ## 2. 进程启动示例（systemd / uvicorn 占位符模板）

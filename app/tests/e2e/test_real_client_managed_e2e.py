@@ -439,6 +439,7 @@ def test_real_mcp_client_reads_managed_artifact_result(
 
     token = E2E_INTERNAL_TOKEN
     monkeypatch.setenv("AJAIMGR_INTERNAL_TOKEN", token)
+    monkeypatch.setenv("AJAIMGR_B1_ALLOWED_HOSTS", "127.0.0.1:*")
     from app.api.app import create_app
 
     app = create_app()
