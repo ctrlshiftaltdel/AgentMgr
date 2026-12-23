@@ -17,6 +17,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Line endings and whitespace check
+        run: |
+          # Tracked text files must be stored with LF only (.gitattributes).
+          if git ls-files --eol | grep -E '^i/(crlf|mixed)'; then
+            echo "::error::CRLF or mixed line endings in the tracked text files listed above"
+            exit 1
+          fi
+          # The change itself must not add trailing whitespace or conflict markers.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --check "origin/${{ github.base_ref }}...HEAD"
+          else
+            before="${{ github.event.before }}"
+            git rev-parse --verify --quiet "$before^{commit}" || before=HEAD^
+            git diff --check "$before" HEAD
+          fi
       - name: Privacy scanner unit tests
         run: python3 -m unittest discover -s tests -p 'test_check_privacy.py' -v
       - name: Scan repository content and history

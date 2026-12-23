@@ -1,0 +1,2 @@
+# Text files are stored and checked out with LF on every platform (Issue #176).
+* text=auto eol=lf
