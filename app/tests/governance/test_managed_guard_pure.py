@@ -6,13 +6,51 @@ import pytest
 
 import app.runtime as legacy_runtime
 from app.governance.errors import GovernanceError
+from app.governance import managed_guard
 from app.governance.managed_guard import (
     LEGACY_RUNTIME_FREEZE_ADR,
     LEGACY_RUNTIME_TRACK_FROZEN,
     assert_no_managed_downgrade_for_decision,
     catalog_service_proves_managed_equivalence,
+    check_no_managed_downgrade,
 )
 from app.tasks import execution as legacy_execution
+
+
+def test_check_no_managed_downgrade_fails_closed_when_policy_inactive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(managed_guard, "get_active", lambda *args, **kwargs: None)
+
+    with pytest.raises(GovernanceError) as retired_err:
+        check_no_managed_downgrade(
+            object(),  # type: ignore[arg-type]
+            company_id=1,
+            capability="managed.task@1.0.0",
+            policy_version="1.0.0",
+            decision_id=None,
+            service_driver_kind="mcp_streamable_http",
+        )
+    assert retired_err.value.reason_code == "policy_version_invalid"
+    assert (
+        retired_err.value.context.get("reason")
+        == "managed_guard_policy_not_active"
+    )
+
+    with pytest.raises(GovernanceError) as missing_err:
+        check_no_managed_downgrade(
+            object(),  # type: ignore[arg-type]
+            company_id=1,
+            capability="managed.task@1.0.0",
+            policy_version=None,
+            decision_id=None,
+            service_driver_kind="mcp_streamable_http",
+        )
+    assert missing_err.value.reason_code == "policy_unavailable"
+    assert (
+        missing_err.value.context.get("reason")
+        == "managed_guard_policy_not_active"
+    )
 
 
 def test_freeze_markers_are_enabled() -> None:

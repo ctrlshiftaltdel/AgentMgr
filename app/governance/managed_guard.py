@@ -137,12 +137,23 @@ def check_no_managed_downgrade(
     policy_row = get_active(
         session, policy_set_id, policy_version, company_id=company_id
     )
-    if policy_row is not None:
-        policy = parse_policy_document(policy_row.document)
-        rule = policy.rule_for(capability)
-        rule_requires_managed = bool(
-            rule is not None and rule.requires_managed_execution
+    if policy_row is None:
+        raise GovernanceError(
+            "policy_version_invalid"
+            if policy_version is not None
+            else "policy_unavailable",
+            context={
+                "reason": "managed_guard_policy_not_active",
+                "policy_set_id": policy_set_id,
+                "policy_version": policy_version,
+                "capability": capability,
+            },
         )
+    policy = parse_policy_document(policy_row.document)
+    rule = policy.rule_for(capability)
+    rule_requires_managed = bool(
+        rule is not None and rule.requires_managed_execution
+    )
 
     dec_type: str | None = None
     dec_mode: str | None = None

@@ -669,3 +669,104 @@ def test_worker_claim_skips_inconsistent_downgraded_task(
     )
     assert claimed is None
     assert datetime.now(UTC) is not None
+
+
+def test_check_no_managed_downgrade_rejects_retired_policy_version_without_decision(
+    session: Session, org: Org
+) -> None:
+    policy_set_id = "polset_p1b3_retired_ver"
+    v1_rules = copy.deepcopy(DEFAULT_RULES)
+    for rule in v1_rules:
+        if rule["capability"] == MANAGED_CAPABILITY:
+            rule["requires_managed_execution"] = False
+    _publish_policy_version(
+        session,
+        org,
+        policy_set_id=policy_set_id,
+        version="1.0.0",
+        rules=v1_rules,
+    )
+    v2_rules = copy.deepcopy(DEFAULT_RULES)
+    for rule in v2_rules:
+        if rule["capability"] == MANAGED_CAPABILITY:
+            rule["requires_managed_execution"] = True
+    _publish_policy_version(
+        session,
+        org,
+        policy_set_id=policy_set_id,
+        version="2.0.0",
+        rules=v2_rules,
+    )
+
+    with pytest.raises(GovernanceError) as exc_info:
+        check_no_managed_downgrade(
+            session,
+            company_id=org.company.id,
+            capability=MANAGED_CAPABILITY,
+            policy_set_id=policy_set_id,
+            policy_version="1.0.0",
+            decision_id=None,
+            service_driver_kind="mcp_streamable_http",
+        )
+    assert exc_info.value.reason_code == "policy_version_invalid"
+    assert (
+        exc_info.value.context.get("reason")
+        == "managed_guard_policy_not_active"
+    )
+
+
+def test_worker_claim_window_not_starved_by_inconsistent_managed_row(
+    session: Session, org: Org, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy, _contract = _setup_managed_world(session, org)
+    _publish_mcp_capability(
+        session,
+        company_id=org.company.id,
+        approver_employee_id=org.admin.id,
+        service_key="svc_advisory_read_180",
+        capability="expense.read@1.0.0",
+    )
+    identity = make_service_identity(session, owner=org.admin)
+    service = resolve_service_principal(session, identity.id)
+    requester = resolve_employee_principal(session, employee_id=org.employee.id)
+    owner = resolve_employee_principal(session, employee_id=org.manager.id)
+
+    bad_task = task_service.submit_task(
+        session,
+        requester=requester,
+        owner=owner,
+        executor=service,
+        idempotency_key="idem_worker_starve_bad",
+        goal=goal(summary="Older inconsistent managed row"),
+        resource_scope=scope(),
+        requested_capabilities=[MANAGED_CAPABILITY],
+        policy_set_id=policy.policy_set_id,
+        execution_mode="managed_execution",
+        runtime_capabilities_verified=True,
+    )
+    bad_task.execution_mode = "advisory"
+    assert bad_task.decision_type == "managed_execution_required"
+
+    good_task = task_service.submit_task(
+        session,
+        requester=requester,
+        owner=owner,
+        executor=requester,
+        idempotency_key="idem_worker_starve_good",
+        goal=goal(summary="Newer valid advisory row"),
+        resource_scope=scope(),
+        requested_capabilities=["expense.read@1.0.0"],
+        policy_set_id=policy.policy_set_id,
+        execution_mode="advisory",
+    )
+    session.flush()
+    monkeypatch.setattr(worker, "CLAIM_SCAN_LIMIT", 1)
+
+    claimed = worker.claim_task(
+        session,
+        worker_id="worker-advisory-window",
+        actor=requester,
+        execution_mode="advisory",
+    )
+    assert claimed is not None
+    assert claimed.task.task_id == good_task.task_id
