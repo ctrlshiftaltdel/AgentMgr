@@ -42,6 +42,7 @@ generated JSON Schema.  That is a pin-specific workaround: the project pins
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -56,6 +57,11 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api.deps import _configured_token, _extract_bearer
+from app.api.entry_security import (
+    B1_LEGACY_ALLOWED_HOSTS_ENV,
+    EntrySecurityConfig,
+    load_entry_security_config,
+)
 from app.api.errors import ApiError, error_body
 from app.api.rest import operations
 from app.api.rest.errors import to_api_error
@@ -78,12 +84,7 @@ logger = logging.getLogger(__name__)
 
 #: Comma-separated ``host:port`` patterns accepted in the HTTP ``Host`` header.
 #: Unset or blank keeps the loopback-only default.
-MCP_ALLOWED_HOSTS_ENV = "AJAIMGR_MCP_ALLOWED_HOSTS"
-_DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = (
-    "127.0.0.1:*",
-    "localhost:*",
-    "[::1]:*",
-)
+MCP_ALLOWED_HOSTS_ENV = B1_LEGACY_ALLOWED_HOSTS_ENV
 
 _CAPABILITY = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*@[0-9]+\.[0-9]+\.[0-9]+$"
 _TASK_ID = r"^task_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
@@ -583,51 +584,69 @@ def build_mcp_server() -> MCPServer:
 
 
 def _transport_security_settings() -> TransportSecuritySettings:
-    """DNS-rebinding/Origin policy for the mounted MCP transport.
+    """DNS-rebinding/Origin policy for the B1 mounted MCP transport.
 
-    Loopback-only by default.  Operators that front the endpoint with a trusted
-    gateway can extend the allowed ``Host`` values without disabling the
-    protection.  Origins are derived for both ``http`` and ``https`` so a
-    browser-based client behind TLS is still validated.
+    Delegates to :func:`app.api.entry_security.load_entry_security_config` with
+    surface ``"b1"`` so B1 never shares defaults with Hub or B2.
     """
-    raw = os.environ.get(MCP_ALLOWED_HOSTS_ENV)
-    if raw is None or not raw.strip():
-        hosts = list(_DEFAULT_ALLOWED_HOSTS)
-    else:
-        hosts = [part.strip() for part in raw.split(",") if part.strip()]
-        if not hosts:
-            hosts = list(_DEFAULT_ALLOWED_HOSTS)
-    origins = [
-        f"{scheme}://{host}"
-        for host in hosts
-        for scheme in ("http", "https")
-    ]
-    return TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=hosts,
-        allowed_origins=origins,
-    )
+    return load_entry_security_config("b1").to_mcp_transport_security()
+
+
+def _peer_allowed_for_b1_mcp(
+    peer_host: str | None, config: EntrySecurityConfig
+) -> bool:
+    """Verify the direct peer allowed to reach B1 ``/mcp/`` (ADR-012).
+
+    When ``AJAIMGR_B1_TRUSTED_PROXIES`` is configured, only peers inside those
+    CIDRs are permitted (failing closed for untrusted peers and synthetic
+    non-IP peers).  When unset, only loopback peers (and Starlette's
+    in-process ``testclient``) are permitted.
+    """
+    if config.trusted_proxies:
+        return config.peer_is_trusted_proxy(peer_host)
+    if peer_host == "testclient":
+        return True
+    if not peer_host:
+        return False
+    try:
+        return ipaddress.ip_address(peer_host).is_loopback
+    except ValueError:
+        return False
 
 
 class _MCPBearerAuth:
-    """Transport-level bearer check for the mounted MCP ASGI app.
+    """Transport-level bearer and peer check for the mounted B1 MCP ASGI app.
 
     Tool calls already re-verify the internal token, but ``initialize``,
     ``tools/list`` and session creation happen before any tool runs.  This
-    wrapper keeps the endpoint from being reachable with a shared credential
-    that untrusted remote clients could simply be given.  It reuses the exact
-    token extraction/comparison from ``app.api.deps`` so there is one auth
-    definition.
+    wrapper enforces the direct-peer proxy context (ADR-012) and rejects
+    missing/invalid bearer tokens before the SDK or internal identity
+    resolution sees the request.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self, app: ASGIApp, *, security_config: EntrySecurityConfig | None = None
+    ) -> None:
         self.app = app
+        self._security_config = security_config or load_entry_security_config("b1")
 
     async def __call__(
         self, scope: Scope, receive: Receive, send: Send
     ) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        peer_host = client[0] if isinstance(client, tuple) and client else None
+        if not _peer_allowed_for_b1_mcp(peer_host, self._security_config):
+            response = JSONResponse(
+                status_code=403,
+                content=error_body(
+                    "untrusted_proxy_context", "untrusted proxy context"
+                ),
+            )
+            await response(scope, receive, send)
             return
 
         token = _configured_token()
@@ -653,13 +672,19 @@ class _MCPBearerAuth:
         await self.app(scope, receive, send)
 
 
-def mount_mcp(app, server: MCPServer) -> None:
+def mount_mcp(
+    app,
+    server: MCPServer,
+    *,
+    security_config: EntrySecurityConfig | None = None,
+) -> None:
     """Mount the stateless Streamable HTTP transport at ``/mcp/`` on ``app``."""
+    config = security_config or load_entry_security_config("b1")
     mcp_app = server.streamable_http_app(
         streamable_http_path="/",
         # Tool-only surface: every call carries its own trusted headers, so no
         # session affinity or sticky worker routing is required.
         stateless_http=True,
-        transport_security=_transport_security_settings(),
+        transport_security=config.to_mcp_transport_security(),
     )
-    app.mount("/mcp", _MCPBearerAuth(mcp_app))
+    app.mount("/mcp", _MCPBearerAuth(mcp_app, security_config=config))

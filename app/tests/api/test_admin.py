@@ -51,7 +51,9 @@ def admin_client(api_token: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[Te
     monkeypatch.setenv(TOKEN_ENV, api_token)
     from app.api.app import create_app
 
-    with TestClient(create_app(), follow_redirects=False) as test_client:
+    with TestClient(
+        create_app(), base_url="http://127.0.0.1:8000", follow_redirects=False
+    ) as test_client:
         yield test_client
 
 
@@ -610,7 +612,10 @@ def test_denial_audit_write_failure_still_returns_403(
 
     denials_before = len(_audit_events(engine, action="admin.deny"))
     with TestClient(
-        create_app(), follow_redirects=False, raise_server_exceptions=False
+        create_app(),
+        base_url="http://127.0.0.1:8000",
+        follow_redirects=False,
+        raise_server_exceptions=False,
     ) as test_client:
         cookie = _login(test_client, world.claimant.employee_no)
         # Patch only after a successful login so the denial path is what fails.

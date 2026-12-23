@@ -195,5 +195,5 @@ def client() -> TestClient:
     from app.api.app import create_app
 
     app = create_app()
-    with TestClient(app) as test_client:
+    with TestClient(app, base_url="http://127.0.0.1:8000") as test_client:
         yield test_client

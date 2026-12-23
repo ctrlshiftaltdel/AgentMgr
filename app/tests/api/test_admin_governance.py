@@ -589,6 +589,7 @@ def harness(gov_db: Engine, monkeypatch: pytest.MonkeyPatch):
     for name in _ALWAYS_CLEAN_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AJAIMGR_INTERNAL_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("AJAIMGR_B1_ALLOWED_HOSTS", "agentmgr.example")
     monkeypatch.setenv("AJAIMGR_IDENTITY_HASH_SALT", IDENTITY_SALT)
     token_endpoint = FakeTokenEndpoint()
     adapter = StubAdapter(uid="")
@@ -1716,6 +1717,7 @@ def test_missing_or_invalid_configuration_fails_closed_with_stable_error(
 ) -> None:
     task_id, confirmation_id = _confirm_task(gov_db, world, key="no_config")
     monkeypatch.setenv("AJAIMGR_INTERNAL_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("AJAIMGR_B1_ALLOWED_HOSTS", "agentmgr.example")
     for name in _ALWAYS_CLEAN_ENV:
         monkeypatch.delenv(name, raising=False)
     from app.api.app import create_app
