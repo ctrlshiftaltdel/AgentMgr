@@ -739,6 +739,16 @@ def register_or_resolve_business_operation(
         elif row.key_origin == "natural" and effective_key_origin != "natural":
             effective_key_origin = "natural"
 
+        if row.status in {"superseded", "compensated"}:
+            raise PlanError(
+                "business_operation_conflict",
+                f"business operation key is already {row.status} on another service",
+                context={
+                    "operation_id": row.operation_id,
+                    "service_id": row.service_id,
+                    "status": row.status,
+                },
+            )
         if row.status not in _CONFLICT_CHECK_STATUSES:
             continue
         if row.operation_fingerprint != fingerprint:
@@ -818,6 +828,12 @@ def register_or_resolve_business_operation(
                     raise PlanError(
                         "business_operation_already_succeeded",
                         "cannot replace an operation whose same-key write already succeeded",
+                        context={"parent_operation_id": sib.operation_id},
+                    )
+                if sib.status in {"superseded", "compensated"}:
+                    raise PlanError(
+                        "business_operation_conflict",
+                        f"cannot replace an operation whose same-key write is already {sib.status}",
                         context={"parent_operation_id": sib.operation_id},
                     )
             # Atomically close parent write eligibility in the same transaction
@@ -1072,6 +1088,16 @@ def claim_operation_writer(
 
         # Cross-service natural-key single-writer enforcement.
         for sibling in siblings:
+            if sibling.status in {"superseded", "compensated"}:
+                raise PlanError(
+                    "business_operation_conflict",
+                    f"business operation key is already {sibling.status} on another service",
+                    context={
+                        "operation_id": sibling.operation_id,
+                        "service_id": sibling.service_id,
+                        "status": sibling.status,
+                    },
+                )
             if sibling.status not in _CONFLICT_CHECK_STATUSES:
                 continue
             if sibling.operation_fingerprint != operation.operation_fingerprint:

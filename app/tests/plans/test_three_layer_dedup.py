@@ -1509,3 +1509,204 @@ def test_concurrent_compensation_replay_and_submit_no_deadlock(
     assert errors == [], errors
     assert any(item == "replay:False" for item in outcomes), outcomes
     assert any(item.startswith("submit:") for item in outcomes), outcomes
+
+
+def test_superseded_key_blocked_across_services_for_natural_and_generated_keys(
+    session: Session,
+) -> None:
+    """Finding 5034943979: superseded keys stay closed across all services (natural & generated)."""
+    org, _other_org, policy, svc_a, svc_b, _other_svc, req1, req2, owner = _world(session)
+
+    cases = (
+        ("natural", "INV-SUP-XSVC-1", "draft.create"),
+        ("generated", None, "memo.create"),
+    )
+    for label, nat_id, action in cases:
+        old_content = {"amount": 250, "currency": "CNY", "case": label}
+        rep_content = {"amount": 275, "currency": "CNY", "case": label}
+        old_a = register_or_resolve_business_operation(
+            session,
+            company_id=org.company.id,
+            service_id=svc_a,
+            business_domain="finance",
+            action=action,
+            natural_id=nat_id,
+            business_content=old_content,
+        ).operation
+        rep_a = register_or_resolve_business_operation(
+            session,
+            company_id=org.company.id,
+            service_id=svc_a,
+            business_domain="finance",
+            action=action,
+            natural_id=f"{nat_id}-V2" if nat_id else None,
+            business_content=rep_content,
+            parent_operation_id=old_a.id,
+            relation_kind="replacement",
+        ).operation
+        session.commit()
+        session.refresh(old_a)
+        assert old_a.status == "superseded"
+
+        rep_task = task_service.submit_task(
+            session,
+            requester=req1,
+            owner=owner,
+            executor=req1,
+            idempotency_key=f"idem_sup_xsvc_rep_{label}",
+            goal=goal(summary=f"Replacement writer {label}"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_A_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=rep_content,
+            business_operation_id=rep_a.id,
+            call_role="primary_write",
+        )
+        session.commit()
+        session.refresh(rep_a)
+        assert rep_a.status == "in_flight" and rep_a.active_writer_task_id == rep_task.task_id
+
+        # Service B tries to register old_a's superseded key for the first time.
+        with pytest.raises(PlanError) as reg_exc:
+            register_or_resolve_business_operation(
+                session,
+                company_id=org.company.id,
+                service_id=svc_b,
+                business_domain="finance",
+                action=action,
+                explicit_operation_key=old_a.operation_key,
+                business_content=old_content,
+            )
+        assert reg_exc.value.reason_code == "business_operation_conflict"
+        session.rollback()
+
+        if nat_id is not None:
+            with pytest.raises(PlanError) as nat_exc:
+                register_or_resolve_business_operation(
+                    session,
+                    company_id=org.company.id,
+                    service_id=svc_b,
+                    business_domain="finance",
+                    action=action,
+                    natural_id=nat_id,
+                    business_content=old_content,
+                )
+            assert nat_exc.value.reason_code == "business_operation_conflict"
+            session.rollback()
+
+        # No row may have been created on service B for the superseded old key.
+        assert (
+            session.scalar(
+                select(BusinessOperation).where(
+                    BusinessOperation.company_id == org.company.id,
+                    BusinessOperation.service_id == svc_b,
+                    BusinessOperation.operation_key == old_a.operation_key,
+                )
+            )
+            is None
+        )
+
+        # Direct classify_necessity check for service B also blocks superseded keys.
+        nec = task_service.classify_necessity(
+            session,
+            requester=req2,
+            goal=goal(summary=f"Service B check {label}"),
+            operation_key=old_a.operation_key,
+            operation_fingerprint=old_a.operation_fingerprint,
+            call_role="primary_write",
+            service_id=svc_b,
+            natural_business_key=old_a.natural_business_key,
+        )
+        assert nec.outcome == task_service.NecessityDecision.DUPLICATE
+        assert nec.reason_code == "task_idempotency_conflict"
+
+        # Replacement replay stays idempotent and remains the sole in_flight writer.
+        rep_replay = register_or_resolve_business_operation(
+            session,
+            company_id=org.company.id,
+            service_id=svc_a,
+            business_domain="finance",
+            action=action,
+            natural_id=f"{nat_id}-V2" if nat_id else None,
+            explicit_operation_key=None if nat_id else rep_a.operation_key,
+            business_content=rep_content,
+            parent_operation_id=old_a.id,
+            relation_kind="replacement",
+        )
+        assert rep_replay.created is False
+        assert rep_replay.operation.id == rep_a.id
+        session.refresh(rep_a)
+        assert rep_a.status == "in_flight" and rep_a.active_writer_task_id == rep_task.task_id
+
+    # Defense-in-depth: pre-existing sibling on service B cannot claim writer
+    # once service A's row on the same key is marked superseded.
+    pre_content = {"amount": 180, "currency": "CNY"}
+    pre_a = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_a,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-SUP-PRE-1",
+        business_content=pre_content,
+    ).operation
+    pre_b = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc_b,
+        business_domain="finance",
+        action="draft.create",
+        natural_id="INV-SUP-PRE-1",
+        business_content=pre_content,
+    ).operation
+    pre_task_a = task_service.submit_task(
+        session,
+        requester=req1,
+        owner=owner,
+        executor=req1,
+        idempotency_key="idem_sup_pre_a",
+        goal=goal(summary="Pre-existing A"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_WRITE],
+        policy_set_id=policy.policy_set_id,
+        payload=pre_content,
+        business_operation_id=pre_a.id,
+        call_role="primary_write",
+    )
+    release_operation_writer(
+        session,
+        company_id=org.company.id,
+        operation_id=pre_a.id,
+        task_id=pre_task_a.task_id,
+        outcome_status="superseded",
+    )
+    session.commit()
+
+    with pytest.raises(TaskError) as pre_b_submit:
+        task_service.submit_task(
+            session,
+            requester=req2,
+            owner=owner,
+            executor=req2,
+            idempotency_key="idem_sup_pre_b",
+            goal=goal(summary="Pre-existing B after A superseded"),
+            resource_scope=scope(),
+            requested_capabilities=[SVC_B_WRITE],
+            policy_set_id=policy.policy_set_id,
+            payload=pre_content,
+            business_operation_id=pre_b.id,
+            call_role="primary_write",
+        )
+    assert pre_b_submit.value.reason_code == "task_idempotency_conflict"
+    session.rollback()
+
+    with pytest.raises(PlanError) as pre_b_claim:
+        claim_operation_writer(
+            session,
+            company_id=org.company.id,
+            operation_id=pre_b.id,
+            task_id=pre_task_a.task_id,
+            call_role="primary_write",
+        )
+    assert pre_b_claim.value.reason_code == "business_operation_conflict"
+    session.rollback()

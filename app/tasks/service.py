@@ -1964,11 +1964,6 @@ def classify_necessity(
         )
         check_side_effects = call_role is None or call_role in SIDE_EFFECT_CALL_ROLES
         for op_row in op_rows:
-            is_target = (
-                operation_key is not None
-                and op_row.operation_key == operation_key
-                and (service_id is None or op_row.service_id == service_id)
-            )
             if (
                 operation_fingerprint is not None
                 and op_row.status in {"open", "in_flight", "unknown", "succeeded"}
@@ -1995,7 +1990,7 @@ def classify_necessity(
                         existing_task_id=op_row.active_writer_task_id,
                         reason_code="task_duplicate",
                     )
-                if is_target and op_row.status in {"superseded", "compensated"}:
+                if op_row.status in {"superseded", "compensated"}:
                     return NecessityResult(
                         NecessityDecision.DUPLICATE,
                         existing_task_id=op_row.active_writer_task_id,
