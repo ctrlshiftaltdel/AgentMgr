@@ -65,6 +65,24 @@ from app.identity.models import EmployeeChannelBinding
 from app.security.approval.identity import channel_identity_ref_for_binding
 from app.tasks import priority as scheduling
 from app.tasks import verification
+from app.tasks.auth_source import (
+    HUB_AUTH_RESULT_KEY,
+    AuthorizationHaltReport,
+    auth_source_identity,
+    derive_required_auth_scopes,
+    extract_task_auth_source,
+    halt_tasks_for_revoked_token,
+    halt_tasks_for_unbound_channel,
+    is_task_auth_source_live,
+    load_task_with_locked_auth_source,
+    lock_auth_source_row,
+    normalize_task_auth_source,
+    peek_task_auth_source_unlocked,
+    reauthorize_task_auth_source,
+    resolve_required_auth_scopes,
+    try_lock_auth_source_row,
+    verify_locked_auth_source,
+)
 from app.tasks.contracts import (
     bind_task_contract,
     resolve_capability_contract,
@@ -119,6 +137,7 @@ PARTICIPANT_PRINCIPAL_ATTRIBUTES: tuple[str, ...] = (
 __all__ = [
     "APPROVAL_MAX_TTL_SECONDS",
     "APPROVAL_TTL_SECONDS",
+    "AuthorizationHaltReport",
     "CONFIRMATION_MAX_TTL_SECONDS",
     "CONFIRMATION_TTL_SECONDS",
     "DEFAULT_LEASE_SECONDS",
@@ -141,8 +160,11 @@ __all__ = [
     "escalate_task",
     "evidence_unavailable",
     "fail_task",
+    "halt_tasks_for_revoked_token",
+    "halt_tasks_for_unbound_channel",
     "mark_running",
     "provide_clarification",
+    "reauthorize_task_auth_source",
     "recheck_execution",
     "reconcile_task",
     "record_approval",
@@ -2025,6 +2047,8 @@ def submit_task(
     client_task_ref: str | None = None,
     correlation_id: str | None = None,
     runtime_capabilities_verified: bool = False,
+    auth_source: Mapping[str, Any] | None = None,
+    required_auth_scopes: Sequence[str] | None = None,
     now: datetime | None = None,
 ) -> Task:
     """Create, evaluate and (when admissible) queue one task.
@@ -2303,6 +2327,47 @@ def submit_task(
     contract = resolve_capability_contract(
         session, company_id=company_id, capability=primary_capability
     )
+    normalized_auth_source: dict[str, Any] | None = None
+    if auth_source is not None:
+        if execution_mode == "managed_execution":
+            raise TaskError(
+                "unsupported_execution_mode",
+                "hub-authorized tasks cannot use the frozen legacy managed_execution runtime track",
+                context={
+                    "reason": "hub_auth_legacy_managed_track_forbidden",
+                    "execution_mode": execution_mode,
+                },
+            )
+        derived_required = resolve_required_auth_scopes(
+            session,
+            company_id=company_id,
+            capabilities=capabilities,
+            explicit_required_scopes=required_auth_scopes,
+        )
+        normalized_auth_source = normalize_task_auth_source(
+            auth_source,
+            required_scopes=derived_required,
+            scope_ceiling=auth_source.get("scopes"),
+        )
+        locked_auth_row = lock_auth_source_row(session, normalized_auth_source)
+        auth_now = now or _utcnow()
+        verify_locked_auth_source(
+            session,
+            task_company_id=company_id,
+            task_requester_employee_id=requester.employee_id,
+            auth_source=normalized_auth_source,
+            locked_row=locked_auth_row,
+            required_scopes=derived_required,
+            now=auth_now,
+        )
+
+    initial_result: dict[str, Any] = {
+        "runtime_capabilities_verified": runtime_capabilities_verified,
+        "inputs_satisfied": True,
+    }
+    if normalized_auth_source is not None:
+        initial_result[HUB_AUTH_RESULT_KEY] = normalized_auth_source
+        initial_result["authorization_status"] = "active"
 
     task = Task(
         company_id=company_id,
@@ -2351,10 +2416,7 @@ def submit_task(
         ),
         created_at=timestamp,
         updated_at=timestamp,
-        result={
-            "runtime_capabilities_verified": runtime_capabilities_verified,
-            "inputs_satisfied": True,
-        },
+        result=initial_result,
     )
     bind_task_contract(task, contract)
     completeness, incomplete_reason = _record_completeness(task)
@@ -2902,6 +2964,21 @@ def _issue_grant_and_queue(
             "required_input_missing",
             "a persisted decision is required before queueing",
             context={"field": "decision_id"},
+        )
+    auth_live, auth_reason = is_task_auth_source_live(session, task, now=now)
+    if not auth_live:
+        task.result = {
+            **dict(task.result or {}),
+            "authorization_status": "awaiting_authorization",
+            "authorization_revoked_reason": auth_reason or "revoked",
+        }
+        _escalate_after_queue_rejection(
+            session, task, actor, reason_code="identity_unverified", now=now
+        )
+        raise TaskError(
+            "identity_unverified",
+            "task authorization source is no longer valid",
+            context={"reason": auth_reason or "revoked"},
         )
     contract = resolve_task_contract(session, task)
     decision_constraints = (record.document or {}).get("constraints") or {}
@@ -3486,10 +3563,12 @@ def start_attempt(
     ``boundary`` is an optional pass-through into the task event payload and
     audit details (e.g. ``b2_pep``); omitting it keeps the previous behaviour.
     """
-    timestamp = now or _utcnow()
     boundary_fields = _boundary_fields(boundary)
     _require_actor(actor)
-    task = _load_task(session, task_id, for_update=True)
+    task = load_task_with_locked_auth_source(
+        session, task_id=task_id, now=now
+    )
+    timestamp = now or _utcnow()
     _require_execution_producer(session, actor, task, operation="start_attempt")
     if is_terminal(task.state):
         _reject_terminal(
@@ -4819,6 +4898,13 @@ def _fresh_retry_decision(
             "capability_not_granted",
             "the task has no capability to re-evaluate",
             context={"field": "requested_capabilities"},
+        )
+    auth_live, auth_reason = is_task_auth_source_live(session, task, now=now)
+    if not auth_live:
+        raise TaskError(
+            "identity_unverified",
+            "task authorization source is no longer valid",
+            context={"reason": auth_reason or "revoked"},
         )
     contract = resolve_task_contract(session, task, capability=capability)
     executor = resolve_principal(
@@ -7535,9 +7621,11 @@ def recheck_execution(
     confirmation is consumed at most once, in the same transaction as the
     successful enforcement.
     """
-    timestamp = now or _utcnow()
     _require_actor(actor)
-    task = _load_task(session, task_id, for_update=True)
+    task = load_task_with_locked_auth_source(
+        session, task_id=task_id, now=now
+    )
+    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
