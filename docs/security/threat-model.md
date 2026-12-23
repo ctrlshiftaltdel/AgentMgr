@@ -1,5 +1,7 @@
 # 威胁模型（Phase 0，v1.0.0）
 
+> [独立入口决策 ADR-012](../architecture/ADR-012-independent-hub-entry.md)（#163）调整部署范围。统一客户端入口为 `https://<agentmgr-host>/mcp`。下文同源拓扑和同机要求仅适用于历史 B2 兼容方案，原 #117 上线指令暂停。保留逐调用治理与直连阻断要求，生产变更另行授权。
+
 - 状态：Phase 0 冻结候选；**除 `docs/security/managed-execution-boundary.md` 记录的合成基座证据外，本文件不声称任何缓解已实现或已实测**
 - 契约版本：1.0.0（尚未冻结发布的候选版本）
 - 关联：Issue #77、[ADR-001](../architecture/ADR-001-product-boundary.md)、[governance-decision](../contracts/governance-decision.schema.json)、[task-envelope](../contracts/task-envelope.schema.json)、[execution-grant](../contracts/execution-grant.schema.json)、[runtime-adapter](../contracts/runtime-adapter.md)、[task-state-machine](../architecture/task-state-machine.md)、[ADR-011](../architecture/ADR-011-nextcloud-governed-resource-access.md)（TH-31…TH-36，2026-12-19 Issue #122 合入）

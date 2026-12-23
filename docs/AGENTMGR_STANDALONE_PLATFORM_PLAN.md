@@ -1,5 +1,7 @@
 # AgentMgr：独立 Agent 治理与企业决策服务
 
+> 本文保留早期平台规格。目标架构以 [Hub 演进设计](HUB_EVOLUTION_DESIGN.md) 和[独立入口决策 ADR-012](architecture/ADR-012-independent-hub-entry.md)为准。
+
 - 版本：v1.0（架构基线草案，须经 Phase 0 冻结）
 - 用途：可由全新仓库独立采用的产品与实施规格
 - 推荐起步技术栈：Python 3.13、FastAPI、Pydantic、PostgreSQL、SQLAlchemy、Alembic；远程 MCP 使用官方 Python SDK 的稳定版本

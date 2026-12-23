@@ -1,9 +1,11 @@
 # Nextcloud B2 网关部署单元与运行手册
 
+> [独立入口决策 ADR-012](../architecture/ADR-012-independent-hub-entry.md)（#163）调整部署范围。统一客户端入口为 `https://<agentmgr-host>/mcp`。下文同源拓扑和同机要求仅适用于历史 B2 兼容方案，原 #117 上线指令暂停。保留逐调用治理与直连阻断要求，生产变更另行授权。
+
 - 状态：**模板与运行手册**（Issue #116，Epic #106）。本任务**只交付模板与手册，不执行任何部署**；宿主上的实际变更（反向代理切换、直连阻断）属于 Issue #117，需要所有者另行授权与时间窗；基线配置属于 Issue #118。
 - 关联：[ADR-011](../architecture/ADR-011-nextcloud-governed-resource-access.md)（§3.1、§3.6、§3.8、§3.9、§3.10、§3.11）、[Nextcloud 接入与绑定文档](../integrations/resources/nextcloud.md)、[W3-38 实测报告](../research/W3-38-nextcloud-mcp-spike.md)、[威胁模型](../security/threat-model.md)（TH-31…TH-36）、[微信 Bridge 运行手册](./wechat-bridge.md)（通知投递 Worker）。
 - 交付物：[`ops/nextcloud/ajaimgr-nextcloud-gateway.service`](../../ops/nextcloud/ajaimgr-nextcloud-gateway.service)、[`ops/nextcloud/nextcloud-gateway.env.example`](../../ops/nextcloud/nextcloud-gateway.env.example)、[`ops/nextcloud/preflight.py`](../../ops/nextcloud/preflight.py)、[`ops/nextcloud/verify_templates.py`](../../ops/nextcloud/verify_templates.py)、[`ops/nextcloud/README.md`](../../ops/nextcloud/README.md)。
-- 部署位置（所有者已确定，2026-12-20）：**AgentMgr 部署在 Nextcloud 宿主上（同机）**。只监听宿主回环地址，由宿主反向代理把 MCP 协议端点转到它；AgentMgr 自身不对公网接口暴露。
+- 原 B2 模板部署位置（2026-12-20）：**AgentMgr 部署在 Nextcloud 宿主上（同机）**。只监听宿主回环地址，由宿主反向代理把 MCP 协议端点转到它；AgentMgr 自身不对公网接口暴露。
 - 占位符约定（本文只写占位符，不写真实地址、账号或凭据）：
   - `<nextcloud-url>`：Nextcloud 公网基址（含 scheme），例如 `https://<nextcloud-host>`；
   - `<nextcloud-host>`：客户端可见的 Nextcloud Host（不含 scheme、路径与端口）；

@@ -1,8 +1,10 @@
 # 项目章程 — AgentMgr 独立 Agent 治理与企业决策服务
 
+> [独立入口决策 ADR-012](architecture/ADR-012-independent-hub-entry.md)。AgentMgr 拥有独立身份、地址和治理权。所有业务模块可替换，单模块故障不得阻断无关服务。MCP、REST 和渠道共用治理与证据链。
+
 - 版本：v2.0（架构定位修订草案）
 - 日期：2026-10-20（v2.0 架构定位修订草案）
-- 来源：`docs/archive/LEGACY_EXPENSE_PLAN.md`（历史归档文档，不再修改）；架构目标以 docs/AGENTMGR_STANDALONE_PLATFORM_PLAN.md 为准
+- 来源：`docs/archive/LEGACY_EXPENSE_PLAN.md`（历史归档文档，不再修改）；架构目标以 [Hub 顶层设计](HUB_EVOLUTION_DESIGN.md)为准
 - 状态：架构目标按项目所有者 2026-10-20 的新方向修订；本版本包含尚待 Phase 0 冻结的治理服务方案，现有业务模块与财务导出边界继续有效
 
 ## v1.1 变更摘要（2026-10-17 所有者决定）

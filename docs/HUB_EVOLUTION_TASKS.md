@@ -1,8 +1,8 @@
 # AgentMgr 演进实施任务清单（Phase 0 – Phase 5）
 
-- 设计基线：[HUB_EVOLUTION_DESIGN.md](HUB_EVOLUTION_DESIGN.md)（版本 2.2 · 2026-12-21）
+- 设计基线：[HUB_EVOLUTION_DESIGN.md](HUB_EVOLUTION_DESIGN.md)（版本 3.0 · 2026-12-23）
 - 适用范围：从工程基线清理到可选自然语言入口的全周期拆解与依赖排期
-- 状态：Phase 0 已完成（2026-12-22）——P0-2 由 PR #137 合并；P0-3 Ruleset 已移除 `kit-validate` 必需检查，`app-tests` 与 `privacy-scan` 保留；P0-4 由 PR #139（Issue #138）合并；收口报告见 Issue #138。Phase 1–5 待启动（执行前须以最新 `origin/main` 与实际开放 PR/Issue 复核）
+- 状态：Phase 0 已完成（2026-12-22）——P0-2 由 PR #137 合并；P0-3 Ruleset 已移除 `kit-validate` 必需检查，`app-tests` 与 `privacy-scan` 保留；P0-4 由 PR #139（Issue #138）合并；收口报告见 Issue #138。截至 main `28a8136`，Phase 1A（#152、#153、#155）、P1B-1/2（#158、#162）、P1C-1（#161）已合并。下文保留已交付项的原验收条件，后续从 P1C-2 #164 与 P1B-3 #165 并行推进（执行前须以最新 `origin/main` 与实际开放 PR/Issue 复核）
 
 ## 通用执行纪律（适用于全部阶段）
 
@@ -24,7 +24,14 @@ flowchart LR
     P1A --> P1C["Phase 1C Hub身份与令牌"]
     P1B --> P1D["Phase 1D 三层键与防重"]
     P1C --> P1D
-    P1D --> P2["Phase 2 单步执行与恢复"]
+    P1C --> H1["P1H-1 独立入口"]
+    H1 --> H2["P1H-2 注册与发现"]
+    P1B --> H2
+    H2 --> H3["P1H-3 内部闭环"]
+    P1D --> H3
+    H3 --> H4["P1H-4 可选资源验证"]
+    H4 -.-> LIVE["另批试点 #117 → #118 → #119"]
+    H3 --> P2["Phase 2 单步执行与恢复"]
     P2 --> P3["Phase 3 门禁、页面与Outbox"]
     P3 --> P4["Phase 4 跨系统计划与在线接力"]
     P4 --> P5["Phase 5 可选自然语言入口"]
@@ -91,7 +98,7 @@ flowchart LR
 
 ---
 
-## Phase 1 · 基础可信底座（1A → 1B / 1C → 1D）
+## Phase 1 · 基础可信底座（1A → 1B / 1C → 1D 与 1H）
 
 > `P1A-1` 合并后，`1B` 与 `1C` 路径互不重叠，可按需并行；`1D` 依赖 `1B-1` 的能力契约规范化规则。
 
@@ -122,16 +129,38 @@ flowchart LR
 
 | 编号 | 目标与关键动作 | 主要路径 | 依赖 | 核心验收点 |
 | --- | --- | --- | --- | --- |
-| `P1D-1` | 新增 `requests` 与 `business_operations` 表（按 `(company_id, service_id, operation_key)` 唯一 + `operation_fingerprint`），落地请求键 / 业务键 / 任务目标三层键与 `classify_necessity` 兼容 | `app/plans/`、`app/tasks/service.py`、`migrations/` | `P1A-1`, `P1B-1` | 迁移可回滚；无自然标识时生成持久化业务键；跨期与调用角色不误撞 |
+| `P1D-1` | 新增 `requests` 与 `business_operations` 表（按 `(company_id, service_id, operation_key)` 唯一 + `operation_fingerprint`），落地请求键 / 业务键 / 任务目标三层键与 `classify_necessity` 兼容 | `app/plans/`、`app/tasks/service.py`、`migrations/` | `P1C-2`, `P1B-3` | 迁移可回滚；无自然标识时生成持久化业务键；跨期与调用角色不误撞 |
 | `P1D-2` | 覆盖同键同内容去重、同键异内容冲突、跨渠道重复、跨期新单、改版与补偿测试，以及旧 B1/B2 兼容与历史证据可读回归 | `app/tests/` | `P1D-1` | 业务内容冲突被拒绝；旧 B1/B2 接口语义及历史记录可读 |
 
 ---
+
+### Phase 1H · 独立入口与第二个服务
+
+按 [ADR-012](architecture/ADR-012-independent-hub-entry.md) 隔离身份。P1D-1 #168、P1D-2 #169 与入口建设并行。每项独立 PR，暂不改变生产路由。
+
+| 编号与议题 | 实施范围 | 前置 | 验收 |
+| --- | --- | --- | --- |
+| P1H-1 #166 | API、装配、部署模板及测试 | P1C-2 | 独立主机可启动与发现。拒绝资源令牌、伪造代理头和跨域请求。尾斜杠不切换身份，B1 八工具保持兼容 |
+| P1H-2 #167 | dispatch 契约、注册表、装配、工具发现与测试 | P1H-1、P1B-3 | 按组织及权限过滤，停用后旧工具调用被拒。无具体模块配置可启动 |
+| P1H-3 #170 | 内部报销适配样例、应用服务及契约测试 | P1H-2、P1D-2 | 无资源账号完成受控单步提交、审批、查询、取消及审计。用已有任务路径验证，不提前启用新后台派发 |
+| P1H-4 #171 | Nextcloud 连接器、集成、受信页面及测试 | P1H-3 | 在线重认证、ACL、预览绑定、重放拒绝。禁用或故障时重跑内部闭环。授权不可验证则关闭该能力 |
+
+#106 的真实环境路径为 #171 → #117 防绕行与试点切换 → #118 所有者扩围 → #119 真实验收。旧同源生产切换暂停。核心 Phase 2 从 #170 推进，涉及 Nextcloud 新接力的用例另依赖 #171，不能用替身关闭 #119。
+
+### 并行质量治理（#172）
+
+#132 至 #161 合并后，核心风险集中在任务服务、B2 网关及连接器。以行为契约和故障隔离作为验收依据。以下各项单独建实施议题，避免与同路径功能并行修改。
+
+- Q1 先覆盖提交、责任、审批、执行、恢复与结果验证，再逐项提取任务服务实现。保留入口签名、事务与锁序。
+- Q2 分离 B2 协议、资源认证和调用。自动检查核心层不得新增具体连接器导入，装配层显式注册，既有依赖逐项清退。
+- Q3 独立处理 LF 和新增空白检查，行尾规范与业务提交分开，核对忽略行尾差异后的语义变化。
+- Q4 在 CI 覆盖无配置、禁用、断连、跨企业、撤权与身份串用矩阵。每阶段交付核对主干 SHA、设计、Issue 和真实验证状态。
 
 ## Phase 2 – Phase 5 与独立收尾
 
 | 阶段 | 编号 | 交付范围 | 前置依赖 | 核心验收点 |
 | --- | --- | --- | --- | --- |
-| **Phase 2 · 单步执行与恢复** | `P2-1` | `app/dispatch/` 统一连接器接口 + 可插拔财务测试替身 + 复用既有 Nextcloud B2 基线 | Phase 1A–1D | B1 继续拒绝多能力提交；替身与真实环境证据分开记录 |
+| **Phase 2 · 单步执行与恢复** | `P2-1` | 扩展 P1H-2 连接器执行契约 + 可插拔财务测试替身 + 复用既有 Nextcloud B2 基线 | Phase 1A–1D、P1H-3 | B1 继续拒绝多能力提交；替身与真实环境证据分开记录 |
 | | `P2-2` | 贯通后台与在线（`claim_specific_task`）的 `TaskLease` + fencing token 全链路校验（`start_attempt`、`recheck_execution`、`record_attempt_result`、`complete_task`、`reconcile_task` 及租约恢复）；后台轮询隔离在线任务 | `P2-1` | 无授权零写入；后台不领取在线任务；旧代次拒写结果及释放新租约 |
 | | `P2-3` | 落地 T55→T65 每尝试副作用证据契约（`NONE` / `PRESENT` / `UNKNOWN`）与恢复并发测试（区分 `attempt=0` T71、`attempt>=1` T55→T65 与已消费确认不自动重排） | `P2-2` | 符合设计 §7.1 T55/T65 与失联迟到回写用例 |
 | **Phase 3 · 门禁、页面与 Outbox** | `P3-1` | 按策略版本切换“先审批、后确认”：同步修订 ADR-011、PDP 门禁顺序、状态机 v1.1.0（新增受守卫 `queued → awaiting_confirmation` 转换与 `task_events` `CHECK` 迁移） | Phase 2 | 新旧任务各按绑定顺序执行；审批后确认过期可安全重签而不误 `deny` |

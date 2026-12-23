@@ -1,5 +1,7 @@
 # Nextcloud 受治理资源接入（Epic #106 / ADR-011）
 
+> [独立入口决策 ADR-012](../../architecture/ADR-012-independent-hub-entry.md)（#163）调整部署范围。统一客户端入口为 `https://<agentmgr-host>/mcp`。下文同源拓扑和同机要求仅适用于历史 B2 兼容方案，原 #117 上线指令暂停。保留逐调用治理与直连阻断要求，生产变更另行授权。
+
 - 状态：身份来源（Issue #110）已实现；治理面（#112）、目录与策略（#111）、受信页面（#114）、部署（#116/#117/#118）待后续任务追加。
 - 依据：[ADR-011](../../architecture/ADR-011-nextcloud-governed-resource-access.md)（Accepted）、[契约文档](../../contracts/nextcloud-governed-resource.md)、实测报告 `docs/research/W3-38-nextcloud-mcp-spike.md`。
 - 占位符约定：`<nextcloud-url>`（Nextcloud 宿主地址）、`<agentmgr-host>`（本服务地址）。本文不出现任何真实地址、账号或凭据。
