@@ -1904,15 +1904,21 @@ def classify_necessity(
     goal: Mapping[str, Any] | None,
     provided_inputs: Sequence[str] | None = None,
     goal_hash: str | None = None,
+    operation_key: str | None = None,
+    operation_fingerprint: str | None = None,
+    call_role: str | None = None,
+    service_id: int | None = None,
 ) -> NecessityResult:
     """Classify a submission before creating anything.
 
     * ``missing_input``      -- the goal declares required inputs that were not
                                 supplied (or the goal itself is incomplete);
     * ``already_satisfied``  -- the same requester already has a ``succeeded``
-                                task with an identical goal;
+                                task with an identical goal (or a succeeded
+                                primary write on the same business operation);
     * ``duplicate``          -- the same requester already has a live task with
-                                an identical goal;
+                                an identical goal (or an active/unknown/conflicting
+                                business operation);
     * ``new``                -- safe to create.
     """
     inputs = {str(item) for item in (provided_inputs or ())}
@@ -1932,6 +1938,41 @@ def classify_necessity(
             missing_inputs=missing,
             reason_code="required_input_missing",
         )
+    if operation_key is not None and requester.company_id is not None:
+        from app.plans.models import BusinessOperation
+
+        op_stmt = select(BusinessOperation).where(
+            BusinessOperation.company_id == requester.company_id,
+            BusinessOperation.operation_key == operation_key,
+        )
+        if service_id is not None:
+            op_stmt = op_stmt.where(BusinessOperation.service_id == service_id)
+        for op_row in session.scalars(op_stmt).all():
+            if (
+                operation_fingerprint is not None
+                and op_row.operation_fingerprint != operation_fingerprint
+            ):
+                return NecessityResult(
+                    NecessityDecision.DUPLICATE,
+                    existing_task_id=op_row.active_writer_task_id,
+                    reason_code="task_idempotency_conflict",
+                )
+            if call_role in (None, "primary_write"):
+                if op_row.status == "succeeded":
+                    return NecessityResult(
+                        NecessityDecision.ALREADY_SATISFIED,
+                        existing_task_id=op_row.active_writer_task_id,
+                        reason_code="task_already_satisfied",
+                    )
+                if (
+                    op_row.status in {"in_flight", "unknown"}
+                    or op_row.active_writer_task_id is not None
+                ):
+                    return NecessityResult(
+                        NecessityDecision.DUPLICATE,
+                        existing_task_id=op_row.active_writer_task_id,
+                        reason_code="task_duplicate",
+                    )
     fingerprint = goal_hash or payload_hash(normalized_goal)
 
     succeeded = session.scalar(
@@ -2049,6 +2090,12 @@ def submit_task(
     runtime_capabilities_verified: bool = False,
     auth_source: Mapping[str, Any] | None = None,
     required_auth_scopes: Sequence[str] | None = None,
+    request_record_id: int | None = None,
+    business_operation_id: int | None = None,
+    call_role: str | None = None,
+    target_object_version: str | None = None,
+    verification_target: str | None = None,
+    verification_round: int | None = None,
     now: datetime | None = None,
 ) -> Task:
     """Create, evaluate and (when admissible) queue one task.
@@ -2230,6 +2277,55 @@ def submit_task(
         )
     company_id = next(iter(participant_companies))
 
+    # Layer-2 business-operation locking MUST happen before AuthorizationSource
+    # and Task locks (global DAG: BusinessOperation -> AuthorizationSource ->
+    # Task -> TaskLease).
+    locked_operation = None
+    effective_call_role: str | None = None
+    if business_operation_id is not None:
+        from app.plans.errors import PlanError
+        from app.plans.keys import build_layered_task_goal
+        from app.plans.models import BusinessOperation
+
+        locked_operation = session.scalar(
+            select(BusinessOperation)
+            .where(BusinessOperation.id == business_operation_id)
+            .with_for_update()
+        )
+        if locked_operation is None:
+            raise TaskError(
+                "required_input_missing",
+                "business operation not found",
+                context={"field": "business_operation_id"},
+            )
+        if locked_operation.company_id != company_id:
+            raise TaskError(
+                "identity_unverified",
+                "business operation belongs to a different company",
+                context={
+                    "field": "business_operation_id",
+                    "reason": "business_operation_company_mismatch",
+                },
+            )
+        effective_call_role = call_role or "primary_write"
+        try:
+            normalized_goal = build_layered_task_goal(
+                base_goal=normalized_goal,
+                operation_key=locked_operation.operation_key,
+                operation_fingerprint=locked_operation.operation_fingerprint,
+                call_role=effective_call_role,
+                target_object_version=target_object_version,
+                verification_target=verification_target,
+                verification_round=verification_round,
+            )
+        except PlanError as exc:
+            raise TaskError(
+                "required_input_missing",
+                str(exc),
+                context={"reason": exc.reason_code, **exc.context},
+            ) from exc
+        goal_hash = payload_hash(normalized_goal)
+
     execution_payload = dict(
         payload
         if payload is not None
@@ -2303,6 +2399,18 @@ def submit_task(
         goal=normalized_goal,
         provided_inputs=provided_inputs,
         goal_hash=goal_hash,
+        operation_key=(
+            locked_operation.operation_key if locked_operation is not None else None
+        ),
+        operation_fingerprint=(
+            locked_operation.operation_fingerprint
+            if locked_operation is not None
+            else None
+        ),
+        call_role=effective_call_role,
+        service_id=(
+            locked_operation.service_id if locked_operation is not None else None
+        ),
     )
     if necessity.outcome == NecessityDecision.MISSING_INPUT:
         raise TaskError(
@@ -2317,8 +2425,13 @@ def submit_task(
             context={"existing_task_id": necessity.existing_task_id},
         )
     if necessity.outcome == NecessityDecision.DUPLICATE:
+        duplicate_code = (
+            "task_idempotency_conflict"
+            if necessity.reason_code == "task_idempotency_conflict"
+            else "task_duplicate"
+        )
         raise TaskError(
-            "task_duplicate",
+            duplicate_code,
             "an equivalent task is already in flight",
             context={"existing_task_id": necessity.existing_task_id},
         )
@@ -2474,6 +2587,29 @@ def submit_task(
                 context={"existing_task_id": duplicate},
             ) from None
         raise
+
+    if locked_operation is not None and effective_call_role is not None:
+        from app.plans.errors import PlanError
+        from app.plans.service import claim_operation_writer
+
+        try:
+            claim_operation_writer(
+                session,
+                company_id=company_id,
+                operation_id=locked_operation.id,
+                task_id=task.task_id,
+                call_role=effective_call_role,
+                request_id=request_record_id,
+                target_object_version=target_object_version,
+                verification_round=verification_round,
+                now=timestamp,
+            )
+        except PlanError as exc:
+            raise TaskError(
+                "task_duplicate",
+                str(exc),
+                context={"reason": exc.reason_code, **exc.context},
+            ) from exc
 
     ctx = _base_context(session, task, requester, now=timestamp)
     _perform_transition(

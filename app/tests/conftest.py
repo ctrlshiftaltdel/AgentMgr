@@ -55,6 +55,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 #: (0010) is not part of this reset: the modules that create verification rows
 #: clean them up per test (``app/tests/integrations`` and ``app/tests/api``).
 BUSINESS_TABLES: tuple[str, ...] = (
+    "business_operation_tasks",
+    "business_operations",
+    "requests",
     "hub_tokens",
     "dispatch_capability_companies",
     "dispatch_capabilities",
