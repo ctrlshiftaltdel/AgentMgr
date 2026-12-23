@@ -248,12 +248,12 @@ def test_migration_0019_immutability_and_delete_triggers(test_db_url: str) -> No
                     "execution_mode, resource_scope, requested_capabilities, "
                     "policy_set_id, state, payload, payload_hash) "
                     "VALUES (:cid, 'task_trig_0002', 'idem_task_trig_2', "
-                    "'sha256:' || repeat('c', 64), 'sha256:' || repeat('d', 64), "
+                    "'sha256:' || repeat('1', 64), 'sha256:' || repeat('2', 64), "
                     "'corr_trig_0002', 'prin_trig_0001', :eid, 'prin_trig_0001', :eid, "
-                    "'active', 'prin_trig_0001', 'prin_trig_0001', 'person', 'sum', "
-                    "'{\"summary\":\"s\"}'::jsonb, 'normal', 'normal', 'advisory', "
+                    "'active', 'prin_trig_0001', 'prin_trig_0001', 'person', 'sum 2', "
+                    "'{\"summary\":\"s2\"}'::jsonb, 'normal', 'normal', 'advisory', "
                     "'{}'::jsonb, '[\"x.read@1.0.0\"]'::jsonb, 'polset_1', 'draft', "
-                    "'{}'::jsonb, 'sha256:' || repeat('e', 64))"
+                    "'{}'::jsonb, 'sha256:' || repeat('3', 64))"
                 ),
                 {"cid": company_id, "eid": emp_id},
             )
