@@ -22,7 +22,7 @@
 - **备选方案 B（仅在所有者明确批准新信任边界并完成前置补测后开启）**：仅面向无 B2 能力的纯 Hub 客户端，用于**低频写/按需接力**。开工前须额外批准并完成 2 项受控实测：
   1. `DELETE /apps/mcp/api/my/connections/{id}` 能否使用当次 MCP `access_token` 自助撤销连接记录（决定能否自动清理，还是须接受人工清理与记录上限）；
   2. 独立 Hub 非回环 HTTPS `redirect_uri` 在上游注册与回调精确校验可用性（或 `client_id_metadata_document_supported=true` 实测）。
-  运行时须将 `access_token` 严格限定在单次同步请求栈内，`try/finally` 释放引用，零持久化、零 Worker、零重试，并通过 §6 全部 TH-39 / TH-40 负向测试。
+  运行时须将 `access_token` 严格限定在单次同步请求栈内，`try/finally` 释放引用，零持久化、零 Worker、零重试，并通过 §5 全部 TH-39 / TH-40 负向测试。
 
 ## 2. 证据分级总表（已实测 vs 源码常量 vs 未知项）
 
