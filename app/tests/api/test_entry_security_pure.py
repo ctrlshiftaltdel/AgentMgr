@@ -12,6 +12,7 @@ from app.api.entry_security import (
     HUB_ALLOWED_HOSTS_ENV,
     EntrySecurityMiddleware,
     load_entry_security_config,
+    resolve_client_ip_from_trusted_proxy,
 )
 
 
@@ -141,3 +142,63 @@ async def test_trusted_proxy_headers_validated_and_wrong_xfh_rejected() -> None:
             "/mcp", headers={"X-Forwarded-For": "203.0.113.7"}
         )
         assert res_denied.status_code == 403
+
+
+def test_resolve_client_ip_from_trusted_proxy_peels_right_to_left() -> None:
+    cfg = load_entry_security_config(
+        "b2",
+        env={
+            B2_ALLOWED_HOSTS_ENV: "b2.example.com",
+            "AJAIMGR_B2_TRUSTED_PROXIES": "198.51.100.10/32,198.51.100.11/32",
+        },
+    )
+
+    # Untrusted peer ignores X-Forwarded-For completely.
+    assert (
+        resolve_client_ip_from_trusted_proxy(
+            "203.0.113.99",
+            [(b"x-forwarded-for", b"203.0.113.10")],
+            cfg,
+        )
+        == "203.0.113.99"
+    )
+
+    # Spoofed leftmost IP is skipped by right-to-left peeling.
+    assert (
+        resolve_client_ip_from_trusted_proxy(
+            "198.51.100.10",
+            [(b"x-forwarded-for", b"192.0.2.1, 203.0.113.10")],
+            cfg,
+        )
+        == "203.0.113.10"
+    )
+
+    # Multi-hop trusted proxy chain stops at the first untrusted hop.
+    assert (
+        resolve_client_ip_from_trusted_proxy(
+            "198.51.100.10",
+            [(b"x-forwarded-for", b"192.0.2.99, 203.0.113.20, 198.51.100.11")],
+            cfg,
+        )
+        == "203.0.113.20"
+    )
+
+    # RFC 7239 Forwarded header with quoted IPv6+port.
+    assert (
+        resolve_client_ip_from_trusted_proxy(
+            "198.51.100.10",
+            [(b"forwarded", b'for="192.0.2.1", for="[2001:db8::5]:443"')],
+            cfg,
+        )
+        == "2001:db8::5"
+    )
+
+    # X-Real-IP fallback when neither XFF nor Forwarded is present.
+    assert (
+        resolve_client_ip_from_trusted_proxy(
+            "198.51.100.10",
+            [(b"x-real-ip", b"203.0.113.30:5555")],
+            cfg,
+        )
+        == "203.0.113.30"
+    )

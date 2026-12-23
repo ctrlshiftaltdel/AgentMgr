@@ -149,6 +149,7 @@ from app.api.entry_security import (
     EntrySecurityConfig,
     EntrySecurityMiddleware,
     load_entry_security_config,
+    resolve_client_ip_from_trusted_proxy,
 )
 from app.api.rest.principal import (
     NEXTCLOUD_CHANNEL_TYPE,
@@ -1243,6 +1244,30 @@ class NextcloudGateway:
             f"srcid:{source}:{self._credential_fingerprint(authorization)}",
         )
 
+    def _resolve_peer_and_client(
+        self, scope: Scope
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return ``(direct_peer, effective_client, upstream_forwarded_for)``.
+
+        Preserves ``direct_peer`` for proxy-trust checks and upstream
+        ``append_forwarded_for(..., direct_peer)``.  When ``direct_peer`` is a
+        trusted proxy, peels the forwarded chain right-to-left so spoofed
+        leftmost entries cannot collide or rotate another client's rate limit
+        or upstream attribution.
+        """
+        peer_addr = _client_addr_from_scope(scope)
+        raw_headers = list(scope.get("headers") or ())
+        effective_client = resolve_client_ip_from_trusted_proxy(
+            peer_addr, raw_headers, self._security_config
+        )
+        if (
+            self._security_config.peer_is_trusted_proxy(peer_addr)
+            and effective_client
+            and effective_client != peer_addr
+        ):
+            return peer_addr, effective_client, effective_client
+        return peer_addr, effective_client, None
+
     # -- ASGI entry --------------------------------------------------------
 
     async def handle_http(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -1265,9 +1290,10 @@ class NextcloudGateway:
             return
         headers = Headers(scope=scope)
         authorization = headers.get("authorization")
-        client_addr = _client_addr_from_scope(scope)
-        forwarded_for = headers.get("x-forwarded-for")
-        source_keys = self._failure_keys(client_addr, authorization)
+        client_addr, effective_client_addr, forwarded_for = self._resolve_peer_and_client(
+            scope
+        )
+        source_keys = self._failure_keys(effective_client_addr, authorization)
 
         wait = self._auth_guard.wait_seconds(source_keys, config)
         if wait > 0:
@@ -1871,8 +1897,9 @@ class NextcloudGateway:
         except ServiceUnavailableError:
             raise _tool_error(CODE_SERVICE_UNAVAILABLE, "service unavailable") from None
         scope = context.request_context.request.scope
-        client_addr = _client_addr_from_scope(scope)
-        forwarded_for = headers.get("x-forwarded-for")
+        client_addr, _effective_client_addr, forwarded_for = self._resolve_peer_and_client(
+            scope
+        )
         connector_config = connector.B2ConnectorConfig(
             data_classifications=config.data_classifications,
             governed_bypass_possible=config.governed_bypass_possible,

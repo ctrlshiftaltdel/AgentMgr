@@ -35,6 +35,7 @@ __all__ = [
     "EntrySecurityMiddleware",
     "SurfaceName",
     "load_entry_security_config",
+    "resolve_client_ip_from_trusted_proxy",
 ]
 
 SurfaceName = Literal["hub", "b1", "b2"]
@@ -255,6 +256,84 @@ def _header_values(raw_headers: Sequence[tuple[bytes, bytes]], name: bytes) -> l
     return values
 
 
+def _parse_ip_candidate(raw: str) -> str | None:
+    candidate = raw.strip().strip('"').strip()
+    if not candidate or candidate.lower() == "unknown" or candidate.startswith("_"):
+        return None
+    if candidate.startswith("["):
+        end = candidate.find("]")
+        if end <= 1:
+            return None
+        rest = candidate[end + 1 :]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return None
+        candidate = candidate[1:end]
+    elif candidate.count(":") == 1:
+        host_part, port_part = candidate.split(":", 1)
+        if port_part.isdigit():
+            candidate = host_part
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
+
+
+def _extract_forwarded_chain(raw_headers: Sequence[tuple[bytes, bytes]]) -> list[str]:
+    xff_ips: list[str] = []
+    for value in _header_values(raw_headers, b"x-forwarded-for"):
+        for part in value.split(","):
+            parsed = _parse_ip_candidate(part)
+            if parsed is not None:
+                xff_ips.append(parsed)
+    if xff_ips:
+        return xff_ips
+
+    forwarded_ips: list[str] = []
+    for value in _header_values(raw_headers, b"forwarded"):
+        for entry in value.split(","):
+            for param in entry.split(";"):
+                key, sep, val = param.partition("=")
+                if sep and key.strip().lower() == "for":
+                    parsed = _parse_ip_candidate(val)
+                    if parsed is not None:
+                        forwarded_ips.append(parsed)
+    if forwarded_ips:
+        return forwarded_ips
+
+    real_ips: list[str] = []
+    for value in _header_values(raw_headers, b"x-real-ip"):
+        for part in value.split(","):
+            parsed = _parse_ip_candidate(part)
+            if parsed is not None:
+                real_ips.append(parsed)
+    return real_ips
+
+
+def resolve_client_ip_from_trusted_proxy(
+    peer_host: str | None,
+    raw_headers: Sequence[tuple[bytes, bytes]],
+    config: EntrySecurityConfig,
+) -> str | None:
+    """Resolve the effective client IP from forwarded headers behind a trusted proxy.
+
+    When ``peer_host`` is not in ``config.trusted_proxies``, forwarded headers
+    are ignored and ``peer_host`` is returned unchanged.  When ``peer_host`` is
+    trusted, entries are peeled right-to-left (closest hop first) so spoofed
+    leftmost entries cannot override the client address observed by the trusted
+    proxy tier.  If every valid hop is itself trusted, the leftmost valid IP is
+    returned; if no valid IP is present, ``peer_host`` is returned.
+    """
+    if not config.peer_is_trusted_proxy(peer_host):
+        return peer_host
+    chain = _extract_forwarded_chain(raw_headers)
+    if not chain:
+        return peer_host
+    for ip_str in reversed(chain):
+        if not config.peer_is_trusted_proxy(ip_str):
+            return ip_str
+    return chain[0]
+
+
 def _path_is_confusing(path: str, raw_path: bytes | None) -> bool:
     for candidate in (path, raw_path.decode("latin-1", errors="replace") if raw_path is not None else ""):
         if not candidate:
@@ -348,5 +427,14 @@ class EntrySecurityMiddleware:
                 )
                 await response(scope, receive, send)
                 return
+
+        client = scope.get("client")
+        peer_host = client[0] if isinstance(client, tuple) and client else None
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["entry_direct_peer"] = peer_host
+            state["entry_client_ip"] = resolve_client_ip_from_trusted_proxy(
+                peer_host, raw_headers, self._config
+            )
 
         await self.app(scope, receive, send)

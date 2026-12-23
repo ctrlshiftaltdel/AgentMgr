@@ -517,6 +517,111 @@ async def test_hub_token_rejected_on_isolated_b2_app(
 
 
 @pytest.mark.anyio
+async def test_b2_auth_backoff_isolates_clients_behind_same_trusted_proxy(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    co_a, _co_b, admin_a, emp_a, _svc_a, _svc_b = _seed_hub_world(session)
+    hub_tok = issue_token(
+        session,
+        principal=Principal(employee_id=admin_a.id, company_id=co_a.id),
+        employee_id=emp_a.id,
+        scopes=("hub.read",),
+        ttl=3600,
+    )
+    session.commit()
+
+    trusted_proxy_ip = "198.51.100.10"
+    client_a_ip = "203.0.113.10"
+    client_b_ip = "203.0.113.20"
+    monkeypatch.setenv(
+        "AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL",
+        "https://nextcloud.example/apps/mcp/.well-known/oauth-protected-resource",
+    )
+    monkeypatch.setenv("AJAIMGR_B2_TRUSTED_PROXIES", f"{trusted_proxy_ip}/32")
+
+    calls: list[tuple[str | None, str | None]] = []
+
+    class _RecordingRejectingAdapter:
+        async def verify_identity(self, *_a, **kw):
+            calls.append((kw.get("client_addr"), kw.get("forwarded_for")))
+            from app.integrations.nextcloud import NextcloudUpstreamError
+
+            raise NextcloudUpstreamError("upstream_unauthorized", status=401)
+
+        async def aclose(self) -> None:
+            return None
+
+    now = [100.0]
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    b2_app = nextcloud_gateway.create_b2_app(
+        adapter=_RecordingRejectingAdapter(),
+        clock=lambda: now[0],
+        session_factory=factory,
+    )
+    async with b2_app.router.lifespan_context(b2_app):
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=b2_app, client=(trusted_proxy_ip, 54321)),
+            base_url=B2_BASE,
+        ) as client:
+            # Client A sends a Hub token -> rejected locally (401), adapter untouched.
+            res_a1 = await client.post(
+                "/apps/mcp/",
+                json=INIT_BODY,
+                headers={
+                    **JSON_HEADERS,
+                    "Authorization": f"Bearer {hub_tok.plaintext_token}",
+                    "X-Forwarded-For": f"192.0.2.1, {client_a_ip}",
+                },
+            )
+            assert res_a1.status_code == 401
+            assert len(calls) == 0
+
+            # Client B behind the same trusted proxy immediately reaches the adapter
+            # and receives direct peer + right-to-left peeled forwarded_for.
+            res_b = await client.post(
+                "/apps/mcp/",
+                json=INIT_BODY,
+                headers={
+                    **JSON_HEADERS,
+                    "Authorization": "Bearer non-hub-nextcloud-credential",
+                    "X-Forwarded-For": client_b_ip,
+                },
+            )
+            assert res_b.status_code == 401
+            assert calls == [(trusted_proxy_ip, client_b_ip)]
+
+            # Client A itself is still in backoff (429), adapter untouched.
+            res_a2 = await client.post(
+                "/apps/mcp/",
+                json=INIT_BODY,
+                headers={
+                    **JSON_HEADERS,
+                    "Authorization": "Bearer other-credential",
+                    "X-Forwarded-For": client_a_ip,
+                },
+            )
+            assert res_a2.status_code == 429
+            assert len(calls) == 1
+
+            # After advancing past backoff (default 1s), Client A reaches the adapter.
+            now[0] += 5.0
+            res_a3 = await client.post(
+                "/apps/mcp/",
+                json=INIT_BODY,
+                headers={
+                    **JSON_HEADERS,
+                    "Authorization": "Bearer other-credential",
+                    "X-Forwarded-For": f"192.0.2.9, {client_a_ip}",
+                },
+            )
+            assert res_a3.status_code == 401
+            assert calls == [
+                (trusted_proxy_ip, client_b_ip),
+                (trusted_proxy_ip, client_a_ip),
+            ]
+
+
+@pytest.mark.anyio
 async def test_b1_factory_enforces_entry_security_and_trusted_proxy_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
