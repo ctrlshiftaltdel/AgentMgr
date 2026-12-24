@@ -230,12 +230,24 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
         registry=reg,
     )
     cap = verify_capability(session, cap.id, actor_id=admin_a.id, registry=reg)
+    # Publishing fails closed if the internal operation is no longer registered.
+    with pytest.raises(CatalogError) as unreg_pub:
+        publish_capability(
+            session,
+            cap.id,
+            approver_employee_id=admin_a.id,
+            company_ids=[co_a.id],
+            expected_contract_hash=cap.tool_contract_hash,
+            registry=ConnectorRegistry(),
+        )
+    assert unreg_pub.value.code == "internal_adapter_unregistered"
     cap = publish_capability(
         session,
         cap.id,
         approver_employee_id=admin_a.id,
         company_ids=[co_a.id],
         expected_contract_hash=cap.tool_contract_hash,
+        registry=reg,
     )
     svc = update_service_health(
         session, svc.id, health_status="healthy", actor_id=admin_a.id
@@ -584,6 +596,11 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
     # Concurrent publish race across two sessions for the same company -> exactly 1 wins.
     _s_race1, c_race1 = _pub_mcp(admin_a.id, [co_a.id], "mcp_race_one", "race.one", "race.shared")
     _s_race2, c_race2 = _pub_mcp(admin_a.id, [co_a.id], "mcp_race_two", "race.two", "race.shared")
+    # Capture plain ints before committing so worker threads never touch expired ORM objects.
+    admin_a_id = admin_a.id
+    co_a_id = co_a.id
+    c_race1_id, c_race1_hash = c_race1.id, c_race1.tool_contract_hash
+    c_race2_id, c_race2_hash = c_race2.id, c_race2.tool_contract_hash
     session.commit()
 
     barrier = threading.Barrier(2)
@@ -597,8 +614,8 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
             publish_capability(
                 local,
                 cap_id,
-                approver_employee_id=admin_a.id,
-                company_ids=[co_a.id],
+                approver_employee_id=admin_a_id,
+                company_ids=[co_a_id],
                 expected_contract_hash=expected_hash,
             )
             local.commit()
@@ -612,10 +629,10 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
             local.close()
 
     t1 = threading.Thread(
-        target=_attempt_publish, args=(c_race1.id, c_race1.tool_contract_hash)
+        target=_attempt_publish, args=(c_race1_id, c_race1_hash)
     )
     t2 = threading.Thread(
-        target=_attempt_publish, args=(c_race2.id, c_race2.tool_contract_hash)
+        target=_attempt_publish, args=(c_race2_id, c_race2_hash)
     )
     t1.start()
     t2.start()
@@ -633,9 +650,9 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
                 transport_protocol="mcp_streamable_http",
                 driver_kind="mcp_streamable_http",
             ),
-            actor_id=admin_a.id,
+            actor_id=admin_a_id,
         )
-        s = verify_service(session, s.id, actor_id=admin_a.id, resolver=resolver)
+        s = verify_service(session, s.id, actor_id=admin_a_id, resolver=resolver)
         c = register_capability(
             session,
             service_id=s.id,
@@ -648,13 +665,17 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
                     "mapping_version": "1.0.0",
                 }
             ),
-            actor_id=admin_a.id,
+            actor_id=admin_a_id,
         )
-        c = verify_capability(session, c.id, actor_id=admin_a.id)
+        c = verify_capability(session, c.id, actor_id=admin_a_id)
         return s, c
 
     tx_s1, tx_c1 = _prep_verified("mcp_tx_one", "tx.one", "tx.unique_one")
     tx_s2, tx_c2 = _prep_verified("mcp_tx_two", "tx.two", "tx.unique_two")
+    tx_args = (
+        (tx_s1.id, tx_s1.contract_hash, tx_c1.id, tx_c1.tool_contract_hash),
+        (tx_s2.id, tx_s2.contract_hash, tx_c2.id, tx_c2.tool_contract_hash),
+    )
     session.commit()
 
     tx_barrier = threading.Barrier(2)
@@ -666,16 +687,16 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
             publish_service(
                 local,
                 svc_id,
-                approver_employee_id=admin_a.id,
-                company_ids=[co_a.id],
+                approver_employee_id=admin_a_id,
+                company_ids=[co_a_id],
                 expected_contract_hash=svc_hash,
             )
             tx_barrier.wait(timeout=10)
             publish_capability(
                 local,
                 cap_id,
-                approver_employee_id=admin_a.id,
-                company_ids=[co_a.id],
+                approver_employee_id=admin_a_id,
+                company_ids=[co_a_id],
                 expected_contract_hash=cap_hash,
             )
             local.commit()
@@ -688,14 +709,8 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
         finally:
             local.close()
 
-    tt1 = threading.Thread(
-        target=_publish_svc_and_cap,
-        args=(tx_s1.id, tx_s1.contract_hash, tx_c1.id, tx_c1.tool_contract_hash),
-    )
-    tt2 = threading.Thread(
-        target=_publish_svc_and_cap,
-        args=(tx_s2.id, tx_s2.contract_hash, tx_c2.id, tx_c2.tool_contract_hash),
-    )
+    tt1 = threading.Thread(target=_publish_svc_and_cap, args=tx_args[0])
+    tt2 = threading.Thread(target=_publish_svc_and_cap, args=tx_args[1])
     tt1.start()
     tt2.start()
     tt1.join(timeout=15)
@@ -1003,3 +1018,46 @@ def test_confirm_and_approve_dual_gate_fails_closed_on_under_specified_policy(
     )
     assert deny_hist.decision_type == "deny"
     assert "tool_contract_mismatch" in deny_hist.reason_codes
+
+    # Omitting all three tool_contract fields on a catalog-bound capability
+    # must fail closed with tool_contract_mismatch (never bypass dual gate).
+    deny_omitted = pdp.evaluate(
+        session,
+        emp_gov,
+        capability="dual.hist@1.0.0",
+        policy_set_id="polset_hist_check",
+        risk="low",
+        execution_mode="governed_resource_access",
+        resource_scope={
+            "scope_type": "self",
+            "resource_ids": ["res_doc1"],
+            "data_classifications": ["internal"],
+        },
+        pre_evaluation=True,
+    )
+    assert deny_omitted.decision_type == "deny"
+    assert "tool_contract_mismatch" in deny_omitted.reason_codes
+
+    # Marking the live service unhealthy must cause PDP to deny even with the
+    # original valid tool_contract_hash.
+    update_service_health(session, new_svc.id, health_status="unhealthy", actor_id=admin_a.id)
+    session.commit()
+    deny_unhealthy = pdp.evaluate(
+        session,
+        emp_gov,
+        capability="dual.hist@1.0.0",
+        policy_set_id="polset_hist_check",
+        risk="low",
+        execution_mode="governed_resource_access",
+        resource_scope={
+            "scope_type": "self",
+            "resource_ids": ["res_doc1"],
+            "data_classifications": ["internal"],
+        },
+        tool_contract_id="dual.hist",
+        tool_contract_version="1.0.0",
+        tool_contract_hash=new_cap.tool_contract_hash,
+        pre_evaluation=True,
+    )
+    assert deny_unhealthy.decision_type == "deny"
+    assert "tool_contract_mismatch" in deny_unhealthy.reason_codes

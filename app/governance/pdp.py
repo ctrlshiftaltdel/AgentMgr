@@ -1646,7 +1646,9 @@ def evaluate(
         return deny(["unsupported_execution_mode"], policy_row=policy_row)
 
     # 6b. Catalog confirmation-policy alignment (fail closed when a catalog
-    # contract digest mismatches or an older policy cannot express the gate).
+    # contract digest mismatches, service is unhealthy/unavailable, contract
+    # fields are omitted for a catalog-bound capability, or an older policy
+    # cannot express the mandated gate).
     if (
         request.tool_contract_id is not None
         and request.tool_contract_version is not None
@@ -1666,6 +1668,23 @@ def evaluate(
             rule, catalog_conf_policy
         ):
             return deny(["policy_version_invalid"], policy_row=policy_row)
+    elif "@" in request.capability:
+        cap_id, cap_ver = request.capability.rsplit("@", 1)
+        from app.dispatch.catalog.models import DispatchCapability
+
+        if (
+            session.scalar(
+                select(DispatchCapability.id)
+                .where(
+                    DispatchCapability.tool_contract_id == cap_id,
+                    DispatchCapability.tool_contract_version == cap_ver,
+                )
+                .limit(1)
+                .execution_options(populate_existing=True)
+            )
+            is not None
+        ):
+            return deny(["tool_contract_mismatch"], policy_row=policy_row)
 
     # 7. Existing RBAC authority (no second permission model).
     missing_permissions = [

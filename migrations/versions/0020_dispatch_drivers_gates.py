@@ -324,6 +324,13 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Lock both catalog tables in fixed order before precheck so no concurrent
+    # transaction can commit 0020-only health/mapping state between precheck and
+    # DROP COLUMN.  ACCESS EXCLUSIVE matches the subsequent ALTER TABLE lock so
+    # no lock upgrade cycle can occur.
+    op.execute("LOCK TABLE public.dispatch_services IN ACCESS EXCLUSIVE MODE")
+    op.execute("LOCK TABLE public.dispatch_capabilities IN ACCESS EXCLUSIVE MODE")
+
     # Precheck before running any DDL so rollback fails loudly when 0020-only
     # records/state already exist (history and health gates are preserved; never
     # weaken gates or lose mappings silently).  Offline SQL emits an equivalent

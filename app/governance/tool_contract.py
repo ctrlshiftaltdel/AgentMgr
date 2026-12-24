@@ -255,13 +255,14 @@ def resolve_catalog_confirmation_policy(
     tool_contract_id: str | None,
     tool_contract_version: str | None,
     tool_contract_hash: str | None,
+    registry: Any = None,
 ) -> tuple[str, str | None]:
     """Classify a request's catalog confirmation-policy binding.
 
     Returns ``(status, policy)`` where ``status`` is:
     * ``"standalone"`` -- no catalog row exists for ``(tool_contract_id, version)``;
-    * ``"mismatch"``   -- catalog row exists but capability/company/hash does not match;
-    * ``"matched"``    -- matched catalog row(s), returning the strictest policy.
+    * ``"mismatch"``   -- catalog row exists but capability/company/gate/hash fails;
+    * ``"matched"``    -- unique live catalog row passes dispatch gate and hash match.
     """
     if (
         not isinstance(company_id, int)
@@ -285,6 +286,7 @@ def resolve_catalog_confirmation_policy(
         DispatchService,
         DispatchServiceCompany,
     )
+    from app.dispatch.catalog.service import check_dispatch_gate
 
     any_catalog_row = session.scalar(
         select(DispatchCapability.id)
@@ -301,6 +303,7 @@ def resolve_catalog_confirmation_policy(
     active_rows = list(
         session.execute(
             select(
+                DispatchService.service_key,
                 DispatchCapability.tool_contract_hash,
                 DispatchCapability.confirmation_policy,
             )
@@ -326,8 +329,17 @@ def resolve_catalog_confirmation_policy(
     )
     if len(active_rows) != 1:
         return ("mismatch", None)
-    locked_hash, confirmation_policy = active_rows[0]
-    if locked_hash != digest:
+    service_key, locked_hash, confirmation_policy = active_rows[0]
+    gate = check_dispatch_gate(
+        session,
+        company_id=company_id,
+        service_key=service_key,
+        tool_contract_id=tool_contract_id,
+        tool_contract_version=tool_contract_version,
+        tool_contract_hash=digest,
+        registry=registry,
+    )
+    if not gate.allowed or locked_hash != digest:
         return ("mismatch", None)
     return ("matched", confirmation_policy)
 

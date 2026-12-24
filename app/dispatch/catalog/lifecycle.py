@@ -701,11 +701,15 @@ def publish_capability(
     approver_employee_id: int | None,
     company_ids: Any,
     expected_contract_hash: str | None,
+    registry: ConnectorRegistry | None = None,
 ) -> DispatchCapability:
     row = get_capability(session, capability_id)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
-    service = _lock_service_row(session, row.service_id, exclusive=False)
+    # Lock parent service FOR UPDATE (not FOR SHARE) so concurrent capability
+    # publishes or health updates under the same service serialize cleanly
+    # before acquiring company locks (no SHARE -> UPDATE upgrade cycle).
+    service = _lock_service_row(session, row.service_id, exclusive=True)
     if service is None:
         raise CatalogError("not_found", context={"service_id": row.service_id})
     row = _lock_capability_row(session, capability_id)
@@ -723,6 +727,43 @@ def publish_capability(
     companies = _validate_companies(session, company_ids)
     approver_id = _validate_approver(session, approver_employee_id)
     _validate_expected_hash(expected_contract_hash, row.tool_contract_hash)
+    # Re-verify the frozen declaration against the active driver & registry
+    # (catches pre-0020 VERIFIED MCP rows missing tool mapping or internal
+    # operations unregistered between verification and approval).
+    normalized = normalize_capability_declaration(
+        row.declaration,
+        driver_kind=service.driver_kind,
+        internal_adapter_id=service.internal_adapter_id,
+        internal_adapter_version=service.internal_adapter_version,
+        tool_contract_id=row.tool_contract_id,
+        registry=registry,
+    )
+    if service.driver_kind == "mcp_streamable_http" and (
+        not row.hub_tool_name
+        or not row.upstream_tool_name
+        or not row.mapping_version
+    ):
+        raise CatalogError(
+            "tool_mapping_invalid",
+            context={
+                "field": "tool_mapping",
+                "reason": "mcp_requires_explicit_mapping",
+            },
+        )
+    recomputed = hash_capability_contract(
+        service_contract=service_contract_from_row(service),
+        tool_contract_id=row.tool_contract_id,
+        tool_contract_version=row.tool_contract_version,
+        declaration=normalized,
+    )
+    if recomputed != row.tool_contract_hash:
+        raise CatalogError(
+            "contract_mismatch",
+            context={
+                "locked_contract_hash": row.tool_contract_hash,
+                "recomputed_contract_hash": recomputed,
+            },
+        )
     eff_name = _effective_hub_tool_name(row)
     if eff_name.startswith(RESERVED_HUB_TOOL_PREFIXES):
         raise CatalogError(
@@ -1089,7 +1130,7 @@ def resume_capability(
     row = get_capability(session, capability_id)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
-    service = _lock_service_row(session, row.service_id, exclusive=False)
+    service = _lock_service_row(session, row.service_id, exclusive=True)
     if service is None:
         raise CatalogError("not_found", context={"service_id": row.service_id})
     row = _lock_capability_row(session, capability_id)
@@ -1433,15 +1474,15 @@ def set_capability_applicable_companies(
     """Replace a VERIFIED/PUBLISHED capability's applicable companies.
 
     The parent service must also be VERIFIED/PUBLISHED (a SUSPENDED parent is
-    rejected).  Locks are taken in a fixed order (parent service FOR SHARE,
+    rejected).  Locks are taken in a fixed order (parent service FOR UPDATE,
     then capability FOR UPDATE) to stay mutually exclusive with
-    ``remove_service`` and with service-scope changes.
+    ``remove_service``, concurrent publishes, and service-scope changes.
     """
 
     row = get_capability(session, capability_id)
     if row is None:
         raise CatalogError("not_found", context={"capability_id": capability_id})
-    service = _lock_service_row(session, row.service_id, exclusive=False)
+    service = _lock_service_row(session, row.service_id, exclusive=True)
     if service is None:
         raise CatalogError("not_found", context={"service_id": row.service_id})
     row = _lock_capability_row(session, capability_id)
