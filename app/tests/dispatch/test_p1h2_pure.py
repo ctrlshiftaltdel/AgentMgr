@@ -415,3 +415,98 @@ def test_resolve_catalog_confirmation_policy_allows_standalone_cat_prefix() -> N
     )
     assert status == "standalone"
     assert policy is None
+
+
+def test_pdp_denies_task_bound_capability_when_company_removed_even_with_triple() -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from app.governance import pdp, policies
+    from app.governance.principal import GovernancePrincipal
+
+    doc = {
+        "policy_set_id": "polset_task_bind",
+        "version": "1.0.0",
+        "default_effect": "deny",
+        "rules": [
+            {
+                "rule_id": "r_allow_plain",
+                "capability": "expense.read@1.0.0",
+                "allowed_scope_types": ["self"],
+                "risk_levels": ["low"],
+            }
+        ],
+    }
+    policy_row = SimpleNamespace(
+        policy_set_id="polset_task_bind",
+        version="1.0.0",
+        document=doc,
+        content_hash=policies.content_hash(doc),
+        status="published",
+        published_at=None,
+    )
+    principal = GovernancePrincipal(
+        principal_id="prin_1",
+        principal_type="person",
+        employee_id=1,
+        service_identity_id=None,
+        company_id=10,
+        role_ids=(),
+        account_status="active",
+        identity_assurance="verified_session",
+        effective_permissions=frozenset(),
+    )
+
+    class _FakeSession:
+        def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM tasks" in sql:
+                return {"tool_contract": {"tool_contract_id": "expense.read"}}
+            return None
+
+        def add(self, _obj):
+            return None
+
+        def flush(self):
+            return None
+
+        def begin_nested(self):
+            class _Ctx:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            return _Ctx()
+
+    with (
+        patch("app.governance.pdp.get_active", return_value=policy_row),
+        patch("app.governance.pdp.record_event"),
+        patch("app.governance.pdp._task_company_mismatch", return_value=False),
+        patch(
+            "app.governance.pdp.resolve_catalog_confirmation_policy",
+            return_value=("standalone", None),
+        ),
+    ):
+        decision = pdp.evaluate(
+            _FakeSession(),
+            principal,
+            capability="expense.read@1.0.0",
+            policy_set_id="polset_task_bind",
+            task_id="task_bound_0001",
+            task_revision=1,
+            risk="low",
+            execution_mode="governed_resource_access",
+            resource_scope={
+                "scope_type": "self",
+                "resource_ids": ["res_doc1"],
+                "data_classifications": ["internal"],
+            },
+            tool_contract_id="expense.read",
+            tool_contract_version="1.0.0",
+            tool_contract_hash="0" * 64,
+            now=datetime.now(UTC),
+        )
+    assert decision.decision_type == "deny"
+    assert "tool_contract_mismatch" in decision.reason_codes

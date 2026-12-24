@@ -1647,8 +1647,25 @@ def evaluate(
 
     # 6b. Catalog confirmation-policy alignment (fail closed when a catalog
     # contract digest mismatches, service is unhealthy/unavailable, contract
-    # fields are omitted for a catalog-bound capability, or an older policy
-    # cannot express the mandated gate).
+    # fields are omitted or withdrawn for a task-bound capability, or an older
+    # policy cannot express the mandated gate).
+    task_has_binding = False
+    if request.task_id:
+        from app.tasks.models import Task
+
+        task_result = session.scalar(
+            select(Task.result)
+            .where(
+                Task.task_id == request.task_id,
+                Task.company_id == request.principal.company_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if isinstance(task_result, Mapping) and isinstance(
+            task_result.get("tool_contract"), Mapping
+        ):
+            task_has_binding = True
+
     if (
         request.tool_contract_id is not None
         and request.tool_contract_version is not None
@@ -1662,7 +1679,9 @@ def evaluate(
             tool_contract_version=request.tool_contract_version,
             tool_contract_hash=request.tool_contract_hash,
         )
-        if cat_status == "mismatch":
+        if cat_status == "mismatch" or (
+            task_has_binding and cat_status != "matched"
+        ):
             return deny(["tool_contract_mismatch"], policy_row=policy_row)
         if cat_status == "matched" and not rule_satisfies_confirmation_policy(
             rule, catalog_conf_policy
@@ -1671,23 +1690,6 @@ def evaluate(
     elif "@" in request.capability:
         cap_id, cap_ver = request.capability.rsplit("@", 1)
         from app.governance.tool_contract import _company_has_catalog_entry
-
-        task_has_binding = False
-        if request.task_id:
-            from app.tasks.models import Task
-
-            task_result = session.scalar(
-                select(Task.result)
-                .where(
-                    Task.task_id == request.task_id,
-                    Task.company_id == request.principal.company_id,
-                )
-                .execution_options(populate_existing=True)
-            )
-            if isinstance(task_result, Mapping) and isinstance(
-                task_result.get("tool_contract"), Mapping
-            ):
-                task_has_binding = True
 
         if task_has_binding or _company_has_catalog_entry(
             session,
