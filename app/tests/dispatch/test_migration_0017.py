@@ -314,7 +314,8 @@ def _run_catalog_flow(engine: Engine) -> None:
 
 def test_0017_upgrade_downgrade_upgrade_and_catalog_flow(engine: Engine) -> None:
     config = alembic_config()
-    command.upgrade(config, "head")
+    # Verify exact 0017 snapshot (before 0020 extends constraints/columns).
+    command.downgrade(config, "0017_dispatch_service_catalog")
     _assert_objects_present(engine)
 
     command.downgrade(config, "0016_company_scope")
@@ -323,11 +324,12 @@ def test_0017_upgrade_downgrade_upgrade_and_catalog_flow(engine: Engine) -> None
     assert _trigger_names(engine) == set()
     assert _function_names(engine) == set()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "0017_dispatch_service_catalog")
     _assert_objects_present(engine)
+
+    command.upgrade(config, "head")
     truncate_dispatch_state(engine)
     _run_catalog_flow(engine)
-    _assert_objects_present(engine)
 
 
 def test_0017_migration_is_self_contained() -> None:

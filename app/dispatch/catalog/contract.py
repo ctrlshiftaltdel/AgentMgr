@@ -45,6 +45,8 @@ from app.dispatch.catalog.egress import (
     validate_egress_url,
 )
 from app.dispatch.catalog.errors import CatalogError
+from app.dispatch.contracts import validate_internal_identifier
+from app.dispatch.registry import ConnectorRegistry, default_connector_registry
 from app.governance.policies import RISK_LEVELS
 
 __all__ = [
@@ -52,6 +54,8 @@ __all__ = [
     "CONFIRMATION_POLICIES",
     "CONTRACT_HASH_ALGORITHM",
     "DRIVER_KINDS",
+    "HEALTH_STATUSES",
+    "RESERVED_HUB_TOOL_PREFIXES",
     "SERVICE_KEY_PATTERN",
     "SUPPORTED_AUTH_MODES",
     "SUPPORTED_DRIVER_KINDS",
@@ -80,7 +84,7 @@ SHA256_HEX_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 _PERMISSION_PATTERN = re.compile(r"^[a-z][a-z0-9_./-]{0,127}$")
 
 SUPPORTED_TRANSPORT_PROTOCOLS: frozenset[str] = frozenset(
-    {"https", "http", "mcp_streamable_http"}
+    {"https", "http", "mcp_streamable_http", "internal_in_process"}
 )
 SUPPORTED_AUTH_MODES: frozenset[str] = frozenset(
     {
@@ -92,10 +96,15 @@ SUPPORTED_AUTH_MODES: frozenset[str] = frozenset(
     }
 )
 SUPPORTED_DRIVER_KINDS: frozenset[str] = frozenset(
-    {"http_template", "mcp_streamable_http"}
+    {"http_template", "mcp_streamable_http", "internal_in_process"}
 )
 #: Backwards-friendly alias used in docs/tests.
 DRIVER_KINDS = SUPPORTED_DRIVER_KINDS
+
+HEALTH_STATUSES: frozenset[str] = frozenset(
+    {"healthy", "degraded", "unhealthy", "unknown"}
+)
+RESERVED_HUB_TOOL_PREFIXES: tuple[str, ...] = ("hub.", "governance.")
 
 #: Cross-field compatibility matrix for service declarations (also documented
 #: on :func:`normalize_service_declaration`):
@@ -106,6 +115,8 @@ TRANSPORT_ENDPOINT_SCHEMES: dict[str, frozenset[str]] = {
     "http": frozenset({"http"}),
     # MCP streamable HTTP carries OAuth tokens and tool calls: TLS is required.
     "mcp_streamable_http": frozenset({"https"}),
+    # In-process adapters never perform network URL dispatch.
+    "internal_in_process": frozenset(),
 }
 TRANSPORT_DRIVER_COMPATIBILITY: dict[str, frozenset[str]] = {
     "https": frozenset({"http_template", "mcp_streamable_http"}),
@@ -113,9 +124,12 @@ TRANSPORT_DRIVER_COMPATIBILITY: dict[str, frozenset[str]] = {
     "mcp_streamable_http": frozenset(
         {"http_template", "mcp_streamable_http"}
     ),
+    "internal_in_process": frozenset({"internal_in_process"}),
 }
 RISK_LEVELS_SET: frozenset[str] = frozenset(RISK_LEVELS)
-CONFIRMATION_POLICIES: frozenset[str] = frozenset({"none", "confirm", "approve"})
+CONFIRMATION_POLICIES: frozenset[str] = frozenset(
+    {"none", "confirm", "approve", "confirm_and_approve"}
+)
 
 _SCHEMA_TYPES = frozenset(
     {"object", "array", "string", "integer", "number", "boolean", "null"}
@@ -262,13 +276,24 @@ _SERVICE_KEYS = {
     "auth_mode",
     "driver_kind",
     "egress_policy",
+    "internal_adapter_id",
+    "internal_adapter_version",
 }
+
+_NETWORK_SERVICE_FIELDS = (
+    "endpoint_url",
+    "oauth_discovery_url",
+    "callback_url",
+    "webhook_url",
+    "egress_policy",
+)
 
 
 def normalize_service_declaration(
     raw: Any,
     *,
     resolver: EgressResolver | None = None,
+    registry: ConnectorRegistry | None = None,
 ) -> dict[str, Any]:
     """Validate and normalize a service-module declaration.
 
@@ -282,12 +307,14 @@ def normalize_service_declaration(
       and therefore needs TLS).
     * ``TRANSPORT_DRIVER_COMPATIBILITY``: ``driver_kind`` must be compatible
       with ``transport_protocol`` (e.g. the ``mcp_streamable_http`` driver is
-      not compatible with plain ``http`` transport, and both the
-      ``mcp_streamable_http`` transport and driver require an ``https``
-      endpoint because the driver carries OAuth tokens and tool invocations).
-    * Phase 1 accepts controlled network transports only; subprocess MCP
-      (``mcp_stdio``) is rejected as ``unsupported_transport_protocol`` /
-      ``unsupported_driver_kind`` pending separate isolation evaluation.
+      not compatible with plain ``http`` transport, and ``internal_in_process``
+      may only pair with ``internal_in_process``).
+    * ``internal_in_process`` requires ``auth_mode="none"``, a pre-registered
+      ``(internal_adapter_id, internal_adapter_version)`` in the connector
+      registry, and forbids all network/egress fields.  Network drivers forbid
+      internal adapter fields.
+    * Subprocess MCP (``mcp_stdio``) remains rejected as
+      ``unsupported_transport_protocol`` / ``unsupported_driver_kind``.
     """
 
     declaration = _require_mapping(raw, field="service")
@@ -333,6 +360,92 @@ def normalize_service_declaration(
             "unsupported_driver_kind", context={"driver_kind": driver_kind}
         )
 
+    if driver_kind not in TRANSPORT_DRIVER_COMPATIBILITY[transport_protocol]:
+        raise CatalogError(
+            "invalid_declaration",
+            context={
+                "field": "service.driver_kind",
+                "reason": "transport_protocol_mismatch",
+            },
+        )
+
+    if driver_kind == "internal_in_process":
+        if auth_mode != "none":
+            raise CatalogError(
+                "invalid_declaration",
+                context={
+                    "field": "service.auth_mode",
+                    "reason": "internal_in_process_requires_none_auth",
+                },
+            )
+        for net_key in _NETWORK_SERVICE_FIELDS:
+            if declaration.get(net_key) is not None:
+                raise CatalogError(
+                    "driver_field_conflict",
+                    context={
+                        "field": f"service.{net_key}",
+                        "driver_kind": driver_kind,
+                    },
+                )
+        raw_adapter_id = _require_field(
+            declaration, "internal_adapter_id", field="service"
+        )
+        raw_adapter_version = _require_field(
+            declaration, "internal_adapter_version", field="service"
+        )
+        try:
+            adapter_id = validate_internal_identifier(
+                raw_adapter_id, field="service.internal_adapter_id"
+            )
+        except ValueError as exc:
+            raise CatalogError(
+                "invalid_declaration",
+                context={"field": "service.internal_adapter_id"},
+            ) from exc
+        adapter_version = _require_str(
+            raw_adapter_version, field="service.internal_adapter_version"
+        )
+        if not SEMVER_PATTERN.fullmatch(adapter_version):
+            raise CatalogError(
+                "invalid_declaration",
+                context={"field": "service.internal_adapter_version"},
+            )
+        active_registry = (
+            registry if registry is not None else default_connector_registry()
+        )
+        if not active_registry.has_adapter(adapter_id, adapter_version):
+            raise CatalogError(
+                "internal_adapter_unregistered",
+                context={
+                    "internal_adapter_id": adapter_id,
+                    "internal_adapter_version": adapter_version,
+                },
+            )
+        return {
+            "auth_mode": auth_mode,
+            "callback_url": None,
+            "driver_kind": driver_kind,
+            "egress_policy": None,
+            "endpoint_url": None,
+            "internal_adapter_id": adapter_id,
+            "internal_adapter_version": adapter_version,
+            "name": name,
+            "oauth_discovery_url": None,
+            "service_key": service_key,
+            "transport_protocol": transport_protocol,
+            "webhook_url": None,
+        }
+
+    for internal_key in ("internal_adapter_id", "internal_adapter_version"):
+        if declaration.get(internal_key) is not None:
+            raise CatalogError(
+                "driver_field_conflict",
+                context={
+                    "field": f"service.{internal_key}",
+                    "driver_kind": driver_kind,
+                },
+            )
+
     egress_policy = normalize_egress_policy(
         _require_field(declaration, "egress_policy", field="service")
     )
@@ -361,14 +474,6 @@ def normalize_service_declaration(
             "invalid_declaration",
             context={
                 "field": "service.endpoint_url",
-                "reason": "transport_protocol_mismatch",
-            },
-        )
-    if driver_kind not in TRANSPORT_DRIVER_COMPATIBILITY[transport_protocol]:
-        raise CatalogError(
-            "invalid_declaration",
-            context={
-                "field": "service.driver_kind",
                 "reason": "transport_protocol_mismatch",
             },
         )
@@ -401,14 +506,14 @@ def normalize_service_declaration(
 def build_service_contract_document(normalized: Mapping[str, Any]) -> dict[str, Any]:
     """Return the hash document for a normalized service declaration."""
 
-    return {
+    document: dict[str, Any] = {
         "contract_version": CANONICALIZATION_VERSION,
         "kind": "service_module",
         "service_key": normalized["service_key"],
         "name": normalized["name"],
         "transport_protocol": normalized["transport_protocol"],
         "endpoints": {
-            "endpoint_url": normalized["endpoint_url"],
+            "endpoint_url": normalized.get("endpoint_url"),
             "oauth_discovery_url": normalized.get("oauth_discovery_url"),
             "callback_url": normalized.get("callback_url"),
             "webhook_url": normalized.get("webhook_url"),
@@ -417,8 +522,14 @@ def build_service_contract_document(normalized: Mapping[str, Any]) -> dict[str, 
             "auth_mode": normalized["auth_mode"],
             "driver_kind": normalized["driver_kind"],
         },
-        "egress_policy": normalized["egress_policy"],
+        "egress_policy": normalized.get("egress_policy"),
     }
+    if normalized.get("driver_kind") == "internal_in_process":
+        document["internal_adapter"] = {
+            "adapter_id": normalized.get("internal_adapter_id"),
+            "version": normalized.get("internal_adapter_version"),
+        }
+    return document
 
 
 def hash_service_contract(normalized: Mapping[str, Any]) -> str:
@@ -604,14 +715,97 @@ def _validate_hook(value: Any, *, field: str) -> dict[str, Any]:
     return _ensure_json_value(hook, field=field)
 
 
-def normalize_capability_declaration(raw: Any) -> dict[str, Any]:
+def _validate_tool_mapping(value: Any, *, driver_kind: str) -> dict[str, str]:
+    mapping = _require_mapping(value, field="tool_mapping")
+    _reject_unknown(
+        mapping,
+        {"hub_tool_name", "upstream_tool_name", "mapping_version"},
+        field="tool_mapping",
+    )
+    hub_tool_name = _require_str(
+        _require_field(mapping, "hub_tool_name", field="tool_mapping"),
+        field="tool_mapping.hub_tool_name",
+    )
+    if not TOOL_CONTRACT_ID_PATTERN.fullmatch(hub_tool_name):
+        raise CatalogError(
+            "tool_mapping_invalid",
+            context={"field": "tool_mapping.hub_tool_name"},
+        )
+    if hub_tool_name.startswith(RESERVED_HUB_TOOL_PREFIXES):
+        raise CatalogError(
+            "tool_mapping_invalid",
+            context={
+                "field": "tool_mapping.hub_tool_name",
+                "reason": "reserved_namespace",
+            },
+        )
+    has_upstream = mapping.get("upstream_tool_name") is not None
+    has_version = mapping.get("mapping_version") is not None
+    if driver_kind == "mcp_streamable_http" and not (has_upstream and has_version):
+        raise CatalogError(
+            "tool_mapping_invalid",
+            context={
+                "field": "tool_mapping",
+                "reason": "mcp_requires_explicit_mapping",
+            },
+        )
+    if has_upstream != has_version:
+        raise CatalogError(
+            "tool_mapping_invalid",
+            context={
+                "field": "tool_mapping",
+                "reason": "upstream_and_version_must_be_paired",
+            },
+        )
+    normalized: dict[str, str] = {"hub_tool_name": hub_tool_name}
+    if has_upstream:
+        upstream = _require_str(
+            mapping["upstream_tool_name"], field="tool_mapping.upstream_tool_name"
+        )
+        if len(upstream) > 128 or any(
+            ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in upstream
+        ):
+            raise CatalogError(
+                "tool_mapping_invalid",
+                context={"field": "tool_mapping.upstream_tool_name"},
+            )
+        version = _require_str(
+            mapping["mapping_version"], field="tool_mapping.mapping_version"
+        )
+        if not SEMVER_PATTERN.fullmatch(version):
+            raise CatalogError(
+                "tool_mapping_invalid",
+                context={"field": "tool_mapping.mapping_version"},
+            )
+        normalized["upstream_tool_name"] = upstream
+        normalized["mapping_version"] = version
+    return normalized
+
+
+def normalize_capability_declaration(
+    raw: Any,
+    *,
+    driver_kind: str | None = None,
+    internal_adapter_id: str | None = None,
+    internal_adapter_version: str | None = None,
+    tool_contract_id: str | None = None,
+    registry: ConnectorRegistry | None = None,
+) -> dict[str, Any]:
     """Validate and normalize a capability declaration."""
+
+    effective_driver = driver_kind or "http_template"
+    if effective_driver not in SUPPORTED_DRIVER_KINDS:
+        raise CatalogError(
+            "unsupported_driver_kind", context={"driver_kind": effective_driver}
+        )
 
     declaration = _require_mapping(raw, field="capability")
     allowed_keys = {
         "input_schema",
         "output_schema",
         "request_template",
+        "internal_operation",
+        "tool_mapping",
         "response_size_limit",
         "risk",
         "required_permissions",
@@ -632,9 +826,85 @@ def normalize_capability_declaration(raw: Any) -> dict[str, Any]:
         _require_field(declaration, "output_schema", field="capability"),
         field="output_schema",
     )
-    request_template = _validate_request_template(
-        _require_field(declaration, "request_template", field="capability")
-    )
+
+    request_template: dict[str, Any] | None = None
+    internal_operation: str | None = None
+    if effective_driver == "internal_in_process":
+        if declaration.get("request_template") is not None:
+            raise CatalogError(
+                "driver_field_conflict",
+                context={
+                    "field": "request_template",
+                    "driver_kind": effective_driver,
+                },
+            )
+        raw_op = _require_field(
+            declaration, "internal_operation", field="capability"
+        )
+        try:
+            internal_operation = validate_internal_identifier(
+                raw_op, field="internal_operation"
+            )
+        except ValueError as exc:
+            raise CatalogError(
+                "invalid_declaration", context={"field": "internal_operation"}
+            ) from exc
+        if not internal_adapter_id or not internal_adapter_version:
+            raise CatalogError(
+                "internal_adapter_unregistered",
+                context={"reason": "adapter_identity_incomplete"},
+            )
+        active_registry = (
+            registry if registry is not None else default_connector_registry()
+        )
+        if not active_registry.has_operation(
+            internal_adapter_id, internal_adapter_version, internal_operation
+        ):
+            raise CatalogError(
+                "internal_adapter_unregistered",
+                context={
+                    "internal_adapter_id": internal_adapter_id,
+                    "internal_adapter_version": internal_adapter_version,
+                    "internal_operation": internal_operation,
+                },
+            )
+    else:
+        if declaration.get("internal_operation") is not None:
+            raise CatalogError(
+                "driver_field_conflict",
+                context={
+                    "field": "internal_operation",
+                    "driver_kind": effective_driver,
+                },
+            )
+        request_template = _validate_request_template(
+            _require_field(declaration, "request_template", field="capability")
+        )
+
+    tool_mapping: dict[str, str] | None = None
+    if declaration.get("tool_mapping") is not None:
+        tool_mapping = _validate_tool_mapping(
+            declaration["tool_mapping"], driver_kind=effective_driver
+        )
+    elif effective_driver == "mcp_streamable_http":
+        raise CatalogError(
+            "tool_mapping_invalid",
+            context={
+                "field": "tool_mapping",
+                "reason": "mcp_requires_explicit_mapping",
+            },
+        )
+    elif (
+        isinstance(tool_contract_id, str)
+        and tool_contract_id.startswith(RESERVED_HUB_TOOL_PREFIXES)
+    ):
+        raise CatalogError(
+            "tool_mapping_invalid",
+            context={
+                "field": "tool_contract_id",
+                "reason": "reserved_namespace",
+            },
+        )
 
     size_limit = _require_mapping(
         _require_field(declaration, "response_size_limit", field="capability"),
@@ -800,7 +1070,7 @@ def normalize_capability_declaration(raw: Any) -> dict[str, Any]:
             bypass_mitigation, field="direct_bypass_risk.mitigation"
         )
 
-    return {
+    result: dict[str, Any] = {
         "budget": budget,
         "compensation": compensation,
         "confirmation_policy": confirmation_policy,
@@ -812,12 +1082,18 @@ def normalize_capability_declaration(raw: Any) -> dict[str, Any]:
         "hooks": hooks,
         "input_schema": input_schema,
         "output_schema": output_schema,
-        "request_template": request_template,
         "required_permissions": permissions,
         "response_size_limit": {"max_bytes": max_bytes},
         "risk": {"level": risk_level, "side_effects": side_effects},
         "timeout": {"seconds": timeout_seconds},
     }
+    if request_template is not None:
+        result["request_template"] = request_template
+    if internal_operation is not None:
+        result["internal_operation"] = internal_operation
+    if tool_mapping is not None:
+        result["tool_mapping"] = tool_mapping
+    return result
 
 
 def build_capability_contract_document(
@@ -830,29 +1106,37 @@ def build_capability_contract_document(
     """Return the hash document for a capability.
 
     The service-layer contract (service key, transport protocol, approved
-    endpoints, auth/driver form and egress policy) is embedded in full so any
-    endpoint change necessarily changes ``tool_contract_hash``.
+    endpoints or internal adapter identity, auth/driver form and egress
+    policy) is embedded in full so any endpoint, adapter or mapping change
+    necessarily changes ``tool_contract_hash``.
     """
+
+    service_doc: dict[str, Any] = {
+        "service_key": service_contract["service_key"],
+        "name": service_contract["name"],
+        "transport_protocol": service_contract["transport_protocol"],
+        "endpoints": {
+            "endpoint_url": service_contract.get("endpoint_url"),
+            "oauth_discovery_url": service_contract.get("oauth_discovery_url"),
+            "callback_url": service_contract.get("callback_url"),
+            "webhook_url": service_contract.get("webhook_url"),
+        },
+        "auth": {
+            "auth_mode": service_contract["auth_mode"],
+            "driver_kind": service_contract["driver_kind"],
+        },
+        "egress_policy": service_contract.get("egress_policy"),
+    }
+    if service_contract.get("driver_kind") == "internal_in_process":
+        service_doc["internal_adapter"] = {
+            "adapter_id": service_contract.get("internal_adapter_id"),
+            "version": service_contract.get("internal_adapter_version"),
+        }
 
     return {
         "contract_version": CANONICALIZATION_VERSION,
         "kind": "capability",
-        "service": {
-            "service_key": service_contract["service_key"],
-            "name": service_contract["name"],
-            "transport_protocol": service_contract["transport_protocol"],
-            "endpoints": {
-                "endpoint_url": service_contract["endpoint_url"],
-                "oauth_discovery_url": service_contract.get("oauth_discovery_url"),
-                "callback_url": service_contract.get("callback_url"),
-                "webhook_url": service_contract.get("webhook_url"),
-            },
-            "auth": {
-                "auth_mode": service_contract["auth_mode"],
-                "driver_kind": service_contract["driver_kind"],
-            },
-            "egress_policy": service_contract["egress_policy"],
-        },
+        "service": service_doc,
         "tool_contract_id": tool_contract_id,
         "tool_contract_version": tool_contract_version,
         "capability": _ensure_json_value(declaration, field="capability"),

@@ -32,8 +32,10 @@ __all__ = [
     "RAW_TOOL_CONTRACT_HASH_PATTERN",
     "SEMVER_PATTERN",
     "ToolContract",
+    "lookup_catalog_confirmation_policy",
     "normalize_tool_contract_hash",
     "normalized_tool_contract_hash",
+    "resolve_catalog_confirmation_policy",
     "resolve_tool_contract",
     "tool_contract_hash_matches",
     "tool_contract_id_is_valid",
@@ -108,6 +110,13 @@ class ToolContract:
     tool_contract_hash: str
     risk: str
     confirmation_policy: str | None = None
+    driver_kind: str | None = None
+    hub_tool_name: str | None = None
+    upstream_tool_name: str | None = None
+    mapping_version: str | None = None
+    internal_adapter_id: str | None = None
+    internal_adapter_version: str | None = None
+    internal_operation: str | None = None
 
     def decision_document(self) -> dict[str, str]:
         """Shape stored in Decision ``constraints.tool_contract``."""
@@ -134,6 +143,7 @@ def resolve_tool_contract(
     *,
     company_id: int | None,
     capability: str,
+    registry: Any = None,
 ) -> ToolContract:
     """Resolve one capability to its published, applicable catalog contract.
 
@@ -190,6 +200,7 @@ def resolve_tool_contract(
             tool_contract_id=capability_row.tool_contract_id,
             tool_contract_version=capability_row.tool_contract_version,
             tool_contract_hash=capability_row.tool_contract_hash,
+            registry=registry,
         )
         if not decision.allowed:
             rejected.add(decision.reason_code or "catalog_rejected")
@@ -206,6 +217,13 @@ def resolve_tool_contract(
                 tool_contract_hash=capability_row.tool_contract_hash,
                 risk=risk,
                 confirmation_policy=capability_row.confirmation_policy,
+                driver_kind=service_row.driver_kind,
+                hub_tool_name=capability_row.hub_tool_name,
+                upstream_tool_name=capability_row.upstream_tool_name,
+                mapping_version=capability_row.mapping_version,
+                internal_adapter_id=service_row.internal_adapter_id,
+                internal_adapter_version=service_row.internal_adapter_version,
+                internal_operation=capability_row.internal_operation,
             )
         )
 
@@ -227,3 +245,182 @@ def resolve_tool_contract(
         tool_contract_version=tool_contract_version,
         gate_reasons=sorted(rejected),
     )
+
+
+def _company_has_catalog_entry(
+    session: Session,
+    *,
+    company_id: int,
+    tool_contract_id: str,
+    tool_contract_version: str,
+) -> bool:
+    """Return True if ``company_id`` has any catalog row for ``(id, version)``."""
+    from app.dispatch.catalog.models import (
+        DispatchCapability,
+        DispatchCapabilityCompany,
+        DispatchService,
+        DispatchServiceCompany,
+    )
+
+    cap_link = session.scalar(
+        select(DispatchCapability.id)
+        .join(
+            DispatchCapabilityCompany,
+            DispatchCapabilityCompany.capability_id == DispatchCapability.id,
+        )
+        .where(
+            DispatchCapabilityCompany.company_id == company_id,
+            DispatchCapability.tool_contract_id == tool_contract_id,
+            DispatchCapability.tool_contract_version == tool_contract_version,
+        )
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    if cap_link is not None:
+        return True
+    svc_link = session.scalar(
+        select(DispatchCapability.id)
+        .join(DispatchService, DispatchCapability.service_id == DispatchService.id)
+        .join(
+            DispatchServiceCompany,
+            DispatchServiceCompany.service_id == DispatchService.id,
+        )
+        .where(
+            DispatchServiceCompany.company_id == company_id,
+            DispatchCapability.tool_contract_id == tool_contract_id,
+            DispatchCapability.tool_contract_version == tool_contract_version,
+        )
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    return svc_link is not None
+
+
+def resolve_catalog_confirmation_policy(
+    session: Session,
+    *,
+    company_id: int | None,
+    capability: str | None,
+    tool_contract_id: str | None,
+    tool_contract_version: str | None,
+    tool_contract_hash: str | None,
+    registry: Any = None,
+) -> tuple[str, str | None]:
+    """Classify a request's catalog confirmation-policy binding (company-scoped).
+
+    Returns ``(status, policy)`` where ``status`` is:
+    * ``"standalone"`` -- no catalog row exists for this company (supports
+      isolated multi-tenant requests and historical ``cat_*`` callers);
+    * ``"mismatch"``   -- company has a catalog entry but capability/gate/hash fails;
+    * ``"matched"``    -- unique live catalog row passes dispatch gate and hash match.
+    """
+    if (
+        not isinstance(company_id, int)
+        or isinstance(company_id, bool)
+        or not isinstance(tool_contract_id, str)
+        or not isinstance(tool_contract_version, str)
+    ):
+        return ("mismatch", None)
+    digest = normalize_tool_contract_hash(tool_contract_hash)
+    if digest is None:
+        return ("mismatch", None)
+
+    cap_bound = False
+    if isinstance(capability, str) and "@" in capability:
+        cap_id, cap_ver = capability.rsplit("@", 1)
+        cap_bound = _company_has_catalog_entry(
+            session,
+            company_id=company_id,
+            tool_contract_id=cap_id,
+            tool_contract_version=cap_ver,
+        )
+    req_bound = _company_has_catalog_entry(
+        session,
+        company_id=company_id,
+        tool_contract_id=tool_contract_id,
+        tool_contract_version=tool_contract_version,
+    )
+    if not cap_bound and not req_bound:
+        return ("standalone", None)
+
+    if (
+        not isinstance(capability, str)
+        or capability != f"{tool_contract_id}@{tool_contract_version}"
+    ):
+        return ("mismatch", None)
+
+    from app.dispatch.catalog.models import (
+        DispatchCapability,
+        DispatchCapabilityCompany,
+        DispatchService,
+        DispatchServiceCompany,
+    )
+    from app.dispatch.catalog.service import check_dispatch_gate
+
+    active_rows = list(
+        session.execute(
+            select(
+                DispatchService.service_key,
+                DispatchCapability.tool_contract_hash,
+                DispatchCapability.confirmation_policy,
+            )
+            .join(DispatchService, DispatchCapability.service_id == DispatchService.id)
+            .join(
+                DispatchServiceCompany,
+                DispatchServiceCompany.service_id == DispatchService.id,
+            )
+            .join(
+                DispatchCapabilityCompany,
+                DispatchCapabilityCompany.capability_id == DispatchCapability.id,
+            )
+            .where(
+                DispatchServiceCompany.company_id == company_id,
+                DispatchCapabilityCompany.company_id == company_id,
+                DispatchService.lifecycle_status == "PUBLISHED",
+                DispatchCapability.lifecycle_status == "PUBLISHED",
+                DispatchCapability.tool_contract_id == tool_contract_id,
+                DispatchCapability.tool_contract_version == tool_contract_version,
+            )
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    if len(active_rows) != 1:
+        return ("mismatch", None)
+    service_key, locked_hash, confirmation_policy = active_rows[0]
+    gate = check_dispatch_gate(
+        session,
+        company_id=company_id,
+        service_key=service_key,
+        tool_contract_id=tool_contract_id,
+        tool_contract_version=tool_contract_version,
+        tool_contract_hash=digest,
+        registry=registry,
+    )
+    if not gate.allowed or locked_hash != digest:
+        return ("mismatch", None)
+    return ("matched", confirmation_policy)
+
+
+def lookup_catalog_confirmation_policy(
+    session: Session,
+    *,
+    company_id: int | None,
+    tool_contract_id: str | None,
+    tool_contract_version: str | None,
+    tool_contract_hash: str | None,
+) -> str | None:
+    """Return the locked ``confirmation_policy`` for a catalog-bound request."""
+    status, policy = resolve_catalog_confirmation_policy(
+        session,
+        company_id=company_id,
+        capability=(
+            f"{tool_contract_id}@{tool_contract_version}"
+            if isinstance(tool_contract_id, str)
+            and isinstance(tool_contract_version, str)
+            else None
+        ),
+        tool_contract_id=tool_contract_id,
+        tool_contract_version=tool_contract_version,
+        tool_contract_hash=tool_contract_hash,
+    )
+    return policy if status == "matched" else None

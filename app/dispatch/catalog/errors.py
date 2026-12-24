@@ -6,6 +6,7 @@ from typing import Any
 
 __all__ = [
     "CatalogError",
+    "ERROR_CODES",
     "GATE_REASON_CODES",
 ]
 
@@ -17,12 +18,24 @@ GATE_REASON_CODES: frozenset[str] = frozenset(
         "capability_not_published",
         "service_suspended",
         "service_suspended_contract_drift",
+        "service_unhealthy",
         "capability_suspended",
         "capability_suspended_contract_drift",
         "service_removed",
         "capability_removed",
         "company_not_applicable",
         "contract_hash_mismatch",
+        "internal_adapter_unregistered",
+        "tool_mapping_invalid",
+        "tool_name_conflict",
+    }
+)
+
+#: Catalog mutation / validation error codes added alongside gate reasons.
+ERROR_CODES: frozenset[str] = GATE_REASON_CODES | frozenset(
+    {
+        "invalid_health_status",
+        "driver_field_conflict",
     }
 )
 
