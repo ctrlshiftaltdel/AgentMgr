@@ -8,15 +8,17 @@ No write/submit/cancel/Nextcloud tools are exposed yet.  Every call
 re-verifies the Hub Opaque Token via :func:`get_hub_actor_from_mcp_context` and
 intersects published catalog entries with live dispatch gate checks
 (lifecycle, health, pre-registered internal adapter, explicit tool mapping),
-company-wide tool-name conflict detection, RBAC permissions, and Hub token
-scopes.  Runtime callers must re-verify through
-:func:`resolve_callable_hub_capability` instead of trusting discovery output.
+company-wide tool-name and contract-version conflict detection, reserved
+namespace filtering, RBAC permissions, and Hub token scopes.  Runtime callers
+must re-verify through :func:`resolve_callable_hub_capability` instead of
+trusting discovery output or stale actor snapshots.
 """
 
 from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -31,7 +33,9 @@ from app.api.hub_auth import (
     get_hub_actor_from_mcp_context,
     has_required_scopes,
 )
+from app.db.models.organization import Company, Employee
 from app.db.session import SessionLocal
+from app.dispatch.catalog.contract import RESERVED_HUB_TOOL_PREFIXES
 from app.dispatch.catalog.models import (
     DispatchCapability,
     DispatchCapabilityCompany,
@@ -40,6 +44,10 @@ from app.dispatch.catalog.models import (
 )
 from app.dispatch.catalog.service import check_dispatch_gate
 from app.dispatch.registry import ConnectorRegistry
+from app.governance.errors import PrincipalResolutionError
+from app.governance.principal import resolve_employee_principal
+from app.identity.hub_tokens import AUDIENCE_HUB
+from app.identity.models import EmployeeChannelBinding, HubToken
 from app.tasks.auth_source import (
     contract_declaration_is_read_only,
     derive_required_auth_scopes,
@@ -56,8 +64,18 @@ HUB_DISCOVERY_TOOLS: frozenset[str] = frozenset(
 )
 
 
+def _aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 def _effective_hub_tool_name(cap_row: DispatchCapability) -> str:
     return cap_row.hub_tool_name or cap_row.tool_contract_id
+
+
+def _is_reserved_hub_tool_name(name: str) -> bool:
+    return name.startswith(RESERVED_HUB_TOOL_PREFIXES)
 
 
 def _parse_permission_triple(raw: Any) -> tuple[str, str, str] | None:
@@ -134,21 +152,112 @@ def _conflicting_hub_tool_names(
     return frozenset(name for name, count in counts.items() if count > 1)
 
 
+def _conflicting_contract_pairs(
+    rows: list[tuple[DispatchService, DispatchCapability]],
+) -> frozenset[tuple[str, str]]:
+    counts = Counter(
+        (cap_row.tool_contract_id, cap_row.tool_contract_version)
+        for _svc, cap_row in rows
+    )
+    return frozenset(pair for pair, count in counts.items() if count > 1)
+
+
+def _reverify_hub_actor(
+    session: Session,
+    actor: HubActor,
+    *,
+    now: datetime | None = None,
+) -> tuple[frozenset[tuple[str, str, str]], frozenset[str]]:
+    """Re-read auth source, company, employee, and RBAC live from the database."""
+    current_time = _aware(now) if now is not None else datetime.now(UTC)
+    company_id = actor.company_id
+    if company_id is None:
+        raise ApiError(403, "forbidden", "company scope missing")
+
+    company = session.get(Company, company_id, populate_existing=True)
+    if company is None or company.status != "active":
+        raise ApiError(403, "forbidden", "company inactive")
+
+    employee = session.get(Employee, actor.employee_id, populate_existing=True)
+    if (
+        employee is None
+        or employee.status != "active"
+        or employee.company_id != company_id
+    ):
+        raise ApiError(403, "forbidden", "employee inactive or moved")
+
+    source = actor.auth_source
+    if source.expires_at is not None and _aware(source.expires_at) <= current_time:
+        raise ApiError(401, "unauthorized", "authorization expired")
+
+    if source.source_kind == "hub_token":
+        if source.token_id is None:
+            raise ApiError(401, "unauthorized", "authorization token missing")
+        token_row = session.scalar(
+            select(HubToken)
+            .where(HubToken.token_id == source.token_id)
+            .execution_options(populate_existing=True)
+        )
+        if (
+            token_row is None
+            or token_row.revoked_at is not None
+            or _aware(token_row.expires_at) <= current_time
+            or token_row.audience != AUDIENCE_HUB
+            or token_row.employee_id != actor.employee_id
+            or token_row.company_id != company_id
+        ):
+            raise ApiError(401, "unauthorized", "authorization token invalid")
+        live_scopes = frozenset(token_row.scopes) & actor.scopes
+    elif source.source_kind == "channel_binding":
+        if source.channel_binding_id is None:
+            raise ApiError(401, "unauthorized", "channel binding missing")
+        binding_row = session.scalar(
+            select(EmployeeChannelBinding)
+            .where(EmployeeChannelBinding.id == source.channel_binding_id)
+            .execution_options(populate_existing=True)
+        )
+        if (
+            binding_row is None
+            or binding_row.status != "active"
+            or binding_row.verified_at is None
+            or binding_row.employee_id != actor.employee_id
+        ):
+            raise ApiError(401, "unauthorized", "channel binding invalid")
+        live_scopes = actor.scopes
+    else:
+        raise ApiError(401, "unauthorized", "invalid authorization source")
+
+    try:
+        fresh_gov = resolve_employee_principal(session, employee_id=actor.employee_id)
+    except PrincipalResolutionError as exc:
+        raise ApiError(403, "forbidden", "principal unavailable") from exc
+    live_permissions = (
+        fresh_gov.effective_permissions & actor.governance.effective_permissions
+    )
+    return live_permissions, live_scopes
+
+
 def _visible_entries(
     session: Session,
     *,
     company_id: int,
     effective_permissions: frozenset[tuple[str, str, str]],
-    token_scopes: tuple[str, ...],
+    token_scopes: frozenset[str] | tuple[str, ...],
     registry: ConnectorRegistry | None = None,
 ) -> list[tuple[DispatchService, DispatchCapability, bool]]:
     rows = _published_company_rows(session, company_id=company_id)
     conflicting_names = _conflicting_hub_tool_names(rows)
+    conflicting_pairs = _conflicting_contract_pairs(rows)
 
     visible: list[tuple[DispatchService, DispatchCapability, bool]] = []
     for svc_row, cap_row in rows:
         hub_name = _effective_hub_tool_name(cap_row)
-        if hub_name in conflicting_names:
+        pair = (cap_row.tool_contract_id, cap_row.tool_contract_version)
+        if (
+            _is_reserved_hub_tool_name(hub_name)
+            or hub_name in conflicting_names
+            or pair in conflicting_pairs
+        ):
             continue
         if cap_row.tool_contract_hash is None:
             continue
@@ -188,17 +297,18 @@ def resolve_callable_hub_capability(
     tool_contract_id: str | None = None,
     tool_contract_version: str | None = None,
     registry: ConnectorRegistry | None = None,
+    now: datetime | None = None,
 ) -> tuple[DispatchService, DispatchCapability]:
     """Runtime re-verification before invoking any Hub-discovered capability.
 
-    Never trusts a previous discovery response: re-reads catalog state,
-    company applicability, service health, internal adapter registration,
-    tool-mapping integrity, locked contract hash, company-wide tool-name
-    uniqueness, RBAC permissions, and Hub token scopes.
+    Never trusts a previous discovery response or stale actor snapshot:
+    re-reads auth source liveness/expiration, company/employee status, live
+    RBAC permissions (intersected with original ceiling), catalog state,
+    service health, internal adapter registration, tool-mapping integrity,
+    locked contract hash, reserved namespaces, and company-wide uniqueness.
     """
+    live_permissions, live_scopes = _reverify_hub_actor(session, actor, now=now)
     company_id = actor.company_id
-    if company_id is None:
-        raise ApiError(403, "forbidden", "company scope missing")
     if not hub_tool_name and not (tool_contract_id and tool_contract_version):
         raise ApiError(
             400,
@@ -208,6 +318,7 @@ def resolve_callable_hub_capability(
 
     rows = _published_company_rows(session, company_id=company_id)
     conflicting_names = _conflicting_hub_tool_names(rows)
+    conflicting_pairs = _conflicting_contract_pairs(rows)
 
     matches: list[tuple[DispatchService, DispatchCapability]] = []
     for svc_row, cap_row in rows:
@@ -236,11 +347,19 @@ def resolve_callable_hub_capability(
         )
 
     svc_row, cap_row = matches[0]
-    if _effective_hub_tool_name(cap_row) in conflicting_names:
+    eff_name = _effective_hub_tool_name(cap_row)
+    pair = (cap_row.tool_contract_id, cap_row.tool_contract_version)
+    if _is_reserved_hub_tool_name(eff_name):
+        raise ApiError(
+            403,
+            "tool_mapping_invalid",
+            "reserved hub tool namespace",
+        )
+    if eff_name in conflicting_names or pair in conflicting_pairs:
         raise ApiError(
             409,
             "tool_name_conflict",
-            "conflicting hub tool name within company",
+            "conflicting hub tool name or contract version within company",
         )
     if cap_row.tool_contract_hash is None:
         raise ApiError(403, "forbidden", "capability contract hash missing")
@@ -259,9 +378,7 @@ def resolve_callable_hub_capability(
             gate.reason_code or "forbidden",
             "capability unavailable under dispatch gate",
         )
-    if not _rbac_allows(
-        cap_row.required_permissions, actor.governance.effective_permissions
-    ):
+    if not _rbac_allows(cap_row.required_permissions, live_permissions):
         raise ApiError(403, "forbidden", "insufficient permissions")
     cap_name = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
     needed_scopes = derive_required_auth_scopes(
@@ -269,7 +386,7 @@ def resolve_callable_hub_capability(
         contract_declarations={cap_name: cap_row.declaration},
         driver_kinds={cap_name: svc_row.driver_kind},
     )
-    if not has_required_scopes(actor.scopes, needed_scopes):
+    if not has_required_scopes(live_scopes, needed_scopes):
         raise ApiError(403, "forbidden", "insufficient token scopes")
     return svc_row, cap_row
 

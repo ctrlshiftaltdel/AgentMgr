@@ -27,6 +27,7 @@ from app.dispatch.catalog.models import (
     DispatchService,
     DispatchServiceCompany,
 )
+from app.dispatch.contracts import validate_internal_identifier
 from app.dispatch.registry import ConnectorRegistry, default_connector_registry
 
 __all__ = [
@@ -231,17 +232,113 @@ def _audit(
     )
 
 
+def _validate_internal_service_registration(
+    declaration: dict[str, Any],
+    *,
+    registry: ConnectorRegistry | None,
+) -> None:
+    """Fail closed at write time for unregistered internal_in_process adapters."""
+    if (
+        declaration.get("driver_kind") != "internal_in_process"
+        and declaration.get("transport_protocol") != "internal_in_process"
+    ):
+        return
+    raw_adapter_id = declaration.get("internal_adapter_id")
+    raw_adapter_version = declaration.get("internal_adapter_version")
+    try:
+        adapter_id = validate_internal_identifier(
+            raw_adapter_id, field="service.internal_adapter_id"
+        )
+    except ValueError as exc:
+        raise CatalogError(
+            "invalid_declaration",
+            context={"field": "service.internal_adapter_id"},
+        ) from exc
+    if not isinstance(raw_adapter_version, str) or not SEMVER_PATTERN.fullmatch(
+        raw_adapter_version
+    ):
+        raise CatalogError(
+            "invalid_declaration",
+            context={"field": "service.internal_adapter_version"},
+        )
+    active_registry = (
+        registry if registry is not None else default_connector_registry()
+    )
+    if not active_registry.has_adapter(adapter_id, raw_adapter_version):
+        raise CatalogError(
+            "internal_adapter_unregistered",
+            context={
+                "internal_adapter_id": adapter_id,
+                "internal_adapter_version": raw_adapter_version,
+            },
+        )
+
+
+def _validate_internal_capability_registration(
+    service: DispatchService,
+    declaration: dict[str, Any],
+    *,
+    registry: ConnectorRegistry | None,
+) -> None:
+    """Fail closed at write time for internal_in_process capability operations."""
+    svc_driver = service.driver_kind or (service.declaration or {}).get("driver_kind")
+    if svc_driver != "internal_in_process":
+        return
+    if declaration.get("request_template") is not None:
+        raise CatalogError(
+            "driver_field_conflict",
+            context={
+                "field": "request_template",
+                "driver_kind": "internal_in_process",
+            },
+        )
+    raw_op = declaration.get("internal_operation")
+    try:
+        operation = validate_internal_identifier(
+            raw_op, field="internal_operation"
+        )
+    except ValueError as exc:
+        raise CatalogError(
+            "invalid_declaration", context={"field": "internal_operation"}
+        ) from exc
+    adapter_id = service.internal_adapter_id or (service.declaration or {}).get(
+        "internal_adapter_id"
+    )
+    adapter_version = service.internal_adapter_version or (
+        service.declaration or {}
+    ).get("internal_adapter_version")
+    if not isinstance(adapter_id, str) or not isinstance(adapter_version, str):
+        raise CatalogError(
+            "internal_adapter_unregistered",
+            context={"reason": "adapter_identity_incomplete"},
+        )
+    active_registry = (
+        registry if registry is not None else default_connector_registry()
+    )
+    if not active_registry.has_operation(adapter_id, adapter_version, operation):
+        raise CatalogError(
+            "internal_adapter_unregistered",
+            context={
+                "internal_adapter_id": adapter_id,
+                "internal_adapter_version": adapter_version,
+                "internal_operation": operation,
+            },
+        )
+
+
 def register_service(
     session: Session,
     declaration: Any,
     *,
     actor_id: int,
+    registry: ConnectorRegistry | None = None,
 ) -> DispatchService:
     """Register a new service module in ``REGISTERED`` state."""
 
     _validate_actor_required(session, actor_id)
     raw = _copy_declaration(declaration, field="service")
     _reject_retired_mcp_stdio(raw)
+    _validate_internal_service_registration(raw, registry=registry)
     service_key = raw.get("service_key")
     if not isinstance(service_key, str) or not SERVICE_KEY_PATTERN.fullmatch(
         service_key
@@ -290,12 +387,14 @@ def update_service_declaration(
     declaration: Any,
     *,
     actor_id: int,
+    registry: ConnectorRegistry | None = None,
 ) -> DispatchService:
     """Replace a ``REGISTERED`` service declaration (hash not locked yet)."""
 
     _validate_actor_required(session, actor_id)
     raw = _copy_declaration(declaration, field="service")
     _reject_retired_mcp_stdio(raw)
+    _validate_internal_service_registration(raw, registry=registry)
     row = session.get(DispatchService, service_id, populate_existing=True)
     if row is None:
         raise CatalogError("not_found", context={"service_id": service_id})
@@ -354,6 +453,7 @@ def register_capability(
     tool_contract_version: str,
     declaration: Any,
     actor_id: int,
+    registry: ConnectorRegistry | None = None,
 ) -> DispatchCapability:
     """Register a capability of a service module in ``REGISTERED`` state."""
 
@@ -382,6 +482,7 @@ def register_capability(
                 "service_key": service.service_key,
             },
         )
+    _validate_internal_capability_registration(service, raw, registry=registry)
     existing = session.scalar(
         select(DispatchCapability.id).where(
             DispatchCapability.service_id == service_id,
@@ -443,6 +544,7 @@ def update_capability_declaration(
     declaration: Any,
     *,
     actor_id: int,
+    registry: ConnectorRegistry | None = None,
 ) -> DispatchCapability:
     """Replace a ``REGISTERED`` capability declaration (hash not locked yet)."""
 
@@ -473,6 +575,7 @@ def update_capability_declaration(
                 "lifecycle_status": row.lifecycle_status,
             },
         )
+    _validate_internal_capability_registration(service, raw, registry=registry)
     result = session.execute(
         update(DispatchCapability)
         .where(

@@ -72,8 +72,8 @@ from app.governance.principal import (
     principal_ref,
 )
 from app.governance.tool_contract import (
-    lookup_catalog_confirmation_policy,
     normalize_tool_contract_hash,
+    resolve_catalog_confirmation_policy,
     tool_contract_id_is_valid,
     tool_contract_version_is_valid,
 )
@@ -1645,21 +1645,24 @@ def evaluate(
     if request.execution_mode not in rule.allowed_execution_modes:
         return deny(["unsupported_execution_mode"], policy_row=policy_row)
 
-    # 6b. Catalog confirmation-policy alignment (fail closed when an older
-    # policy cannot express the catalog-mandated gate, e.g. confirm_and_approve).
+    # 6b. Catalog confirmation-policy alignment (fail closed when a catalog
+    # contract digest mismatches or an older policy cannot express the gate).
     if (
         request.tool_contract_id is not None
         and request.tool_contract_version is not None
         and request.tool_contract_hash is not None
     ):
-        catalog_conf_policy = lookup_catalog_confirmation_policy(
+        cat_status, catalog_conf_policy = resolve_catalog_confirmation_policy(
             session,
             company_id=request.principal.company_id,
+            capability=request.capability,
             tool_contract_id=request.tool_contract_id,
             tool_contract_version=request.tool_contract_version,
             tool_contract_hash=request.tool_contract_hash,
         )
-        if catalog_conf_policy is not None and not rule_satisfies_confirmation_policy(
+        if cat_status == "mismatch":
+            return deny(["tool_contract_mismatch"], policy_row=policy_row)
+        if cat_status == "matched" and not rule_satisfies_confirmation_policy(
             rule, catalog_conf_policy
         ):
             return deny(["policy_version_invalid"], policy_row=policy_row)

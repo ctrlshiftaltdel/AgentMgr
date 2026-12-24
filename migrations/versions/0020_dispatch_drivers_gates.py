@@ -23,8 +23,11 @@ Implements Phase 1H / ``P1H-2`` (Issue #167):
   - enforces tool-mapping consistency and identifier formats;
   - adds partial index ``ix_dispatch_capabilities_hub_tool_name``.
 
-``downgrade`` restores the exact ``0017_dispatch_service_catalog`` constraints
-and guard function so ``upgrade / downgrade / upgrade`` stays drift-free.
+``downgrade`` checks that no ``internal_in_process`` service rows or
+``confirm_and_approve`` capability rows exist before modifying schema (pre-adoption
+rollback only, to avoid weakening gates or dropping history). When the database
+contains only pre-0020 data, it restores the exact ``0017_dispatch_service_catalog``
+constraints and guard function so ``upgrade / downgrade / upgrade`` stays drift-free.
 """
 
 from __future__ import annotations
@@ -208,53 +211,53 @@ def upgrade() -> None:
     )
 
     op.drop_constraint(
-        "ck_dispatch_services_transport_protocol_allowed",
+        op.f("ck_dispatch_services_transport_protocol_allowed"),
         "dispatch_services",
         type_="check",
     )
     op.drop_constraint(
-        "ck_dispatch_services_driver_kind_allowed",
+        op.f("ck_dispatch_services_driver_kind_allowed"),
         "dispatch_services",
         type_="check",
     )
     op.drop_constraint(
-        "ck_dispatch_services_verified_fields_required",
+        op.f("ck_dispatch_services_verified_fields_required"),
         "dispatch_services",
         type_="check",
     )
 
     op.create_check_constraint(
-        "ck_dispatch_services_transport_protocol_allowed",
+        op.f("ck_dispatch_services_transport_protocol_allowed"),
         "dispatch_services",
         f"transport_protocol IS NULL OR transport_protocol IN ({_TRANSPORT_0020})",
     )
     op.create_check_constraint(
-        "ck_dispatch_services_driver_kind_allowed",
+        op.f("ck_dispatch_services_driver_kind_allowed"),
         "dispatch_services",
         f"driver_kind IS NULL OR driver_kind IN ({_DRIVER_0020})",
     )
     op.create_check_constraint(
-        "ck_dispatch_services_health_status_allowed",
+        op.f("ck_dispatch_services_health_status_allowed"),
         "dispatch_services",
         f"health_status IN ({_HEALTH_STATUSES})",
     )
     op.create_check_constraint(
-        "ck_dispatch_services_internal_adapter_pair",
+        op.f("ck_dispatch_services_internal_adapter_pair"),
         "dispatch_services",
         "(internal_adapter_id IS NULL) = (internal_adapter_version IS NULL)",
     )
     op.create_check_constraint(
-        "ck_dispatch_services_internal_adapter_id_format",
+        op.f("ck_dispatch_services_internal_adapter_id_format"),
         "dispatch_services",
         f"internal_adapter_id IS NULL OR internal_adapter_id ~ '{_SERVICE_KEY}'",
     )
     op.create_check_constraint(
-        "ck_dispatch_services_internal_adapter_version_format",
+        op.f("ck_dispatch_services_internal_adapter_version_format"),
         "dispatch_services",
         f"internal_adapter_version IS NULL OR internal_adapter_version ~ '{_SEMVER}'",
     )
     op.create_check_constraint(
-        "ck_dispatch_services_verified_fields_required",
+        op.f("ck_dispatch_services_verified_fields_required"),
         "dispatch_services",
         _VERIFIED_FIELDS_0020,
     )
@@ -279,33 +282,33 @@ def upgrade() -> None:
     )
 
     op.drop_constraint(
-        "ck_dispatch_capabilities_confirmation_policy_allowed",
+        op.f("ck_dispatch_capabilities_confirmation_policy_allowed"),
         "dispatch_capabilities",
         type_="check",
     )
 
     op.create_check_constraint(
-        "ck_dispatch_capabilities_confirmation_policy_allowed",
+        op.f("ck_dispatch_capabilities_confirmation_policy_allowed"),
         "dispatch_capabilities",
         f"confirmation_policy IS NULL OR confirmation_policy IN ({_CONFIRMATION_0020})",
     )
     op.create_check_constraint(
-        "ck_dispatch_capabilities_internal_operation_format",
+        op.f("ck_dispatch_capabilities_internal_operation_format"),
         "dispatch_capabilities",
         f"internal_operation IS NULL OR internal_operation ~ '{_SERVICE_KEY}'",
     )
     op.create_check_constraint(
-        "ck_dispatch_capabilities_hub_tool_name_format",
+        op.f("ck_dispatch_capabilities_hub_tool_name_format"),
         "dispatch_capabilities",
         f"hub_tool_name IS NULL OR hub_tool_name ~ '{_SERVICE_KEY}'",
     )
     op.create_check_constraint(
-        "ck_dispatch_capabilities_mapping_version_format",
+        op.f("ck_dispatch_capabilities_mapping_version_format"),
         "dispatch_capabilities",
         f"mapping_version IS NULL OR mapping_version ~ '{_SEMVER}'",
     )
     op.create_check_constraint(
-        "ck_dispatch_capabilities_tool_mapping_consistency",
+        op.f("ck_dispatch_capabilities_tool_mapping_consistency"),
         "dispatch_capabilities",
         "(upstream_tool_name IS NULL AND mapping_version IS NULL) "
         "OR (upstream_tool_name IS NOT NULL AND mapping_version IS NOT NULL "
@@ -321,6 +324,36 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Precheck before running any DDL so rollback fails loudly when 0020-only
+    # records already exist (history is preserved; never weaken gates silently).
+    if not op.get_context().as_sql:
+        bind = op.get_bind()
+        internal_service_count = int(
+            bind.execute(
+                sa.text(
+                    "SELECT count(*) FROM dispatch_services "
+                    "WHERE driver_kind = 'internal_in_process' "
+                    "OR transport_protocol = 'internal_in_process' "
+                    "OR internal_adapter_id IS NOT NULL"
+                )
+            ).scalar_one()
+        )
+        dual_gate_cap_count = int(
+            bind.execute(
+                sa.text(
+                    "SELECT count(*) FROM dispatch_capabilities "
+                    "WHERE confirmation_policy = 'confirm_and_approve'"
+                )
+            ).scalar_one()
+        )
+        if internal_service_count > 0 or dual_gate_cap_count > 0:
+            raise RuntimeError(
+                "cannot downgrade 0020_dispatch_drivers_gates while 0020-only rows exist "
+                f"(internal_services={internal_service_count}, "
+                f"confirm_and_approve_capabilities={dual_gate_cap_count}); "
+                "pre-adoption rollback requires no incompatible catalog records"
+            )
+
     op.drop_index(
         "ix_dispatch_capabilities_hub_tool_name",
         table_name="dispatch_capabilities",
@@ -333,10 +366,10 @@ def downgrade() -> None:
         "ck_dispatch_capabilities_internal_operation_format",
         "ck_dispatch_capabilities_confirmation_policy_allowed",
     ):
-        op.drop_constraint(name, "dispatch_capabilities", type_="check")
+        op.drop_constraint(op.f(name), "dispatch_capabilities", type_="check")
 
     op.create_check_constraint(
-        "ck_dispatch_capabilities_confirmation_policy_allowed",
+        op.f("ck_dispatch_capabilities_confirmation_policy_allowed"),
         "dispatch_capabilities",
         f"confirmation_policy IS NULL OR confirmation_policy IN ({_CONFIRMATION_0017})",
     )
@@ -360,20 +393,20 @@ def downgrade() -> None:
         "ck_dispatch_services_driver_kind_allowed",
         "ck_dispatch_services_transport_protocol_allowed",
     ):
-        op.drop_constraint(name, "dispatch_services", type_="check")
+        op.drop_constraint(op.f(name), "dispatch_services", type_="check")
 
     op.create_check_constraint(
-        "ck_dispatch_services_transport_protocol_allowed",
+        op.f("ck_dispatch_services_transport_protocol_allowed"),
         "dispatch_services",
         f"transport_protocol IS NULL OR transport_protocol IN ({_TRANSPORT_0017})",
     )
     op.create_check_constraint(
-        "ck_dispatch_services_driver_kind_allowed",
+        op.f("ck_dispatch_services_driver_kind_allowed"),
         "dispatch_services",
         f"driver_kind IS NULL OR driver_kind IN ({_DRIVER_0017})",
     )
     op.create_check_constraint(
-        "ck_dispatch_services_verified_fields_required",
+        op.f("ck_dispatch_services_verified_fields_required"),
         "dispatch_services",
         _VERIFIED_FIELDS_0017,
     )

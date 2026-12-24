@@ -788,6 +788,7 @@ def normalize_capability_declaration(
     driver_kind: str | None = None,
     internal_adapter_id: str | None = None,
     internal_adapter_version: str | None = None,
+    tool_contract_id: str | None = None,
     registry: ConnectorRegistry | None = None,
 ) -> dict[str, Any]:
     """Validate and normalize a capability declaration."""
@@ -848,26 +849,25 @@ def normalize_capability_declaration(
             raise CatalogError(
                 "invalid_declaration", context={"field": "internal_operation"}
             ) from exc
-        if internal_adapter_id is not None or internal_adapter_version is not None:
-            if not internal_adapter_id or not internal_adapter_version:
-                raise CatalogError(
-                    "internal_adapter_unregistered",
-                    context={"reason": "adapter_identity_incomplete"},
-                )
-            active_registry = (
-                registry if registry is not None else default_connector_registry()
+        if not internal_adapter_id or not internal_adapter_version:
+            raise CatalogError(
+                "internal_adapter_unregistered",
+                context={"reason": "adapter_identity_incomplete"},
             )
-            if not active_registry.has_operation(
-                internal_adapter_id, internal_adapter_version, internal_operation
-            ):
-                raise CatalogError(
-                    "internal_adapter_unregistered",
-                    context={
-                        "internal_adapter_id": internal_adapter_id,
-                        "internal_adapter_version": internal_adapter_version,
-                        "internal_operation": internal_operation,
-                    },
-                )
+        active_registry = (
+            registry if registry is not None else default_connector_registry()
+        )
+        if not active_registry.has_operation(
+            internal_adapter_id, internal_adapter_version, internal_operation
+        ):
+            raise CatalogError(
+                "internal_adapter_unregistered",
+                context={
+                    "internal_adapter_id": internal_adapter_id,
+                    "internal_adapter_version": internal_adapter_version,
+                    "internal_operation": internal_operation,
+                },
+            )
     else:
         if declaration.get("internal_operation") is not None:
             raise CatalogError(
@@ -892,6 +892,17 @@ def normalize_capability_declaration(
             context={
                 "field": "tool_mapping",
                 "reason": "mcp_requires_explicit_mapping",
+            },
+        )
+    elif (
+        isinstance(tool_contract_id, str)
+        and tool_contract_id.startswith(RESERVED_HUB_TOOL_PREFIXES)
+    ):
+        raise CatalogError(
+            "tool_mapping_invalid",
+            context={
+                "field": "tool_contract_id",
+                "reason": "reserved_namespace",
             },
         )
 

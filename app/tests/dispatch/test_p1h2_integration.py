@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.entry_security import load_entry_security_config
 from app.api.errors import ApiError
 from app.api.hub_app import create_hub_app
-from app.api.hub_auth import HubActor
+from app.api.hub_auth import authenticate_hub_token
 from app.api.hub_mcp import resolve_callable_hub_capability
 from app.db.models.organization import Company, Department, Employee
 from app.dispatch.catalog import (
@@ -27,6 +29,8 @@ from app.dispatch.catalog import (
     register_capability,
     register_service,
     resume_capability,
+    resume_service,
+    set_service_applicable_companies,
     suspend_service,
     update_service_health,
     verify_capability,
@@ -35,10 +39,10 @@ from app.dispatch.catalog import (
 from app.dispatch.contracts import InProcessAdapterSpec
 from app.dispatch.registry import ConnectorRegistry
 from app.governance import pdp, policies
-from app.governance.principal import from_employee_principal
+from app.governance.principal import resolve_employee_principal
 from app.governance.tool_contract import resolve_tool_contract
 from app.identity.authorization import Principal
-from app.identity.hub_tokens import issue_token
+from app.identity.hub_tokens import issue_token, revoke_token
 from app.identity.models import EmployeeRole, Role
 from app.tests.conftest import (
     alembic_config,
@@ -143,6 +147,24 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
         )
     )
 
+    # Write-time registration rejects unregistered internal adapters.
+    with pytest.raises(CatalogError) as bad_reg:
+        register_service(
+            session,
+            {
+                "service_key": "internal_bad_svc",
+                "name": "Bad Internal",
+                "transport_protocol": "internal_in_process",
+                "auth_mode": "none",
+                "driver_kind": "internal_in_process",
+                "internal_adapter_id": "core.missing_adapter",
+                "internal_adapter_version": "1.0.0",
+            },
+            actor_id=admin_a.id,
+            registry=reg,
+        )
+    assert bad_reg.value.code == "internal_adapter_unregistered"
+
     svc = register_service(
         session,
         {
@@ -155,8 +177,17 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
             "internal_adapter_version": "1.0.0",
         },
         actor_id=admin_a.id,
+        registry=reg,
     )
     svc = verify_service(session, svc.id, actor_id=admin_a.id, registry=reg)
+    session.flush()
+    assert (
+        session.execute(
+            text("SELECT egress_policy IS NULL FROM dispatch_services WHERE id = :id"),
+            {"id": svc.id},
+        ).scalar_one()
+        is True
+    )
     svc = publish_service(
         session,
         svc.id,
@@ -164,6 +195,24 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
         company_ids=[co_a.id],
         expected_contract_hash=svc.contract_hash,
     )
+
+    # Write-time capability registration rejects unregistered operations.
+    bad_op_decl = capability_declaration(
+        required_permissions=["expense_claim/read/own"],
+        internal_operation="catalog.missing",
+    )
+    bad_op_decl.pop("request_template", None)
+    with pytest.raises(CatalogError) as bad_cap:
+        register_capability(
+            session,
+            service_id=svc.id,
+            tool_contract_id="core.bad_op",
+            tool_contract_version="1.0.0",
+            declaration=bad_op_decl,
+            actor_id=admin_a.id,
+            registry=reg,
+        )
+    assert bad_cap.value.code == "internal_adapter_unregistered"
 
     decl = capability_declaration(
         required_permissions=["expense_claim/read/own"],
@@ -178,6 +227,7 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
         tool_contract_version="1.0.0",
         declaration=decl,
         actor_id=admin_a.id,
+        registry=reg,
     )
     cap = verify_capability(session, cap.id, actor_id=admin_a.id, registry=reg)
     cap = publish_capability(
@@ -226,7 +276,6 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
     )
 
     # Unregistered adapter fails gate closed.
-    empty_reg = ConnectorRegistry()
     assert (
         check_dispatch_gate(
             session,
@@ -235,19 +284,16 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
             tool_contract_id=cap.tool_contract_id,
             tool_contract_version=cap.tool_contract_version,
             tool_contract_hash=cap.tool_contract_hash,
-            registry=empty_reg,
+            registry=ConnectorRegistry(),
         ).reason_code
         == "internal_adapter_unregistered"
     )
 
-    gov = from_employee_principal(session, Principal(employee_id=emp_a.id, company_id=co_a.id))
-    actor = HubActor(
-        token_id=tok.token_id,
-        employee_id=emp_a.id,
-        company_id=co_a.id,
-        scopes=("hub.read",),
-        governance=gov,
-        request_id="req_p1h2",
+    # Obtain real HubActor via authenticate_hub_token.
+    actor = authenticate_hub_token(
+        session,
+        authorization=f"Bearer {tok.plaintext_token}",
+        required_scopes=("hub.read",),
     )
 
     # Healthy: runtime re-check succeeds.
@@ -323,23 +369,77 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
         assert item["driver_kind"] == "internal_in_process"
         assert item["read_only"] is True
 
-    # Suspend service -> runtime re-check immediately rejects.
+    # Stale actor: expired time, role removal, and token revocation all fail closed.
+    with pytest.raises(ApiError) as exc_exp:
+        resolve_callable_hub_capability(
+            session,
+            actor=actor,
+            hub_tool_name="core.list_items",
+            registry=reg,
+            now=datetime.now(UTC) + timedelta(hours=2),
+        )
+    assert exc_exp.value.status_code == 401
+
+    saved_roles = list(
+        session.scalars(
+            select(EmployeeRole).where(EmployeeRole.employee_id == emp_a.id)
+        ).all()
+    )
+    saved_role_ids = [r.role_id for r in saved_roles]
+    session.execute(delete(EmployeeRole).where(EmployeeRole.employee_id == emp_a.id))
+    session.commit()
+    with pytest.raises(ApiError) as exc_perm:
+        resolve_callable_hub_capability(
+            session, actor=actor, hub_tool_name="core.list_items", registry=reg
+        )
+    assert exc_perm.value.status_code == 403
+    for rid in saved_role_ids:
+        session.add(EmployeeRole(employee_id=emp_a.id, role_id=rid))
+    session.commit()
+
+    revoke_token(
+        session,
+        principal=Principal(employee_id=admin_a.id, company_id=co_a.id),
+        token_id=tok.token_id,
+        reason="stale_actor_test",
+    )
+    session.commit()
+    with pytest.raises(ApiError) as exc_rev:
+        resolve_callable_hub_capability(
+            session, actor=actor, hub_tool_name="core.list_items", registry=reg
+        )
+    assert exc_rev.value.status_code == 401
+
+    # Suspend service -> runtime re-check immediately rejects even with fresh token.
+    tok2 = issue_token(
+        session,
+        principal=Principal(employee_id=admin_a.id, company_id=co_a.id),
+        employee_id=emp_a.id,
+        scopes=("hub.read",),
+        ttl=3600,
+    )
+    session.commit()
+    actor2 = authenticate_hub_token(
+        session,
+        authorization=f"Bearer {tok2.plaintext_token}",
+        required_scopes=("hub.read",),
+    )
     suspend_service(session, svc.id, actor_id=admin_a.id, reason="maintenance")
     session.commit()
     with pytest.raises(ApiError) as exc:
         resolve_callable_hub_capability(
-            session, actor=actor, hub_tool_name="core.list_items", registry=reg
+            session, actor=actor2, hub_tool_name="core.list_items", registry=reg
         )
     assert exc.value.code == "service_suspended"
 
 
 def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies(
-    session: Session,
+    engine: Engine, session: Session
 ) -> None:
-    co_a, co_b, admin_a, _emp_a, admin_b = _seed_org(session)
+    co_a, co_b, admin_a, emp_a, admin_b = _seed_org(session)
     resolver = FakeResolver()
 
-    def _pub_mcp(admin_id: int, company_id: int, svc_key: str, contract_id: str, hub_name: str):
+    def _pub_mcp(admin_id: int, company_ids: list[int], svc_key: str, contract_id: str, hub_name: str):
         svc = register_service(
             session,
             service_declaration(
@@ -354,7 +454,7 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
             session,
             svc.id,
             approver_employee_id=admin_id,
-            company_ids=[company_id],
+            company_ids=company_ids,
             expected_contract_hash=svc.contract_hash,
         )
         cap = register_capability(
@@ -374,7 +474,7 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
         cap = verify_capability(session, cap.id, actor_id=admin_id)
         return svc, cap
 
-    _svc1, cap1 = _pub_mcp(admin_a.id, co_a.id, "mcp_one", "one.read", "shared.fetch")
+    _svc1, cap1 = _pub_mcp(admin_a.id, [co_a.id], "mcp_one", "one.read", "shared.fetch")
     publish_capability(
         session,
         cap1.id,
@@ -384,7 +484,7 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
     )
 
     # Same company, different service, colliding hub_tool_name -> rejected!
-    _svc2, cap2 = _pub_mcp(admin_a.id, co_a.id, "mcp_two", "two.read", "shared.fetch")
+    _svc2, cap2 = _pub_mcp(admin_a.id, [co_a.id], "mcp_two", "two.read", "shared.fetch")
     with pytest.raises(CatalogError) as exc:
         publish_capability(
             session,
@@ -396,7 +496,7 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
     assert exc.value.code == "tool_name_conflict"
 
     # Different company with same hub_tool_name -> allowed!
-    _svc3, cap3 = _pub_mcp(admin_b.id, co_b.id, "mcp_three", "three.read", "shared.fetch")
+    _svc3, cap3 = _pub_mcp(admin_b.id, [co_b.id], "mcp_three", "three.read", "shared.fetch")
     cap3 = publish_capability(
         session,
         cap3.id,
@@ -405,6 +505,57 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
         expected_contract_hash=cap3.tool_contract_hash,
     )
     assert cap3.lifecycle_status == "PUBLISHED"
+
+    # Multi-company service with disjoint same-name capabilities resumes cleanly.
+    svc_multi, cap_ma = _pub_mcp(
+        admin_a.id, [co_a.id, co_b.id], "mcp_multi", "multi.alpha", "disjoint.tool"
+    )
+    cap_ma = publish_capability(
+        session,
+        cap_ma.id,
+        approver_employee_id=admin_a.id,
+        company_ids=[co_a.id],
+        expected_contract_hash=cap_ma.tool_contract_hash,
+    )
+    cap_mb = register_capability(
+        session,
+        service_id=svc_multi.id,
+        tool_contract_id="multi.beta",
+        tool_contract_version="1.0.0",
+        declaration=capability_declaration(
+            tool_mapping={
+                "hub_tool_name": "disjoint.tool",
+                "upstream_tool_name": "remote_read_b",
+                "mapping_version": "1.0.0",
+            }
+        ),
+        actor_id=admin_a.id,
+    )
+    cap_mb = verify_capability(session, cap_mb.id, actor_id=admin_a.id)
+    cap_mb = publish_capability(
+        session,
+        cap_mb.id,
+        approver_employee_id=admin_a.id,
+        company_ids=[co_b.id],
+        expected_contract_hash=cap_mb.tool_contract_hash,
+    )
+    suspend_service(session, svc_multi.id, actor_id=admin_a.id, reason="check")
+    session.commit()
+    resumed_multi = resume_service(
+        session,
+        svc_multi.id,
+        actor_id=admin_a.id,
+        observed_contract_hash=svc_multi.contract_hash,
+        resolver=resolver,
+    )
+    assert resumed_multi.lifecycle_status == "PUBLISHED"
+    set_service_applicable_companies(
+        session,
+        svc_multi.id,
+        approver_employee_id=admin_a.id,
+        company_ids=[co_a.id, co_b.id],
+        expected_contract_hash=svc_multi.contract_hash,
+    )
 
     # Mapping drift on cap1 auto-suspends it!
     cap1_drifted = detect_capability_drift(
@@ -418,6 +569,86 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
         observed_contract_hash=cap1.tool_contract_hash,
     )
     assert cap1_resumed.lifecycle_status == "PUBLISHED"
+
+    # Concurrent publish race across two sessions for the same company -> exactly 1 wins.
+    _s_race1, c_race1 = _pub_mcp(admin_a.id, [co_a.id], "mcp_race_one", "race.one", "race.shared")
+    _s_race2, c_race2 = _pub_mcp(admin_a.id, [co_a.id], "mcp_race_two", "race.two", "race.shared")
+    session.commit()
+
+    barrier = threading.Barrier(2)
+    results: list[str] = []
+    lock = threading.Lock()
+
+    def _attempt_publish(cap_id: int, expected_hash: str) -> None:
+        local = Session(engine)
+        try:
+            barrier.wait(timeout=10)
+            publish_capability(
+                local,
+                cap_id,
+                approver_employee_id=admin_a.id,
+                company_ids=[co_a.id],
+                expected_contract_hash=expected_hash,
+            )
+            local.commit()
+            with lock:
+                results.append("ok")
+        except CatalogError as e:
+            local.rollback()
+            with lock:
+                results.append(e.code)
+        finally:
+            local.close()
+
+    t1 = threading.Thread(
+        target=_attempt_publish, args=(c_race1.id, c_race1.tool_contract_hash)
+    )
+    t2 = threading.Thread(
+        target=_attempt_publish, args=(c_race2.id, c_race2.tool_contract_hash)
+    )
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+    assert sorted(results) == ["ok", "tool_name_conflict"]
+
+    # Duplicate (tool_contract_id, tool_contract_version) with distinct aliases
+    # inserted out-of-band must be hidden by discovery AND rejected at runtime.
+    _s_dup, c_dup = _pub_mcp(admin_a.id, [co_a.id], "mcp_dup_alias", "one.read", "unique.alias")
+    session.execute(
+        text(
+            "UPDATE dispatch_capabilities SET lifecycle_status = 'PUBLISHED', "
+            "approver_employee_id = :approver, approved_at = now(), "
+            "approved_contract_hash = tool_contract_hash, published_at = now() "
+            "WHERE id = :id"
+        ),
+        {"id": c_dup.id, "approver": admin_a.id},
+    )
+    session.execute(
+        text(
+            "INSERT INTO dispatch_capability_companies (capability_id, company_id) "
+            "VALUES (:cid, :company_id)"
+        ),
+        {"cid": c_dup.id, "company_id": co_a.id},
+    )
+    tok = issue_token(
+        session,
+        principal=Principal(employee_id=admin_a.id, company_id=co_a.id),
+        employee_id=emp_a.id,
+        scopes=("hub.read",),
+        ttl=3600,
+    )
+    session.commit()
+    actor = authenticate_hub_token(
+        session,
+        authorization=f"Bearer {tok.plaintext_token}",
+        required_scopes=("hub.read",),
+    )
+    with pytest.raises(ApiError) as dup_exc:
+        resolve_callable_hub_capability(
+            session, actor=actor, hub_tool_name="unique.alias"
+        )
+    assert dup_exc.value.code == "tool_name_conflict"
 
 
 def test_confirm_and_approve_dual_gate_fails_closed_on_under_specified_policy(
@@ -460,12 +691,8 @@ def test_confirm_and_approve_dual_gate_fails_closed_on_under_specified_policy(
     )
     session.commit()
 
-    admin_gov = from_employee_principal(
-        session, Principal(employee_id=admin_a.id, company_id=co_a.id)
-    )
-    emp_gov = from_employee_principal(
-        session, Principal(employee_id=emp_a.id, company_id=co_a.id)
-    )
+    admin_gov = resolve_employee_principal(session, employee_id=admin_a.id)
+    emp_gov = resolve_employee_principal(session, employee_id=emp_a.id)
 
     # Under-specified policy (only required_confirmation=True, missing required_approval).
     draft_old = policies.create_draft(
@@ -509,6 +736,28 @@ def test_confirm_and_approve_dual_gate_fails_closed_on_under_specified_policy(
     )
     assert deny_old.decision_type == "deny"
     assert "policy_version_invalid" in deny_old.reason_codes
+
+    # Stale/mismatched valid-format digest must deny with tool_contract_mismatch
+    # even when a policy rule allows without gates.
+    deny_mismatch = pdp.evaluate(
+        session,
+        emp_gov,
+        capability="dual.write@1.0.0",
+        policy_set_id="polset_dual",
+        risk="high",
+        execution_mode="governed_resource_access",
+        resource_scope={
+            "scope_type": "self",
+            "resource_ids": ["res_doc1"],
+            "data_classifications": ["internal"],
+        },
+        tool_contract_id="dual.write",
+        tool_contract_version="1.0.0",
+        tool_contract_hash="0" * 64,
+        pre_evaluation=True,
+    )
+    assert deny_mismatch.decision_type == "deny"
+    assert "tool_contract_mismatch" in deny_mismatch.reason_codes
 
     # Upgraded policy expressing BOTH confirmation and approval succeeds into gate.
     draft_dual = policies.create_draft(

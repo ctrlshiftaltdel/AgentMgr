@@ -83,7 +83,9 @@ class DispatchService(TimestampMixin, Base):
     webhook_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     auth_mode: Mapped[str | None] = mapped_column(Text, nullable=True)
     driver_kind: Mapped[str | None] = mapped_column(Text, nullable=True)
-    egress_policy: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    egress_policy: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
     internal_adapter_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     internal_adapter_version: Mapped[str | None] = mapped_column(Text, nullable=True)
     health_status: Mapped[str] = mapped_column(

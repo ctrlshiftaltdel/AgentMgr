@@ -175,6 +175,25 @@ def test_internal_capability_forbids_request_template_and_checks_operation() -> 
         )
     assert exc.value.code == "driver_field_conflict"
 
+    # Omitting both internal_adapter_id and internal_adapter_version must fail closed.
+    with pytest.raises(CatalogError) as exc:
+        normalize_capability_declaration(
+            _internal_cap_decl(internal_operation="item.read"),
+            driver_kind="internal_in_process",
+            registry=ConnectorRegistry(),
+        )
+    assert exc.value.code == "internal_adapter_unregistered"
+
+    # Fallback effective name (without tool_mapping) must reject reserved namespaces.
+    for reserved_id in ("hub.services.list", "governance.get_result"):
+        with pytest.raises(CatalogError) as exc:
+            normalize_capability_declaration(
+                capability_declaration(),
+                driver_kind="http_template",
+                tool_contract_id=reserved_id,
+            )
+        assert exc.value.code == "tool_mapping_invalid"
+
 
 def test_mcp_streamable_http_requires_explicit_tool_mapping_and_hashes_it() -> None:
     with pytest.raises(CatalogError) as exc:

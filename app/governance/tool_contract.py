@@ -35,6 +35,7 @@ __all__ = [
     "lookup_catalog_confirmation_policy",
     "normalize_tool_contract_hash",
     "normalized_tool_contract_hash",
+    "resolve_catalog_confirmation_policy",
     "resolve_tool_contract",
     "tool_contract_hash_matches",
     "tool_contract_id_is_valid",
@@ -246,18 +247,21 @@ def resolve_tool_contract(
     )
 
 
-def lookup_catalog_confirmation_policy(
+def resolve_catalog_confirmation_policy(
     session: Session,
     *,
     company_id: int | None,
+    capability: str | None,
     tool_contract_id: str | None,
     tool_contract_version: str | None,
     tool_contract_hash: str | None,
-) -> str | None:
-    """Return the locked ``confirmation_policy`` for a catalog-bound request.
+) -> tuple[str, str | None]:
+    """Classify a request's catalog confirmation-policy binding.
 
-    Returns ``None`` when no matching catalog capability exists for the company
-    (preserving standalone non-catalog governance evaluations).
+    Returns ``(status, policy)`` where ``status`` is:
+    * ``"standalone"`` -- no catalog row exists for ``(tool_contract_id, version)``;
+    * ``"mismatch"``   -- catalog row exists but capability/company/hash does not match;
+    * ``"matched"``    -- matched catalog row(s), returning the strictest policy.
     """
     if (
         not isinstance(company_id, int)
@@ -265,15 +269,32 @@ def lookup_catalog_confirmation_policy(
         or not isinstance(tool_contract_id, str)
         or not isinstance(tool_contract_version, str)
     ):
-        return None
+        return ("mismatch", None)
+    if (
+        not isinstance(capability, str)
+        or capability != f"{tool_contract_id}@{tool_contract_version}"
+    ):
+        return ("mismatch", None)
     digest = normalize_tool_contract_hash(tool_contract_hash)
     if digest is None:
-        return None
+        return ("mismatch", None)
 
     from app.dispatch.catalog.models import (
         DispatchCapability,
         DispatchCapabilityCompany,
     )
+
+    any_catalog_row = session.scalar(
+        select(DispatchCapability.id)
+        .where(
+            DispatchCapability.tool_contract_id == tool_contract_id,
+            DispatchCapability.tool_contract_version == tool_contract_version,
+        )
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    if any_catalog_row is None:
+        return ("standalone", None)
 
     values = list(
         session.scalars(
@@ -292,11 +313,32 @@ def lookup_catalog_confirmation_policy(
         ).all()
     )
     if not values:
-        return None
-    # If multiple rows ever claim the same contract identity + hash, pick the
-    # strictest policy so we fail closed.
+        return ("mismatch", None)
     priority = {"confirm_and_approve": 3, "approve": 2, "confirm": 1, "none": 0}
-    return max(
-        values,
-        key=lambda val: priority.get(val or "", 99),
+    strictest = max(values, key=lambda val: priority.get(val or "", 99))
+    return ("matched", strictest)
+
+
+def lookup_catalog_confirmation_policy(
+    session: Session,
+    *,
+    company_id: int | None,
+    tool_contract_id: str | None,
+    tool_contract_version: str | None,
+    tool_contract_hash: str | None,
+) -> str | None:
+    """Return the locked ``confirmation_policy`` for a catalog-bound request."""
+    status, policy = resolve_catalog_confirmation_policy(
+        session,
+        company_id=company_id,
+        capability=(
+            f"{tool_contract_id}@{tool_contract_version}"
+            if isinstance(tool_contract_id, str)
+            and isinstance(tool_contract_version, str)
+            else None
+        ),
+        tool_contract_id=tool_contract_id,
+        tool_contract_version=tool_contract_version,
+        tool_contract_hash=tool_contract_hash,
     )
+    return policy if status == "matched" else None

@@ -191,6 +191,13 @@ def test_0020_upgrade_downgrade_upgrade_and_guards(engine: Engine) -> None:
             actor_id=actor_id,
         )
         svc = verify_service(session, svc.id, actor_id=actor_id, registry=reg)
+        session.flush()
+        # Verify SQL-level NULL (not JSON null) for internal_in_process egress_policy.
+        egress_is_sql_null = session.execute(
+            text("SELECT egress_policy IS NULL FROM dispatch_services WHERE id = :id"),
+            {"id": svc.id},
+        ).scalar_one()
+        assert egress_is_sql_null is True
         svc = publish_service(
             session,
             svc.id,
@@ -199,6 +206,12 @@ def test_0020_upgrade_downgrade_upgrade_and_guards(engine: Engine) -> None:
             expected_contract_hash=svc.contract_hash,
         )
         session.commit()
+
+        # Pre-adoption downgrade precheck blocks loudly when 0020-only rows exist.
+        with pytest.raises(RuntimeError, match="cannot downgrade 0020_dispatch_drivers_gates"):
+            command.downgrade(config, "0019_requests_and_ops")
+        # Schema remains intact at head after blocked downgrade.
+        _assert_0020_schema(engine)
 
         # Health status remains mutable on PUBLISHED services.
         svc = update_service_health(
