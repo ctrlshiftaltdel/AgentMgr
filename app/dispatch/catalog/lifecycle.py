@@ -303,13 +303,16 @@ def _check_published_tool_name_conflicts(
 
     sorted_company_ids = sorted(filtered.keys())
     # Serialize cross-service tool-name / contract-version claims per company.
+    # Use FOR NO KEY UPDATE (key_share=True) so it stays mutually exclusive
+    # across competing transactions while remaining compatible with KEY SHARE
+    # locks acquired by FK checks in publish_service.
     # Lock order across the catalog is always:
     #   dispatch_services -> dispatch_capabilities -> companies (ORDER BY id).
     session.scalars(
         select(Company.id)
         .where(Company.id.in_(sorted_company_ids))
         .order_by(Company.id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     ).all()
 
     seen_hub_by_company: dict[int, dict[str, int]] = {}
@@ -726,9 +729,13 @@ def publish_capability(
             "tool_mapping_invalid",
             context={"hub_tool_name": eff_name, "reason": "reserved_namespace"},
         )
+    # Only companies where the parent service is applicable become active
+    # immediately upon publishing this capability.
+    service_companies = set(_service_applicable_company_ids(session, service.id))
+    active_companies = [cid for cid in companies if cid in service_companies]
     _check_published_tool_name_conflicts(
         session,
-        company_capabilities={cid: [row] for cid in companies},
+        company_capabilities={cid: [row] for cid in active_companies},
     )
     now = _now()
     _atomic_update(
@@ -880,66 +887,6 @@ def suspend_capability(
         },
     )
     return get_capability(session, capability_id)  # type: ignore[return-value]
-
-
-# ---------------------------------------------------------------------------
-# Service health tracking (mutable after REGISTERED; unhealthy fails closed)
-# ---------------------------------------------------------------------------
-
-
-def update_service_health(
-    session: Session,
-    service_id: int,
-    *,
-    health_status: str,
-    actor_id: int | None = None,
-    reason: str | None = None,
-) -> DispatchService:
-    """Update a service module's observed health status with audit logging."""
-    if not isinstance(health_status, str) or health_status not in HEALTH_STATUSES:
-        raise CatalogError(
-            "invalid_health_status", context={"health_status": health_status}
-        )
-    validated_actor_id: int | None = None
-    if actor_id is not None:
-        validated_actor_id = _validate_actor_required(session, actor_id)
-    row = _lock_service_row(session, service_id, exclusive=True)
-    if row is None:
-        raise CatalogError("not_found", context={"service_id": service_id})
-    if row.lifecycle_status == "REMOVED":
-        raise CatalogError(
-            "service_removed",
-            context={"service_id": row.id, "service_key": row.service_key},
-        )
-    previous_health = row.health_status
-    now = _now()
-    session.execute(
-        update(DispatchService)
-        .where(DispatchService.id == service_id)
-        .values(
-            health_status=health_status,
-            health_checked_at=now,
-            updated_at=now,
-        )
-        .execution_options(synchronize_session=False)
-    )
-    session.flush()
-    _audit_transition(
-        session,
-        actor_id=validated_actor_id,
-        action="dispatch.service.health_updated",
-        resource_type="dispatch_service",
-        resource_id=row.service_key,
-        from_status=row.lifecycle_status,
-        to_status=row.lifecycle_status,
-        details={
-            "service_key": row.service_key,
-            "previous_health_status": previous_health,
-            "health_status": health_status,
-            "reason": reason or "health_check",
-        },
-    )
-    return get_service(session, service_id)  # type: ignore[return-value]
 
 
 def detect_service_drift(
@@ -1374,66 +1321,6 @@ def remove_capability(
         },
     )
     return get_capability(session, capability_id)  # type: ignore[return-value]
-
-
-# ---------------------------------------------------------------------------
-# Service health tracking (mutable after REGISTERED; unhealthy fails closed)
-# ---------------------------------------------------------------------------
-
-
-def update_service_health(
-    session: Session,
-    service_id: int,
-    *,
-    health_status: str,
-    actor_id: int | None = None,
-    reason: str | None = None,
-) -> DispatchService:
-    """Update a service module's observed health status with audit logging."""
-    if not isinstance(health_status, str) or health_status not in HEALTH_STATUSES:
-        raise CatalogError(
-            "invalid_health_status", context={"health_status": health_status}
-        )
-    validated_actor_id: int | None = None
-    if actor_id is not None:
-        validated_actor_id = _validate_actor_required(session, actor_id)
-    row = _lock_service_row(session, service_id, exclusive=True)
-    if row is None:
-        raise CatalogError("not_found", context={"service_id": service_id})
-    if row.lifecycle_status == "REMOVED":
-        raise CatalogError(
-            "service_removed",
-            context={"service_id": row.id, "service_key": row.service_key},
-        )
-    previous_health = row.health_status
-    now = _now()
-    session.execute(
-        update(DispatchService)
-        .where(DispatchService.id == service_id)
-        .values(
-            health_status=health_status,
-            health_checked_at=now,
-            updated_at=now,
-        )
-        .execution_options(synchronize_session=False)
-    )
-    session.flush()
-    _audit_transition(
-        session,
-        actor_id=validated_actor_id,
-        action="dispatch.service.health_updated",
-        resource_type="dispatch_service",
-        resource_id=row.service_key,
-        from_status=row.lifecycle_status,
-        to_status=row.lifecycle_status,
-        details={
-            "service_key": row.service_key,
-            "previous_health_status": previous_health,
-            "health_status": health_status,
-            "reason": reason or "health_check",
-        },
-    )
-    return get_service(session, service_id)  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------

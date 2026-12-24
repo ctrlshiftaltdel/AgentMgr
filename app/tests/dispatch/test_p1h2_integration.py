@@ -323,7 +323,8 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
         )
     assert exc.value.code == "service_unhealthy"
 
-    # Discovery via MCP hides unhealthy service & capability.
+    # Discovery via MCP hides unhealthy service & capability, then shows it
+    # again once restored to healthy (within ONE TestClient lifespan context).
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     hub_app = create_hub_app(
         session_factory=factory,
@@ -345,12 +346,9 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
         data = json.loads(res.json()["result"]["content"][0]["text"])
         assert data["capabilities"] == []
 
-    # Restore healthy -> visible again with health_status + hub_tool_name + read_only=True.
-    update_service_health(session, svc.id, health_status="healthy", actor_id=admin_a.id)
-    session.commit()
-    with TestClient(hub_app, base_url="http://127.0.0.1:8100") as client:
-        auth_h = {**JSON_HEADERS, "Authorization": f"Bearer {tok.plaintext_token}"}
-        assert client.post("/mcp", json=INIT_BODY, headers=auth_h).status_code == 200
+        # Restore healthy -> visible again with health_status + hub_tool_name + read_only=True.
+        update_service_health(session, svc.id, health_status="healthy", actor_id=admin_a.id)
+        session.commit()
         res = client.post(
             "/mcp",
             json={
@@ -430,7 +428,20 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
         resolve_callable_hub_capability(
             session, actor=actor2, hub_tool_name="core.list_items", registry=reg
         )
-    assert exc.value.code == "service_suspended"
+    assert exc.value.status_code == 404
+    assert exc.value.code == "not_found"
+    assert (
+        check_dispatch_gate(
+            session,
+            company_id=co_a.id,
+            service_key=svc.service_key,
+            tool_contract_id=cap.tool_contract_id,
+            tool_contract_version=cap.tool_contract_version,
+            tool_contract_hash=cap.tool_contract_hash,
+            registry=reg,
+        ).reason_code
+        == "service_suspended"
+    )
 
 
 def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies(
@@ -611,6 +622,85 @@ def test_tool_name_conflict_rejected_within_company_and_allowed_across_companies
     t1.join(timeout=15)
     t2.join(timeout=15)
     assert sorted(results) == ["ok", "tool_name_conflict"]
+
+    # Same-transaction publish_service + publish_capability across two sessions
+    # for the same company must NOT deadlock on companies KEY SHARE -> NO KEY UPDATE.
+    def _prep_verified(svc_key: str, contract_id: str, hub_name: str):
+        s = register_service(
+            session,
+            service_declaration(
+                service_key=svc_key,
+                transport_protocol="mcp_streamable_http",
+                driver_kind="mcp_streamable_http",
+            ),
+            actor_id=admin_a.id,
+        )
+        s = verify_service(session, s.id, actor_id=admin_a.id, resolver=resolver)
+        c = register_capability(
+            session,
+            service_id=s.id,
+            tool_contract_id=contract_id,
+            tool_contract_version="1.0.0",
+            declaration=capability_declaration(
+                tool_mapping={
+                    "hub_tool_name": hub_name,
+                    "upstream_tool_name": "remote_read",
+                    "mapping_version": "1.0.0",
+                }
+            ),
+            actor_id=admin_a.id,
+        )
+        c = verify_capability(session, c.id, actor_id=admin_a.id)
+        return s, c
+
+    tx_s1, tx_c1 = _prep_verified("mcp_tx_one", "tx.one", "tx.unique_one")
+    tx_s2, tx_c2 = _prep_verified("mcp_tx_two", "tx.two", "tx.unique_two")
+    session.commit()
+
+    tx_barrier = threading.Barrier(2)
+    tx_results: list[str] = []
+
+    def _publish_svc_and_cap(svc_id, svc_hash, cap_id, cap_hash) -> None:
+        local = Session(engine)
+        try:
+            publish_service(
+                local,
+                svc_id,
+                approver_employee_id=admin_a.id,
+                company_ids=[co_a.id],
+                expected_contract_hash=svc_hash,
+            )
+            tx_barrier.wait(timeout=10)
+            publish_capability(
+                local,
+                cap_id,
+                approver_employee_id=admin_a.id,
+                company_ids=[co_a.id],
+                expected_contract_hash=cap_hash,
+            )
+            local.commit()
+            with lock:
+                tx_results.append("ok")
+        except Exception as e:  # noqa: BLE001
+            local.rollback()
+            with lock:
+                tx_results.append(type(e).__name__ + ":" + str(e))
+        finally:
+            local.close()
+
+    tt1 = threading.Thread(
+        target=_publish_svc_and_cap,
+        args=(tx_s1.id, tx_s1.contract_hash, tx_c1.id, tx_c1.tool_contract_hash),
+    )
+    tt2 = threading.Thread(
+        target=_publish_svc_and_cap,
+        args=(tx_s2.id, tx_s2.contract_hash, tx_c2.id, tx_c2.tool_contract_hash),
+    )
+    tt1.start()
+    tt2.start()
+    tt1.join(timeout=15)
+    tt2.join(timeout=15)
+    assert tx_results == ["ok", "ok"]
 
     # Duplicate (tool_contract_id, tool_contract_version) with distinct aliases
     # inserted out-of-band must be hidden by discovery AND rejected at runtime.
@@ -802,3 +892,114 @@ def test_confirm_and_approve_dual_gate_fails_closed_on_under_specified_policy(
     assert needs_conf.decision_type == "needs_confirmation"
     assert needs_conf.constraints["required_confirmation"] is True
     assert needs_conf.constraints["required_approval"] is True
+
+    # Historical suspended capability with confirmation_policy="none" and old
+    # hash must NEVER be matched as current contract when presented to PDP.
+    old_svc = register_service(
+        session,
+        service_declaration(service_key="dual_hist_svc"),
+        actor_id=admin_a.id,
+    )
+    old_svc = verify_service(session, old_svc.id, actor_id=admin_a.id, resolver=resolver)
+    old_svc = publish_service(
+        session,
+        old_svc.id,
+        approver_employee_id=admin_a.id,
+        company_ids=[co_a.id],
+        expected_contract_hash=old_svc.contract_hash,
+    )
+    old_cap = register_capability(
+        session,
+        service_id=old_svc.id,
+        tool_contract_id="dual.hist",
+        tool_contract_version="1.0.0",
+        declaration=capability_declaration(
+            confirmation_policy="none",
+            risk={"level": "low", "side_effects": ["read_only"]},
+            required_permissions=["expense_claim/read/own"],
+        ),
+        actor_id=admin_a.id,
+    )
+    old_cap = verify_capability(session, old_cap.id, actor_id=admin_a.id)
+    old_cap = publish_capability(
+        session,
+        old_cap.id,
+        approver_employee_id=admin_a.id,
+        company_ids=[co_a.id],
+        expected_contract_hash=old_cap.tool_contract_hash,
+    )
+    suspend_service(session, old_svc.id, actor_id=admin_a.id, reason="replaced")
+    new_svc = register_service(
+        session,
+        service_declaration(service_key="dual_curr_svc"),
+        actor_id=admin_a.id,
+    )
+    new_svc = verify_service(session, new_svc.id, actor_id=admin_a.id, resolver=resolver)
+    new_svc = publish_service(
+        session,
+        new_svc.id,
+        approver_employee_id=admin_a.id,
+        company_ids=[co_a.id],
+        expected_contract_hash=new_svc.contract_hash,
+    )
+    new_cap = register_capability(
+        session,
+        service_id=new_svc.id,
+        tool_contract_id="dual.hist",
+        tool_contract_version="1.0.0",
+        declaration=capability_declaration(
+            confirmation_policy="confirm_and_approve",
+            risk={"level": "low", "side_effects": ["read_only"]},
+            required_permissions=["expense_claim/read/own"],
+        ),
+        actor_id=admin_a.id,
+    )
+    new_cap = verify_capability(session, new_cap.id, actor_id=admin_a.id)
+    new_cap = publish_capability(
+        session,
+        new_cap.id,
+        approver_employee_id=admin_a.id,
+        company_ids=[co_a.id],
+        expected_contract_hash=new_cap.tool_contract_hash,
+    )
+    draft_hist = policies.create_draft(
+        session,
+        document={
+            "policy_set_id": "polset_hist_check",
+            "version": "1.0.0",
+            "default_effect": "deny",
+            "rules": [
+                {
+                    "rule_id": "r_hist_none",
+                    "capability": "dual.hist@1.0.0",
+                    "allowed_scope_types": ["self"],
+                    "required_confirmation": False,
+                    "required_approval": False,
+                    "risk_levels": ["low"],
+                }
+            ],
+        },
+        principal=admin_gov,
+    )
+    policies.publish(session, policy_version_id=draft_hist.id, principal=admin_gov)
+    session.commit()
+
+    deny_hist = pdp.evaluate(
+        session,
+        emp_gov,
+        capability="dual.hist@1.0.0",
+        policy_set_id="polset_hist_check",
+        risk="low",
+        execution_mode="governed_resource_access",
+        resource_scope={
+            "scope_type": "self",
+            "resource_ids": ["res_doc1"],
+            "data_classifications": ["internal"],
+        },
+        tool_contract_id="dual.hist",
+        tool_contract_version="1.0.0",
+        tool_contract_hash=old_cap.tool_contract_hash,
+        pre_evaluation=True,
+    )
+    assert deny_hist.decision_type == "deny"
+    assert "tool_contract_mismatch" in deny_hist.reason_codes

@@ -123,7 +123,12 @@ def _publish_mcp_capability(
         tool_contract_id=tool_contract_id,
         tool_contract_version=tool_contract_version,
         declaration=capability_declaration(
-            risk={"level": "low", "side_effects": ["read_only"]}
+            risk={"level": "low", "side_effects": ["read_only"]},
+            tool_mapping={
+                "hub_tool_name": f"alt.{tool_contract_id.replace('.', '_')}",
+                "upstream_tool_name": tool_contract_id.replace(".", "_"),
+                "mapping_version": "1.0.0",
+            },
         ),
         actor_id=approver_employee_id,
     )

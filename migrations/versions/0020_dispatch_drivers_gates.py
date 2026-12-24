@@ -325,8 +325,36 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     # Precheck before running any DDL so rollback fails loudly when 0020-only
-    # records already exist (history is preserved; never weaken gates silently).
-    if not op.get_context().as_sql:
+    # records/state already exist (history and health gates are preserved; never
+    # weaken gates or lose mappings silently).  Offline SQL emits an equivalent
+    # PL/pgSQL guard block.
+    if op.get_context().as_sql:
+        op.execute(
+            """
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM dispatch_services
+                    WHERE driver_kind = 'internal_in_process'
+                       OR transport_protocol = 'internal_in_process'
+                       OR internal_adapter_id IS NOT NULL
+                       OR health_status <> 'unknown'
+                       OR health_checked_at IS NOT NULL
+                ) OR EXISTS (
+                    SELECT 1 FROM dispatch_capabilities
+                    WHERE confirmation_policy = 'confirm_and_approve'
+                       OR internal_operation IS NOT NULL
+                       OR hub_tool_name IS NOT NULL
+                       OR upstream_tool_name IS NOT NULL
+                       OR mapping_version IS NOT NULL
+                ) THEN
+                    RAISE EXCEPTION
+                        'cannot downgrade 0020_dispatch_drivers_gates while 0020-only catalog rows or state exist';
+                END IF;
+            END $$;
+            """
+        )
+    else:
         bind = op.get_bind()
         internal_service_count = int(
             bind.execute(
@@ -338,6 +366,15 @@ def downgrade() -> None:
                 )
             ).scalar_one()
         )
+        health_service_count = int(
+            bind.execute(
+                sa.text(
+                    "SELECT count(*) FROM dispatch_services "
+                    "WHERE health_status <> 'unknown' "
+                    "OR health_checked_at IS NOT NULL"
+                )
+            ).scalar_one()
+        )
         dual_gate_cap_count = int(
             bind.execute(
                 sa.text(
@@ -346,12 +383,30 @@ def downgrade() -> None:
                 )
             ).scalar_one()
         )
-        if internal_service_count > 0 or dual_gate_cap_count > 0:
+        mapping_cap_count = int(
+            bind.execute(
+                sa.text(
+                    "SELECT count(*) FROM dispatch_capabilities "
+                    "WHERE internal_operation IS NOT NULL "
+                    "OR hub_tool_name IS NOT NULL "
+                    "OR upstream_tool_name IS NOT NULL "
+                    "OR mapping_version IS NOT NULL"
+                )
+            ).scalar_one()
+        )
+        if (
+            internal_service_count > 0
+            or health_service_count > 0
+            or dual_gate_cap_count > 0
+            or mapping_cap_count > 0
+        ):
             raise RuntimeError(
-                "cannot downgrade 0020_dispatch_drivers_gates while 0020-only rows exist "
+                "cannot downgrade 0020_dispatch_drivers_gates while 0020-only rows or state exist "
                 f"(internal_services={internal_service_count}, "
-                f"confirm_and_approve_capabilities={dual_gate_cap_count}); "
-                "pre-adoption rollback requires no incompatible catalog records"
+                f"health_tracked_services={health_service_count}, "
+                f"confirm_and_approve_capabilities={dual_gate_cap_count}, "
+                f"mapped_or_internal_capabilities={mapping_cap_count}); "
+                "pre-adoption rollback requires no incompatible catalog records or state"
             )
 
     op.drop_index(

@@ -189,6 +189,7 @@ def test_0020_upgrade_downgrade_upgrade_and_guards(engine: Engine) -> None:
                 "internal_adapter_version": "1.0.0",
             },
             actor_id=actor_id,
+            registry=reg,
         )
         svc = verify_service(session, svc.id, actor_id=actor_id, registry=reg)
         session.flush()
@@ -233,6 +234,46 @@ def test_0020_upgrade_downgrade_upgrade_and_guards(engine: Engine) -> None:
             )
             session.flush()
         session.rollback()
+
+        # Verify HTTP-only unhealthy state ALSO blocks downgrade precheck.
+        truncate_dispatch_state(engine)
+        http_svc = register_service(
+            session,
+            {
+                "service_key": f"http_health_{token}",
+                "name": "HTTP Health Service",
+                "transport_protocol": "https",
+                "endpoint_url": "https://api.example.com/v1",
+                "auth_mode": "oauth2_client_credentials",
+                "driver_kind": "http_template",
+                "egress_policy": {
+                    "allowed_schemes": ["https"],
+                    "allowed_ports": [],
+                    "allowed_hosts": ["api.example.com"],
+                    "allowed_networks": [],
+                    "allow_redirects": False,
+                },
+            },
+            actor_id=actor_id,
+        )
+        from app.tests.dispatch.helpers import FakeResolver
+
+        http_svc = verify_service(
+            session, http_svc.id, actor_id=actor_id, resolver=FakeResolver()
+        )
+        http_svc = publish_service(
+            session,
+            http_svc.id,
+            approver_employee_id=actor_id,
+            company_ids=[company_id],
+            expected_contract_hash=http_svc.contract_hash,
+        )
+        update_service_health(
+            session, http_svc.id, health_status="unhealthy", actor_id=actor_id
+        )
+        session.commit()
+        with pytest.raises(RuntimeError, match="health_tracked_services=1"):
+            command.downgrade(config, "0019_requests_and_ops")
     finally:
         session.close()
         truncate_dispatch_state(engine)

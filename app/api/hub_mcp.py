@@ -209,7 +209,7 @@ def _reverify_hub_actor(
             raise ApiError(401, "unauthorized", "authorization token invalid")
         live_scopes = frozenset(token_row.scopes) & actor.scopes
     elif source.source_kind == "channel_binding":
-        if source.channel_binding_id is None:
+        if source.channel_binding_id is None or not source.channel_type:
             raise ApiError(401, "unauthorized", "channel binding missing")
         binding_row = session.scalar(
             select(EmployeeChannelBinding)
@@ -221,6 +221,7 @@ def _reverify_hub_actor(
             or binding_row.status != "active"
             or binding_row.verified_at is None
             or binding_row.employee_id != actor.employee_id
+            or binding_row.channel_type != source.channel_type
         ):
             raise ApiError(401, "unauthorized", "channel binding invalid")
         live_scopes = actor.scopes

@@ -282,6 +282,8 @@ def resolve_catalog_confirmation_policy(
     from app.dispatch.catalog.models import (
         DispatchCapability,
         DispatchCapabilityCompany,
+        DispatchService,
+        DispatchServiceCompany,
     )
 
     any_catalog_row = session.scalar(
@@ -296,27 +298,38 @@ def resolve_catalog_confirmation_policy(
     if any_catalog_row is None:
         return ("standalone", None)
 
-    values = list(
-        session.scalars(
-            select(DispatchCapability.confirmation_policy)
+    active_rows = list(
+        session.execute(
+            select(
+                DispatchCapability.tool_contract_hash,
+                DispatchCapability.confirmation_policy,
+            )
+            .join(DispatchService, DispatchCapability.service_id == DispatchService.id)
+            .join(
+                DispatchServiceCompany,
+                DispatchServiceCompany.service_id == DispatchService.id,
+            )
             .join(
                 DispatchCapabilityCompany,
                 DispatchCapabilityCompany.capability_id == DispatchCapability.id,
             )
             .where(
+                DispatchServiceCompany.company_id == company_id,
                 DispatchCapabilityCompany.company_id == company_id,
+                DispatchService.lifecycle_status == "PUBLISHED",
+                DispatchCapability.lifecycle_status == "PUBLISHED",
                 DispatchCapability.tool_contract_id == tool_contract_id,
                 DispatchCapability.tool_contract_version == tool_contract_version,
-                DispatchCapability.tool_contract_hash == digest,
             )
             .execution_options(populate_existing=True)
         ).all()
     )
-    if not values:
+    if len(active_rows) != 1:
         return ("mismatch", None)
-    priority = {"confirm_and_approve": 3, "approve": 2, "confirm": 1, "none": 0}
-    strictest = max(values, key=lambda val: priority.get(val or "", 99))
-    return ("matched", strictest)
+    locked_hash, confirmation_policy = active_rows[0]
+    if locked_hash != digest:
+        return ("mismatch", None)
+    return ("matched", confirmation_policy)
 
 
 def lookup_catalog_confirmation_policy(

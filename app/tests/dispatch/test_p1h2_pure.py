@@ -311,3 +311,45 @@ def test_rule_and_policy_confirmation_policy_alignment() -> None:
     )
     assert policy_supports_confirmation_policy(doc, "x.y@1.0.0", "confirm") is True
     assert policy_supports_confirmation_policy(doc, "x.y@1.0.0", "confirm_and_approve") is False
+
+
+def test_reverify_hub_actor_rejects_channel_type_change() -> None:
+    from types import SimpleNamespace
+    from app.api.errors import ApiError
+    from app.api.hub_auth import HubActor, HubAuthorizationSource
+    from app.api.hub_mcp import _reverify_hub_actor
+    from app.identity.authorization import Principal
+
+    class _FakeSession:
+        def get(self, model, pk, populate_existing=False):
+            name = getattr(model, "__name__", "")
+            if name == "Company":
+                return SimpleNamespace(id=1, status="active")
+            if name == "Employee":
+                return SimpleNamespace(id=2, company_id=1, status="active")
+            return None
+
+        def scalar(self, _stmt):
+            return SimpleNamespace(
+                id=10,
+                employee_id=2,
+                channel_type="other_channel",
+                status="active",
+                verified_at=object(),
+            )
+
+    actor = HubActor(
+        identity=Principal(employee_id=2, company_id=1),
+        governance=SimpleNamespace(effective_permissions=frozenset()),
+        auth_source=HubAuthorizationSource(
+            source_kind="channel_binding",
+            company_id=1,
+            employee_id=2,
+            channel_type="wechat",
+            channel_binding_id=10,
+            scopes=("hub.read",),
+        ),
+    )
+    with pytest.raises(ApiError) as exc:
+        _reverify_hub_actor(_FakeSession(), actor)
+    assert exc.value.status_code == 401
