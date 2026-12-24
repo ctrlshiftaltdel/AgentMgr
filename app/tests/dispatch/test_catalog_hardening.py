@@ -62,9 +62,25 @@ _SERVICE_MUTABLE_COLUMNS = frozenset(
         "published_at",
         "removed_at",
         "updated_at",
+        "health_status",
+        "health_checked_at",
     }
 )
-_CAPABILITY_MUTABLE_COLUMNS = _SERVICE_MUTABLE_COLUMNS
+_CAPABILITY_MUTABLE_COLUMNS = frozenset(
+    {
+        "lifecycle_status",
+        "suspension_reason",
+        "suspended_at",
+        "observed_contract_hash",
+        "approver_employee_id",
+        "approved_at",
+        "approved_contract_hash",
+        "verified_at",
+        "published_at",
+        "removed_at",
+        "updated_at",
+    }
+)
 
 _SERVICE_FROZEN_CASES = [
     ("id", "id + 100000"),
@@ -78,6 +94,8 @@ _SERVICE_FROZEN_CASES = [
     ("auth_mode", "'api_key_header'"),
     ("driver_kind", "'mcp_streamable_http'"),
     ("egress_policy", "'{}'::jsonb"),
+    ("internal_adapter_id", "'core.tampered'"),
+    ("internal_adapter_version", "'9.9.9'"),
     ("declaration", "'{\"tampered\": true}'::jsonb"),
     ("contract_hash", "repeat('f', 64)"),
     ("contract_hash_algorithm", "'md5'"),
@@ -98,6 +116,10 @@ _CAPABILITY_FROZEN_CASES = [
     ("risk_level", "'critical'"),
     ("required_permissions", "'[\"expense.write\"]'::jsonb"),
     ("confirmation_policy", "'approve'"),
+    ("internal_operation", "'tampered.op'"),
+    ("hub_tool_name", "'tampered.tool'"),
+    ("upstream_tool_name", "'tampered_upstream'"),
+    ("mapping_version", "'9.9.9'"),
     ("timeout_seconds", "999999"),
     ("budget", "'{\"max_calls\": 99}'::jsonb"),
     ("hooks", "'{\"x\": {}}'::jsonb"),
@@ -1096,7 +1118,7 @@ def test_resume_service_rejects_normalization_failure(
     session.commit()
     lock = service.contract_hash
 
-    def boom(raw, *, resolver=None):
+    def boom(raw, *, resolver=None, registry=None):
         raise CatalogError("invalid_declaration", context={"field": "injected"})
 
     monkeypatch.setattr(
@@ -1150,7 +1172,7 @@ def test_resume_capability_rejects_normalization_failure(
     session.commit()
     lock = capability.tool_contract_hash
 
-    def boom(raw):
+    def boom(raw, **kwargs):
         raise CatalogError("invalid_declaration", context={"field": "injected"})
 
     monkeypatch.setattr(

@@ -168,6 +168,11 @@ def contract_declaration_is_read_only(
         return False
     if declaration.get("compensation") is not None:
         return False
+    if driver_kind == "internal_in_process":
+        if declaration.get("request_template") is not None:
+            return False
+        internal_op = declaration.get("internal_operation")
+        return isinstance(internal_op, str) and bool(internal_op.strip())
     request_template = declaration.get("request_template")
     if not isinstance(request_template, Mapping):
         return False

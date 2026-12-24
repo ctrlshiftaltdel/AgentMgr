@@ -57,8 +57,10 @@ __all__ = [
     "get_version",
     "list_versions",
     "parse_policy_document",
+    "policy_supports_confirmation_policy",
     "publish",
     "rollback",
+    "rule_satisfies_confirmation_policy",
     "scope_is_subset",
     "sha256_digest",
     "validate_resource_scope",
@@ -1198,3 +1200,41 @@ def rollback(
         extra={"target_version": target_version},
     )
     return published
+
+
+# ---------------------------------------------------------------------------
+# Catalog confirmation-policy alignment (P1H-2)
+# ---------------------------------------------------------------------------
+
+
+def rule_satisfies_confirmation_policy(
+    rule: PolicyRule,
+    confirmation_policy: str | None,
+) -> bool:
+    """Return whether ``rule`` enforces the catalog ``confirmation_policy``.
+
+    Fails closed (``False``) on unknown policy values or whenever a policy rule
+    cannot express a gate mandated by the published catalog contract (including
+    ``confirm_and_approve`` dual gating).
+    """
+    if confirmation_policy is None or confirmation_policy == "none":
+        return True
+    if confirmation_policy == "confirm":
+        return bool(rule.required_confirmation)
+    if confirmation_policy == "approve":
+        return bool(rule.required_approval)
+    if confirmation_policy == "confirm_and_approve":
+        return bool(rule.required_confirmation and rule.required_approval)
+    return False
+
+
+def policy_supports_confirmation_policy(
+    policy: PolicyDocument,
+    capability: str,
+    confirmation_policy: str | None,
+) -> bool:
+    """Return whether ``policy``'s matching allow rule enforces ``confirmation_policy``."""
+    rule = policy.rule_for(capability)
+    if rule is None or rule.effect != "allow":
+        return False
+    return rule_satisfies_confirmation_policy(rule, confirmation_policy)
