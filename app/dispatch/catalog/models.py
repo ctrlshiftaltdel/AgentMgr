@@ -58,13 +58,14 @@ _SEMVER_PATTERN = r"^[0-9]+\.[0-9]+\.[0-9]+$"
 _SERVICE_KEY_PATTERN = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$"
 _SHA256_HEX_PATTERN = r"^[a-f0-9]{64}$"
 _RISK_LEVELS_SQL = ", ".join(f"'{level}'" for level in sorted(RISK_LEVELS))
-_TRANSPORT_SQL = "'https', 'http', 'mcp_streamable_http'"
+_TRANSPORT_SQL = "'https', 'http', 'mcp_streamable_http', 'internal_in_process'"
 _AUTH_SQL = (
     "'none', 'oauth2_client_credentials', 'oauth2_authorization_code', "
     "'api_key_header', 'signed_request'"
 )
-_DRIVER_SQL = "'http_template', 'mcp_streamable_http'"
-_CONFIRMATION_SQL = "'none', 'confirm', 'approve'"
+_DRIVER_SQL = "'http_template', 'mcp_streamable_http', 'internal_in_process'"
+_CONFIRMATION_SQL = "'none', 'confirm', 'approve', 'confirm_and_approve'"
+_HEALTH_STATUS_SQL = "'healthy', 'degraded', 'unhealthy', 'unknown'"
 
 
 class DispatchService(TimestampMixin, Base):
@@ -83,6 +84,14 @@ class DispatchService(TimestampMixin, Base):
     auth_mode: Mapped[str | None] = mapped_column(Text, nullable=True)
     driver_kind: Mapped[str | None] = mapped_column(Text, nullable=True)
     egress_policy: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    internal_adapter_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    internal_adapter_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    health_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'unknown'")
+    )
+    health_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     declaration: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     lifecycle_status: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("'REGISTERED'")
@@ -148,6 +157,22 @@ class DispatchService(TimestampMixin, Base):
             name="driver_kind_allowed",
         ),
         CheckConstraint(
+            f"health_status IN ({_HEALTH_STATUS_SQL})",
+            name="health_status_allowed",
+        ),
+        CheckConstraint(
+            "(internal_adapter_id IS NULL) = (internal_adapter_version IS NULL)",
+            name="internal_adapter_pair",
+        ),
+        CheckConstraint(
+            f"internal_adapter_id IS NULL OR internal_adapter_id ~ '{_SERVICE_KEY_PATTERN}'",
+            name="internal_adapter_id_format",
+        ),
+        CheckConstraint(
+            f"internal_adapter_version IS NULL OR internal_adapter_version ~ '{_SEMVER_PATTERN}'",
+            name="internal_adapter_version_format",
+        ),
+        CheckConstraint(
             f"contract_hash IS NULL OR contract_hash ~ '{_SHA256_HEX_PATTERN}'",
             name="contract_hash_format",
         ),
@@ -174,11 +199,28 @@ class DispatchService(TimestampMixin, Base):
             name="suspended_at_required",
         ),
         CheckConstraint(
-            "lifecycle_status NOT IN ('VERIFIED', 'PUBLISHED', 'SUSPENDED') OR "
-            "(name IS NOT NULL AND transport_protocol IS NOT NULL AND "
-            "endpoint_url IS NOT NULL AND auth_mode IS NOT NULL AND "
-            "driver_kind IS NOT NULL AND egress_policy IS NOT NULL AND "
-            "contract_hash IS NOT NULL AND verified_at IS NOT NULL)",
+            "lifecycle_status NOT IN ('VERIFIED', 'PUBLISHED', 'SUSPENDED') OR ("
+            "name IS NOT NULL AND transport_protocol IS NOT NULL AND "
+            "auth_mode IS NOT NULL AND driver_kind IS NOT NULL AND "
+            "contract_hash IS NOT NULL AND verified_at IS NOT NULL AND ("
+            "(driver_kind = 'internal_in_process' "
+            "AND transport_protocol = 'internal_in_process' "
+            "AND auth_mode = 'none' "
+            "AND internal_adapter_id IS NOT NULL "
+            "AND internal_adapter_version IS NOT NULL "
+            "AND endpoint_url IS NULL "
+            "AND oauth_discovery_url IS NULL "
+            "AND callback_url IS NULL "
+            "AND webhook_url IS NULL "
+            "AND egress_policy IS NULL) "
+            "OR "
+            "(driver_kind IN ('http_template', 'mcp_streamable_http') "
+            "AND transport_protocol IN ('https', 'http', 'mcp_streamable_http') "
+            "AND endpoint_url IS NOT NULL "
+            "AND egress_policy IS NOT NULL "
+            "AND internal_adapter_id IS NULL "
+            "AND internal_adapter_version IS NULL)"
+            "))",
             name="verified_fields_required",
         ),
         CheckConstraint(
@@ -248,6 +290,10 @@ class DispatchCapability(TimestampMixin, Base):
         JSONB, nullable=True
     )
     confirmation_policy: Mapped[str | None] = mapped_column(Text, nullable=True)
+    internal_operation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    hub_tool_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    upstream_tool_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    mapping_version: Mapped[str | None] = mapped_column(Text, nullable=True)
     timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     budget: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     hooks: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
@@ -323,6 +369,24 @@ class DispatchCapability(TimestampMixin, Base):
             name="confirmation_policy_allowed",
         ),
         CheckConstraint(
+            f"internal_operation IS NULL OR internal_operation ~ '{_SERVICE_KEY_PATTERN}'",
+            name="internal_operation_format",
+        ),
+        CheckConstraint(
+            f"hub_tool_name IS NULL OR hub_tool_name ~ '{_SERVICE_KEY_PATTERN}'",
+            name="hub_tool_name_format",
+        ),
+        CheckConstraint(
+            f"mapping_version IS NULL OR mapping_version ~ '{_SEMVER_PATTERN}'",
+            name="mapping_version_format",
+        ),
+        CheckConstraint(
+            "(upstream_tool_name IS NULL AND mapping_version IS NULL) "
+            "OR (upstream_tool_name IS NOT NULL AND mapping_version IS NOT NULL "
+            "AND hub_tool_name IS NOT NULL)",
+            name="tool_mapping_consistency",
+        ),
+        CheckConstraint(
             "timeout_seconds IS NULL OR timeout_seconds > 0",
             name="timeout_seconds_positive",
         ),
@@ -376,6 +440,11 @@ class DispatchCapability(TimestampMixin, Base):
         Index("ix_dispatch_capabilities_service_id", "service_id"),
         Index("ix_dispatch_capabilities_lifecycle_status", "lifecycle_status"),
         Index("ix_dispatch_capabilities_tool_contract_id", "tool_contract_id"),
+        Index(
+            "ix_dispatch_capabilities_hub_tool_name",
+            "hub_tool_name",
+            postgresql_where=text("hub_tool_name IS NOT NULL"),
+        ),
         Index(
             "ix_dispatch_capabilities_service_status",
             "service_id",

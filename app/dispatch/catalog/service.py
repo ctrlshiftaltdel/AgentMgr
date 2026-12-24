@@ -27,6 +27,7 @@ from app.dispatch.catalog.models import (
     DispatchService,
     DispatchServiceCompany,
 )
+from app.dispatch.registry import ConnectorRegistry, default_connector_registry
 
 __all__ = [
     "DISALLOWED_REASON_CODES",
@@ -193,7 +194,7 @@ def _lock_capability_row(
 def service_contract_from_row(service: DispatchService) -> dict[str, Any]:
     """Return the flat service-contract snapshot used in capability hashing."""
 
-    return {
+    snapshot: dict[str, Any] = {
         "service_key": service.service_key,
         "name": service.name,
         "transport_protocol": service.transport_protocol,
@@ -205,6 +206,10 @@ def service_contract_from_row(service: DispatchService) -> dict[str, Any]:
         "driver_kind": service.driver_kind,
         "egress_policy": copy.deepcopy(service.egress_policy),
     }
+    if service.driver_kind == "internal_in_process":
+        snapshot["internal_adapter_id"] = service.internal_adapter_id
+        snapshot["internal_adapter_version"] = service.internal_adapter_version
+    return snapshot
 
 
 def _audit(
@@ -521,6 +526,7 @@ def check_dispatch_gate(
     tool_contract_id: str,
     tool_contract_version: str,
     tool_contract_hash: str,
+    registry: ConnectorRegistry | None = None,
 ) -> GateDecision:
     """Catalog-level dispatch gate; never suspends or mutates state."""
 
@@ -542,9 +548,39 @@ def check_dispatch_gate(
     service_reason = _status_reason_code("service", service)
     if service_reason is not None:
         return GateDecision(False, service_reason)
+    if service.health_status == "unhealthy":
+        return GateDecision(False, "service_unhealthy")
     capability_reason = _status_reason_code("capability", capability)
     if capability_reason is not None:
         return GateDecision(False, capability_reason)
+
+    if service.driver_kind == "internal_in_process":
+        active_registry = (
+            registry if registry is not None else default_connector_registry()
+        )
+        if (
+            not service.internal_adapter_id
+            or not service.internal_adapter_version
+            or not capability.internal_operation
+            or not active_registry.has_operation(
+                service.internal_adapter_id,
+                service.internal_adapter_version,
+                capability.internal_operation,
+            )
+        ):
+            return GateDecision(False, "internal_adapter_unregistered")
+    elif service.driver_kind == "mcp_streamable_http":
+        if (
+            not capability.hub_tool_name
+            or not capability.upstream_tool_name
+            or not capability.mapping_version
+        ):
+            return GateDecision(False, "tool_mapping_invalid")
+
+    if capability.upstream_tool_name is not None and (
+        not capability.hub_tool_name or not capability.mapping_version
+    ):
+        return GateDecision(False, "tool_mapping_invalid")
 
     service_companies = set(
         session.scalars(

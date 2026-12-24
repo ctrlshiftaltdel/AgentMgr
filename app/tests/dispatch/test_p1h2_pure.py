@@ -1,0 +1,294 @@
+"""Pure unit tests for P1H-2 connector registry, drivers, mapping, and dual gate."""
+
+from __future__ import annotations
+
+import pytest
+
+from app.dispatch.catalog.contract import (
+    CONFIRMATION_POLICIES,
+    hash_capability_contract,
+    hash_service_contract,
+    normalize_capability_declaration,
+    normalize_service_declaration,
+)
+from app.dispatch.catalog.errors import CatalogError
+from app.dispatch.contracts import InProcessAdapterSpec, validate_internal_identifier
+from app.dispatch.registry import ConnectorRegistry, default_connector_registry
+from app.governance.policies import PolicyDocument, PolicyRule, policy_supports_confirmation_policy, rule_satisfies_confirmation_policy
+from app.tasks.auth_source import contract_declaration_is_read_only, derive_required_auth_scopes
+from app.tests.dispatch.helpers import FakeResolver, capability_declaration, service_declaration
+
+
+def _internal_service_decl(**overrides):
+    base = {
+        "service_key": "internal_query",
+        "name": "Internal Query",
+        "transport_protocol": "internal_in_process",
+        "auth_mode": "none",
+        "driver_kind": "internal_in_process",
+        "internal_adapter_id": "core.internal_query",
+        "internal_adapter_version": "1.0.0",
+    }
+    base.update(overrides)
+    return base
+
+
+def _internal_cap_decl(**overrides):
+    base = capability_declaration()
+    base.pop("request_template", None)
+    base["internal_operation"] = "catalog.read"
+    base.update(overrides)
+    return base
+
+
+def test_default_registry_contains_core_builtin_adapter() -> None:
+    reg = default_connector_registry()
+    assert reg.has_adapter("core.internal_query", "1.0.0") is True
+    assert reg.has_operation("core.internal_query", "1.0.0", "catalog.read") is True
+    assert reg.has_operation("core.internal_query", "1.0.0", "missing.op") is False
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "",
+        "app.integrations.nextcloud:Client",
+        "../evil",
+        "a/b",
+        "a\\b",
+        "BadUpper",
+        "has space",
+        "a..b",
+    ],
+)
+def test_validate_internal_identifier_rejects_import_and_path_syntax(bad_id: str) -> None:
+    with pytest.raises(ValueError):
+        validate_internal_identifier(bad_id, field="adapter_id")
+
+
+def test_internal_in_process_service_requires_registered_adapter_and_forbids_network_fields() -> None:
+    reg = ConnectorRegistry()
+    reg.register(
+        InProcessAdapterSpec(
+            adapter_id="core.sample",
+            version="1.0.0",
+            operations=frozenset({"item.read", "item.write"}),
+        )
+    )
+    ok = normalize_service_declaration(
+        _internal_service_decl(
+            internal_adapter_id="core.sample",
+            internal_adapter_version="1.0.0",
+        ),
+        registry=reg,
+    )
+    assert ok["driver_kind"] == "internal_in_process"
+    assert ok["endpoint_url"] is None
+    assert ok["egress_policy"] is None
+    assert ok["internal_adapter_id"] == "core.sample"
+    assert len(hash_service_contract(ok)) == 64
+
+    # Unregistered adapter or version rejected.
+    with pytest.raises(CatalogError) as exc:
+        normalize_service_declaration(
+            _internal_service_decl(
+                internal_adapter_id="core.unregistered",
+                internal_adapter_version="1.0.0",
+            ),
+            registry=reg,
+        )
+    assert exc.value.code == "internal_adapter_unregistered"
+
+    # Import path rejected as invalid_declaration.
+    with pytest.raises(CatalogError) as exc:
+        normalize_service_declaration(
+            _internal_service_decl(internal_adapter_id="app.integrations.nextcloud:foo"),
+            registry=reg,
+        )
+    assert exc.value.code == "invalid_declaration"
+
+    # Mixing network field onto internal_in_process rejected.
+    with pytest.raises(CatalogError) as exc:
+        normalize_service_declaration(
+            _internal_service_decl(
+                internal_adapter_id="core.sample",
+                endpoint_url="https://api.example.com/v1",
+            ),
+            registry=reg,
+        )
+    assert exc.value.code == "driver_field_conflict"
+
+    # Mixing internal adapter field onto http_template rejected.
+    with pytest.raises(CatalogError) as exc:
+        normalize_service_declaration(
+            service_declaration(internal_adapter_id="core.sample"),
+            resolver=FakeResolver(),
+            registry=reg,
+        )
+    assert exc.value.code == "driver_field_conflict"
+
+
+def test_internal_capability_forbids_request_template_and_checks_operation() -> None:
+    reg = ConnectorRegistry()
+    reg.register(
+        InProcessAdapterSpec(
+            adapter_id="core.sample",
+            version="1.0.0",
+            operations=frozenset({"item.read"}),
+        )
+    )
+    normalized = normalize_capability_declaration(
+        _internal_cap_decl(internal_operation="item.read"),
+        driver_kind="internal_in_process",
+        internal_adapter_id="core.sample",
+        internal_adapter_version="1.0.0",
+        registry=reg,
+    )
+    assert normalized["internal_operation"] == "item.read"
+    assert "request_template" not in normalized
+
+    with pytest.raises(CatalogError) as exc:
+        normalize_capability_declaration(
+            capability_declaration(internal_operation="item.read"),
+            driver_kind="internal_in_process",
+            internal_adapter_id="core.sample",
+            internal_adapter_version="1.0.0",
+            registry=reg,
+        )
+    assert exc.value.code == "driver_field_conflict"
+
+    with pytest.raises(CatalogError) as exc:
+        normalize_capability_declaration(
+            _internal_cap_decl(internal_operation="unknown.op"),
+            driver_kind="internal_in_process",
+            internal_adapter_id="core.sample",
+            internal_adapter_version="1.0.0",
+            registry=reg,
+        )
+    assert exc.value.code == "internal_adapter_unregistered"
+
+    # Network capability forbids internal_operation.
+    with pytest.raises(CatalogError) as exc:
+        normalize_capability_declaration(
+            capability_declaration(internal_operation="item.read"),
+            driver_kind="http_template",
+        )
+    assert exc.value.code == "driver_field_conflict"
+
+
+def test_mcp_streamable_http_requires_explicit_tool_mapping_and_hashes_it() -> None:
+    with pytest.raises(CatalogError) as exc:
+        normalize_capability_declaration(
+            capability_declaration(),
+            driver_kind="mcp_streamable_http",
+        )
+    assert exc.value.code == "tool_mapping_invalid"
+
+    # Reserved namespaces rejected.
+    for reserved in ("hub.services.list", "governance.get_result"):
+        with pytest.raises(CatalogError) as exc:
+            normalize_capability_declaration(
+                capability_declaration(
+                    tool_mapping={
+                        "hub_tool_name": reserved,
+                        "upstream_tool_name": "upstream_fn",
+                        "mapping_version": "1.0.0",
+                    }
+                ),
+                driver_kind="mcp_streamable_http",
+            )
+        assert exc.value.code == "tool_mapping_invalid"
+
+    svc = normalize_service_declaration(
+        service_declaration(
+            transport_protocol="mcp_streamable_http",
+            driver_kind="mcp_streamable_http",
+        ),
+        resolver=FakeResolver(),
+    )
+    cap_v1 = normalize_capability_declaration(
+        capability_declaration(
+            tool_mapping={
+                "hub_tool_name": "vendor.fetch_item",
+                "upstream_tool_name": "fetch_item",
+                "mapping_version": "1.0.0",
+            }
+        ),
+        driver_kind="mcp_streamable_http",
+    )
+    cap_v2 = normalize_capability_declaration(
+        capability_declaration(
+            tool_mapping={
+                "hub_tool_name": "vendor.fetch_item",
+                "upstream_tool_name": "fetch_item_v2",
+                "mapping_version": "1.1.0",
+            }
+        ),
+        driver_kind="mcp_streamable_http",
+    )
+    h1 = hash_capability_contract(
+        service_contract=svc,
+        tool_contract_id="vendor.fetch",
+        tool_contract_version="1.0.0",
+        declaration=cap_v1,
+    )
+    h2 = hash_capability_contract(
+        service_contract=svc,
+        tool_contract_id="vendor.fetch",
+        tool_contract_version="1.0.0",
+        declaration=cap_v2,
+    )
+    assert h1 != h2
+
+
+def test_read_only_classification_for_internal_in_process() -> None:
+    ro_decl = _internal_cap_decl()
+    assert contract_declaration_is_read_only(ro_decl, driver_kind="internal_in_process") is True
+    assert derive_required_auth_scopes(
+        ["catalog.read@1.0.0"],
+        contract_declarations={"catalog.read@1.0.0": ro_decl},
+        driver_kinds={"catalog.read@1.0.0": "internal_in_process"},
+    ) == ("hub.read",)
+
+    # Write side effect forces hub.write.
+    rw_decl = _internal_cap_decl(risk={"level": "medium", "side_effects": ["write"]})
+    assert contract_declaration_is_read_only(rw_decl, driver_kind="internal_in_process") is False
+    assert derive_required_auth_scopes(
+        ["catalog.write@1.0.0"],
+        contract_declarations={"catalog.write@1.0.0": rw_decl},
+        driver_kinds={"catalog.write@1.0.0": "internal_in_process"},
+    ) == ("hub.write",)
+
+    # confirmation_policy="confirm_and_approve" is never read-only.
+    assert "confirm_and_approve" in CONFIRMATION_POLICIES
+    dual_decl = _internal_cap_decl(confirmation_policy="confirm_and_approve")
+    assert contract_declaration_is_read_only(dual_decl, driver_kind="internal_in_process") is False
+
+
+def test_rule_and_policy_confirmation_policy_alignment() -> None:
+    r_none = PolicyRule(rule_id="r_none", capability="x.y@1.0.0")
+    r_confirm = PolicyRule(rule_id="r_conf", capability="x.y@1.0.0", required_confirmation=True)
+    r_approve = PolicyRule(rule_id="r_appr", capability="x.y@1.0.0", required_approval=True)
+    r_dual = PolicyRule(
+        rule_id="r_dual",
+        capability="x.y@1.0.0",
+        required_confirmation=True,
+        required_approval=True,
+    )
+
+    assert rule_satisfies_confirmation_policy(r_none, "none") is True
+    assert rule_satisfies_confirmation_policy(r_none, "confirm") is False
+    assert rule_satisfies_confirmation_policy(r_confirm, "confirm") is True
+    assert rule_satisfies_confirmation_policy(r_confirm, "confirm_and_approve") is False
+    assert rule_satisfies_confirmation_policy(r_approve, "confirm_and_approve") is False
+    assert rule_satisfies_confirmation_policy(r_dual, "confirm_and_approve") is True
+    assert rule_satisfies_confirmation_policy(r_dual, "unknown_future_policy") is False
+
+    doc = PolicyDocument(
+        policy_set_id="polset_test",
+        version="1.0.0",
+        default_effect="deny",
+        rules=(r_confirm,),
+    )
+    assert policy_supports_confirmation_policy(doc, "x.y@1.0.0", "confirm") is True
+    assert policy_supports_confirmation_policy(doc, "x.y@1.0.0", "confirm_and_approve") is False

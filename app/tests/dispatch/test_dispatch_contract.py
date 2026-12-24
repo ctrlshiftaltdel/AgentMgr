@@ -570,8 +570,13 @@ def test_mcp_stdio_is_excluded_from_supported_transport_and_driver_lists() -> No
         "https",
         "http",
         "mcp_streamable_http",
+        "internal_in_process",
     }
-    assert SUPPORTED_DRIVER_KINDS == {"http_template", "mcp_streamable_http"}
+    assert SUPPORTED_DRIVER_KINDS == {
+        "http_template",
+        "mcp_streamable_http",
+        "internal_in_process",
+    }
     assert set(TRANSPORT_ENDPOINT_SCHEMES) == set(SUPPORTED_TRANSPORT_PROTOCOLS)
     assert set(TRANSPORT_DRIVER_COMPATIBILITY) == set(
         SUPPORTED_TRANSPORT_PROTOCOLS

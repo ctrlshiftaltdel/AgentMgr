@@ -60,6 +60,7 @@ from app.governance.policies import (
     content_hash,
     get_active,
     parse_policy_document,
+    rule_satisfies_confirmation_policy,
     scope_is_subset,
     sha256_digest,
     validate_resource_scope,
@@ -71,6 +72,7 @@ from app.governance.principal import (
     principal_ref,
 )
 from app.governance.tool_contract import (
+    lookup_catalog_confirmation_policy,
     normalize_tool_contract_hash,
     tool_contract_id_is_valid,
     tool_contract_version_is_valid,
@@ -1642,6 +1644,25 @@ def evaluate(
         return deny(["unsupported_execution_mode"], policy_row=policy_row)
     if request.execution_mode not in rule.allowed_execution_modes:
         return deny(["unsupported_execution_mode"], policy_row=policy_row)
+
+    # 6b. Catalog confirmation-policy alignment (fail closed when an older
+    # policy cannot express the catalog-mandated gate, e.g. confirm_and_approve).
+    if (
+        request.tool_contract_id is not None
+        and request.tool_contract_version is not None
+        and request.tool_contract_hash is not None
+    ):
+        catalog_conf_policy = lookup_catalog_confirmation_policy(
+            session,
+            company_id=request.principal.company_id,
+            tool_contract_id=request.tool_contract_id,
+            tool_contract_version=request.tool_contract_version,
+            tool_contract_hash=request.tool_contract_hash,
+        )
+        if catalog_conf_policy is not None and not rule_satisfies_confirmation_policy(
+            rule, catalog_conf_policy
+        ):
+            return deny(["policy_version_invalid"], policy_row=policy_row)
 
     # 7. Existing RBAC authority (no second permission model).
     missing_permissions = [

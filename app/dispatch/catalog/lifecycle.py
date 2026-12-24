@@ -20,6 +20,7 @@ from app.db.models.organization import Company
 from app.dispatch.catalog.contract import (
     CANONICALIZATION_VERSION,
     CONTRACT_HASH_ALGORITHM,
+    HEALTH_STATUSES,
     SHA256_HEX_PATTERN,
     contract_hash,
     hash_capability_contract,
@@ -44,6 +45,7 @@ from app.dispatch.catalog.service import (
     get_service,
     service_contract_from_row,
 )
+from app.dispatch.registry import ConnectorRegistry
 
 __all__ = [
     "LEGAL_TRANSITIONS",
@@ -62,6 +64,7 @@ __all__ = [
     "set_service_applicable_companies",
     "suspend_capability",
     "suspend_service",
+    "update_service_health",
     "verify_capability",
     "verify_service",
 ]
@@ -272,19 +275,175 @@ def _validate_suspension_reason(reason: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _effective_hub_tool_name(capability: DispatchCapability) -> str:
+    return capability.hub_tool_name or capability.tool_contract_id
+
+
+def _check_published_tool_name_conflicts(
+    session: Session,
+    *,
+    company_ids: list[int],
+    candidate_capabilities: list[DispatchCapability],
+) -> None:
+    """Reject publishing/scoping capabilities that collide inside a company.
+
+    Collisions are checked on both effective Hub tool name
+    (``hub_tool_name or tool_contract_id``) and ``(tool_contract_id,
+    tool_contract_version)`` across all *other* PUBLISHED capabilities on
+    PUBLISHED services applicable to any overlapping company.
+    """
+    if not company_ids or not candidate_capabilities:
+        return
+    candidate_ids = {cap.id for cap in candidate_capabilities}
+    company_set = set(company_ids)
+
+    seen_hub_names: dict[str, int] = {}
+    seen_contract_keys: dict[tuple[str, str], int] = {}
+    for cap in candidate_capabilities:
+        eff_name = _effective_hub_tool_name(cap)
+        if eff_name in seen_hub_names:
+            raise CatalogError(
+                "tool_name_conflict",
+                context={
+                    "hub_tool_name": eff_name,
+                    "capability_id": cap.id,
+                    "conflicting_capability_id": seen_hub_names[eff_name],
+                },
+            )
+        seen_hub_names[eff_name] = cap.id
+        ckey = (cap.tool_contract_id, cap.tool_contract_version)
+        if ckey in seen_contract_keys:
+            raise CatalogError(
+                "tool_name_conflict",
+                context={
+                    "tool_contract_id": cap.tool_contract_id,
+                    "tool_contract_version": cap.tool_contract_version,
+                    "capability_id": cap.id,
+                    "conflicting_capability_id": seen_contract_keys[ckey],
+                },
+            )
+        seen_contract_keys[ckey] = cap.id
+
+    existing_rows = session.execute(
+        select(
+            DispatchCapability,
+            DispatchService.service_key,
+            DispatchCapabilityCompany.company_id,
+        )
+        .join(DispatchService, DispatchCapability.service_id == DispatchService.id)
+        .join(
+            DispatchServiceCompany,
+            DispatchServiceCompany.service_id == DispatchService.id,
+        )
+        .join(
+            DispatchCapabilityCompany,
+            DispatchCapabilityCompany.capability_id == DispatchCapability.id,
+        )
+        .where(
+            DispatchService.lifecycle_status == "PUBLISHED",
+            DispatchCapability.lifecycle_status == "PUBLISHED",
+            DispatchServiceCompany.company_id.in_(company_set),
+            DispatchCapabilityCompany.company_id == DispatchServiceCompany.company_id,
+        )
+        .execution_options(populate_existing=True)
+    ).all()
+
+    for other_cap, other_service_key, company_id in existing_rows:
+        if other_cap.id in candidate_ids:
+            continue
+        other_name = _effective_hub_tool_name(other_cap)
+        if other_name in seen_hub_names:
+            raise CatalogError(
+                "tool_name_conflict",
+                context={
+                    "company_id": company_id,
+                    "hub_tool_name": other_name,
+                    "conflicting_service_key": other_service_key,
+                    "conflicting_capability_id": other_cap.id,
+                },
+            )
+        other_key = (other_cap.tool_contract_id, other_cap.tool_contract_version)
+        if other_key in seen_contract_keys:
+            raise CatalogError(
+                "tool_name_conflict",
+                context={
+                    "company_id": company_id,
+                    "tool_contract_id": other_cap.tool_contract_id,
+                    "tool_contract_version": other_cap.tool_contract_version,
+                    "conflicting_service_key": other_service_key,
+                    "conflicting_capability_id": other_cap.id,
+                },
+            )
+
+
+def _service_published_capabilities_for_companies(
+    session: Session,
+    service_id: int,
+    company_ids: list[int],
+) -> list[DispatchCapability]:
+    if not company_ids:
+        return []
+    rows = session.scalars(
+        select(DispatchCapability)
+        .join(
+            DispatchCapabilityCompany,
+            DispatchCapabilityCompany.capability_id == DispatchCapability.id,
+        )
+        .where(
+            DispatchCapability.service_id == service_id,
+            DispatchCapability.lifecycle_status == "PUBLISHED",
+            DispatchCapabilityCompany.company_id.in_(company_ids),
+        )
+        .distinct()
+        .execution_options(populate_existing=True)
+    ).all()
+    return list(rows)
+
+
+def _capability_applicable_company_ids(
+    session: Session, capability_id: int
+) -> list[int]:
+    return sorted(
+        set(
+            session.scalars(
+                select(DispatchCapabilityCompany.company_id).where(
+                    DispatchCapabilityCompany.capability_id == capability_id
+                )
+            ).all()
+        )
+    )
+
+
+def _service_applicable_company_ids(
+    session: Session, service_id: int
+) -> list[int]:
+    return sorted(
+        set(
+            session.scalars(
+                select(DispatchServiceCompany.company_id).where(
+                    DispatchServiceCompany.service_id == service_id
+                )
+            ).all()
+        )
+    )
+
+
 def verify_service(
     session: Session,
     service_id: int,
     *,
     actor_id: int,
     resolver: EgressResolver | None = None,
+    registry: ConnectorRegistry | None = None,
 ) -> DispatchService:
     row = get_service(session, service_id)
     if row is None:
         raise CatalogError("not_found", context={"service_id": service_id})
     _validate_actor_required(session, actor_id)
     _require_legal(row.lifecycle_status, "VERIFIED", entity="service")
-    normalized = normalize_service_declaration(row.declaration, resolver=resolver)
+    normalized = normalize_service_declaration(
+        row.declaration, resolver=resolver, registry=registry
+    )
     service_hash = hash_service_contract(normalized)
     now = _now()
     _atomic_update(
@@ -296,13 +455,15 @@ def verify_service(
         values={
             "name": normalized["name"],
             "transport_protocol": normalized["transport_protocol"],
-            "endpoint_url": normalized["endpoint_url"],
-            "oauth_discovery_url": normalized["oauth_discovery_url"],
-            "callback_url": normalized["callback_url"],
-            "webhook_url": normalized["webhook_url"],
+            "endpoint_url": normalized.get("endpoint_url"),
+            "oauth_discovery_url": normalized.get("oauth_discovery_url"),
+            "callback_url": normalized.get("callback_url"),
+            "webhook_url": normalized.get("webhook_url"),
             "auth_mode": normalized["auth_mode"],
             "driver_kind": normalized["driver_kind"],
-            "egress_policy": normalized["egress_policy"],
+            "egress_policy": normalized.get("egress_policy"),
+            "internal_adapter_id": normalized.get("internal_adapter_id"),
+            "internal_adapter_version": normalized.get("internal_adapter_version"),
             "declaration": normalized,
             "contract_hash": service_hash,
             "contract_hash_algorithm": CONTRACT_HASH_ALGORITHM,
@@ -335,6 +496,7 @@ def verify_capability(
     *,
     actor_id: int,
     resolver: EgressResolver | None = None,
+    registry: ConnectorRegistry | None = None,
 ) -> DispatchCapability:
     row = get_capability(session, capability_id)
     if row is None:
@@ -355,7 +517,14 @@ def verify_capability(
             },
         )
     _require_legal(row.lifecycle_status, "VERIFIED", entity="capability")
-    normalized = normalize_capability_declaration(row.declaration)
+    normalized = normalize_capability_declaration(
+        row.declaration,
+        driver_kind=service.driver_kind,
+        internal_adapter_id=service.internal_adapter_id,
+        internal_adapter_version=service.internal_adapter_version,
+        registry=registry,
+    )
+    mapping = normalized.get("tool_mapping") or {}
     capability_hash = hash_capability_contract(
         service_contract=service_contract_from_row(service),
         tool_contract_id=row.tool_contract_id,
@@ -374,6 +543,10 @@ def verify_capability(
             "risk_level": normalized["risk"]["level"],
             "required_permissions": normalized["required_permissions"],
             "confirmation_policy": normalized["confirmation_policy"],
+            "internal_operation": normalized.get("internal_operation"),
+            "hub_tool_name": mapping.get("hub_tool_name"),
+            "upstream_tool_name": mapping.get("upstream_tool_name"),
+            "mapping_version": mapping.get("mapping_version"),
             "timeout_seconds": normalized["timeout"]["seconds"],
             "budget": normalized["budget"],
             "hooks": normalized["hooks"],
@@ -505,6 +678,11 @@ def publish_capability(
     companies = _validate_companies(session, company_ids)
     approver_id = _validate_approver(session, approver_employee_id)
     _validate_expected_hash(expected_contract_hash, row.tool_contract_hash)
+    _check_published_tool_name_conflicts(
+        session,
+        company_ids=companies,
+        candidate_capabilities=[row],
+    )
     now = _now()
     _atomic_update(
         session,
@@ -657,6 +835,66 @@ def suspend_capability(
     return get_capability(session, capability_id)  # type: ignore[return-value]
 
 
+# ---------------------------------------------------------------------------
+# Service health tracking (mutable after REGISTERED; unhealthy fails closed)
+# ---------------------------------------------------------------------------
+
+
+def update_service_health(
+    session: Session,
+    service_id: int,
+    *,
+    health_status: str,
+    actor_id: int | None = None,
+    reason: str | None = None,
+) -> DispatchService:
+    """Update a service module's observed health status with audit logging."""
+    if not isinstance(health_status, str) or health_status not in HEALTH_STATUSES:
+        raise CatalogError(
+            "invalid_health_status", context={"health_status": health_status}
+        )
+    validated_actor_id: int | None = None
+    if actor_id is not None:
+        validated_actor_id = _validate_actor_required(session, actor_id)
+    row = _lock_service_row(session, service_id, exclusive=True)
+    if row is None:
+        raise CatalogError("not_found", context={"service_id": service_id})
+    if row.lifecycle_status == "REMOVED":
+        raise CatalogError(
+            "service_removed",
+            context={"service_id": row.id, "service_key": row.service_key},
+        )
+    previous_health = row.health_status
+    now = _now()
+    session.execute(
+        update(DispatchService)
+        .where(DispatchService.id == service_id)
+        .values(
+            health_status=health_status,
+            health_checked_at=now,
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    session.flush()
+    _audit_transition(
+        session,
+        actor_id=validated_actor_id,
+        action="dispatch.service.health_updated",
+        resource_type="dispatch_service",
+        resource_id=row.service_key,
+        from_status=row.lifecycle_status,
+        to_status=row.lifecycle_status,
+        details={
+            "service_key": row.service_key,
+            "previous_health_status": previous_health,
+            "health_status": health_status,
+            "reason": reason or "health_check",
+        },
+    )
+    return get_service(session, service_id)  # type: ignore[return-value]
+
+
 def detect_service_drift(
     session: Session,
     service_id: int,
@@ -775,6 +1013,7 @@ def resume_service(
     observed_contract_hash: str | None = None,
     observed_contract: Mapping[str, Any] | None = None,
     resolver: EgressResolver | None = None,
+    registry: ConnectorRegistry | None = None,
 ) -> DispatchService:
     row = get_service(session, service_id)
     if row is None:
@@ -790,7 +1029,9 @@ def resume_service(
                 "observed_contract_hash": observed,
             },
         )
-    normalized = normalize_service_declaration(row.declaration, resolver=resolver)
+    normalized = normalize_service_declaration(
+        row.declaration, resolver=resolver, registry=registry
+    )
     recomputed = hash_service_contract(normalized)
     if recomputed != row.contract_hash:
         raise CatalogError(
@@ -800,6 +1041,15 @@ def resume_service(
                 "recomputed_contract_hash": recomputed,
             },
         )
+    service_companies = _service_applicable_company_ids(session, service_id)
+    published_caps = _service_published_capabilities_for_companies(
+        session, service_id, service_companies
+    )
+    _check_published_tool_name_conflicts(
+        session,
+        company_ids=service_companies,
+        candidate_capabilities=published_caps,
+    )
     now = _now()
     _atomic_update(
         session,
@@ -840,6 +1090,7 @@ def resume_capability(
     actor_id: int,
     observed_contract_hash: str | None = None,
     observed_contract: Mapping[str, Any] | None = None,
+    registry: ConnectorRegistry | None = None,
 ) -> DispatchCapability:
     row = get_capability(session, capability_id)
     if row is None:
@@ -866,7 +1117,13 @@ def resume_capability(
                 "observed_contract_hash": observed,
             },
         )
-    normalized = normalize_capability_declaration(row.declaration)
+    normalized = normalize_capability_declaration(
+        row.declaration,
+        driver_kind=service.driver_kind,
+        internal_adapter_id=service.internal_adapter_id,
+        internal_adapter_version=service.internal_adapter_version,
+        registry=registry,
+    )
     recomputed = hash_capability_contract(
         service_contract=service_contract_from_row(service),
         tool_contract_id=row.tool_contract_id,
@@ -881,6 +1138,12 @@ def resume_capability(
                 "recomputed_contract_hash": recomputed,
             },
         )
+    cap_companies = _capability_applicable_company_ids(session, capability_id)
+    _check_published_tool_name_conflicts(
+        session,
+        company_ids=cap_companies,
+        candidate_capabilities=[row],
+    )
     now = _now()
     _atomic_update(
         session,
@@ -1063,6 +1326,66 @@ def remove_capability(
 
 
 # ---------------------------------------------------------------------------
+# Service health tracking (mutable after REGISTERED; unhealthy fails closed)
+# ---------------------------------------------------------------------------
+
+
+def update_service_health(
+    session: Session,
+    service_id: int,
+    *,
+    health_status: str,
+    actor_id: int | None = None,
+    reason: str | None = None,
+) -> DispatchService:
+    """Update a service module's observed health status with audit logging."""
+    if not isinstance(health_status, str) or health_status not in HEALTH_STATUSES:
+        raise CatalogError(
+            "invalid_health_status", context={"health_status": health_status}
+        )
+    validated_actor_id: int | None = None
+    if actor_id is not None:
+        validated_actor_id = _validate_actor_required(session, actor_id)
+    row = _lock_service_row(session, service_id, exclusive=True)
+    if row is None:
+        raise CatalogError("not_found", context={"service_id": service_id})
+    if row.lifecycle_status == "REMOVED":
+        raise CatalogError(
+            "service_removed",
+            context={"service_id": row.id, "service_key": row.service_key},
+        )
+    previous_health = row.health_status
+    now = _now()
+    session.execute(
+        update(DispatchService)
+        .where(DispatchService.id == service_id)
+        .values(
+            health_status=health_status,
+            health_checked_at=now,
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    session.flush()
+    _audit_transition(
+        session,
+        actor_id=validated_actor_id,
+        action="dispatch.service.health_updated",
+        resource_type="dispatch_service",
+        resource_id=row.service_key,
+        from_status=row.lifecycle_status,
+        to_status=row.lifecycle_status,
+        details={
+            "service_key": row.service_key,
+            "previous_health_status": previous_health,
+            "health_status": health_status,
+            "reason": reason or "health_check",
+        },
+    )
+    return get_service(session, service_id)  # type: ignore[return-value]
+
+
+# ---------------------------------------------------------------------------
 # Audited applicable-company scope changes (VERIFIED / PUBLISHED only)
 # ---------------------------------------------------------------------------
 
@@ -1112,6 +1435,15 @@ def set_service_applicable_companies(
     _validate_scope_expected_hash(expected_contract_hash, row.contract_hash)
     companies = _validate_companies(session, company_ids)
     approver_id = _validate_approver(session, approver_employee_id)
+    if row.lifecycle_status == "PUBLISHED":
+        published_caps = _service_published_capabilities_for_companies(
+            session, service_id, companies
+        )
+        _check_published_tool_name_conflicts(
+            session,
+            company_ids=companies,
+            candidate_capabilities=published_caps,
+        )
     before = sorted(
         set(
             session.scalars(
@@ -1199,6 +1531,12 @@ def set_capability_applicable_companies(
     )
     companies = _validate_companies(session, company_ids)
     approver_id = _validate_approver(session, approver_employee_id)
+    if service.lifecycle_status == "PUBLISHED" and row.lifecycle_status == "PUBLISHED":
+        _check_published_tool_name_conflicts(
+            session,
+            company_ids=companies,
+            candidate_capabilities=[row],
+        )
     before = sorted(
         set(
             session.scalars(
@@ -1242,3 +1580,63 @@ def set_capability_applicable_companies(
         },
     )
     return get_capability(session, capability_id)  # type: ignore[return-value]
+
+
+# ---------------------------------------------------------------------------
+# Service health tracking (mutable after REGISTERED; unhealthy fails closed)
+# ---------------------------------------------------------------------------
+
+
+def update_service_health(
+    session: Session,
+    service_id: int,
+    *,
+    health_status: str,
+    actor_id: int | None = None,
+    reason: str | None = None,
+) -> DispatchService:
+    """Update a service module's observed health status with audit logging."""
+    if not isinstance(health_status, str) or health_status not in HEALTH_STATUSES:
+        raise CatalogError(
+            "invalid_health_status", context={"health_status": health_status}
+        )
+    validated_actor_id: int | None = None
+    if actor_id is not None:
+        validated_actor_id = _validate_actor_required(session, actor_id)
+    row = _lock_service_row(session, service_id, exclusive=True)
+    if row is None:
+        raise CatalogError("not_found", context={"service_id": service_id})
+    if row.lifecycle_status == "REMOVED":
+        raise CatalogError(
+            "service_removed",
+            context={"service_id": row.id, "service_key": row.service_key},
+        )
+    previous_health = row.health_status
+    now = _now()
+    session.execute(
+        update(DispatchService)
+        .where(DispatchService.id == service_id)
+        .values(
+            health_status=health_status,
+            health_checked_at=now,
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    session.flush()
+    _audit_transition(
+        session,
+        actor_id=validated_actor_id,
+        action="dispatch.service.health_updated",
+        resource_type="dispatch_service",
+        resource_id=row.service_key,
+        from_status=row.lifecycle_status,
+        to_status=row.lifecycle_status,
+        details={
+            "service_key": row.service_key,
+            "previous_health_status": previous_health,
+            "health_status": health_status,
+            "reason": reason or "health_check",
+        },
+    )
+    return get_service(session, service_id)  # type: ignore[return-value]
