@@ -353,3 +353,65 @@ def test_reverify_hub_actor_rejects_channel_type_change() -> None:
     with pytest.raises(ApiError) as exc:
         _reverify_hub_actor(_FakeSession(), actor)
     assert exc.value.status_code == 401
+
+
+def test_check_dispatch_gate_rejects_reserved_namespace() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from app.dispatch.catalog.service import check_dispatch_gate
+
+    fake_svc = SimpleNamespace(
+        id=1,
+        service_key="legacy_svc",
+        lifecycle_status="PUBLISHED",
+        health_status="healthy",
+        driver_kind="http_template",
+        suspension_reason=None,
+    )
+    fake_cap = SimpleNamespace(
+        id=2,
+        service_id=1,
+        tool_contract_id="hub.spoof",
+        tool_contract_version="1.0.0",
+        tool_contract_hash="a" * 64,
+        hub_tool_name=None,
+        upstream_tool_name=None,
+        mapping_version=None,
+        lifecycle_status="PUBLISHED",
+        suspension_reason=None,
+    )
+
+    class _FakeSession:
+        def scalar(self, _stmt):
+            return fake_cap
+
+    with patch("app.dispatch.catalog.service.get_service_by_key", return_value=fake_svc):
+        decision = check_dispatch_gate(
+            _FakeSession(),
+            company_id=1,
+            service_key="legacy_svc",
+            tool_contract_id="hub.spoof",
+            tool_contract_version="1.0.0",
+            tool_contract_hash="a" * 64,
+        )
+    assert decision.allowed is False
+    assert decision.reason_code == "tool_mapping_invalid"
+
+
+def test_resolve_catalog_confirmation_policy_allows_standalone_cat_prefix() -> None:
+    from app.governance.tool_contract import resolve_catalog_confirmation_policy
+
+    class _EmptySession:
+        def scalar(self, _stmt):
+            return None
+
+    status, policy = resolve_catalog_confirmation_policy(
+        _EmptySession(),
+        company_id=1,
+        capability="expense.read@1.0.0",
+        tool_contract_id="cat_gov_tools",
+        tool_contract_version="1.0.0",
+        tool_contract_hash="sha256:" + "a" * 64,
+    )
+    assert status == "standalone"
+    assert policy is None

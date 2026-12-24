@@ -247,6 +247,55 @@ def resolve_tool_contract(
     )
 
 
+def _company_has_catalog_entry(
+    session: Session,
+    *,
+    company_id: int,
+    tool_contract_id: str,
+    tool_contract_version: str,
+) -> bool:
+    """Return True if ``company_id`` has any catalog row for ``(id, version)``."""
+    from app.dispatch.catalog.models import (
+        DispatchCapability,
+        DispatchCapabilityCompany,
+        DispatchService,
+        DispatchServiceCompany,
+    )
+
+    cap_link = session.scalar(
+        select(DispatchCapability.id)
+        .join(
+            DispatchCapabilityCompany,
+            DispatchCapabilityCompany.capability_id == DispatchCapability.id,
+        )
+        .where(
+            DispatchCapabilityCompany.company_id == company_id,
+            DispatchCapability.tool_contract_id == tool_contract_id,
+            DispatchCapability.tool_contract_version == tool_contract_version,
+        )
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    if cap_link is not None:
+        return True
+    svc_link = session.scalar(
+        select(DispatchCapability.id)
+        .join(DispatchService, DispatchCapability.service_id == DispatchService.id)
+        .join(
+            DispatchServiceCompany,
+            DispatchServiceCompany.service_id == DispatchService.id,
+        )
+        .where(
+            DispatchServiceCompany.company_id == company_id,
+            DispatchCapability.tool_contract_id == tool_contract_id,
+            DispatchCapability.tool_contract_version == tool_contract_version,
+        )
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    return svc_link is not None
+
+
 def resolve_catalog_confirmation_policy(
     session: Session,
     *,
@@ -257,11 +306,12 @@ def resolve_catalog_confirmation_policy(
     tool_contract_hash: str | None,
     registry: Any = None,
 ) -> tuple[str, str | None]:
-    """Classify a request's catalog confirmation-policy binding.
+    """Classify a request's catalog confirmation-policy binding (company-scoped).
 
     Returns ``(status, policy)`` where ``status`` is:
-    * ``"standalone"`` -- no catalog row exists for ``(tool_contract_id, version)``;
-    * ``"mismatch"``   -- catalog row exists but capability/company/gate/hash fails;
+    * ``"standalone"`` -- no catalog row exists for this company (supports
+      isolated multi-tenant requests and historical ``cat_*`` callers);
+    * ``"mismatch"``   -- company has a catalog entry but capability/gate/hash fails;
     * ``"matched"``    -- unique live catalog row passes dispatch gate and hash match.
     """
     if (
@@ -271,13 +321,32 @@ def resolve_catalog_confirmation_policy(
         or not isinstance(tool_contract_version, str)
     ):
         return ("mismatch", None)
+    digest = normalize_tool_contract_hash(tool_contract_hash)
+    if digest is None:
+        return ("mismatch", None)
+
+    cap_bound = False
+    if isinstance(capability, str) and "@" in capability:
+        cap_id, cap_ver = capability.rsplit("@", 1)
+        cap_bound = _company_has_catalog_entry(
+            session,
+            company_id=company_id,
+            tool_contract_id=cap_id,
+            tool_contract_version=cap_ver,
+        )
+    req_bound = _company_has_catalog_entry(
+        session,
+        company_id=company_id,
+        tool_contract_id=tool_contract_id,
+        tool_contract_version=tool_contract_version,
+    )
+    if not cap_bound and not req_bound:
+        return ("standalone", None)
+
     if (
         not isinstance(capability, str)
         or capability != f"{tool_contract_id}@{tool_contract_version}"
     ):
-        return ("mismatch", None)
-    digest = normalize_tool_contract_hash(tool_contract_hash)
-    if digest is None:
         return ("mismatch", None)
 
     from app.dispatch.catalog.models import (
@@ -287,18 +356,6 @@ def resolve_catalog_confirmation_policy(
         DispatchServiceCompany,
     )
     from app.dispatch.catalog.service import check_dispatch_gate
-
-    any_catalog_row = session.scalar(
-        select(DispatchCapability.id)
-        .where(
-            DispatchCapability.tool_contract_id == tool_contract_id,
-            DispatchCapability.tool_contract_version == tool_contract_version,
-        )
-        .limit(1)
-        .execution_options(populate_existing=True)
-    )
-    if any_catalog_row is None:
-        return ("standalone", None)
 
     active_rows = list(
         session.execute(

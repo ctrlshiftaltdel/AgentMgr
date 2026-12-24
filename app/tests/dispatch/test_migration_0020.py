@@ -205,6 +205,7 @@ def test_0020_upgrade_downgrade_upgrade_and_guards(engine: Engine) -> None:
             approver_employee_id=actor_id,
             company_ids=[company_id],
             expected_contract_hash=svc.contract_hash,
+            registry=reg,
         )
         session.commit()
 
@@ -237,6 +238,7 @@ def test_0020_upgrade_downgrade_upgrade_and_guards(engine: Engine) -> None:
 
         # Verify HTTP-only unhealthy state ALSO blocks downgrade precheck.
         truncate_dispatch_state(engine)
+        session.expunge_all()
         http_svc = register_service(
             session,
             {

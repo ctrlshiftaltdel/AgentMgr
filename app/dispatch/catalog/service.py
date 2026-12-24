@@ -16,6 +16,7 @@ from app.db.models.organization import Employee
 from app.dispatch.catalog.contract import (
     CANONICALIZATION_VERSION,
     CONTRACT_HASH_ALGORITHM,
+    RESERVED_HUB_TOOL_PREFIXES,
     SEMVER_PATTERN,
     SERVICE_KEY_PATTERN,
     TOOL_CONTRACT_ID_PATTERN,
@@ -685,6 +686,10 @@ def check_dispatch_gate(
     ):
         return GateDecision(False, "tool_mapping_invalid")
 
+    eff_hub_name = capability.hub_tool_name or capability.tool_contract_id
+    if eff_hub_name.startswith(RESERVED_HUB_TOOL_PREFIXES):
+        return GateDecision(False, "tool_mapping_invalid")
+
     service_companies = set(
         session.scalars(
             select(DispatchServiceCompany.company_id).where(
@@ -741,17 +746,6 @@ def reconcile_contract(
         service_contract_hash=service.contract_hash,
         contract_hash_algorithm=capability.contract_hash_algorithm,
         canonicalization_version=capability.canonicalization_version,
-        service_contract={
-            "service_key": service.service_key,
-            "name": service.name,
-            "transport_protocol": service.transport_protocol,
-            "endpoint_url": service.endpoint_url,
-            "oauth_discovery_url": service.oauth_discovery_url,
-            "callback_url": service.callback_url,
-            "webhook_url": service.webhook_url,
-            "auth_mode": service.auth_mode,
-            "driver_kind": service.driver_kind,
-            "egress_policy": copy.deepcopy(service.egress_policy),
-        },
+        service_contract=service_contract_from_row(service),
         capability_declaration=copy.deepcopy(capability.declaration),
     )

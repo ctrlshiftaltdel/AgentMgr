@@ -24,10 +24,14 @@ from app.dispatch.catalog import (
     CatalogError,
     check_dispatch_gate,
     detect_capability_drift,
+    hash_capability_contract,
+    hash_service_contract,
     publish_capability,
     publish_service,
+    reconcile_contract,
     register_capability,
     register_service,
+    remove_service,
     resume_capability,
     resume_service,
     set_service_applicable_companies,
@@ -188,12 +192,24 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
         ).scalar_one()
         is True
     )
+    # Publishing an internal_in_process service fails closed if unregistered.
+    with pytest.raises(CatalogError) as unreg_svc_pub:
+        publish_service(
+            session,
+            svc.id,
+            approver_employee_id=admin_a.id,
+            company_ids=[co_a.id],
+            expected_contract_hash=svc.contract_hash,
+            registry=ConnectorRegistry(),
+        )
+    assert unreg_svc_pub.value.code == "internal_adapter_unregistered"
     svc = publish_service(
         session,
         svc.id,
         approver_employee_id=admin_a.id,
         company_ids=[co_a.id],
         expected_contract_hash=svc.contract_hash,
+        registry=reg,
     )
 
     # Write-time capability registration rejects unregistered operations.
@@ -453,6 +469,30 @@ def test_internal_adapter_health_discovery_and_runtime_recheck(
             registry=reg,
         ).reason_code
         == "service_suspended"
+    )
+
+    # Retire internal_in_process service and verify reconcile_contract preserves
+    # internal_adapter_id / internal_adapter_version for historical hash checks.
+    remove_service(session, svc.id, actor_id=admin_a.id)
+    session.commit()
+    rec = reconcile_contract(
+        session,
+        service_key=svc.service_key,
+        tool_contract_id=cap.tool_contract_id,
+        tool_contract_version=cap.tool_contract_version,
+    )
+    assert rec is not None
+    assert rec.service_contract["internal_adapter_id"] == "core.internal_query"
+    assert rec.service_contract["internal_adapter_version"] == "1.0.0"
+    assert hash_service_contract(rec.service_contract) == rec.service_contract_hash
+    assert (
+        hash_capability_contract(
+            service_contract=rec.service_contract,
+            tool_contract_id=rec.tool_contract_id,
+            tool_contract_version=rec.tool_contract_version,
+            declaration=rec.capability_declaration,
+        )
+        == rec.tool_contract_hash
     )
 
 
@@ -1061,3 +1101,82 @@ def test_confirm_and_approve_dual_gate_fails_closed_on_under_specified_policy(
     )
     assert deny_unhealthy.decision_type == "deny"
     assert "tool_contract_mismatch" in deny_unhealthy.reason_codes
+
+    # Cross-tenant isolation: Company B registering/publishing a capability must
+    # NOT block Company A's standalone evaluation of the same capability name.
+    co_b = session.scalar(
+        select(Company).where(Company.id != co_a.id).limit(1)
+    )
+    admin_b = session.scalar(
+        select(Employee).where(Employee.company_id == co_b.id).limit(1)
+    )
+    svc_b = register_service(
+        session,
+        service_declaration(service_key="iso_co_b_svc"),
+        actor_id=admin_b.id,
+    )
+    svc_b = verify_service(session, svc_b.id, actor_id=admin_b.id, resolver=resolver)
+    svc_b = publish_service(
+        session,
+        svc_b.id,
+        approver_employee_id=admin_b.id,
+        company_ids=[co_b.id],
+        expected_contract_hash=svc_b.contract_hash,
+    )
+    cap_b = register_capability(
+        session,
+        service_id=svc_b.id,
+        tool_contract_id="tenant.only_b",
+        tool_contract_version="1.0.0",
+        declaration=capability_declaration(
+            confirmation_policy="confirm_and_approve",
+            risk={"level": "low", "side_effects": ["read_only"]},
+            required_permissions=["expense_claim/read/own"],
+        ),
+        actor_id=admin_b.id,
+    )
+    cap_b = verify_capability(session, cap_b.id, actor_id=admin_b.id)
+    publish_capability(
+        session,
+        cap_b.id,
+        approver_employee_id=admin_b.id,
+        company_ids=[co_b.id],
+        expected_contract_hash=cap_b.tool_contract_hash,
+    )
+    draft_iso = policies.create_draft(
+        session,
+        document={
+            "policy_set_id": "polset_tenant_iso",
+            "version": "1.0.0",
+            "default_effect": "deny",
+            "rules": [
+                {
+                    "rule_id": "r_tenant_iso",
+                    "capability": "tenant.only_b@1.0.0",
+                    "allowed_scope_types": ["self"],
+                    "required_confirmation": False,
+                    "required_approval": False,
+                    "risk_levels": ["low"],
+                }
+            ],
+        },
+        principal=admin_gov,
+    )
+    policies.publish(session, policy_version_id=draft_iso.id, principal=admin_gov)
+    session.commit()
+
+    co_a_standalone = pdp.evaluate(
+        session,
+        emp_gov,
+        capability="tenant.only_b@1.0.0",
+        policy_set_id="polset_tenant_iso",
+        risk="low",
+        execution_mode="governed_resource_access",
+        resource_scope={
+            "scope_type": "self",
+            "resource_ids": ["res_doc1"],
+            "data_classifications": ["internal"],
+        },
+        pre_evaluation=True,
+    )
+    assert co_a_standalone.decision_type == "pre_evaluation"

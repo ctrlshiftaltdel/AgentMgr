@@ -636,14 +636,28 @@ def publish_service(
     approver_employee_id: int | None,
     company_ids: Any,
     expected_contract_hash: str | None,
+    registry: ConnectorRegistry | None = None,
 ) -> DispatchService:
-    row = get_service(session, service_id)
+    row = _lock_service_row(session, service_id, exclusive=True)
     if row is None:
         raise CatalogError("not_found", context={"service_id": service_id})
     _require_legal(row.lifecycle_status, "PUBLISHED", entity="service")
     companies = _validate_companies(session, company_ids)
     approver_id = _validate_approver(session, approver_employee_id)
     _validate_expected_hash(expected_contract_hash, row.contract_hash)
+    if row.driver_kind == "internal_in_process":
+        normalized = normalize_service_declaration(
+            row.declaration, registry=registry
+        )
+        recomputed = hash_service_contract(normalized)
+        if recomputed != row.contract_hash:
+            raise CatalogError(
+                "contract_mismatch",
+                context={
+                    "locked_contract_hash": row.contract_hash,
+                    "recomputed_contract_hash": recomputed,
+                },
+            )
     now = _now()
     _atomic_update(
         session,

@@ -52,6 +52,7 @@ from app.governance.policies import (
     EXECUTION_MODES,
     get_active,
     parse_policy_document,
+    rule_satisfies_confirmation_policy,
     scope_is_subset,
 )
 from app.governance.principal import (
@@ -1047,6 +1048,18 @@ def enforce_tool_call(
             requested_execution_mode=execution_mode,
             dispatch_driver_kind=dispatch_driver_kind,
         )
+        if catalog_contract is not None:
+            matched_rule = policy.rule_for(capability)
+            if matched_rule is None or not rule_satisfies_confirmation_policy(
+                matched_rule, catalog_contract.confirmation_policy
+            ):
+                raise GovernanceError(
+                    "policy_version_invalid",
+                    context={
+                        "reason": "confirmation_policy_mismatch",
+                        "confirmation_policy": catalog_contract.confirmation_policy,
+                    },
+                )
     except GovernanceError as exc:
         _deny(
             session,

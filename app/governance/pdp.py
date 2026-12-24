@@ -1670,19 +1670,30 @@ def evaluate(
             return deny(["policy_version_invalid"], policy_row=policy_row)
     elif "@" in request.capability:
         cap_id, cap_ver = request.capability.rsplit("@", 1)
-        from app.dispatch.catalog.models import DispatchCapability
+        from app.governance.tool_contract import _company_has_catalog_entry
 
-        if (
-            session.scalar(
-                select(DispatchCapability.id)
+        task_has_binding = False
+        if request.task_id:
+            from app.tasks.models import Task
+
+            task_result = session.scalar(
+                select(Task.result)
                 .where(
-                    DispatchCapability.tool_contract_id == cap_id,
-                    DispatchCapability.tool_contract_version == cap_ver,
+                    Task.task_id == request.task_id,
+                    Task.company_id == request.principal.company_id,
                 )
-                .limit(1)
                 .execution_options(populate_existing=True)
             )
-            is not None
+            if isinstance(task_result, Mapping) and isinstance(
+                task_result.get("tool_contract"), Mapping
+            ):
+                task_has_binding = True
+
+        if task_has_binding or _company_has_catalog_entry(
+            session,
+            company_id=request.principal.company_id,
+            tool_contract_id=cap_id,
+            tool_contract_version=cap_ver,
         ):
             return deny(["tool_contract_mismatch"], policy_row=policy_row)
 
