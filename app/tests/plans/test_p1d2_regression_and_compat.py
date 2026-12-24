@@ -391,7 +391,9 @@ def test_same_key_different_content_conflicts_leave_state_clean(
                 business_content=variant,
             )
         assert exc_info.value.reason_code == "business_operation_conflict"
-        # Assert NO side effects in-transaction *before* rolling back.
+        # Assert NO pending dirty ORM mutation or DB side effects *before* rollback.
+        assert not session.is_modified(op)
+        session.flush()
         session.refresh(op)
         assert op.status == "open"
         assert op.active_writer_task_id is None
@@ -436,7 +438,9 @@ def test_same_key_different_content_conflicts_leave_state_clean(
             )
         assert task_exc.value.reason_code == "task_idempotency_conflict"
         assert task_exc.value.context.get("reason") == expected_reason
-        # Assert NO task / link / state mutation in-transaction *before* rollback.
+        # Assert NO pending dirty ORM mutation or DB side effects *before* rollback.
+        assert not session.is_modified(op)
+        session.flush()
         session.refresh(op)
         assert op.status == "open"
         assert op.active_writer_task_id is None
@@ -1387,7 +1391,7 @@ async def test_legacy_b2_governed_write_coexists_with_layered_records(
     engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify legacy B2 governed write gates remain intact alongside layered rows."""
-    org, _policy, svc_a, _svc_b, req1, _req2, _owner = _world(session)
+    org, policy, svc_a, _svc_b, req1, _req2, owner = _world(session)
 
     # Seed Nextcloud B2 policy, catalog entries and verified channel binding.
     admin = resolve_employee_principal(session, employee_id=org.admin.id)
@@ -1431,6 +1435,21 @@ async def test_legacy_b2_governed_write_coexists_with_layered_records(
         business_content={"note": "coexist"},
         first_request_id=layered_req.id,
     ).operation
+    layered_preview_task = task_service.submit_task(
+        session,
+        requester=req1,
+        owner=owner,
+        executor=req1,
+        idempotency_key="idem_b2_coexist_preview",
+        goal=goal(summary="B2 coexistence layered preview"),
+        resource_scope=scope(),
+        requested_capabilities=[SVC_A_READ],
+        policy_set_id=policy.policy_set_id,
+        request_record_id=layered_req.id,
+        business_operation_id=layered_op.id,
+        call_role="preview",
+    )
+    layered_goal_hash = layered_preview_task.goal_hash
     session.commit()
 
     monkeypatch.setenv(
@@ -1514,11 +1533,32 @@ async def test_legacy_b2_governed_write_coexists_with_layered_records(
     finally:
         await adapter.aclose()
 
-    # 6) Layered records remain intact and uncorrupted in the same database.
+    # 6) Layered records (including the Layer-3 task and its sole preview link)
+    #    remain intact and the legacy B2 write task was never attached to them.
     with Session(engine) as verify_sess:
         assert verify_sess.get(HubRequest, layered_req.id) is not None
         fresh_op = verify_sess.get(BusinessOperation, layered_op.id)
         assert fresh_op is not None and fresh_op.status == "open"
+        fresh_layered_task = verify_sess.scalar(
+            select(Task).where(Task.task_id == layered_preview_task.task_id)
+        )
+        assert fresh_layered_task is not None
+        assert fresh_layered_task.goal_hash == layered_goal_hash
+        assert gate["task_id"] != layered_preview_task.task_id
+        op_links = list_operation_tasks(
+            verify_sess, company_id=org.company.id, operation_id=layered_op.id
+        )
+        assert [(row.task_id, row.call_role, row.request_id) for row in op_links] == [
+            (layered_preview_task.task_id, "preview", layered_req.id)
+        ]
+        assert (
+            verify_sess.scalar(
+                select(BusinessOperationTask).where(
+                    BusinessOperationTask.task_id == gate["task_id"]
+                )
+            )
+            is None
+        )
         conf = verify_sess.scalar(
             select(TaskConfirmation).where(
                 TaskConfirmation.confirmation_id == gate["confirmation_id"]
