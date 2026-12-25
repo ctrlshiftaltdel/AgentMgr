@@ -142,8 +142,17 @@ def _test_settings() -> HubDecisionSettings:
     )
 
 
-def _extract_input(html: str, name: str) -> str:
-    match = re.search(rf'name="{re.escape(name)}"\s+value="([^"]*)"', html)
+def _extract_input(html: str, name: str, *, form_action: str | None = None) -> str:
+    search_html = html
+    if form_action is not None:
+        form_match = re.search(
+            rf'<form[^>]*action="[^"]*{re.escape(form_action)}"[^>]*>(.*?)</form>',
+            html,
+            flags=re.DOTALL,
+        )
+        assert form_match is not None, f"missing form ending with {form_action!r} in HTML"
+        search_html = form_match.group(1)
+    match = re.search(rf'name="{re.escape(name)}"\s+value="([^"]*)"', search_html)
     assert match is not None, f"missing input {name!r} in HTML"
     return match.group(1)
 
@@ -405,11 +414,12 @@ def test_independent_hub_decision_full_lifecycle_zero_nextcloud_and_security_mat
             "AJAIMGR_HUB_ALLOWED_ORIGINS": HUB_ORIGIN,
         },
     )
-    hub_app = create_hub_app(
-        session_factory=factory,
-        security_config=sec_cfg,
-        decision_service=decision_service,
-    )
+    def _new_hub_app() -> Any:
+        return create_hub_app(
+            session_factory=factory,
+            security_config=sec_cfg,
+            decision_service=decision_service,
+        )
 
     now_dt = datetime.fromtimestamp(clock(), tz=UTC)
     task, conf = _submit_hub_task(session, world, key="flow1", now=now_dt)
@@ -421,7 +431,7 @@ def test_independent_hub_decision_full_lifecycle_zero_nextcloud_and_security_mat
         ),
     }
 
-    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as client:
+    with TestClient(_new_hub_app(), base_url=HUB_BASE, follow_redirects=False) as client:
         # 1. Bare link without session -> 401 login prompt (no task details leaked).
         bare = client.get(f"/decisions/tasks/{task.task_id}")
         assert bare.status_code == 401
@@ -462,11 +472,10 @@ def test_independent_hub_decision_full_lifecycle_zero_nextcloud_and_security_mat
             binding_id=world["bindings"]["requester"].id,
             ttl_seconds=900,
         )
-        legacy_res = client.get(
-            f"/decisions/tasks/{task.task_id}",
-            cookies={TRUSTED_SESSION_COOKIE_NAME: legacy_cookie},
-        )
+        client.cookies.set(TRUSTED_SESSION_COOKIE_NAME, legacy_cookie)
+        legacy_res = client.get(f"/decisions/tasks/{task.task_id}")
         assert legacy_res.status_code == 401
+        client.cookies.clear()
 
         # 5. Requester authenticates via independent OIDC/IdP verifier.
         _login_human(
@@ -483,9 +492,9 @@ def test_independent_hub_decision_full_lifecycle_zero_nextcloud_and_security_mat
         assert "internal_execute" in page.text
         assert "super-secret-value-never-leak" not in page.text
         assert "（已隐藏）" in page.text
-        csrf = _extract_input(page.text, "csrf_token")
-        rev = _extract_input(page.text, "expected_revision")
-        phash = _extract_input(page.text, "payload_hash")
+        csrf = _extract_input(page.text, "csrf_token", form_action="/confirm")
+        rev = _extract_input(page.text, "expected_revision", form_action="/confirm")
+        phash = _extract_input(page.text, "payload_hash", form_action="/confirm")
 
         # 6. Missing Origin or cross-origin POST -> 403 origin_invalid.
         no_origin = client.post(
@@ -538,7 +547,7 @@ def test_independent_hub_decision_full_lifecycle_zero_nextcloud_and_security_mat
             f"/decisions/tasks/{task.task_id}",
             params={"confirmation_id": conf.confirmation_id},
         )
-        csrf2 = _extract_input(page2.text, "csrf_token")
+        csrf2 = _extract_input(page2.text, "csrf_token", form_action="/confirm")
         bad_hash = client.post(
             f"/decisions/tasks/{task.task_id}/confirm",
             headers={"Origin": HUB_ORIGIN},
@@ -557,7 +566,7 @@ def test_independent_hub_decision_full_lifecycle_zero_nextcloud_and_security_mat
             f"/decisions/tasks/{task.task_id}",
             params={"confirmation_id": conf.confirmation_id},
         )
-        csrf3 = _extract_input(page3.text, "csrf_token")
+        csrf3 = _extract_input(page3.text, "csrf_token", form_action="/confirm")
         ok_confirm = client.post(
             f"/decisions/tasks/{task.task_id}/confirm",
             headers={"Origin": HUB_ORIGIN},
@@ -595,7 +604,7 @@ def test_independent_hub_decision_full_lifecycle_zero_nextcloud_and_security_mat
     assert reloaded is not None and reloaded.state == "awaiting_approval"
 
     # 13. Cross-company outsider cannot authenticate for Co A task -> 403 company_scope_mismatch.
-    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as out_client:
+    with TestClient(_new_hub_app(), base_url=HUB_BASE, follow_redirects=False) as out_client:
         start = out_client.get("/decisions/auth/start", params={"task_id": task.task_id})
         state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
         cb = out_client.get("/decisions/auth/callback", params={"code": "code_out", "state": state})
@@ -603,7 +612,7 @@ def test_independent_hub_decision_full_lifecycle_zero_nextcloud_and_security_mat
         assert cb.headers.get("x-decision-reason") == "company_scope_mismatch"
 
     # 14. Wrong same-company approver (bystander) -> 403 separation_of_duties_violation.
-    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as oth_client:
+    with TestClient(_new_hub_app(), base_url=HUB_BASE, follow_redirects=False) as oth_client:
         start = oth_client.get("/decisions/auth/start", params={"task_id": task.task_id})
         state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
         cb = oth_client.get("/decisions/auth/callback", params={"code": "code_oth", "state": state})
@@ -611,13 +620,13 @@ def test_independent_hub_decision_full_lifecycle_zero_nextcloud_and_security_mat
         assert cb.headers.get("x-decision-reason") == "separation_of_duties_violation"
 
     # 15. Authorized independent approver logs in, tests 5m re-auth window, re-auths, and approves!
-    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as app_client:
+    with TestClient(_new_hub_app(), base_url=HUB_BASE, follow_redirects=False) as app_client:
         _login_human(app_client, task_id=task.task_id, code="code_app")
         app_page = app_client.get(f"/decisions/tasks/{task.task_id}")
         assert app_page.status_code == 200
-        app_csrf = _extract_input(app_page.text, "csrf_token")
-        app_rev = _extract_input(app_page.text, "expected_revision")
-        app_hash = _extract_input(app_page.text, "payload_hash")
+        app_csrf = _extract_input(app_page.text, "csrf_token", form_action="/approve")
+        app_rev = _extract_input(app_page.text, "expected_revision", form_action="/approve")
+        app_hash = _extract_input(app_page.text, "payload_hash", form_action="/approve")
 
         # Advance clock 301s (> 5m re-auth window, < 15m idle TTL) -> POST rejected with 401 reauth_required!
         clock.advance(301)
@@ -638,7 +647,7 @@ def test_independent_hub_decision_full_lifecycle_zero_nextcloud_and_security_mat
         _login_human(app_client, task_id=task.task_id, code="code_app", reauth=True)
         fresh_page = app_client.get(f"/decisions/tasks/{task.task_id}")
         assert fresh_page.status_code == 200
-        fresh_csrf = _extract_input(fresh_page.text, "csrf_token")
+        fresh_csrf = _extract_input(fresh_page.text, "csrf_token", form_action="/approve")
 
         ok_approve = app_client.post(
             f"/decisions/tasks/{task.task_id}/approve",
@@ -691,16 +700,17 @@ def test_disabled_employee_logout_revocation_and_b2_compat_isolation(
             "AJAIMGR_HUB_ALLOWED_ORIGINS": HUB_ORIGIN,
         },
     )
-    hub_app = create_hub_app(
-        session_factory=factory,
-        security_config=sec_cfg,
-        decision_service=decision_service,
-    )
+    def _new_hub_app() -> Any:
+        return create_hub_app(
+            session_factory=factory,
+            security_config=sec_cfg,
+            decision_service=decision_service,
+        )
 
     now_dt = datetime.fromtimestamp(clock(), tz=UTC)
     task, conf = _submit_hub_task(session, world, key="disable1", now=now_dt)
 
-    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as client:
+    with TestClient(_new_hub_app(), base_url=HUB_BASE, follow_redirects=False) as client:
         _login_human(
             client,
             task_id=task.task_id,
@@ -726,11 +736,10 @@ def test_disabled_employee_logout_revocation_and_b2_compat_isolation(
             data={"csrf_token": m_logout.group(1)},
         )
         assert out.status_code == 200
-        replayed_cookie_res = client.get(
-            f"/decisions/tasks/{task.task_id}",
-            cookies={DECISION_SESSION_COOKIE_NAME: saved_cookie},
-        )
+        client.cookies.set(DECISION_SESSION_COOKIE_NAME, saved_cookie)
+        replayed_cookie_res = client.get(f"/decisions/tasks/{task.task_id}")
         assert replayed_cookie_res.status_code == 401
+        client.cookies.clear()
 
         # Re-login, then disable employee mid-session -> immediately rejected with 401!
         _login_human(
@@ -803,7 +812,7 @@ def test_disabled_employee_logout_revocation_and_b2_compat_isolation(
     session.commit()
 
     # Hub /decisions/ must REFUSE authenticating/confirming the Nextcloud chan_nc_* task.
-    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as nc_cross:
+    with TestClient(_new_hub_app(), base_url=HUB_BASE, follow_redirects=False) as nc_cross:
         start = nc_cross.get("/decisions/auth/start", params={"task_id": nc_task.task_id})
         state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
         cb = nc_cross.get("/decisions/auth/callback", params={"code": "code_req", "state": state})
