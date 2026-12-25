@@ -301,10 +301,54 @@ def test_web_binding_domain_dispatch_and_fail_closed() -> None:
             tool_contract_binding=contract,
         )
 
-    # 1. Legacy Nextcloud B2 task -> nextcloud domain.
+    # 1. Legacy Nextcloud B2 task (including catalog-generated service_key) -> nextcloud domain.
     assert _resolve_web_binding_channel_domain(
         _task(caps=["nextcloud.files.delete@1.4.0"])
     ) == ("nextcloud", "nextcloud", None)
+    assert _resolve_web_binding_channel_domain(
+        _task(
+            contract={"service_key": "test_catalog_abcdef123456"},
+            caps=["nextcloud.files.delete@1.4.0"],
+        )
+    ) == ("nextcloud", "nextcloud", None)
+
+    # 1b. Explicit nextcloud service_key with non-nextcloud capability -> fail closed.
+    with pytest.raises(ConfirmationError):
+        _resolve_web_binding_channel_domain(
+            _task(
+                contract={"service_key": "nextcloud"},
+                caps=["internal.action.execute@1.0.0"],
+            )
+        )
+
+    # 1c. _domain_denial accepts hub tasks and rejects nextcloud/ambiguous tasks cleanly.
+    from app.security.decisions.service import _domain_denial
+
+    cfg = hub_decision_settings_from_env(_valid_env())
+    assert (
+        _domain_denial(
+            _task(
+                result={"hub_authorization": {"source_kind": "hub_token", "token_id": 99}},
+                caps=["internal.action.execute@1.0.0"],
+            ),
+            cfg,
+        )
+        is None
+    )
+    assert (
+        _domain_denial(
+            _task(
+                contract={"service_key": "test_catalog_abcdef123456"},
+                caps=["nextcloud.files.delete@1.4.0"],
+            ),
+            cfg,
+        )
+        == "decision_domain_mismatch"
+    )
+    assert (
+        _domain_denial(_task(caps=["unknown.service.op"]), cfg)
+        == "decision_domain_mismatch"
+    )
 
     # 2. Explicit Nextcloud channel_binding auth_source -> nextcloud domain + binding_id.
     assert _resolve_web_binding_channel_domain(

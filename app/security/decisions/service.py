@@ -189,10 +189,12 @@ def _ct_eq(a: str, b: str) -> bool:
 
 def _domain_denial(task: Task, settings: HubDecisionSettings) -> str | None:
     try:
-        domain = resolve_task_decision_domain(task)
-    except ValueError:
+        domain = resolve_task_decision_domain(
+            task, hub_channel_type=settings.channel_type
+        )
+    except (TaskError, ValueError):
         return "decision_domain_mismatch"
-    if domain != settings.channel_type:
+    if domain != "hub":
         return "decision_domain_mismatch"
     return None
 

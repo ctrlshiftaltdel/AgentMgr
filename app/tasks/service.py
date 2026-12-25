@@ -3203,7 +3203,9 @@ def _after_evaluated(
     )
 
 
-def _resolve_web_binding_channel_domain(task: Task) -> tuple[str, str, int | None]:
+def _resolve_web_binding_channel_domain(
+    task: Task, *, hub_channel_type: str | None = None
+) -> tuple[str, str, int | None]:
     """Dispatch web confirmation binding by task service and auth source (fail closed).
 
     Returns ``(domain, channel_type, expected_binding_id)`` where ``domain`` is
@@ -3245,29 +3247,43 @@ def _resolve_web_binding_channel_domain(task: Task) -> tuple[str, str, int | Non
     all_nextcloud_caps = bool(capabilities) and all(
         cap.startswith("nextcloud.") for cap in capabilities
     )
+    is_nextcloud_key = (
+        service_key == "nextcloud"
+        or service_key.startswith("nextcloud_")
+        or service_key.startswith("nextcloud-")
+    )
     if has_nextcloud_cap and not all_nextcloud_caps:
         raise ConfirmationError(
             "task_confirmation_channel_mismatch",
             "mixed nextcloud and non-nextcloud capabilities are ambiguous",
             context={"task_id": task.task_id},
         )
-    if service_key and service_key != "nextcloud" and has_nextcloud_cap:
+    if is_nextcloud_key and capabilities and not all_nextcloud_caps:
         raise ConfirmationError(
             "task_confirmation_channel_mismatch",
-            "service_key conflicts with nextcloud capability",
+            "nextcloud service_key conflicts with non-nextcloud capability",
             context={"task_id": task.task_id},
         )
-    is_nextcloud_service = service_key == "nextcloud" or all_nextcloud_caps
+    is_nextcloud_service = is_nextcloud_key or all_nextcloud_caps
 
     def _hub_channel_and_aliases() -> tuple[str, frozenset[str]]:
-        try:
-            hc = hub_decision_channel_type()
-        except HubDecisionConfigError as exc:
-            raise ConfirmationError(
-                "task_confirmation_channel_mismatch",
-                "hub decision channel configuration is invalid",
-                context={"task_id": task.task_id},
-            ) from exc
+        if hub_channel_type is not None:
+            hc = hub_channel_type.strip().lower()
+            if not hc or hc == "nextcloud":
+                raise ConfirmationError(
+                    "task_confirmation_channel_mismatch",
+                    "hub decision channel configuration is invalid",
+                    context={"task_id": task.task_id},
+                )
+        else:
+            try:
+                hc = hub_decision_channel_type()
+            except HubDecisionConfigError as exc:
+                raise ConfirmationError(
+                    "task_confirmation_channel_mismatch",
+                    "hub decision channel configuration is invalid",
+                    context={"task_id": task.task_id},
+                ) from exc
         return hc, frozenset({"hub", "hub_oidc", "oidc", hc})
 
     if auth_source is not None:
@@ -3343,7 +3359,7 @@ def _resolve_web_binding_channel_domain(task: Task) -> tuple[str, str, int | Non
     if explicit_source in hub_source_aliases:
         return ("hub", hub_channel, None)
 
-    if service_key and service_key != "nextcloud" and explicit_source is None:
+    if service_key and not is_nextcloud_key and explicit_source is None:
         return ("hub", hub_channel, None)
 
     raise ConfirmationError(
@@ -3353,9 +3369,13 @@ def _resolve_web_binding_channel_domain(task: Task) -> tuple[str, str, int | Non
     )
 
 
-def resolve_task_decision_domain(task: Task) -> str:
+def resolve_task_decision_domain(
+    task: Task, *, hub_channel_type: str | None = None
+) -> str:
     """Return ``"hub"`` or ``"nextcloud"`` for a task's decision domain (fail closed)."""
-    domain, _channel_type, _expected_bid = _resolve_web_binding_channel_domain(task)
+    domain, _channel_type, _expected_bid = _resolve_web_binding_channel_domain(
+        task, hub_channel_type=hub_channel_type
+    )
     return domain
 
 

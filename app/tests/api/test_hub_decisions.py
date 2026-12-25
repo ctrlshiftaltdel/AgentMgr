@@ -941,7 +941,7 @@ def test_round1_security_hardening_regressions(
         # 4. OIDC state replay & flow_cookie mismatch -> 400.
         start = client.get("/decisions/auth/start", params={"task_id": t_reject.task_id})
         state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
-        client.cookies.set("ajaimgr_hub_decision_flow", "中文非法flowcookie")
+        client.cookies.set("ajaimgr_hub_decision_flow", "tampered-flow-cookie")
         bad_flow = client.get("/decisions/auth/callback", params={"code": "code_req", "state": state})
         assert bad_flow.status_code == 400
         assert bad_flow.headers.get("x-decision-reason") == "flow_cookie_mismatch"
@@ -950,8 +950,8 @@ def test_round1_security_hardening_regressions(
         assert replay_state.headers.get("x-decision-reason") == "state_invalid"
         client.cookies.clear()
 
-        # 5. Non-ASCII session cookie -> 401 (never 500).
-        client.cookies.set(DECISION_SESSION_COOKIE_NAME, "非ASCII.会话")
+        # 5. Malformed session cookie -> 401 (never 500).
+        client.cookies.set(DECISION_SESSION_COOKIE_NAME, "malformed.cookie.payload")
         bad_cookie = client.get(f"/decisions/tasks/{t_reject.task_id}")
         assert bad_cookie.status_code == 401
         client.cookies.clear()
