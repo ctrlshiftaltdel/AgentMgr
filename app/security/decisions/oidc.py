@@ -165,7 +165,7 @@ def _audience_matches(aud: Any, client_id: str) -> bool:
 class StandardOidcVerifier:
     """Standard OIDC Authorization Code + PKCE S256 verifier over direct HTTPS.
 
-    Per OIDC Core §3.1.3.7, direct server-to-server TLS communication with the
+    Per OIDC Core ID Token Validation, direct server-to-server TLS communication with the
     configured ``token_url`` (and optional ``userinfo_url``) authenticates the
     token response from the IdP without trusting browser-supplied assertions.
     """

@@ -35,7 +35,7 @@ from app.api.app import create_app
 from app.api.entry_security import load_entry_security_config
 from app.api.hub_app import create_hub_app
 from app.audit.models import AuditEvent
-from app.db.models.organization import Company, Department, Employee
+from app.db.models.organization import Company, Employee
 from app.governance.principal import resolve_employee_principal
 from app.identity.authorization import Principal
 from app.identity.hub_tokens import issue_token
@@ -223,26 +223,21 @@ def _seed_world(session: Session) -> dict[str, Any]:
     co_b = Company(name="Hub Dec Co B", status="active")
     session.add(co_b)
     session.flush()
-    dept_b = Department(company_id=co_b.id, name="Ops")
-    session.add(dept_b)
-    session.flush()
 
     bystander_a = Employee(
         company_id=org.company.id,
-        department_id=org.department.id,
         employee_no="HD-OTH",
         status="active",
     )
     outsider_b = Employee(
         company_id=co_b.id,
-        department_id=dept_b.id,
         employee_no="HD-B",
         status="active",
     )
     session.add_all([bystander_a, outsider_b])
     session.flush()
 
-    finance_role = session.scalar(select(Role).where(Role.name == "finance"))
+    finance_role = session.scalar(select(Role).where(Role.name == "finance_lead"))
     assert finance_role is not None
     session.add_all(
         [
