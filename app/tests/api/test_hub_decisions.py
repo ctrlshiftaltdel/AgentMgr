@@ -1166,6 +1166,7 @@ def test_round1_security_hardening_regressions(
         # Expire confirmation in DB while session is still fresh -> 409 task_confirmation_expired.
         db_conf = session.get(TaskConfirmation, conf_exp.id)
         assert db_conf is not None
+        db_conf.issued_at = now_dt - timedelta(seconds=60)
         db_conf.expires_at = now_dt - timedelta(seconds=10)
         session.commit()
         exp_post = exp_client.post(
