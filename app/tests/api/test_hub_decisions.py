@@ -826,3 +826,496 @@ def test_disabled_employee_logout_revocation_and_b2_compat_isolation(
     with pytest.raises(ConfirmationError) as exc_missing:
         web_channel_binding_for_task(session, task)
     assert exc_missing.value.reason_code == "task_confirmation_channel_mismatch"
+
+
+def test_round1_security_hardening_regressions(
+    engine: Engine, session: Session
+) -> None:
+    from datetime import timedelta
+
+    from app.tasks.errors import TaskStateConflict
+    from app.tasks.service import confirm_task, record_approval
+
+    world = _seed_world(session)
+    clock = _FakeClock()
+    verifier = _PluggableTestVerifier(
+        {
+            "code_req": "oidc-sub-req-a",
+            "code_app": "oidc-sub-app-a",
+            "code_out": "oidc-sub-out-b",
+        },
+        clock=clock,
+    )
+    decision_service = HubDecisionService(
+        settings=_test_settings(), verifier=verifier, clock=clock
+    )
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    sec_cfg = load_entry_security_config(
+        "hub",
+        env={
+            "AJAIMGR_HUB_ALLOWED_HOSTS": "hub.example.test",
+            "AJAIMGR_HUB_ALLOWED_ORIGINS": HUB_ORIGIN,
+        },
+    )
+
+    def _new_hub_app() -> Any:
+        return create_hub_app(
+            session_factory=factory,
+            security_config=sec_cfg,
+            decision_service=decision_service,
+        )
+
+    now_dt = datetime.fromtimestamp(clock(), tz=UTC)
+
+    # 1. Explicit sla.decision_auth_source="oidc" works end-to-end via submit_task.
+    req_p = resolve_employee_principal(session, employee_id=world["requester_a"].id)
+    app_p = resolve_employee_principal(session, employee_id=world["approver_a"].id)
+    t_reject, conf_reject = _submit_hub_task(session, world, key="reject_flow", now=now_dt)
+    t_explicit_sla = submit_task(
+        session,
+        requester=req_p,
+        owner=req_p,
+        executor=req_p,
+        assignee=req_p,
+        approver=app_p,
+        idempotency_key="idem_hubdec_explicit_sla",
+        goal=task_goal(summary="显式 OIDC SLA 任务"),
+        resource_scope=gov_scope(
+            "connector",
+            resource_ids=(),
+            connector_ids=("conn_internal_ops",),
+            classifications=("internal",),
+        ),
+        requested_capabilities=["internal.action.execute@1.0.0"],
+        policy_set_id=world["policy"].policy_set_id,
+        execution_mode="governed_resource_access",
+        payload={"tool": "internal_execute", "operation": "execute", "arguments": {"target": "x"}},
+        sla={"confirmation_channel": "web", "decision_auth_source": "oidc"},
+        now=now_dt,
+    )
+    session.flush()
+    assert t_explicit_sla.sla["decision_auth_source"] == "oidc"
+    assert web_channel_binding_for_task(session, t_explicit_sla) == {
+        "channel": "web",
+        "channel_identity_ref": hub_channel_identity_ref_for_binding(
+            world["bindings"]["requester"].id
+        ),
+    }
+
+    # 2. Direct confirm_task / record_approval enforce expected_revision + expected_payload_hash atomically.
+    with pytest.raises(TaskStateConflict) as exc_rev:
+        confirm_task(
+            session,
+            task_id=t_reject.task_id,
+            actor=req_p,
+            confirmation_id=conf_reject.confirmation_id,
+            channel="web",
+            expected_revision=t_reject.state_revision + 10,
+            expected_payload_hash=t_reject.payload_hash,
+            now=now_dt,
+        )
+    assert exc_rev.value.reason_code == "task_state_revision_conflict"
+
+    with pytest.raises(ConfirmationError) as exc_ph:
+        confirm_task(
+            session,
+            task_id=t_reject.task_id,
+            actor=req_p,
+            confirmation_id=conf_reject.confirmation_id,
+            channel="web",
+            expected_revision=t_reject.state_revision,
+            expected_payload_hash="sha256:" + "f" * 64,
+            now=now_dt,
+        )
+    assert exc_ph.value.reason_code == "payload_hash_mismatch"
+    session.commit()
+
+    with TestClient(_new_hub_app(), base_url=HUB_BASE, follow_redirects=False) as client:
+        # 3. Security headers present even on 404 under /decisions/.
+        not_found = client.get("/decisions/nonexistent-route")
+        assert not_found.status_code == 404
+        assert not_found.headers.get("x-frame-options") == "DENY"
+        assert "no-store" in (not_found.headers.get("cache-control") or "")
+        assert "frame-ancestors 'none'" in (not_found.headers.get("content-security-policy") or "")
+
+        # 4. OIDC state replay & flow_cookie mismatch -> 400.
+        start = client.get("/decisions/auth/start", params={"task_id": t_reject.task_id})
+        state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+        client.cookies.set("ajaimgr_hub_decision_flow", "中文非法flowcookie")
+        bad_flow = client.get("/decisions/auth/callback", params={"code": "code_req", "state": state})
+        assert bad_flow.status_code == 400
+        assert bad_flow.headers.get("x-decision-reason") == "flow_cookie_mismatch"
+        replay_state = client.get("/decisions/auth/callback", params={"code": "code_req", "state": state})
+        assert replay_state.status_code == 400
+        assert replay_state.headers.get("x-decision-reason") == "state_invalid"
+        client.cookies.clear()
+
+        # 5. Non-ASCII session cookie -> 401 (never 500).
+        client.cookies.set(DECISION_SESSION_COOKIE_NAME, "非ASCII.会话")
+        bad_cookie = client.get(f"/decisions/tasks/{t_reject.task_id}")
+        assert bad_cookie.status_code == 401
+        client.cookies.clear()
+
+        # 6. Login as requester, test CSRF action confusion, non-ASCII payload_hash, and re-auth revocation.
+        _login_human(
+            client,
+            task_id=t_reject.task_id,
+            code="code_req",
+            confirmation_id=conf_reject.confirmation_id,
+        )
+        old_session_cookie = client.cookies.get(DECISION_SESSION_COOKIE_NAME)
+        assert old_session_cookie is not None
+
+        page = client.get(
+            f"/decisions/tasks/{t_reject.task_id}",
+            params={"confirmation_id": conf_reject.confirmation_id},
+        )
+        assert page.status_code == 200
+        confirm_csrf = _extract_input(page.text, "csrf_token", form_action="/confirm")
+        logout_csrf = _extract_input(page.text, "csrf_token", form_action="/decisions/logout")
+        rev = _extract_input(page.text, "expected_revision", form_action="/confirm")
+        phash = _extract_input(page.text, "payload_hash", form_action="/confirm")
+
+        # Using logout_csrf on /confirm -> 403 csrf_token_invalid.
+        confused1 = client.post(
+            f"/decisions/tasks/{t_reject.task_id}/confirm",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": logout_csrf,
+                "confirmation_id": conf_reject.confirmation_id,
+                "expected_revision": rev,
+                "payload_hash": phash,
+            },
+        )
+        assert confused1.status_code == 403
+        assert confused1.headers.get("x-decision-reason") == "csrf_token_invalid"
+
+        # Using confirm_csrf on /logout -> 403 csrf_token_invalid.
+        confused2 = client.post(
+            "/decisions/logout",
+            headers={"Origin": HUB_ORIGIN},
+            data={"csrf_token": confirm_csrf},
+        )
+        assert confused2.status_code == 403
+        assert confused2.headers.get("x-decision-reason") == "csrf_token_invalid"
+
+        # Non-ASCII payload_hash -> 409 payload_hash_mismatch (never 500).
+        non_ascii_hash = client.post(
+            f"/decisions/tasks/{t_reject.task_id}/confirm",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": confirm_csrf,
+                "confirmation_id": conf_reject.confirmation_id,
+                "expected_revision": rev,
+                "payload_hash": "sha256:中文篡改",
+            },
+        )
+        assert non_ascii_hash.status_code == 409
+        assert non_ascii_hash.headers.get("x-decision-reason") == "payload_hash_mismatch"
+
+        # Re-auth revokes the previous session cookie immediately!
+        _login_human(
+            client,
+            task_id=t_reject.task_id,
+            code="code_req",
+            confirmation_id=conf_reject.confirmation_id,
+            reauth=True,
+        )
+        new_session_cookie = client.cookies.get(DECISION_SESSION_COOKIE_NAME)
+        assert new_session_cookie and new_session_cookie != old_session_cookie
+        client.cookies.set(DECISION_SESSION_COOKIE_NAME, old_session_cookie)
+        assert client.get(f"/decisions/tasks/{t_reject.task_id}").status_code == 401
+        client.cookies.set(DECISION_SESSION_COOKIE_NAME, new_session_cookie)
+
+        # Confirm t_reject so it enters awaiting_approval.
+        page_ok = client.get(
+            f"/decisions/tasks/{t_reject.task_id}",
+            params={"confirmation_id": conf_reject.confirmation_id},
+        )
+        csrf_ok = _extract_input(page_ok.text, "csrf_token", form_action="/confirm")
+        res_ok = client.post(
+            f"/decisions/tasks/{t_reject.task_id}/confirm",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": csrf_ok,
+                "confirmation_id": conf_reject.confirmation_id,
+                "expected_revision": rev,
+                "payload_hash": phash,
+            },
+        )
+        assert res_ok.status_code == 303
+
+        # Direct POST /approve self-approval bypass attempt by requester -> 403.
+        self_app = client.post(
+            f"/decisions/tasks/{t_reject.task_id}/approve",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": csrf_ok,
+                "decision": "approve",
+                "expected_revision": str(int(rev) + 1),
+                "payload_hash": phash,
+            },
+        )
+        assert self_app.status_code == 403
+
+    # 7. Approver logs in, verifies reject path transitions task to denied and drops injected reason.
+    session.expire_all()
+    t_reject_reloaded = session.scalar(select(Task).where(Task.task_id == t_reject.task_id))
+    assert t_reject_reloaded is not None and t_reject_reloaded.state == "awaiting_approval"
+
+    # Direct record_approval revision/payload_hash checks.
+    with pytest.raises(TaskStateConflict) as exc_app_rev:
+        record_approval(
+            session,
+            task_id=t_reject.task_id,
+            actor=app_p,
+            decision="approve",
+            expected_revision=t_reject_reloaded.state_revision + 5,
+            expected_payload_hash=t_reject_reloaded.payload_hash,
+            now=now_dt,
+        )
+    assert exc_app_rev.value.reason_code == "task_state_revision_conflict"
+    with pytest.raises(ConfirmationError) as exc_app_ph:
+        record_approval(
+            session,
+            task_id=t_reject.task_id,
+            actor=app_p,
+            decision="approve",
+            expected_revision=t_reject_reloaded.state_revision,
+            expected_payload_hash="sha256:" + "e" * 64,
+            now=now_dt,
+        )
+    assert exc_app_ph.value.reason_code == "payload_hash_mismatch"
+
+    with TestClient(_new_hub_app(), base_url=HUB_BASE, follow_redirects=False) as app_client:
+        _login_human(app_client, task_id=t_reject.task_id, code="code_app")
+        app_page = app_client.get(f"/decisions/tasks/{t_reject.task_id}")
+        assert app_page.status_code == 200
+        assert 'name="reason"' not in app_page.text
+        app_csrf = _extract_input(app_page.text, "csrf_token", form_action="/approve")
+        app_rev = _extract_input(app_page.text, "expected_revision", form_action="/approve")
+        app_hash = _extract_input(app_page.text, "payload_hash", form_action="/approve")
+
+        # Mid-session live role revocation -> 403!
+        finance_role = session.scalar(select(Role).where(Role.name == "finance_lead"))
+        assert finance_role is not None
+        er = session.scalar(
+            select(EmployeeRole).where(
+                EmployeeRole.employee_id == world["approver_a"].id,
+                EmployeeRole.role_id == finance_role.id,
+            )
+        )
+        assert er is not None
+        session.delete(er)
+        session.commit()
+
+        revoked_role_res = app_client.post(
+            f"/decisions/tasks/{t_reject.task_id}/approve",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": app_csrf,
+                "decision": "reject",
+                "expected_revision": app_rev,
+                "payload_hash": app_hash,
+            },
+        )
+        assert revoked_role_res.status_code == 403
+
+        # Restore role and submit reject decision with an injected reason field.
+        session.add(EmployeeRole(employee_id=world["approver_a"].id, role_id=finance_role.id))
+        session.commit()
+        app_page2 = app_client.get(f"/decisions/tasks/{t_reject.task_id}")
+        app_csrf2 = _extract_input(app_page2.text, "csrf_token", form_action="/approve")
+        rej_res = app_client.post(
+            f"/decisions/tasks/{t_reject.task_id}/approve",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": app_csrf2,
+                "decision": "reject",
+                "reason": "injected-free-text-must-not-persist",
+                "expected_revision": app_rev,
+                "payload_hash": app_hash,
+            },
+        )
+        assert rej_res.status_code == 303
+
+    session.expire_all()
+    denied_task = session.scalar(select(Task).where(Task.task_id == t_reject.task_id))
+    assert denied_task is not None and denied_task.state == "denied"
+    audit_dump = json.dumps([ev.details or {} for ev in session.scalars(select(AuditEvent))])
+    assert "injected-free-text-must-not-persist" not in audit_dump
+
+    # 8. HTTP-level expired confirmation POST, 15m idle TTL, 30m absolute TTL,
+    #    inactive company mid-session, revoked binding mid-session, and Nextcloud awaiting_approval domain mismatch.
+    t_exp, conf_exp = _submit_hub_task(session, world, key="exp_flow", now=now_dt)
+    with TestClient(_new_hub_app(), base_url=HUB_BASE, follow_redirects=False) as exp_client:
+        _login_human(
+            exp_client,
+            task_id=t_exp.task_id,
+            code="code_req",
+            confirmation_id=conf_exp.confirmation_id,
+        )
+        p_exp = exp_client.get(
+            f"/decisions/tasks/{t_exp.task_id}",
+            params={"confirmation_id": conf_exp.confirmation_id},
+        )
+        c_exp = _extract_input(p_exp.text, "csrf_token", form_action="/confirm")
+        r_exp = _extract_input(p_exp.text, "expected_revision", form_action="/confirm")
+        h_exp = _extract_input(p_exp.text, "payload_hash", form_action="/confirm")
+
+        # Expire confirmation in DB while session is still fresh -> 409 task_confirmation_expired.
+        db_conf = session.get(TaskConfirmation, conf_exp.id)
+        assert db_conf is not None
+        db_conf.expires_at = now_dt - timedelta(seconds=10)
+        session.commit()
+        exp_post = exp_client.post(
+            f"/decisions/tasks/{t_exp.task_id}/confirm",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": c_exp,
+                "confirmation_id": conf_exp.confirmation_id,
+                "expected_revision": r_exp,
+                "payload_hash": h_exp,
+            },
+        )
+        assert exp_post.status_code == 409
+        assert exp_post.headers.get("x-decision-reason") == "task_confirmation_expired"
+
+        # Revoked OIDC binding mid-session -> 401.
+        b_req = session.get(EmployeeChannelBinding, world["bindings"]["requester"].id)
+        assert b_req is not None
+        b_req.status = "revoked"
+        session.commit()
+        assert exp_client.get(f"/decisions/tasks/{t_exp.task_id}").status_code == 401
+        b_req.status = "active"
+        session.commit()
+
+        # Inactive company mid-session -> 401.
+        co_a = session.get(Company, world["co_a"].id)
+        assert co_a is not None
+        co_a.status = "inactive"
+        session.commit()
+        assert exp_client.get(f"/decisions/tasks/{t_exp.task_id}").status_code == 401
+        co_a.status = "active"
+        session.commit()
+
+        # Idle TTL expiry at +901s -> 401.
+        clock.advance(901)
+        assert exp_client.get(f"/decisions/tasks/{t_exp.task_id}").status_code == 401
+
+        # Re-login and slide past 30m absolute TTL (refresh at +800, +1600, then fail at +1801).
+        db_conf.expires_at = datetime.fromtimestamp(clock() + 3600, tz=UTC)
+        db_conf.status = "pending"
+        session.commit()
+        _login_human(
+            exp_client,
+            task_id=t_exp.task_id,
+            code="code_req",
+            confirmation_id=conf_exp.confirmation_id,
+        )
+        clock.advance(800)
+        assert exp_client.get(f"/decisions/tasks/{t_exp.task_id}").status_code == 401
+        clock.advance(800)
+        assert exp_client.get(f"/decisions/tasks/{t_exp.task_id}").status_code == 401
+        clock.advance(205)  # total 1805s > 1800s absolute TTL
+        abs_expired = exp_client.get(f"/decisions/tasks/{t_exp.task_id}")
+        assert abs_expired.status_code == 401
+        assert abs_expired.headers.get("x-decision-reason") == "session_required"
+
+    # 9. Nextcloud B2 task in awaiting_approval is rejected on Hub /decisions/ (403 decision_domain_mismatch).
+    nc_binding = EmployeeChannelBinding(
+        employee_id=world["requester_a"].id,
+        channel_type="nextcloud",
+        external_user_id="nc-uid-req-r1",
+        status="active",
+        verified_at=now_dt,
+    )
+    session.add(nc_binding)
+    session.flush()
+    nc_task = submit_task(
+        session,
+        requester=req_p,
+        owner=req_p,
+        executor=req_p,
+        assignee=req_p,
+        approver=app_p,
+        idempotency_key="idem_nc_approval_domain_check",
+        goal=task_goal(summary="Nextcloud 待审批域隔离检查"),
+        resource_scope=gov_scope(
+            "connector",
+            resource_ids=(),
+            connector_ids=("conn_nextcloud_mcp",),
+            classifications=("internal",),
+        ),
+        requested_capabilities=["nextcloud.files.delete@1.4.0"],
+        policy_set_id=world["policy"].policy_set_id,
+        execution_mode="governed_resource_access",
+        payload={"tool": "files_delete", "arguments": {"path": "/docs/b.txt"}},
+        sla={"confirmation_channel": "web"},
+        now=datetime.fromtimestamp(clock(), tz=UTC),
+    )
+    nc_task.state = "awaiting_approval"
+    session.commit()
+
+    with TestClient(_new_hub_app(), base_url=HUB_BASE, follow_redirects=False) as dom_client:
+        t_hub2, _ = _submit_hub_task(
+            session, world, key="hub_sess_anchor", now=datetime.fromtimestamp(clock(), tz=UTC)
+        )
+        t_hub2.state = "awaiting_approval"
+        t_hub2.workflow_instance_id = t_reject.workflow_instance_id
+        session.commit()
+        _login_human(dom_client, task_id=t_hub2.task_id, code="code_app")
+        nc_get = dom_client.get(f"/decisions/tasks/{nc_task.task_id}")
+        assert nc_get.status_code == 403
+        assert nc_get.headers.get("x-decision-reason") == "decision_domain_mismatch"
+        nc_post = dom_client.post(
+            f"/decisions/tasks/{nc_task.task_id}/approve",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": "any",
+                "decision": "approve",
+                "expected_revision": str(nc_task.state_revision),
+                "payload_hash": nc_task.payload_hash or "",
+            },
+        )
+        assert nc_post.status_code == 403
+        assert nc_post.headers.get("x-decision-reason") == "decision_domain_mismatch"
+
+        # Authenticated session probing a cross-company task -> 403 company_scope_mismatch.
+        co_b_task = Task(
+            task_id="task_co_b_probe_1",
+            company_id=world["co_b"].id,
+            idempotency_key="idem_co_b_probe_1",
+            request_hash="sha256:" + "a" * 64,
+            correlation_id="corr_co_b_probe_1",
+            state="awaiting_approval",
+            state_revision=1,
+            owner_account_status="active",
+            summary="Co B Task",
+            payload={"tool": "internal_execute", "arguments": {}},
+            payload_hash="sha256:" + "a" * 64,
+            sla={"confirmation_channel": "web", "decision_auth_source": "oidc"},
+            requested_capabilities=["internal.action.execute@1.0.0"],
+            requester_principal_id=f"prin_emp_{world['outsider_b'].id}",
+            owner_principal_id=f"prin_emp_{world['outsider_b'].id}",
+            executor_principal_id=f"prin_emp_{world['outsider_b'].id}",
+            assignee_principal_id=f"prin_emp_{world['outsider_b'].id}",
+            approver_principal_id=f"prin_emp_{world['outsider_b'].id}",
+        )
+        session.add(co_b_task)
+        session.commit()
+        cross_get = dom_client.get(f"/decisions/tasks/{co_b_task.task_id}")
+        assert cross_get.status_code == 403
+        assert cross_get.headers.get("x-decision-reason") == "company_scope_mismatch"
+        cross_post = dom_client.post(
+            f"/decisions/tasks/{co_b_task.task_id}/approve",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": "any",
+                "decision": "approve",
+                "expected_revision": "1",
+                "payload_hash": co_b_task.payload_hash or "",
+            },
+        )
+        assert cross_post.status_code == 403
+        assert cross_post.headers.get("x-decision-reason") == "company_scope_mismatch"

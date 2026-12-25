@@ -20,6 +20,7 @@ Orchestrates:
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import secrets
 import time
@@ -75,6 +76,7 @@ from app.security.decisions.session import (
     DECISION_FLOW_COOKIE_NAME,
     DECISION_SESSION_COOKIE_NAME,
     DECISION_SESSION_COOKIE_PATH,
+    ActiveSessionStore,
     DecisionSessionData,
     SessionRevocationStore,
     create_decision_session_token,
@@ -85,7 +87,11 @@ from app.security.decisions.session import (
 )
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskConfirmation
-from app.tasks.service import confirm_task, record_approval
+from app.tasks.service import (
+    confirm_task,
+    record_approval,
+    resolve_task_decision_domain,
+)
 
 __all__ = [
     "AUDIT_HUB_DECISION_REJECTED",
@@ -163,14 +169,32 @@ class DecisionHtmlResult:
 
 @dataclass(frozen=True)
 class _PendingOidcFlow:
-    flow_id: str
-    task_id: str
-    confirmation_id: str | None
-    code_verifier: str
-    nonce: str
-    redirect_uri: str
-    force_reauth: bool
-    created_at: int
+    flow_id: str = field(repr=False)
+    task_id: str = ""
+    confirmation_id: str | None = None
+    code_verifier: str = field(default="", repr=False)
+    nonce: str = ""
+    redirect_uri: str = ""
+    force_reauth: bool = False
+    created_at: int = 0
+
+
+_LOGOUT_CSRF_CONTEXT = b"ajaimgr-hub-decision-logout-csrf-v1"
+_AUTH_TIME_SKEW_SECONDS = 5
+
+
+def _ct_eq(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _domain_denial(task: Task, settings: HubDecisionSettings) -> str | None:
+    try:
+        domain = resolve_task_decision_domain(task)
+    except ValueError:
+        return "decision_domain_mismatch"
+    if domain != settings.channel_type:
+        return "decision_domain_mismatch"
+    return None
 
 
 @dataclass(frozen=True)
@@ -290,6 +314,7 @@ class HubDecisionService:
         state_store: OneTimeStore | None = None,
         csrf_store: OneTimeStore | None = None,
         revocations: SessionRevocationStore | None = None,
+        active_sessions: ActiveSessionStore | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._explicit_settings = settings
@@ -298,7 +323,21 @@ class HubDecisionService:
         self._state_store = state_store or OneTimeStore(clock=clock)
         self._csrf_store = csrf_store or OneTimeStore(clock=clock)
         self._revocations = revocations or SessionRevocationStore()
+        self._active_sessions = active_sessions or ActiveSessionStore()
         self._clock = clock
+
+    @staticmethod
+    def _logout_csrf_token(
+        settings: HubDecisionSettings,
+        data: DecisionSessionData,
+    ) -> str:
+        key = hmac.new(
+            settings.session_secret, _LOGOUT_CSRF_CONTEXT, hashlib.sha256
+        ).digest()
+        msg = f"{data.session_id}:{data.employee_id}:{data.company_id}:{data.issued_at}".encode(
+            "utf-8"
+        )
+        return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
     def _now_int(self) -> int:
         return int(self._clock())
@@ -486,6 +525,8 @@ class HubDecisionService:
         )
         if data is None:
             return None
+        if not self._active_sessions.is_active(data.session_id, now=now):
+            return None
         if data.channel_type != settings.channel_type:
             return None
 
@@ -631,6 +672,7 @@ class HubDecisionService:
         state: str | None,
         error: str | None,
         flow_cookie: str | None,
+        existing_session_cookie: str | None = None,
         request_id: str | None = None,
     ) -> DecisionRedirectResult | DecisionHtmlResult:
         try:
@@ -660,7 +702,7 @@ class HubDecisionService:
         if (
             not isinstance(flow_cookie, str)
             or not flow_cookie
-            or not hmac.compare_digest(flow_cookie, record.flow_id)
+            or not _ct_eq(flow_cookie, record.flow_id)
         ):
             return _notice(
                 400,
@@ -704,12 +746,40 @@ class HubDecisionService:
                 deleted_cookies=delete_flow,
             )
 
-        if verified.issuer.rstrip("/") != settings.oidc_issuer.rstrip("/"):
+        if verified.issuer != settings.oidc_issuer:
             return _notice(
                 403,
                 _HEADING_AUTH_FAILED,
                 _DETAIL_AUTH_FAILED,
                 reason="issuer_mismatch",
+                deleted_cookies=delete_flow,
+            )
+        if (
+            isinstance(verified.auth_time, bool)
+            or not isinstance(verified.auth_time, int)
+            or verified.auth_time > now + _AUTH_TIME_SKEW_SECONDS
+        ):
+            return _notice(
+                403,
+                _HEADING_AUTH_FAILED,
+                _DETAIL_AUTH_FAILED,
+                reason="auth_time_invalid",
+                deleted_cookies=delete_flow,
+            )
+        if record.force_reauth and verified.auth_time < record.created_at - _AUTH_TIME_SKEW_SECONDS:
+            return _notice(
+                403,
+                _HEADING_AUTH_FAILED,
+                _DETAIL_AUTH_FAILED,
+                reason="reauth_required",
+                deleted_cookies=delete_flow,
+            )
+        if (now - verified.auth_time) > settings.reauth_window_seconds:
+            return _notice(
+                403,
+                _HEADING_AUTH_FAILED,
+                _DETAIL_AUTH_FAILED,
+                reason="reauth_required",
                 deleted_cookies=delete_flow,
             )
 
@@ -805,8 +875,12 @@ class HubDecisionService:
 
         gate = _gate_for(task)
         confirmation: TaskConfirmation | None = None
-        denial: str | None
-        if task.state == "awaiting_confirmation":
+        denial: str | None = hub_company_scope_denial(governance, task)
+        if denial is None:
+            denial = _domain_denial(task, settings)
+        if denial is not None:
+            pass
+        elif task.state == "awaiting_confirmation":
             denial = hub_confirmation_eligibility(governance, task)
             if denial is None:
                 if record.confirmation_id is not None:
@@ -883,6 +957,19 @@ class HubDecisionService:
                 deleted_cookies=delete_flow,
             )
 
+        if existing_session_cookie:
+            prior = verify_decision_session_token(
+                settings.session_secret,
+                existing_session_cookie,
+                now=now,
+                revocations=None,
+            )
+            if prior is not None:
+                self._revocations.revoke(
+                    prior.session_id, expires_at=prior.absolute_expires_at, now=now
+                )
+                self._active_sessions.remove(prior.session_id)
+
         token, session_data = create_decision_session_token(
             settings.session_secret,
             employee_id=principal.employee_id,
@@ -896,6 +983,18 @@ class HubDecisionService:
             absolute_ttl_seconds=settings.absolute_ttl_seconds,
             now=now,
         )
+        if not self._active_sessions.register(
+            session_data.session_id,
+            expires_at=session_data.absolute_expires_at,
+            now=now,
+        ):
+            return _notice(
+                503,
+                _HEADING_AUTH_UNAVAILABLE,
+                "当前无法创建新的决策会话，请稍后重试。",
+                reason="session_store_full",
+                deleted_cookies=delete_flow,
+            )
         location = hub_decision_task_path(
             task.task_id,
             confirmation_id=confirmation.confirmation_id if confirmation is not None else None,
@@ -978,12 +1077,19 @@ class HubDecisionService:
         refreshed_cookies = (self._refreshed_cookie(settings, resolved.session_data),)
         governance = resolved.governance
         expected_ref = resolved.expected_ref
+        verified_label = f"员工 #{governance.employee_id}（公司 #{governance.company_id}）"
+        logout_csrf = self._logout_csrf_token(settings, resolved.session_data)
+        auth_chrome = {
+            "verified_label": verified_label,
+            "logout_csrf": logout_csrf,
+        }
         task = self._load_task(session, task_id)
         if task is None:
             return DecisionHtmlResult(
                 status_code=404,
                 template=TEMPLATE_HUB_NOTICE,
                 context={
+                    **auth_chrome,
                     "title": _HEADING_NOT_FOUND,
                     "heading": _HEADING_NOT_FOUND,
                     "detail": _DETAIL_NOT_FOUND,
@@ -991,7 +1097,6 @@ class HubDecisionService:
                     "action_label": None,
                 },
                 headers={"X-Decision-Reason": "task_not_found"},
-                cookies=refreshed_cookies,
             )
 
         scope_denial = hub_company_scope_denial(governance, task)
@@ -1009,6 +1114,7 @@ class HubDecisionService:
                 status_code=403,
                 template=TEMPLATE_HUB_NOTICE,
                 context={
+                    **auth_chrome,
                     "title": "无权访问该决策页面",
                     "heading": "无权访问该决策页面",
                     "detail": "当前认证身份不属于该任务的所属组织。",
@@ -1016,7 +1122,31 @@ class HubDecisionService:
                     "action_label": None,
                 },
                 headers={"X-Decision-Reason": scope_denial},
-                cookies=refreshed_cookies,
+            )
+
+        domain_denial = _domain_denial(task, settings)
+        if domain_denial is not None:
+            self._record_decision_rejected(
+                session,
+                governance=governance,
+                task=task,
+                gate="access",
+                reason_code=domain_denial,
+                confirmation_id=confirmation_id,
+                request_id=request_id,
+            )
+            return DecisionHtmlResult(
+                status_code=403,
+                template=TEMPLATE_HUB_NOTICE,
+                context={
+                    **auth_chrome,
+                    "title": "认证域不匹配",
+                    "heading": "认证域不匹配",
+                    "detail": "该任务不属于当前独立 Hub 人类决策认证域。",
+                    "action_url": None,
+                    "action_label": None,
+                },
+                headers={"X-Decision-Reason": domain_denial},
             )
 
         now = self._now_int()
@@ -1027,19 +1157,6 @@ class HubDecisionService:
         )
         reauth_url = self._safe_auth_url(task_id, confirmation_id, reauth=True)
         summary = build_operation_summary(task)
-
-        try:
-            logout_csrf = self._csrf_store.issue(
-                {
-                    "session_id": resolved.session_data.session_id,
-                    "employee_id": governance.employee_id,
-                    "company_id": governance.company_id,
-                    "action": "logout",
-                },
-                ttl_seconds=settings.idle_ttl_seconds,
-            )
-        except OneTimeStoreFull:
-            logout_csrf = ""
 
         if task.state == "awaiting_confirmation":
             denial = hub_confirmation_eligibility(governance, task)
@@ -1054,22 +1171,38 @@ class HubDecisionService:
                         session, task_id=task.task_id, confirmation_id=confirmation_id
                     )
                     if confirmation is None:
-                        return _notice(
-                            409,
-                            "未找到待确认记录",
-                            "该任务没有对应的待确认记录。",
-                            reason="task_confirmation_not_found",
+                        return DecisionHtmlResult(
+                            status_code=409,
+                            template=TEMPLATE_HUB_NOTICE,
+                            context={
+                                **auth_chrome,
+                                "title": "未找到待确认记录",
+                                "heading": "未找到待确认记录",
+                                "detail": "该任务没有对应的待确认记录。",
+                                "action_url": None,
+                                "action_label": None,
+                            },
+                            headers={"X-Decision-Reason": "task_confirmation_not_found"},
+                            cookies=refreshed_cookies,
                         )
                 else:
                     confirmation = self._find_matching_pending_confirmation(
                         session, task=task, expected_ref=expected_ref
                     )
                     if confirmation is None:
-                        return _notice(
-                            409,
-                            "未找到待确认记录",
-                            "该任务没有可由当前身份确认的待确认记录。",
-                            reason="task_confirmation_not_found",
+                        return DecisionHtmlResult(
+                            status_code=409,
+                            template=TEMPLATE_HUB_NOTICE,
+                            context={
+                                **auth_chrome,
+                                "title": "未找到待确认记录",
+                                "heading": "未找到待确认记录",
+                                "detail": "该任务没有可由当前身份确认的待确认记录。",
+                                "action_url": None,
+                                "action_label": None,
+                            },
+                            headers={"X-Decision-Reason": "task_confirmation_not_found"},
+                            cookies=refreshed_cookies,
                         )
                 denial = hub_confirmation_binding_denial(
                     confirmation, expected_ref=expected_ref
@@ -1079,6 +1212,7 @@ class HubDecisionService:
                     status_code=403,
                     template=TEMPLATE_HUB_NOTICE,
                     context={
+                        **auth_chrome,
                         "title": "无权确认该任务",
                         "heading": "无权确认该任务",
                         "detail": "当前已认证身份不能对该任务作出确认。",
@@ -1086,7 +1220,6 @@ class HubDecisionService:
                         "action_label": None,
                     },
                     headers={"X-Decision-Reason": denial},
-                    cookies=refreshed_cookies,
                 )
             assert confirmation is not None
             if confirmation.status != "pending":
@@ -1094,6 +1227,7 @@ class HubDecisionService:
                     status_code=200,
                     template=TEMPLATE_HUB_NOTICE,
                     context={
+                        **auth_chrome,
                         "title": "该确认已处理",
                         "heading": "该确认已处理",
                         "detail": f"该确认当前状态为 {confirmation.status}，无需再次提交。",
@@ -1107,6 +1241,7 @@ class HubDecisionService:
                     status_code=401,
                     template=TEMPLATE_HUB_LOGIN,
                     context={
+                        **auth_chrome,
                         "title": "需要重新验证身份",
                         "auth_url": reauth_url,
                         "reauth": True,
@@ -1178,6 +1313,7 @@ class HubDecisionService:
                         status_code=200,
                         template=TEMPLATE_HUB_NOTICE,
                         context={
+                            **auth_chrome,
                             "title": "等待独立审批",
                             "heading": "等待独立审批",
                             "detail": "确认已记录，当前等待独立审批人处理。",
@@ -1190,6 +1326,7 @@ class HubDecisionService:
                     status_code=403,
                     template=TEMPLATE_HUB_NOTICE,
                     context={
+                        **auth_chrome,
                         "title": "无权审批该任务",
                         "heading": "无权审批该任务",
                         "detail": "当前已认证身份不能对该任务作出审批决定。",
@@ -1197,13 +1334,13 @@ class HubDecisionService:
                         "action_label": None,
                     },
                     headers={"X-Decision-Reason": denial},
-                    cookies=refreshed_cookies,
                 )
             if not reauth_fresh:
                 return DecisionHtmlResult(
                     status_code=401,
                     template=TEMPLATE_HUB_LOGIN,
                     context={
+                        **auth_chrome,
                         "title": "需要重新验证身份",
                         "auth_url": reauth_url,
                         "reauth": True,
@@ -1264,6 +1401,7 @@ class HubDecisionService:
                 status_code=403,
                 template=TEMPLATE_HUB_NOTICE,
                 context={
+                    **auth_chrome,
                     "title": "无权访问该决策页面",
                     "heading": "无权访问该决策页面",
                     "detail": "当前已认证身份不是该任务的合格决策人。",
@@ -1271,12 +1409,12 @@ class HubDecisionService:
                     "action_label": None,
                 },
                 headers={"X-Decision-Reason": denial},
-                cookies=refreshed_cookies,
             )
         return DecisionHtmlResult(
             status_code=200,
             template=TEMPLATE_HUB_NOTICE,
             context={
+                **auth_chrome,
                 "title": "当前无需决定",
                 "heading": "当前无需决定",
                 "detail": f"任务当前状态为 {task.state}，没有需要在独立决策页面提交的决定。",
@@ -1383,6 +1521,10 @@ class HubDecisionService:
         if scope_denial is not None:
             return reject(scope_denial, 403)
 
+        domain_denial = _domain_denial(task, settings)
+        if domain_denial is not None:
+            return reject(domain_denial, 403)
+
         now = self._now_int()
         if not is_within_reauth_window(
             resolved.session_data,
@@ -1425,7 +1567,11 @@ class HubDecisionService:
         if parsed_rev is None or parsed_rev != consumed_csrf.get("expected_revision") or parsed_rev != task.state_revision:
             return reject("revision_mismatch", 409)
 
-        if not submitted_hash or not hmac.compare_digest(submitted_hash, str(consumed_csrf.get("payload_hash") or "")) or not hmac.compare_digest(submitted_hash, str(task.payload_hash or "")):
+        if (
+            not submitted_hash
+            or not _ct_eq(submitted_hash, str(consumed_csrf.get("payload_hash") or ""))
+            or not _ct_eq(submitted_hash, str(task.payload_hash or ""))
+        ):
             return reject("payload_hash_mismatch", 409)
 
         if task.state != "awaiting_confirmation":
@@ -1453,18 +1599,19 @@ class HubDecisionService:
             return reject("confirmation_missing", 409)
 
         try:
-            confirm_task(
-                session,
-                task_id=task.task_id,
-                actor=governance,
-                confirmation_id=confirmation.confirmation_id,
-                channel="web",
-                expected_revision=parsed_rev,
-                now=self._now_dt(),
-            )
+            with session.begin_nested():
+                confirm_task(
+                    session,
+                    task_id=task.task_id,
+                    actor=governance,
+                    confirmation_id=confirmation.confirmation_id,
+                    channel="web",
+                    expected_revision=parsed_rev,
+                    expected_payload_hash=submitted_hash,
+                    now=self._now_dt(),
+                )
         except (TaskError, GovernanceError) as exc:
             reason = getattr(exc, "reason_code", None) or "task_rejected"
-            self._commit_quietly(session)
             status_code = (
                 409
                 if reason
@@ -1474,6 +1621,7 @@ class HubDecisionService:
                     "replay_detected",
                     "task_invalid_transition",
                     "task_revision_conflict",
+                    "task_state_revision_conflict",
                 }
                 else 403
             )
@@ -1545,6 +1693,10 @@ class HubDecisionService:
         if scope_denial is not None:
             return reject(scope_denial, 403)
 
+        domain_denial = _domain_denial(task, settings)
+        if domain_denial is not None:
+            return reject(domain_denial, 403)
+
         now = self._now_int()
         if not is_within_reauth_window(
             resolved.session_data,
@@ -1590,7 +1742,11 @@ class HubDecisionService:
         if parsed_rev is None or parsed_rev != consumed_csrf.get("expected_revision") or parsed_rev != task.state_revision:
             return reject("revision_mismatch", 409)
 
-        if not submitted_hash or not hmac.compare_digest(submitted_hash, str(consumed_csrf.get("payload_hash") or "")) or not hmac.compare_digest(submitted_hash, str(task.payload_hash or "")):
+        if (
+            not submitted_hash
+            or not _ct_eq(submitted_hash, str(consumed_csrf.get("payload_hash") or ""))
+            or not _ct_eq(submitted_hash, str(task.payload_hash or ""))
+        ):
             return reject("payload_hash_mismatch", 409)
 
         if task.state != "awaiting_approval":
@@ -1602,20 +1758,20 @@ class HubDecisionService:
         if denial is not None:
             return reject(denial, 403)
 
-        sanitized_reason = _short_text(reason, 200)
         try:
-            record_approval(
-                session,
-                task_id=task.task_id,
-                actor=governance,
-                decision=decision,
-                reason=sanitized_reason,
-                expected_revision=parsed_rev,
-                now=self._now_dt(),
-            )
+            with session.begin_nested():
+                record_approval(
+                    session,
+                    task_id=task.task_id,
+                    actor=governance,
+                    decision=decision,
+                    reason=None,
+                    expected_revision=parsed_rev,
+                    expected_payload_hash=submitted_hash,
+                    now=self._now_dt(),
+                )
         except (TaskError, GovernanceError) as exc:
             reason_code = getattr(exc, "reason_code", None) or "task_rejected"
-            self._commit_quietly(session)
             status_code = (
                 403
                 if reason_code
@@ -1659,17 +1815,17 @@ class HubDecisionService:
             revocations=self._revocations,
         )
         if data is not None:
-            expected_csrf = {
-                "session_id": data.session_id,
-                "employee_id": data.employee_id,
-                "company_id": data.company_id,
-                "action": "logout",
-            }
-            if self._csrf_store.consume(csrf_token) != expected_csrf:
+            expected_logout_csrf = self._logout_csrf_token(settings, data)
+            if (
+                not isinstance(csrf_token, str)
+                or not csrf_token
+                or not _ct_eq(csrf_token, expected_logout_csrf)
+            ):
                 return _notice(403, "退出失败", "无效的退出请求令牌。", reason="csrf_token_invalid")
             self._revocations.revoke(
                 data.session_id, expires_at=data.absolute_expires_at, now=now
             )
+            self._active_sessions.remove(data.session_id)
 
         deleted = (
             DecisionDeleteCookieOp(DECISION_SESSION_COOKIE_NAME, DECISION_SESSION_COOKIE_PATH),

@@ -49,12 +49,12 @@ from app.security.decisions.session import (
     DECISION_SESSION_COOKIE_NAME,
 )
 
-__all__ = ["build_hub_decisions_router"]
+__all__ = ["DECISION_SECURITY_HEADERS", "build_hub_decisions_router"]
 
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 _templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
 
-_DECISION_SECURITY_HEADERS: dict[str, str] = {
+DECISION_SECURITY_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
     "Pragma": "no-cache",
     "X-Frame-Options": "DENY",
@@ -68,7 +68,7 @@ _DECISION_SECURITY_HEADERS: dict[str, str] = {
 
 
 def _apply_security_headers(response: Response, extra: dict[str, str] | None = None) -> Response:
-    for key, value in _DECISION_SECURITY_HEADERS.items():
+    for key, value in DECISION_SECURITY_HEADERS.items():
         response.headers[key] = value
     if extra:
         for key, value in extra.items():
@@ -96,7 +96,13 @@ def _render_result(
         for op in result.cookies:
             response.set_cookie(op.name, op.value, **dict(op.options))
         for delete_op in result.deleted_cookies:
-            response.delete_cookie(delete_op.name, path=delete_op.path)
+            response.delete_cookie(
+                delete_op.name,
+                path=delete_op.path,
+                secure=True,
+                httponly=True,
+                samesite="lax",
+            )
         return _apply_security_headers(response, result.headers)
 
     ctx: dict[str, Any] = {"request": request, **result.context}
@@ -109,7 +115,13 @@ def _render_result(
     for op in result.cookies:
         response.set_cookie(op.name, op.value, **dict(op.options))
     for delete_op in result.deleted_cookies:
-        response.delete_cookie(delete_op.name, path=delete_op.path)
+        response.delete_cookie(
+            delete_op.name,
+            path=delete_op.path,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
     return _apply_security_headers(response, result.headers)
 
 
@@ -233,6 +245,7 @@ def build_hub_decisions_router(
                 state=state,
                 error=error,
                 flow_cookie=request.cookies.get(DECISION_FLOW_COOKIE_NAME),
+                existing_session_cookie=request.cookies.get(DECISION_SESSION_COOKIE_NAME),
                 request_id=_request_id(request),
             )
             return _render_result(request, result)
@@ -299,7 +312,6 @@ def build_hub_decisions_router(
         task_id: str,
         csrf_token: str = Form(default=""),
         decision: str = Form(default=""),
-        reason: str | None = Form(default=None),
         expected_revision: str = Form(default=""),
         payload_hash: str = Form(default=""),
     ) -> Response:
@@ -314,7 +326,7 @@ def build_hub_decisions_router(
                 session,
                 task_id=task_id,
                 decision=decision,
-                reason=reason,
+                reason=None,
                 csrf_token=csrf_token,
                 expected_revision=expected_revision,
                 submitted_payload_hash=payload_hash,

@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 __all__ = [
@@ -109,10 +109,10 @@ class HubDecisionSettings:
     oidc_token_url: str
     oidc_userinfo_url: str | None
     oidc_client_id: str
-    oidc_client_secret: str | None
-    oidc_redirect_uri: str
-    oidc_scope: str
-    session_secret: bytes
+    oidc_client_secret: str | None = field(repr=False)
+    oidc_redirect_uri: str = ""
+    oidc_scope: str = DEFAULT_OIDC_SCOPE
+    session_secret: bytes = field(default=b"", repr=False)
     idle_ttl_seconds: int = DEFAULT_IDLE_TTL_SECONDS
     absolute_ttl_seconds: int = DEFAULT_ABSOLUTE_TTL_SECONDS
     reauth_window_seconds: int = DEFAULT_REAUTH_WINDOW_SECONDS
@@ -122,15 +122,23 @@ class HubDecisionSettings:
     cookie_secure: bool = True
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
 def _validate_https_url(value: str | None, *, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise HubDecisionConfigError(f"missing {name}")
     cleaned = value.strip()
+    if _has_control_chars(cleaned):
+        raise HubDecisionConfigError(f"{name} must not contain control characters")
     parts = urlsplit(cleaned)
-    if parts.scheme.lower() != "https" or not parts.netloc:
+    if parts.scheme.lower() != "https" or not parts.netloc or not parts.hostname:
         raise HubDecisionConfigError(f"{name} must be an https URL")
     if parts.username is not None or parts.password is not None:
         raise HubDecisionConfigError(f"{name} must not contain embedded credentials")
+    if parts.query:
+        raise HubDecisionConfigError(f"{name} must not contain a query string")
     if parts.fragment:
         raise HubDecisionConfigError(f"{name} must not contain a fragment")
     return cleaned
@@ -212,7 +220,7 @@ def hub_decision_settings_from_env(
     )
 
     client_id = (source.get(ENV_OIDC_CLIENT_ID) or "").strip()
-    if not client_id or len(client_id) > 256:
+    if not client_id or len(client_id) > 256 or _has_control_chars(client_id):
         raise HubDecisionConfigError(f"missing or invalid {ENV_OIDC_CLIENT_ID}")
 
     raw_client_secret = source.get(ENV_OIDC_CLIENT_SECRET)
@@ -221,6 +229,8 @@ def hub_decision_settings_from_env(
         if raw_client_secret is not None and raw_client_secret.strip()
         else None
     )
+    if client_secret is not None and _has_control_chars(client_secret):
+        raise HubDecisionConfigError(f"invalid {ENV_OIDC_CLIENT_SECRET}")
 
     redirect_uri = _validate_https_url(
         source.get(ENV_OIDC_REDIRECT_URI), name=ENV_OIDC_REDIRECT_URI

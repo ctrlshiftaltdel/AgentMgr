@@ -46,6 +46,8 @@ OIDC_IDENTITY_METHOD = "oidc_pkce_s256"
 MAX_OIDC_RESPONSE_BYTES = 64 * 1024
 _MAX_TOKEN_LENGTH = 16384
 _CLOCK_SKEW_SECONDS = 5
+_MAX_ID_TOKEN_AGE_SECONDS = 3600
+_ALLOWED_JWT_ALGS: frozenset[str] = frozenset({"RS256", "ES256", "PS256", "EdDSA", "HS256"})
 
 
 class HumanIdentityVerificationError(Exception):
@@ -135,18 +137,61 @@ def build_oidc_authorization_url(
     )
 
 
-def _decode_jwt_payload(id_token: str) -> dict[str, Any]:
-    """Decode the JWT payload segment for server-to-server TLS-authenticated IdP responses."""
+def _ct_eq(left: str, right: str) -> bool:
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _b64url_decode_segment(segment: str) -> bytes:
+    padding = "=" * (-len(segment) % 4)
+    try:
+        raw = base64.urlsafe_b64decode((segment + padding).encode("ascii"))
+    except Exception:  # noqa: BLE001
+        raise HumanIdentityVerificationError("id_token_invalid") from None
+    if not raw:
+        raise HumanIdentityVerificationError("id_token_invalid")
+    return raw
+
+
+def _decode_jwt_payload(id_token: str, *, client_secret: str | None = None) -> dict[str, Any]:
+    """Decode and validate JOSE header, signature structure (and HS256 MAC), and payload."""
     if not isinstance(id_token, str) or len(id_token) > _MAX_TOKEN_LENGTH:
         raise HumanIdentityVerificationError("id_token_invalid")
     segments = id_token.split(".")
     if len(segments) != 3 or not all(segments):
         raise HumanIdentityVerificationError("id_token_invalid")
-    payload_b64 = segments[1]
-    padding = "=" * (-len(payload_b64) % 4)
+    header_b64, payload_b64, sig_b64 = segments
     try:
-        raw = base64.urlsafe_b64decode(payload_b64 + padding)
-        parsed = json.loads(raw.decode("utf-8"))
+        header = json.loads(_b64url_decode_segment(header_b64).decode("utf-8"))
+    except HumanIdentityVerificationError:
+        raise
+    except Exception:  # noqa: BLE001
+        raise HumanIdentityVerificationError("id_token_invalid") from None
+    if not isinstance(header, dict):
+        raise HumanIdentityVerificationError("id_token_invalid")
+    alg = header.get("alg")
+    if not isinstance(alg, str) or alg not in _ALLOWED_JWT_ALGS:
+        raise HumanIdentityVerificationError("id_token_alg_rejected")
+    sig_bytes = _b64url_decode_segment(sig_b64)
+    if alg == "HS256":
+        if not isinstance(client_secret, str) or not client_secret:
+            raise HumanIdentityVerificationError("id_token_signature_invalid")
+        try:
+            signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        except UnicodeEncodeError:
+            raise HumanIdentityVerificationError("id_token_invalid") from None
+        expected_sig = hmac.new(
+            client_secret.encode("utf-8"), signing_input, hashlib.sha256
+        ).digest()
+        if not hmac.compare_digest(sig_bytes, expected_sig):
+            raise HumanIdentityVerificationError("id_token_signature_invalid")
+    try:
+        parsed = json.loads(_b64url_decode_segment(payload_b64).decode("utf-8"))
+    except HumanIdentityVerificationError:
+        raise
     except Exception:  # noqa: BLE001
         raise HumanIdentityVerificationError("id_token_invalid") from None
     if not isinstance(parsed, dict):
@@ -156,9 +201,9 @@ def _decode_jwt_payload(id_token: str) -> dict[str, Any]:
 
 def _audience_matches(aud: Any, client_id: str) -> bool:
     if isinstance(aud, str):
-        return hmac.compare_digest(aud, client_id)
+        return _ct_eq(aud, client_id)
     if isinstance(aud, list) and all(isinstance(item, str) for item in aud):
-        return any(hmac.compare_digest(item, client_id) for item in aud)
+        return any(_ct_eq(item, client_id) for item in aud)
     return False
 
 
@@ -249,17 +294,18 @@ class StandardOidcVerifier:
         if not isinstance(id_token, str) or not id_token.strip():
             raise HumanIdentityVerificationError("id_token_missing")
 
-        claims = _decode_jwt_payload(id_token)
+        claims = _decode_jwt_payload(id_token, client_secret=settings.oidc_client_secret)
         current = int(time.time()) if now is None else int(now)
 
         iss = claims.get("iss")
-        if not isinstance(iss, str) or iss.rstrip("/") != settings.oidc_issuer.rstrip("/"):
+        if not isinstance(iss, str) or not _ct_eq(iss, settings.oidc_issuer):
             raise HumanIdentityVerificationError("issuer_mismatch")
-        if not _audience_matches(claims.get("aud"), settings.oidc_client_id):
+        aud = claims.get("aud")
+        if not _audience_matches(aud, settings.oidc_client_id):
             raise HumanIdentityVerificationError("audience_mismatch")
-        if isinstance(claims.get("aud"), list) and len(claims["aud"]) > 1:
-            azp = claims.get("azp")
-            if not isinstance(azp, str) or not hmac.compare_digest(azp, settings.oidc_client_id):
+        azp = claims.get("azp")
+        if (isinstance(aud, list) and len(aud) > 1) or azp is not None:
+            if not isinstance(azp, str) or not _ct_eq(azp, settings.oidc_client_id):
                 raise HumanIdentityVerificationError("azp_mismatch")
 
         exp = claims.get("exp")
@@ -270,21 +316,32 @@ class StandardOidcVerifier:
             if isinstance(nbf, bool) or not isinstance(nbf, int) or nbf > current + _CLOCK_SKEW_SECONDS:
                 raise HumanIdentityVerificationError("id_token_not_yet_valid")
 
+        raw_iat = claims.get("iat")
+        if (
+            isinstance(raw_iat, bool)
+            or not isinstance(raw_iat, int)
+            or raw_iat > current + _CLOCK_SKEW_SECONDS
+            or (current - raw_iat) > _MAX_ID_TOKEN_AGE_SECONDS
+        ):
+            raise HumanIdentityVerificationError("id_token_iat_invalid")
+
         nonce = claims.get("nonce")
-        if not isinstance(nonce, str) or not hmac.compare_digest(nonce, expected_nonce):
+        if not isinstance(nonce, str) or not _ct_eq(nonce, expected_nonce):
             raise HumanIdentityVerificationError("nonce_mismatch")
 
         sub = claims.get("sub")
-        if not isinstance(sub, str) or not sub.strip() or len(sub) > 255:
+        if (
+            not isinstance(sub, str)
+            or not sub
+            or sub != sub.strip()
+            or len(sub) > 255
+            or _has_control_chars(sub)
+        ):
             raise HumanIdentityVerificationError("subject_invalid")
-        sub = sub.strip()
 
         raw_auth_time = claims.get("auth_time")
         if raw_auth_time is None:
             if force_reauth:
-                raise HumanIdentityVerificationError("auth_time_missing")
-            raw_iat = claims.get("iat")
-            if isinstance(raw_iat, bool) or not isinstance(raw_iat, int):
                 raise HumanIdentityVerificationError("auth_time_missing")
             auth_time = raw_iat
         else:
@@ -301,7 +358,10 @@ class StandardOidcVerifier:
         if settings.oidc_userinfo_url is not None:
             if (
                 not isinstance(access_token, str)
-                or not access_token.strip()
+                or not access_token
+                or access_token != access_token.strip()
+                or _has_control_chars(access_token)
+                or any(ch.isspace() for ch in access_token)
                 or len(access_token) > _MAX_TOKEN_LENGTH
                 or not isinstance(token_type, str)
                 or token_type.strip().lower() != "bearer"

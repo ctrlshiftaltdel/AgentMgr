@@ -30,6 +30,7 @@ __all__ = [
     "DECISION_FLOW_COOKIE_NAME",
     "DECISION_SESSION_COOKIE_NAME",
     "DECISION_SESSION_COOKIE_PATH",
+    "ActiveSessionStore",
     "DecisionSessionData",
     "SessionRevocationStore",
     "create_decision_session_token",
@@ -67,28 +68,33 @@ class DecisionSessionData:
 
 
 class SessionRevocationStore:
-    """Bounded in-memory set of revoked session IDs until their absolute expiry."""
+    """Bounded fail-closed set of revoked session IDs until their absolute expiry."""
 
     def __init__(self, *, max_entries: int = 4096) -> None:
         self._max_entries = max(64, max_entries)
         self._lock = threading.Lock()
         self._revoked: dict[str, int] = {}
+        self._saturated_until: int = 0
 
     def _prune_locked(self, now: int) -> None:
         expired = [sid for sid, exp in self._revoked.items() if exp <= now]
         for sid in expired:
             del self._revoked[sid]
+        if self._saturated_until <= now:
+            self._saturated_until = 0
 
     def revoke(self, session_id: str, *, expires_at: int, now: int | None = None) -> None:
         if not session_id:
             return
         current = int(time.time()) if now is None else int(now)
+        target_exp = max(int(expires_at), current + 60)
         with self._lock:
             self._prune_locked(current)
-            if len(self._revoked) >= self._max_entries:
-                oldest = min(self._revoked.items(), key=lambda item: item[1])[0]
-                del self._revoked[oldest]
-            self._revoked[session_id] = max(int(expires_at), current + 60)
+            if session_id in self._revoked or len(self._revoked) < self._max_entries:
+                self._revoked[session_id] = max(self._revoked.get(session_id, 0), target_exp)
+            else:
+                # Fail closed rather than evicting unexpired revocations.
+                self._saturated_until = max(self._saturated_until, target_exp)
 
     def is_revoked(self, session_id: str, *, now: int | None = None) -> bool:
         if not session_id:
@@ -96,7 +102,49 @@ class SessionRevocationStore:
         current = int(time.time()) if now is None else int(now)
         with self._lock:
             self._prune_locked(current)
+            if self._saturated_until > current:
+                return True
             exp = self._revoked.get(session_id)
+            return exp is not None and exp > current
+
+
+class ActiveSessionStore:
+    """Bounded fail-closed allowlist of server-minted active decision session IDs."""
+
+    def __init__(self, *, max_entries: int = 4096) -> None:
+        self._max_entries = max(64, max_entries)
+        self._lock = threading.Lock()
+        self._active: dict[str, int] = {}
+
+    def _prune_locked(self, now: int) -> None:
+        expired = [sid for sid, exp in self._active.items() if exp <= now]
+        for sid in expired:
+            del self._active[sid]
+
+    def register(self, session_id: str, *, expires_at: int, now: int | None = None) -> bool:
+        if not session_id:
+            return False
+        current = int(time.time()) if now is None else int(now)
+        with self._lock:
+            self._prune_locked(current)
+            if session_id not in self._active and len(self._active) >= self._max_entries:
+                return False
+            self._active[session_id] = int(expires_at)
+            return True
+
+    def remove(self, session_id: str) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            self._active.pop(session_id, None)
+
+    def is_active(self, session_id: str, *, now: int | None = None) -> bool:
+        if not session_id:
+            return False
+        current = int(time.time()) if now is None else int(now)
+        with self._lock:
+            self._prune_locked(current)
+            exp = self._active.get(session_id)
             return exp is not None and exp > current
 
 
@@ -265,9 +313,10 @@ def verify_decision_session_token(
         return None
     try:
         key = _derive_key(secret)
-    except ValueError:
+        body_bytes = body.encode("ascii")
+    except (ValueError, UnicodeEncodeError):
         return None
-    expected_sig = hmac.new(key, body.encode("ascii"), hashlib.sha256).digest()
+    expected_sig = hmac.new(key, body_bytes, hashlib.sha256).digest()
     supplied_sig = _b64url_decode(sig_b64)
     if supplied_sig is None or not hmac.compare_digest(supplied_sig, expected_sig):
         return None

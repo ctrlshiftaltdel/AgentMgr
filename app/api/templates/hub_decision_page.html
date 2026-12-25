@@ -55,8 +55,6 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="expected_revision" value="{{ state_revision }}">
     <input type="hidden" name="payload_hash" value="{{ payload_hash }}">
-    <p><label for="reason">审批说明（可选，最多 200 字）</label><br>
-    <input id="reason" type="text" name="reason" maxlength="200" placeholder="可选填写审批意见"></p>
     <button class="btn" type="submit" name="decision" value="approve">批准执行</button>
     <button class="btn danger" type="submit" name="decision" value="reject">拒绝该任务</button>
   </form>

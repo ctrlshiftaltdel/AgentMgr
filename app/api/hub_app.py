@@ -28,7 +28,7 @@ from app.api.entry_security import (
     load_entry_security_config,
 )
 from app.api.hub_auth import HubAuthMiddleware
-from app.api.hub_decisions import build_hub_decisions_router
+from app.api.hub_decisions import DECISION_SECURITY_HEADERS, build_hub_decisions_router
 from app.api.hub_mcp import build_hub_mcp_server
 from app.db.session import SessionLocal
 from app.security.decisions.service import HubDecisionService
@@ -36,6 +36,34 @@ from app.security.decisions.service import HubDecisionService
 __all__ = ["create_hub_app"]
 
 _HUB_MCP_PATHS: frozenset[str] = frozenset({"/mcp", "/mcp/"})
+
+
+class _DecisionSecurityHeadersMiddleware:
+    """Guarantee strict anti-framing/no-store headers on every ``/decisions`` response."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path") or ""
+        if path != "/decisions" and not path.startswith("/decisions/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict) -> None:  # type: ignore[type-arg]
+            if message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers") or ())
+                existing_keys = {k.lower() for k, _v in raw_headers}
+                for key, value in DECISION_SECURITY_HEADERS.items():
+                    if key.lower().encode("latin-1") not in existing_keys:
+                        raw_headers.append((key.encode("latin-1"), value.encode("latin-1")))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 class _HubMCPDispatchMiddleware:
@@ -96,7 +124,9 @@ def create_hub_app(
     )
 
     # Starlette runs middleware in LIFO order: EntrySecurityMiddleware executes
-    # FIRST (outermost), before _HubMCPDispatchMiddleware and HubAuthMiddleware.
+    # FIRST (outermost), before _DecisionSecurityHeadersMiddleware,
+    # _HubMCPDispatchMiddleware, and HubAuthMiddleware.
     app.add_middleware(_HubMCPDispatchMiddleware, mcp_app=protected_mcp)
+    app.add_middleware(_DecisionSecurityHeadersMiddleware)
     app.add_middleware(EntrySecurityMiddleware, config=config)
     return app

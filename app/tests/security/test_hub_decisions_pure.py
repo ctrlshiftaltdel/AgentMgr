@@ -358,3 +358,223 @@ def test_web_binding_domain_dispatch_and_fail_closed() -> None:
     # 7. Ambiguous legacy task (no auth_source, no service_key, non-nextcloud cap) -> fail closed.
     with pytest.raises(ConfirmationError):
         _resolve_web_binding_channel_domain(_task(caps=["unknown.service.op"]))
+
+    # 8. Mixed nextcloud + non-nextcloud capabilities -> fail closed (H-2).
+    with pytest.raises(ConfirmationError):
+        _resolve_web_binding_channel_domain(
+            _task(caps=["nextcloud.files.delete@1.4.0", "expense.claim.submit"])
+        )
+
+    # 9. Nextcloud service combined with hub_token or hub channel_binding -> fail closed (H-2).
+    with pytest.raises(ConfirmationError):
+        _resolve_web_binding_channel_domain(
+            _task(
+                caps=["nextcloud.files.delete@1.4.0"],
+                result={"hub_authorization": {"source_kind": "hub_token", "token_id": 7}},
+            )
+        )
+    with pytest.raises(ConfirmationError):
+        _resolve_web_binding_channel_domain(
+            _task(
+                caps=["nextcloud.files.delete@1.4.0"],
+                result={
+                    "hub_authorization": {
+                        "source_kind": "channel_binding",
+                        "channel_type": "oidc",
+                        "channel_binding_id": 8,
+                    }
+                },
+            )
+        )
+
+
+def test_b2_nextcloud_dispatch_does_not_fail_on_invalid_hub_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.tasks.service import _normalize_sla, resolve_task_decision_domain
+
+    monkeypatch.setenv("AJAIMGR_HUB_DECISION_CHANNEL_TYPE", "nextcloud")
+    nc_task = SimpleNamespace(
+        task_id="task_nc_env_1",
+        sla={"confirmation_channel": "web"},
+        result={},
+        requested_capabilities=["nextcloud.files.delete@1.4.0"],
+        tool_contract_binding=None,
+    )
+    assert _resolve_web_binding_channel_domain(nc_task) == ("nextcloud", "nextcloud", None)
+    assert resolve_task_decision_domain(nc_task) == "nextcloud"
+
+    from app.tasks.errors import TaskError
+
+    # _normalize_sla preserves valid decision_auth_source and rejects empty/non-string values.
+    normalized = _normalize_sla(
+        {"confirmation_channel": "web", "decision_auth_source": "oidc"}
+    )
+    assert normalized["decision_auth_source"] == "oidc"
+    with pytest.raises(TaskError):
+        _normalize_sla({"confirmation_channel": "web", "decision_auth_source": "   "})
+
+
+def test_config_hardening_and_secret_repr_redaction() -> None:
+    from app.security.decisions.service import _PendingOidcFlow
+
+    env_with_secret = {
+        **_valid_env(),
+        "AJAIMGR_HUB_DECISION_OIDC_CLIENT_SECRET": "client-secret-must-not-appear",
+    }
+    cfg = hub_decision_settings_from_env(env_with_secret)
+    cfg_repr = repr(cfg)
+    assert "client-secret-must-not-appear" not in cfg_repr
+    assert TEST_SECRET not in cfg_repr
+
+    flow = _PendingOidcFlow(
+        flow_id="flow-secret-xyz",
+        task_id="task_1",
+        confirmation_id=None,
+        code_verifier="pkce-verifier-secret-xyz",
+        nonce="nonce_1",
+        redirect_uri="https://hub.example.test/decisions/auth/callback",
+        force_reauth=False,
+        created_at=1_700_000_000,
+    )
+    flow_repr = repr(flow)
+    assert "flow-secret-xyz" not in flow_repr
+    assert "pkce-verifier-secret-xyz" not in flow_repr
+
+    # Reject URLs with query, fragment, missing hostname, or control chars.
+    for key, bad_val in (
+        ("AJAIMGR_HUB_DECISION_OIDC_ISSUER", "https://idp.example.test?foo=bar"),
+        ("AJAIMGR_HUB_DECISION_OIDC_AUTHORIZE_URL", "https://idp.example.test/auth#frag"),
+        ("AJAIMGR_HUB_DECISION_OIDC_TOKEN_URL", "https:///token"),
+        ("AJAIMGR_HUB_DECISION_OIDC_USERINFO_URL", "https://idp.example.test/ui\r\nX:1"),
+        ("AJAIMGR_HUB_DECISION_OIDC_CLIENT_ID", "client\nid"),
+        ("AJAIMGR_HUB_DECISION_OIDC_CLIENT_SECRET", "sec\rret"),
+    ):
+        with pytest.raises(HubDecisionConfigError):
+            hub_decision_settings_from_env({**_valid_env(), key: bad_val})
+
+
+def test_session_non_ascii_and_stores_fail_closed() -> None:
+    from app.security.decisions.session import ActiveSessionStore
+
+    secret = TEST_SECRET.encode("utf-8")
+    t0 = 1_700_000_000
+
+    # Non-ASCII cookie must return None cleanly instead of raising UnicodeEncodeError.
+    assert verify_decision_session_token(secret, "中文载荷.签名", now=t0) is None
+    assert verify_decision_session_token(secret, "abc.中文", now=t0) is None
+
+    # SessionRevocationStore fails closed when saturated instead of evicting unexpired entries.
+    rev = SessionRevocationStore(max_entries=64)
+    for i in range(64):
+        rev.revoke(f"sid_{i:03d}", expires_at=t0 + 600, now=t0)
+    assert rev.is_revoked("sid_000", now=t0 + 1) is True
+    assert rev.is_revoked("sid_unrevoked", now=t0 + 1) is False
+    # 65th revocation saturates the store -> fail closed for all sessions until expiry.
+    rev.revoke("sid_overflow", expires_at=t0 + 600, now=t0 + 1)
+    assert rev.is_revoked("sid_unrevoked", now=t0 + 2) is True
+    assert rev.is_revoked("sid_unrevoked", now=t0 + 601) is False
+
+    # ActiveSessionStore enforces bounded allowlist and removal.
+    active = ActiveSessionStore(max_entries=64)
+    for i in range(64):
+        assert active.register(f"asid_{i:03d}", expires_at=t0 + 600, now=t0) is True
+    assert active.register("asid_overflow", expires_at=t0 + 600, now=t0 + 1) is False
+    assert active.is_active("asid_000", now=t0 + 1) is True
+    active.remove("asid_000")
+    assert active.is_active("asid_000", now=t0 + 1) is False
+    assert active.is_active("asid_001", now=t0 + 601) is False
+
+
+@pytest.mark.anyio
+async def test_standard_oidc_verifier_hardening_negative_matrix() -> None:
+    import hashlib
+    import hmac as std_hmac
+
+    cfg = hub_decision_settings_from_env(
+        {**_valid_env(), "AJAIMGR_HUB_DECISION_OIDC_CLIENT_SECRET": "hs256-shared-secret-key"}
+    )
+    cfg_no_secret = hub_decision_settings_from_env(_valid_env())
+    now = 1_700_000_100
+    verifier_str = generate_code_verifier()
+
+    def _build_jwt(
+        header: dict, claims: dict, *, hs_secret: str | None = None, sig_override: str | None = None
+    ) -> str:
+        h = base64.urlsafe_b64encode(json.dumps(header).encode("utf-8")).rstrip(b"=").decode()
+        b = base64.urlsafe_b64encode(json.dumps(claims).encode("utf-8")).rstrip(b"=").decode()
+        if sig_override is not None:
+            sig = sig_override
+        elif hs_secret is not None:
+            mac = std_hmac.new(hs_secret.encode("utf-8"), f"{h}.{b}".encode("ascii"), hashlib.sha256).digest()
+            sig = base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
+        else:
+            sig = base64.urlsafe_b64encode(b"rs256-signature-bytes").rstrip(b"=").decode()
+        return f"{h}.{b}.{sig}"
+
+    def _transport(id_token: str, *, access_token: str = "at_ok", userinfo_sub: str = "sub-1") -> httpx2.MockTransport:
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            if str(request.url) == cfg.oidc_token_url:
+                return httpx2.Response(
+                    200,
+                    json={"access_token": access_token, "token_type": "Bearer", "id_token": id_token},
+                )
+            if str(request.url) == cfg.oidc_userinfo_url:
+                return httpx2.Response(200, json={"sub": userinfo_sub})
+            return httpx2.Response(404)
+
+        return httpx2.MockTransport(handler)
+
+    base_claims = {
+        "iss": cfg.oidc_issuer,
+        "aud": cfg.oidc_client_id,
+        "sub": "sub-1",
+        "nonce": "nonce_ok",
+        "iat": now - 5,
+        "auth_time": now - 2,
+        "exp": now + 300,
+    }
+
+    # Valid HS256 with matching client secret passes.
+    valid_hs = _build_jwt({"alg": "HS256", "typ": "JWT"}, base_claims, hs_secret="hs256-shared-secret-key")
+    res = await StandardOidcVerifier(transport=_transport(valid_hs)).verify_callback(
+        settings=cfg,
+        code="c1",
+        code_verifier=verifier_str,
+        expected_nonce="nonce_ok",
+        redirect_uri=cfg.oidc_redirect_uri,
+        flow_started_at=now - 10,
+        now=now,
+    )
+    assert res.subject == "sub-1"
+
+    negative_cases: list[tuple[Any, str, str, str]] = [
+        (cfg, _build_jwt({"alg": "none"}, base_claims, sig_override="sig"), "at_ok", "id_token_alg_rejected"),
+        (cfg, _build_jwt({"alg": "MD5"}, base_claims), "at_ok", "id_token_alg_rejected"),
+        (cfg, _build_jwt({"alg": "RS256"}, base_claims, sig_override=""), "at_ok", "id_token_invalid"),
+        (cfg, _build_jwt({"alg": "HS256"}, base_claims, hs_secret="wrong-secret"), "at_ok", "id_token_signature_invalid"),
+        (cfg_no_secret, valid_hs, "at_ok", "id_token_signature_invalid"),
+        (cfg, _build_jwt({"alg": "RS256"}, {**base_claims, "exp": now - 1}), "at_ok", "id_token_expired"),
+        (cfg, _build_jwt({"alg": "RS256"}, {**base_claims, "nbf": now + 60}), "at_ok", "id_token_not_yet_valid"),
+        (cfg, _build_jwt({"alg": "RS256"}, {k: v for k, v in base_claims.items() if k != "iat"}), "at_ok", "id_token_iat_invalid"),
+        (cfg, _build_jwt({"alg": "RS256"}, {**base_claims, "iat": now - 7200}), "at_ok", "id_token_iat_invalid"),
+        (cfg, _build_jwt({"alg": "RS256"}, {**base_claims, "iat": now + 60}), "at_ok", "id_token_iat_invalid"),
+        (cfg, _build_jwt({"alg": "RS256"}, {**base_claims, "iss": cfg.oidc_issuer + "/"}), "at_ok", "issuer_mismatch"),
+        (cfg, _build_jwt({"alg": "RS256"}, {**base_claims, "aud": "other-client"}), "at_ok", "audience_mismatch"),
+        (cfg, _build_jwt({"alg": "RS256"}, {**base_claims, "azp": "other-azp"}), "at_ok", "azp_mismatch"),
+        (cfg, _build_jwt({"alg": "RS256"}, {**base_claims, "sub": " bad-sub "}), "at_ok", "subject_invalid"),
+        (cfg, _build_jwt({"alg": "RS256"}, {**base_claims, "sub": "bad\nsub"}), "at_ok", "subject_invalid"),
+        (cfg, _build_jwt({"alg": "RS256"}, base_claims), "bad\r\ntoken", "access_token_invalid"),
+    ]
+    for target_cfg, tok, acc_tok, expected_code in negative_cases:
+        with pytest.raises(HumanIdentityVerificationError) as exc:
+            await StandardOidcVerifier(transport=_transport(tok, access_token=acc_tok)).verify_callback(
+                settings=target_cfg,
+                code="c_neg",
+                code_verifier=verifier_str,
+                expected_nonce="nonce_ok",
+                redirect_uri=target_cfg.oidc_redirect_uri,
+                flow_started_at=now - 10,
+                now=now,
+            )
+        assert exc.value.code == expected_code, f"expected {expected_code}, got {exc.value.code}"
