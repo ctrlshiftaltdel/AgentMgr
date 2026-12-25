@@ -3193,39 +3193,221 @@ def _after_evaluated(
     )
 
 
+def _resolve_web_binding_channel_domain(task: Task) -> tuple[str, str, int | None]:
+    """Dispatch web confirmation binding by task service and auth source (fail closed).
+
+    Returns ``(domain, channel_type, expected_binding_id)`` where ``domain`` is
+    either ``"nextcloud"`` (preserving the legacy B2 ``chan_nc_<id>`` contract)
+    or ``"hub"`` (independent Hub human decision ``chan_hub_<id>`` contract).
+    Unknown sources, conflicting hints, or ambiguous tasks fail closed with
+    :class:`ConfirmationError`.
+    """
+    from app.security.decisions.config import (
+        HubDecisionConfigError,
+        hub_decision_channel_type,
+    )
+
+    sla = task.sla if isinstance(task.sla, Mapping) else {}
+    raw_explicit = sla.get("decision_auth_source")
+    explicit_source: str | None = None
+    if raw_explicit is not None:
+        if not isinstance(raw_explicit, str) or not raw_explicit.strip():
+            raise ConfirmationError(
+                "task_confirmation_channel_mismatch",
+                "invalid decision_auth_source on web-channel task",
+                context={"task_id": task.task_id},
+            )
+        explicit_source = raw_explicit.strip().lower()
+
+    auth_source = extract_task_auth_source(task.result)
+    tool_contract = task.tool_contract_binding
+    service_key = (
+        str(tool_contract.get("service_key") or "").strip().lower()
+        if isinstance(tool_contract, Mapping)
+        else ""
+    )
+    capabilities = [
+        str(cap).strip().lower()
+        for cap in (task.requested_capabilities or ())
+        if str(cap).strip()
+    ]
+    is_nextcloud_service = service_key == "nextcloud" or (
+        bool(capabilities) and all(cap.startswith("nextcloud.") for cap in capabilities)
+    )
+
+    try:
+        hub_channel = hub_decision_channel_type()
+    except HubDecisionConfigError as exc:
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "hub decision channel configuration is invalid",
+            context={"task_id": task.task_id},
+        ) from exc
+
+    hub_source_aliases = frozenset({"hub", "hub_oidc", "oidc", hub_channel})
+
+    if auth_source is not None:
+        source_kind = auth_source.get("source_kind")
+        if source_kind == "channel_binding":
+            channel_type = str(auth_source.get("channel_type") or "").strip().lower()
+            binding_id_raw = auth_source.get("channel_binding_id")
+            expected_bid = (
+                int(binding_id_raw)
+                if isinstance(binding_id_raw, int) and not isinstance(binding_id_raw, bool)
+                else None
+            )
+            if channel_type == "nextcloud":
+                if explicit_source not in {None, "nextcloud"}:
+                    raise ConfirmationError(
+                        "task_confirmation_channel_mismatch",
+                        "decision_auth_source conflicts with nextcloud channel binding",
+                        context={"task_id": task.task_id},
+                    )
+                return ("nextcloud", "nextcloud", expected_bid)
+            if channel_type == hub_channel:
+                if explicit_source is not None and explicit_source not in hub_source_aliases:
+                    raise ConfirmationError(
+                        "task_confirmation_channel_mismatch",
+                        "decision_auth_source conflicts with hub human channel binding",
+                        context={"task_id": task.task_id},
+                    )
+                return ("hub", hub_channel, expected_bid)
+            raise ConfirmationError(
+                "task_confirmation_channel_mismatch",
+                "unsupported channel_binding auth source for web confirmation",
+                context={"task_id": task.task_id, "channel_type": channel_type},
+            )
+        if source_kind == "hub_token":
+            if explicit_source is not None and explicit_source not in hub_source_aliases:
+                raise ConfirmationError(
+                    "task_confirmation_channel_mismatch",
+                    "decision_auth_source conflicts with hub_token auth source",
+                    context={"task_id": task.task_id},
+                )
+            return ("hub", hub_channel, None)
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "unknown task auth_source for web confirmation",
+            context={"task_id": task.task_id},
+        )
+
+    # Legacy tasks without persisted hub_authorization:
+    if is_nextcloud_service:
+        if explicit_source not in {None, "nextcloud"}:
+            raise ConfirmationError(
+                "task_confirmation_channel_mismatch",
+                "decision_auth_source conflicts with nextcloud service task",
+                context={"task_id": task.task_id},
+            )
+        return ("nextcloud", "nextcloud", None)
+
+    if explicit_source in hub_source_aliases:
+        return ("hub", hub_channel, None)
+
+    if service_key and service_key != "nextcloud" and explicit_source is None:
+        return ("hub", hub_channel, None)
+
+    raise ConfirmationError(
+        "task_confirmation_channel_mismatch",
+        "cannot determine web confirmation auth source for task",
+        context={"task_id": task.task_id},
+    )
+
+
 def web_channel_binding_for_task(
     session: Session, task: Task
 ) -> dict[str, str] | None:
     """Return the trusted-page binding for a task that names the web channel.
 
     Only a task whose ``sla.confirmation_channel`` is ``"web"`` carries a bound
-    confirmation (ADR-011 §3.6, 契约 §6.1); any other task keeps the previous
-    unbound behaviour (``None``).  The decision maker of a governed task is its
-    requester (accountable owner and requester are the server-resolved same
-    person, ADR-011 §3.4 第 3 条), so ``channel_identity_ref`` is derived from
-    that employee's single active, verified ``nextcloud`` binding
-    (``chan_nc_<binding_id>``).  Ambiguity fails closed: a task that declares
-    the web channel without exactly one such binding cannot be confirmed.
+    confirmation (ADR-011 §3.6, ADR-012 / Issue #174); any other task keeps the
+    unbound behaviour (``None``).
+
+    Dispatches strictly by task service and auth source:
+    * Nextcloud B2 tasks resolve the requester's single active, verified
+      ``nextcloud`` binding to ``chan_nc_<binding_id>`` (preserving the exact
+      B2 contract unchanged).
+    * Independent Hub / non-Nextcloud tasks resolve the requester's single
+      active, verified human IdP binding (default ``oidc``) to
+      ``chan_hub_<binding_id>``.
+    * Unknown auth sources, conflicting hints, missing bindings, inactive
+      employee/company, or ambiguous (>1) bindings fail closed with
+      :class:`ConfirmationError`.
     """
     if (task.sla or {}).get("confirmation_channel") != "web":
         return None
+    if task.requester_employee_id is None:
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "web-channel task has no requester employee",
+            context={"task_id": task.task_id},
+        )
+
+    domain, channel_type, expected_binding_id = _resolve_web_binding_channel_domain(task)
+
     rows = session.scalars(
-        select(EmployeeChannelBinding).where(
+        select(EmployeeChannelBinding)
+        .where(
             EmployeeChannelBinding.employee_id == task.requester_employee_id,
-            EmployeeChannelBinding.channel_type == "nextcloud",
+            EmployeeChannelBinding.channel_type == channel_type,
             EmployeeChannelBinding.status == "active",
             EmployeeChannelBinding.verified_at.is_not(None),
         )
+        .execution_options(populate_existing=True)
     ).all()
     if len(rows) != 1:
         raise ConfirmationError(
             "task_confirmation_channel_mismatch",
-            "the task has no single verified nextcloud binding for the web channel",
+            f"the task has no single verified {channel_type} binding for the web channel",
+            context={"task_id": task.task_id, "channel_type": channel_type},
+        )
+    binding = rows[0]
+    if expected_binding_id is not None and binding.id != expected_binding_id:
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "the task auth_source binding does not match the requester's active binding",
+            context={"task_id": task.task_id, "channel_type": channel_type},
+        )
+
+    if domain == "nextcloud":
+        return {
+            "channel": "web",
+            "channel_identity_ref": channel_identity_ref_for_binding(binding.id),
+        }
+
+    from app.db.models.organization import Company, Employee
+    from app.security.decisions.identity import hub_channel_identity_ref_for_binding
+
+    employee = session.scalar(
+        select(Employee)
+        .where(Employee.id == task.requester_employee_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        employee is None
+        or employee.status != "active"
+        or (task.company_id is not None and employee.company_id != task.company_id)
+    ):
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "the task requester is inactive or cross-company for hub web binding",
             context={"task_id": task.task_id},
         )
+    company = session.scalar(
+        select(Company)
+        .where(Company.id == employee.company_id)
+        .execution_options(populate_existing=True)
+    )
+    if company is None or company.status != "active":
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "the task company is inactive for hub web binding",
+            context={"task_id": task.task_id},
+        )
+
     return {
         "channel": "web",
-        "channel_identity_ref": channel_identity_ref_for_binding(rows[0].id),
+        "channel_identity_ref": hub_channel_identity_ref_for_binding(binding.id),
     }
 
 

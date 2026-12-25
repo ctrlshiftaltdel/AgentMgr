@@ -1,0 +1,65 @@
+{% extends "hub_decision_base.html" %}
+{% block content %}
+<div class="card">
+  <h1>{% if action == "confirm" %}任务确认（独立受信决策）{% else %}任务独立审批（独立受信决策）{% endif %}</h1>
+  <p class="muted">当前步骤：<strong>{{ step_label }}</strong></p>
+  <p class="muted">已认证决策主体：<strong>{{ verified_label }}</strong>（<code>{{ verified_ref }}</code>）· 重认证窗口剩余约 {{ reauth_remaining_seconds }} 秒</p>
+  {% if expired_warning %}<div class="err">{{ expired_warning }}</div>{% endif %}
+  <div class="warn"><strong>操作后果：</strong>{{ consequence }}</div>
+</div>
+
+<div class="card">
+  <h2>目标与操作摘要</h2>
+  <table>
+    <tr><th>任务标识</th><td><code>{{ task_id }}</code></td></tr>
+    <tr><th>当前版本（Revision）</th><td><code>{{ state_revision }}</code></td></tr>
+    {% if task_summary %}<tr><th>任务描述</th><td>{{ task_summary }}</td></tr>{% endif %}
+    <tr><th>目标工具</th><td>{{ summary.tool_name or "（未声明）" }}</td></tr>
+    <tr><th>操作类别</th><td>{{ summary.operation_category or "（未声明）" }}</td></tr>
+    {% if summary.capability %}<tr><th>治理能力</th><td><code>{{ summary.capability }}</code></td></tr>{% endif %}
+    <tr><th>载荷摘要（payload_hash）</th><td><code>{{ payload_hash }}</code></td></tr>
+    {% if confirmation_id %}<tr><th>确认标识</th><td><code>{{ confirmation_id }}</code></td></tr>{% endif %}
+    {% if confirmation_expires_at %}<tr><th>确认有效期至</th><td>{{ confirmation_expires_at }}</td></tr>{% endif %}
+  </table>
+</div>
+
+<div class="card">
+  <h2>参数摘要（敏感字段已脱敏隐藏）</h2>
+  {% if summary.parameters %}
+  <table>
+    <tr><th>参数</th><th>摘要值</th></tr>
+    {% for key, val in summary.parameters %}
+    <tr><td><code>{{ key }}</code></td><td>{{ val }}</td></tr>
+    {% endfor %}
+  </table>
+  {% if summary.omitted_parameters %}
+  <p class="muted">另有 {{ summary.omitted_parameters }} 项参数已折叠省略。</p>
+  {% endif %}
+  {% else %}
+  <p class="muted">无额外参数。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>提交一次性决定</h2>
+  {% if action == "confirm" %}
+  <form method="post" action="/decisions/tasks/{{ task_id }}/confirm">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="confirmation_id" value="{{ confirmation_id }}">
+    <input type="hidden" name="expected_revision" value="{{ state_revision }}">
+    <input type="hidden" name="payload_hash" value="{{ payload_hash }}">
+    <button class="btn" type="submit">确认由我本人发起并继续</button>
+  </form>
+  {% else %}
+  <form method="post" action="/decisions/tasks/{{ task_id }}/approve">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="expected_revision" value="{{ state_revision }}">
+    <input type="hidden" name="payload_hash" value="{{ payload_hash }}">
+    <p><label for="reason">审批说明（可选，最多 200 字）</label><br>
+    <input id="reason" type="text" name="reason" maxlength="200" placeholder="可选填写审批意见"></p>
+    <button class="btn" type="submit" name="decision" value="approve">批准执行</button>
+    <button class="btn danger" type="submit" name="decision" value="reject">拒绝该任务</button>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

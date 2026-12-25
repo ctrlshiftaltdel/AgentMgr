@@ -1,0 +1,18 @@
+{% extends "hub_decision_base.html" %}
+{% block content %}
+<div class="card" style="max-width:600px;margin:48px auto">
+  <h1>{% if reauth %}需要重新验证人类身份{% else %}独立受信决策身份认证{% endif %}</h1>
+  <p>
+    {% if reauth %}
+    高风险确认与独立审批要求在 5 分钟重认证窗口内完成交互式身份验证。
+    {% else %}
+    查看任务详情或提交确认 / 审批决定前，必须先通过独立企业 IdP / OIDC 完成人类身份认证。
+    {% endif %}
+  </p>
+  <p class="muted">Agent 令牌（Hub Token）、下游资源令牌及裸页面链接均不可单独查看或签署决定。</p>
+  {% if error %}<div class="err">{{ error }}</div>{% endif %}
+  {% if auth_url %}
+  <p><a class="btn" href="{{ auth_url }}">{% if reauth %}重新验证身份{% else %}使用独立身份提供方登录{% endif %}</a></p>
+  {% endif %}
+</div>
+{% endblock %}

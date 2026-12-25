@@ -1,8 +1,11 @@
-"""Independent Hub ASGI application factory (Issue #166 / P1H-1 / ADR-012).
+"""Independent Hub ASGI application factory (Issue #166 / #174 / ADR-012).
 
 Serves ONLY:
 * ``/mcp`` and ``/mcp/`` -- Streamable HTTP MCP (discovery-only, zero 3xx redirect,
   authenticated strictly via :class:`app.api.hub_auth.HubAuthMiddleware`);
+* ``/decisions/...`` -- independent trusted human decision surface (Scheme A
+  OIDC/IdP + short-lived ``HttpOnly; Secure; SameSite=Lax`` session cookie,
+  strictly isolated from Hub Tokens and legacy ``/admin/governance/...``);
 * ``/health`` and ``/health/`` -- minimal liveness probe (no database details,
   zero 3xx redirect).
 
@@ -25,8 +28,10 @@ from app.api.entry_security import (
     load_entry_security_config,
 )
 from app.api.hub_auth import HubAuthMiddleware
+from app.api.hub_decisions import build_hub_decisions_router
 from app.api.hub_mcp import build_hub_mcp_server
 from app.db.session import SessionLocal
+from app.security.decisions.service import HubDecisionService
 
 __all__ = ["create_hub_app"]
 
@@ -55,6 +60,7 @@ def create_hub_app(
     *,
     session_factory: Callable[[], Session] = SessionLocal,
     security_config: EntrySecurityConfig | None = None,
+    decision_service: HubDecisionService | None = None,
 ) -> FastAPI:
     """Build and return the independent Hub ASGI application."""
 
@@ -80,6 +86,14 @@ def create_hub_app(
     def health() -> dict[str, str]:
         """Minimal liveness probe: never touches the database or leaks internals."""
         return {"status": "ok"}
+
+    app.include_router(
+        build_hub_decisions_router(
+            session_factory=session_factory,
+            security_config=config,
+            service=decision_service,
+        )
+    )
 
     # Starlette runs middleware in LIFO order: EntrySecurityMiddleware executes
     # FIRST (outermost), before _HubMCPDispatchMiddleware and HubAuthMiddleware.
