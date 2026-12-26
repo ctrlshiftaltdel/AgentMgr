@@ -583,14 +583,14 @@ def test_hub_e2e_with_fake_finance_normal_and_unknown_timeout(session: Session) 
         session,
         principal=Principal(employee_id=admin_a.id, company_id=co_a.id),
         employee_id=emp_a.id,
-        scopes=("hub.read", "hub.execute"),
+        scopes=("hub.read", "hub.write"),
         ttl=3600,
     )
     session.commit()
     actor = authenticate_hub_token(
         session,
         authorization=f"Bearer {tok.plaintext_token}",
-        required_scopes=("hub.read", "hub.execute"),
+        required_scopes=("hub.read", "hub.write"),
     )
 
     # 1. Normal execution through Hub
