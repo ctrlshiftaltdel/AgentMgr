@@ -222,7 +222,7 @@ def test_contract_approval_independence_and_confirmation_single_use(
     assert task.state == "queued"
 
     # Standalone confirmation TTL cap and single-use + payload hash checks
-    with pytest.raises(ConfirmationError):
+    with pytest.raises(TaskError):
         service.create_confirmation(
             session,
             task_id=task.task_id,
@@ -343,7 +343,7 @@ def test_contract_execution_dispatch_attempt_and_cancel_terminal_guard(
     assert cancelled.state == "cancelled"
 
     # Audit and outbox rows were emitted in-transaction
-    assert session.scalars(select(AuditEvent).where(AuditEvent.target_id == task.task_id)).first() is not None
+    assert session.scalars(select(AuditEvent).where(AuditEvent.resource_id == task.task_id)).first() is not None
     assert session.scalars(select(OutboxEvent)).first() is not None
 
     # Terminal tasks refuse further mutations
@@ -383,20 +383,32 @@ def test_contract_recovery_reconcile_and_escalation_takeover(
             session,
             task_id=task.task_id,
             actor=world.actors.outsider,
+            outcome="stopped",
+            stop_confirmed=True,
+            evidence_refs=["evidence:q1_stopped_after_loss"],
+        )
+
+    # T71 (not_found) is rejected once an attempt has already started
+    with pytest.raises(TaskError) as t71_exc:
+        service.reconcile_task(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.owner,
             outcome="not_found",
             evidence_refs=["evidence:q1_not_run"],
             no_side_effect_evidence=True,
         )
+    assert t71_exc.value.reason_code == "task_active_attempt_unreconciled"
 
     reconciled = service.reconcile_task(
         session,
         task_id=task.task_id,
         actor=world.actors.owner,
-        outcome="not_found",
-        evidence_refs=["evidence:q1_not_run"],
-        no_side_effect_evidence=True,
+        outcome="stopped",
+        stop_confirmed=True,
+        evidence_refs=["evidence:q1_stopped_after_loss"],
     )
-    assert reconciled.state in ("queued", "failed", "needs_human", "unknown")
+    assert reconciled.state in ("cancelled", "failed", "needs_human", "queued")
 
     # Escalate -> takeover path on a second task
     task2 = submit_read(
