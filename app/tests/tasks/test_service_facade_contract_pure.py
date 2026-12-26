@@ -533,7 +533,9 @@ def test_public_entrypoint_signatures_preserved(
     assert tuple(p.name for p in params) == expected_params
     assert params[0].name == "session"
     assert params[0].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
-    if fn_name not in {"dependency_blockers", "web_channel_binding_for_task"}:
+    if fn_name in {"dependency_blockers", "web_channel_binding_for_task"}:
+        assert all(p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params[1:])
+    else:
         assert all(p.kind == inspect.Parameter.KEYWORD_ONLY for p in params[1:])
 
 
