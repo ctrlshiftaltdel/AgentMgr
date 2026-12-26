@@ -299,7 +299,7 @@ def _load_task(
 ) -> Task:
     stmt = select(Task).where(Task.task_id == task_id)
     if for_update:
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
     task = session.scalar(stmt)
     if task is None:
         raise TaskNotFound(task_id)
@@ -7572,6 +7572,7 @@ def _confirmation_for_task(
             TaskConfirmation.task_id == task.task_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if row is None:
         raise ConfirmationError(
@@ -8055,7 +8056,12 @@ def record_approval(
                 "field": "approver",
             },
         )
-    instance = session.get(WorkflowInstance, task.workflow_instance_id)
+    instance = session.scalar(
+        select(WorkflowInstance)
+        .where(WorkflowInstance.id == task.workflow_instance_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if instance is None:
         raise ConfirmationError(
             "task_approval_not_found",
@@ -8071,6 +8077,8 @@ def record_approval(
         )
         .order_by(ApprovalStep.step_no)
         .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if step is None:
         # Already decided: idempotent for the same outcome.

@@ -58,8 +58,9 @@ class _DecisionSecurityHeadersMiddleware:
                 raw_headers = list(message.get("headers") or ())
                 existing_keys = {k.lower() for k, _v in raw_headers}
                 for key, value in DECISION_SECURITY_HEADERS.items():
-                    if key.lower().encode("latin-1") not in existing_keys:
-                        raw_headers.append((key.encode("latin-1"), value.encode("latin-1")))
+                    key_bytes = key.lower().encode("latin-1")
+                    if key_bytes not in existing_keys:
+                        raw_headers.append((key_bytes, value.encode("latin-1")))
                 message = {**message, "headers": raw_headers}
             await send(message)
 

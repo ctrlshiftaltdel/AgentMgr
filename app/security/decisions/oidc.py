@@ -132,6 +132,8 @@ def build_oidc_authorization_url(
     if force_reauth:
         params["prompt"] = "login"
         params["max_age"] = "0"
+    else:
+        params["max_age"] = str(settings.reauth_window_seconds)
     return urlunsplit(
         (parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment)
     )
@@ -341,13 +343,10 @@ class StandardOidcVerifier:
 
         raw_auth_time = claims.get("auth_time")
         if raw_auth_time is None:
-            if force_reauth:
-                raise HumanIdentityVerificationError("auth_time_missing")
-            auth_time = raw_iat
-        else:
-            if isinstance(raw_auth_time, bool) or not isinstance(raw_auth_time, int):
-                raise HumanIdentityVerificationError("auth_time_invalid")
-            auth_time = raw_auth_time
+            raise HumanIdentityVerificationError("auth_time_missing")
+        if isinstance(raw_auth_time, bool) or not isinstance(raw_auth_time, int):
+            raise HumanIdentityVerificationError("auth_time_invalid")
+        auth_time = raw_auth_time
 
         if auth_time > current + _CLOCK_SKEW_SECONDS:
             raise HumanIdentityVerificationError("auth_time_invalid")
@@ -360,8 +359,7 @@ class StandardOidcVerifier:
                 not isinstance(access_token, str)
                 or not access_token
                 or access_token != access_token.strip()
-                or _has_control_chars(access_token)
-                or any(ch.isspace() for ch in access_token)
+                or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in access_token)
                 or len(access_token) > _MAX_TOKEN_LENGTH
                 or not isinstance(token_type, str)
                 or token_type.strip().lower() != "bearer"

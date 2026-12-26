@@ -115,7 +115,11 @@ from app.security.approval.store import OneTimeStore, OneTimeStoreFull
 from app.security.approval.summary import build_operation_summary
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskConfirmation
-from app.tasks.service import confirm_task, record_approval
+from app.tasks.service import (
+    confirm_task,
+    record_approval,
+    resolve_task_decision_domain,
+)
 
 __all__ = [
     "AUDIT_DECISION_REJECTED",
@@ -263,6 +267,16 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _domain_denial(task: Task) -> str | None:
+    try:
+        domain = resolve_task_decision_domain(task)
+    except (TaskError, ValueError):
+        return "decision_domain_mismatch"
+    if domain != "nextcloud":
+        return "decision_domain_mismatch"
+    return None
 
 
 def _short_text(value: str | None, limit: int = 200) -> str | None:
@@ -749,8 +763,10 @@ class TrustedGovernanceService:
 
         gate = _gate_for(task)
         confirmation: TaskConfirmation | None = None
-        denial: str | None
-        if task.state == "awaiting_confirmation":
+        denial: str | None = _domain_denial(task)
+        if denial is not None:
+            pass
+        elif task.state == "awaiting_confirmation":
             denial = confirmation_eligibility(actor, task)
             if denial is None:
                 if record.confirmation_id is None:
@@ -910,6 +926,24 @@ class TrustedGovernanceService:
                 "无权访问该决策页面",
                 "当前核验的 Nextcloud 身份不属于该任务的所属组织。",
                 reason=scope_denial,
+                reminder=True,
+            )
+        domain_denial = _domain_denial(task)
+        if domain_denial is not None:
+            self._record_decision_rejected(
+                session,
+                actor=actor,
+                task=task,
+                gate="access",
+                reason_code=domain_denial,
+                confirmation_id=confirmation_id,
+                request_id=request_id,
+            )
+            return _notice(
+                403,
+                "认证域不匹配",
+                "该任务不属于旧版 Nextcloud 治理决策认证域。",
+                reason=domain_denial,
                 reminder=True,
             )
         summary = build_operation_summary(task)
@@ -1160,6 +1194,9 @@ class TrustedGovernanceService:
             "task_id": task.task_id,
             "confirmation_id": confirmation_value,
         }
+        domain_denial = _domain_denial(task)
+        if domain_denial is not None:
+            return reject(domain_denial, 403)
         if self._csrf_store.consume(csrf_token) != expected_csrf:
             return reject("csrf_token_invalid", 403)
         if task.state != "awaiting_confirmation":
@@ -1275,6 +1312,9 @@ class TrustedGovernanceService:
             "task_id": task.task_id,
             "confirmation_id": "",
         }
+        domain_denial = _domain_denial(task)
+        if domain_denial is not None:
+            return reject(domain_denial, 403)
         if self._csrf_store.consume(csrf_token) != expected_csrf:
             return reject("csrf_token_invalid", 403)
         if decision not in {"approve", "reject"}:

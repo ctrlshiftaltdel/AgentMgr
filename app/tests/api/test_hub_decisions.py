@@ -1320,3 +1320,76 @@ def test_round1_security_hardening_regressions(
         )
         assert cross_post.status_code == 403
         assert cross_post.headers.get("x-decision-reason") == "company_scope_mismatch"
+
+
+def test_round2_legacy_governance_blocks_hub_domain_and_populate_existing_guards_concurrency(
+    engine: Engine, session: Session
+) -> None:
+    from app.security.approval.service import _domain_denial as legacy_domain_denial
+    from app.tasks.errors import TaskStateConflict
+    from app.tasks.service import confirm_task, record_approval
+
+    world = _seed_world(session)
+    clock = _FakeClock()
+    now_dt = datetime.fromtimestamp(clock(), tz=UTC)
+
+    # 1. Legacy /admin/governance domain guard MUST reject Hub-domain tasks in awaiting_approval.
+    hub_task, hub_conf = _submit_hub_task(session, world, key="legacy_block", now=now_dt)
+    hub_task.state = "awaiting_approval"
+    session.flush()
+    assert legacy_domain_denial(hub_task) == "decision_domain_mismatch"
+    hub_task.state = "awaiting_confirmation"
+    session.commit()
+
+    # 2. Two-session concurrency regression: stale identity-map task state/revision MUST NOT bypass
+    #    confirm_task(..., for_update=True) thanks to populate_existing=True.
+    stale_sess = Session(engine)
+    writer_sess = Session(engine)
+    try:
+        cached_task = stale_sess.scalar(select(Task).where(Task.task_id == hub_task.task_id))
+        assert cached_task is not None
+        original_rev = cached_task.state_revision
+
+        # Concurrent writer advances state_revision and commits.
+        writer_task = writer_sess.scalar(select(Task).where(Task.task_id == hub_task.task_id))
+        assert writer_task is not None
+        writer_task.state_revision = original_rev + 5
+        writer_sess.commit()
+
+        req_p = resolve_employee_principal(stale_sess, employee_id=world["requester_a"].id)
+        with pytest.raises(TaskStateConflict):
+            confirm_task(
+                stale_sess,
+                task_id=hub_task.task_id,
+                actor=req_p,
+                confirmation_id=hub_conf.confirmation_id,
+                channel="web",
+                expected_revision=original_rev,
+                expected_payload_hash=hub_task.payload_hash,
+                now=now_dt,
+            )
+        stale_sess.rollback()
+
+        # Also verify record_approval refreshes task via populate_existing=True under concurrent bump.
+        w_task2 = writer_sess.scalar(select(Task).where(Task.task_id == hub_task.task_id))
+        assert w_task2 is not None
+        w_task2.state = "awaiting_approval"
+        w_task2.state_revision = original_rev + 6
+        writer_sess.commit()
+
+        cached_app = stale_sess.scalar(select(Task).where(Task.task_id == hub_task.task_id))
+        assert cached_app is not None
+        app_p = resolve_employee_principal(stale_sess, employee_id=world["approver_a"].id)
+        with pytest.raises(TaskStateConflict):
+            record_approval(
+                stale_sess,
+                task_id=hub_task.task_id,
+                actor=app_p,
+                decision="approve",
+                expected_revision=original_rev,
+                expected_payload_hash=hub_task.payload_hash,
+                now=now_dt,
+            )
+    finally:
+        stale_sess.close()
+        writer_sess.close()

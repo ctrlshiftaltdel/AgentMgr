@@ -600,6 +600,7 @@ class HubDecisionService:
         task_id: str | None,
         confirmation_id: str | None = None,
         force_reauth: bool = False,
+        existing_session_cookie: str | None = None,
     ) -> DecisionRedirectResult | DecisionHtmlResult:
         try:
             settings = self._settings()
@@ -617,11 +618,22 @@ class HubDecisionService:
         except ValueError:
             return _notice(400, "链接无效", "决策页面链接无效。", reason="invalid_link")
 
+        now = self._now_int()
+        effective_force_reauth = bool(force_reauth)
+        if not effective_force_reauth and existing_session_cookie:
+            prior = verify_decision_session_token(
+                settings.session_secret,
+                existing_session_cookie,
+                now=now,
+                revocations=self._revocations,
+            )
+            if prior is not None and self._active_sessions.is_active(prior.session_id, now=now):
+                effective_force_reauth = True
+
         verifier = generate_code_verifier()
         challenge = code_challenge_s256(verifier)
         nonce = generate_nonce()
         flow_id = secrets.token_urlsafe(32)
-        now = self._now_int()
         record = _PendingOidcFlow(
             flow_id=flow_id,
             task_id=task_id,
@@ -629,7 +641,7 @@ class HubDecisionService:
             code_verifier=verifier,
             nonce=nonce,
             redirect_uri=settings.oidc_redirect_uri,
-            force_reauth=bool(force_reauth),
+            force_reauth=effective_force_reauth,
             created_at=now,
         )
         try:
@@ -646,7 +658,7 @@ class HubDecisionService:
             state=state,
             nonce=nonce,
             code_challenge=challenge,
-            force_reauth=bool(force_reauth),
+            force_reauth=effective_force_reauth,
         )
         return DecisionRedirectResult(
             location=location,

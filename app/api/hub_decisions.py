@@ -222,6 +222,7 @@ def build_hub_decisions_router(
             task_id=task_id,
             confirmation_id=confirmation_id,
             force_reauth=reauth,
+            existing_session_cookie=request.cookies.get(DECISION_SESSION_COOKIE_NAME),
         )
         return _render_result(request, result)
 

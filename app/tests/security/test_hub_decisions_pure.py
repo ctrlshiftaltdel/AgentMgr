@@ -622,3 +622,131 @@ async def test_standard_oidc_verifier_hardening_negative_matrix() -> None:
                 now=now,
             )
         assert exc.value.code == expected_code, f"expected {expected_code}, got {exc.value.code}"
+
+
+@pytest.mark.anyio
+async def test_round2_oidc_reauth_max_age_auth_time_and_non_ascii_token() -> None:
+    cfg = hub_decision_settings_from_env(_valid_env())
+    now = 1_700_000_200
+    verifier_str = generate_code_verifier()
+    challenge = code_challenge_s256(verifier_str)
+
+    # 1. max_age is always sent even when force_reauth=False.
+    normal_url = build_oidc_authorization_url(
+        cfg, state="st_r2", nonce="nn_r2", code_challenge=challenge, force_reauth=False
+    )
+    assert f"max_age={cfg.reauth_window_seconds}" in normal_url
+    assert "prompt=login" not in normal_url
+
+    def _transport(id_claims: dict, *, access_token: str = "at_ok") -> httpx2.MockTransport:
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            if str(request.url) == cfg.oidc_token_url:
+                return httpx2.Response(
+                    200,
+                    json={
+                        "access_token": access_token,
+                        "token_type": "Bearer",
+                        "id_token": _fake_jwt(id_claims),
+                    },
+                )
+            if str(request.url) == cfg.oidc_userinfo_url:
+                return httpx2.Response(200, json={"sub": "sub-r2"})
+            return httpx2.Response(404)
+
+        return httpx2.MockTransport(handler)
+
+    # 2. Missing auth_time fails closed even when force_reauth=False (no fallback to iat).
+    claims_no_auth_time = {
+        "iss": cfg.oidc_issuer,
+        "aud": cfg.oidc_client_id,
+        "sub": "sub-r2",
+        "nonce": "nonce_r2",
+        "iat": now - 5,
+        "exp": now + 300,
+    }
+    with pytest.raises(HumanIdentityVerificationError) as exc_at:
+        await StandardOidcVerifier(transport=_transport(claims_no_auth_time)).verify_callback(
+            settings=cfg,
+            code="code_r2",
+            code_verifier=verifier_str,
+            expected_nonce="nonce_r2",
+            redirect_uri=cfg.oidc_redirect_uri,
+            flow_started_at=now - 10,
+            force_reauth=False,
+            now=now,
+        )
+    assert exc_at.value.code == "auth_time_missing"
+
+    # 3. Non-ASCII access_token fails closed with access_token_invalid (403, not 503).
+    claims_ok = {**claims_no_auth_time, "auth_time": now - 2}
+    with pytest.raises(HumanIdentityVerificationError) as exc_ascii:
+        await StandardOidcVerifier(
+            transport=_transport(claims_ok, access_token="at_non_ascii_\u00e9")
+        ).verify_callback(
+            settings=cfg,
+            code="code_r2",
+            code_verifier=verifier_str,
+            expected_nonce="nonce_r2",
+            redirect_uri=cfg.oidc_redirect_uri,
+            flow_started_at=now - 10,
+            force_reauth=False,
+            now=now,
+        )
+    assert exc_ascii.value.code == "access_token_invalid"
+    assert exc_ascii.value.transient is False
+
+
+def test_round2_start_auth_upgrades_reauth_when_session_cookie_present() -> None:
+    from app.security.decisions.service import HubDecisionService
+    from app.security.decisions.session import ActiveSessionStore
+
+    cfg = hub_decision_settings_from_env(_valid_env())
+    t0 = 1_700_000_000
+    active = ActiveSessionStore()
+    svc = HubDecisionService(settings=cfg, active_sessions=active, clock=lambda: float(t0))
+
+    token, data = create_decision_session_token(
+        cfg.session_secret,
+        employee_id=7,
+        company_id=2,
+        principal_id="prin_emp_7",
+        binding_id=42,
+        channel_type="oidc",
+        auth_method="oidc_pkce_s256",
+        auth_time=t0 - 10,
+        idle_ttl_seconds=cfg.idle_ttl_seconds,
+        absolute_ttl_seconds=cfg.absolute_ttl_seconds,
+        now=t0,
+    )
+    active.register(data.session_id, expires_at=data.absolute_expires_at, now=t0)
+
+    # Caller passes force_reauth=False while holding an active session cookie -> server upgrades!
+    res = svc.start_authorization(
+        task_id="task_upgrade_1",
+        force_reauth=False,
+        existing_session_cookie=token,
+    )
+    assert hasattr(res, "location")
+    assert "prompt=login" in res.location
+    assert "max_age=0" in res.location
+
+
+@pytest.mark.anyio
+async def test_round2_security_headers_middleware_emits_lowercase_names() -> None:
+    from app.api.hub_app import _DecisionSecurityHeadersMiddleware
+
+    captured_headers: list[tuple[bytes, bytes]] = []
+
+    async def dummy_app(scope, receive, send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def capture_send(message: dict) -> None:
+        if message.get("type") == "http.response.start":
+            captured_headers.extend(message.get("headers") or [])
+
+    mw = _DecisionSecurityHeadersMiddleware(dummy_app)
+    await mw({"type": "http", "path": "/decisions/tasks/t1"}, lambda: None, capture_send)
+    assert captured_headers
+    for name, _val in captured_headers:
+        assert name == name.lower(), f"header name not lowercase: {name!r}"
