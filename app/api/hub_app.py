@@ -20,10 +20,14 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
+from typing import cast
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api.entry_security import (
@@ -144,6 +148,17 @@ def create_hub_app(
 
     app = FastAPI(title="ajaimgr hub", version="0.1.0", lifespan=lifespan)
 
+    _CONFLICT_SQLSTATES = frozenset({"23505", "40001"})
+    _HTTP_CODES = {
+        400: "bad_request",
+        401: "unauthorized",
+        403: "forbidden",
+        404: "not_found",
+        405: "method_not_allowed",
+        409: "conflict",
+        422: "validation_error",
+    }
+
     @app.exception_handler(ApiError)
     async def handle_api_error(_request: Request, exc: ApiError) -> JSONResponse:
         return JSONResponse(
@@ -153,11 +168,56 @@ def create_hub_app(
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(
-        _request: Request, exc: RequestValidationError
+        _request: Request, _exc: RequestValidationError
     ) -> JSONResponse:
         return JSONResponse(
             status_code=422,
             content=error_body("validation_error", "invalid request payload"),
+        )
+
+    @app.exception_handler(IntegrityError)
+    async def handle_integrity_error(
+        _request: Request, exc: IntegrityError
+    ) -> JSONResponse:
+        sqlstate = getattr(getattr(exc, "orig", None), "sqlstate", None)
+        if sqlstate in _CONFLICT_SQLSTATES:
+            return JSONResponse(
+                status_code=409,
+                content=error_body("conflict", "resource conflict"),
+            )
+        return JSONResponse(
+            status_code=422,
+            content=error_body("validation_error", "request violates a data constraint"),
+        )
+
+    @app.exception_handler(DataError)
+    async def handle_data_error(_request: Request, _exc: DataError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content=error_body("validation_error", "request violates a data constraint"),
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(
+        _request: Request, exc: Exception
+    ) -> JSONResponse:
+        http_error = cast(StarletteHTTPException, exc)
+        code = _HTTP_CODES.get(http_error.status_code, "http_error")
+        message = (
+            "resource not found" if http_error.status_code == 404 else "request failed"
+        )
+        return JSONResponse(
+            status_code=http_error.status_code,
+            content=error_body(code, message),
+        )
+
+    @app.exception_handler(Exception)
+    async def handle_unhandled_exception(
+        _request: Request, _exc: Exception
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content=error_body("internal_error", "internal server error"),
         )
 
     @app.get("/health")

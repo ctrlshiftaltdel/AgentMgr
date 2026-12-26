@@ -987,6 +987,29 @@ def test_p1h3_cancel_and_reject_full_paths(
 
     assert list(session.scalars(select(ExpenseClaim)).all()) == []
 
+    # Recovery check: re-submitting same operation_key with identical content
+    # after cancel/reject succeeds with a fresh task on the released operation.
+    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as client:
+        retry_after_cancel = client.post(
+            "/api/v1/requests",
+            json=_base_payload("p1h3-retry-after-cancel-1", "op-cancel-conf-1"),
+            headers=auth_headers,
+        )
+        assert retry_after_cancel.status_code == 200, retry_after_cancel.text
+        assert retry_after_cancel.json()["replayed"] is False
+        assert retry_after_cancel.json()["task_id"] != s1["task_id"]
+        assert retry_after_cancel.json()["operation_id"] == s1["operation_id"]
+
+        retry_after_reject = client.post(
+            "/api/v1/requests",
+            json=_base_payload("p1h3-retry-after-reject-1", "op-reject-1"),
+            headers=auth_headers,
+        )
+        assert retry_after_reject.status_code == 200, retry_after_reject.text
+        assert retry_after_reject.json()["replayed"] is False
+        assert retry_after_reject.json()["task_id"] != s3["task_id"]
+        assert retry_after_reject.json()["operation_id"] == s3["operation_id"]
+
 
 def test_p1h3_negative_guards_security_dedup_and_suspended_service(
     engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
@@ -1065,6 +1088,53 @@ def test_p1h3_negative_guards_security_dedup_and_suspended_service(
             headers=auth_a,
         )
         assert smuggled_app.status_code == 400
+
+        # 2b. Summary-spoofing / unknown payload keys rejected fail-closed at submit
+        for idx, bad_payload in enumerate(
+            (
+                {
+                    "tool_name": "reimbursement.claim.read",
+                    "currency": "CNY",
+                    "lines": valid_lines,
+                },
+                {
+                    "arguments": {"amount": "0.01"},
+                    "currency": "CNY",
+                    "lines": valid_lines,
+                },
+                {
+                    "currency": "CNY",
+                    "lines": [{**valid_lines[0], "extra_bait": "0.01"}],
+                },
+            )
+        ):
+            spoof_res = client.post(
+                "/api/v1/requests",
+                json={
+                    "idempotency_key": f"p1h3-spoof-{idx}",
+                    "hub_tool_name": "reimbursement.claim.create_and_submit",
+                    "payload": bad_payload,
+                },
+                headers=auth_a,
+            )
+            assert spoof_res.status_code == 400, spoof_res.text
+            assert spoof_res.json()["error"]["code"] == "invalid_request"
+
+        # 2c. NUL byte DataError sanitized to 422 JSON (no SQL/DB traceback leak)
+        nul_res = client.post(
+            "/api/v1/requests",
+            json={
+                "idempotency_key": "p1h3-nul-byte-001",
+                "hub_tool_name": "reimbursement.claim.create_and_submit",
+                "summary": "bad\u0000summary",
+                "payload": {"currency": "CNY", "lines": valid_lines},
+            },
+            headers=auth_a,
+        )
+        assert nul_res.status_code == 422, nul_res.text
+        assert nul_res.json()["error"]["code"] == "validation_error"
+        assert "psycopg" not in nul_res.text.lower()
+        assert "sqlalchemy" not in nul_res.text.lower()
 
         # 3. Scope isolation: hub.read-only refused on write; hub.write-only refused on read
         assert (
@@ -1257,11 +1327,81 @@ def test_p1h3_negative_guards_security_dedup_and_suspended_service(
         )
         session.commit()
         assert b1_task.state == "queued"
+        # Hub-origin boundary isolation: B1 advisory task hidden from list_hub_tasks
+        # and refused on get/result/cancel/execute.
+        listed_ids = {
+            item["task_id"]
+            for item in client.get("/api/v1/tasks", headers=auth_a).json()["tasks"]
+        }
+        assert b1_task.task_id not in listed_ids
+        assert (
+            client.get(f"/api/v1/tasks/{b1_task.task_id}", headers=auth_a).status_code
+            == 403
+        )
+        assert (
+            client.get(
+                f"/api/v1/tasks/{b1_task.task_id}/result", headers=auth_a
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                f"/api/v1/tasks/{b1_task.task_id}/cancel", headers=auth_a
+            ).status_code
+            == 403
+        )
         elev = client.post(
             f"/api/v1/tasks/{b1_task.task_id}/execute", headers=auth_a
         )
         assert elev.status_code == 403
         assert elev.json()["error"]["code"] == "execution_mode_mismatch"
+
+        # Non-Hub governed_resource_access task (simulating B2 Nextcloud task)
+        # is also hidden from list_hub_tasks and refused on get/result/cancel/execute.
+        b2_like_task = submit_task(
+            session,
+            requester=req_gov,
+            idempotency_key="idem_b2_non_hub_001",
+            goal={
+                "summary": "B2 non-Hub task",
+                "completion_criteria": [
+                    {
+                        "criterion_id": "crit_b2",
+                        "type": "verifier_result",
+                        "verifier": {"verifier_id": "ver_b2", "version": "1.0.0"},
+                        "expected": "passed",
+                        "evidence_ref": "evidence:b2",
+                    }
+                ],
+            },
+            owner=req_gov,
+            executor=req_gov,
+            execution_mode="governed_resource_access",
+            resource_scope={
+                "scope_type": "connector",
+                "resource_ids": [],
+                "connector_ids": [CONNECTOR_ID],
+                "data_classifications": ["internal"],
+                "exclude_resource_ids": [],
+            },
+            requested_capabilities=("reimbursement.claim.read@1.0.0",),
+            payload={"claim_id": 1},
+        )
+        session.commit()
+        listed_ids_2 = {
+            item["task_id"]
+            for item in client.get("/api/v1/tasks", headers=auth_a).json()["tasks"]
+        }
+        assert b2_like_task.task_id not in listed_ids_2
+        for method, path in (
+            ("GET", f"/api/v1/tasks/{b2_like_task.task_id}"),
+            ("GET", f"/api/v1/tasks/{b2_like_task.task_id}/result"),
+            ("POST", f"/api/v1/tasks/{b2_like_task.task_id}/cancel"),
+            ("POST", f"/api/v1/tasks/{b2_like_task.task_id}/execute"),
+        ):
+            resp = client.request(method, path, headers=auth_a)
+            assert resp.status_code == 403, (method, path, resp.text)
+            assert resp.json()["error"]["code"] == "hub_origin_required"
 
         # 11. Cross-company category_id rejected by adapter without side effects
         cross_cat = client.post(
@@ -1449,3 +1589,40 @@ def test_p1h3_negative_guards_security_dedup_and_suspended_service(
         ).all()
     )
     assert claim_create_audits == []
+
+
+def test_p1h3_approver_unresolved_fails_closed(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unset_nextcloud_env(monkeypatch)
+    world = _seed_reimbursement_world(session)
+    # Deactivate the only eligible approver so directory resolution returns None.
+    world["approver_a"].status = "inactive"
+    world["requester_a"].manager_id = None
+    session.commit()
+
+    clock = _FakeClock()
+    hub_app = _make_hub_app(engine, clock)
+    auth_a = {"Authorization": f"Bearer {world['req_tok'].plaintext_token}"}
+    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as client:
+        res = client.post(
+            "/api/v1/requests",
+            json={
+                "idempotency_key": "p1h3-no-approver-001",
+                "hub_tool_name": "reimbursement.claim.create_and_submit",
+                "payload": {
+                    "currency": "CNY",
+                    "lines": [
+                        {
+                            "expense_date": "2026-12-22",
+                            "category_id": world["category"].id,
+                            "description": "无审批人测试",
+                            "amount": "30.00",
+                        }
+                    ],
+                },
+            },
+            headers=auth_a,
+        )
+        assert res.status_code == 403, res.text
+        assert res.json()["error"]["code"] == "approver_unresolved"

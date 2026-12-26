@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import or_, select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
@@ -68,8 +68,10 @@ from app.plans.service import (
 from app.security.decisions.service import hub_decision_task_path
 from app.tasks import worker as task_worker
 from app.tasks.auth_source import (
+    HUB_AUTH_RESULT_KEY,
     contract_declaration_is_read_only,
     extract_task_auth_source,
+    load_task_with_locked_auth_source,
 )
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskEvent, TaskLease
@@ -122,6 +124,47 @@ _RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset(
         "owner_principal_id",
     }
 )
+_SUMMARY_CONTROL_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "tool",
+        "tool_name",
+        "upstream_tool",
+        "name",
+        "operation",
+        "operation_category",
+        "category",
+        "arguments",
+        "args",
+        "params",
+        "parameters",
+        "parameter_summary",
+        "parameters_summary",
+        "upstream_call",
+        "call",
+        "mcp_call",
+        "gate_preview",
+        "preview",
+    }
+)
+_FORBIDDEN_PAYLOAD_KEYS: frozenset[str] = (
+    _RESERVED_PAYLOAD_KEYS | _SUMMARY_CONTROL_PAYLOAD_KEYS
+)
+_INTERNAL_OPERATION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
+    "claim.create_and_submit": frozenset({"currency", "lines"}),
+    "claim.read": frozenset({"claim_id"}),
+}
+_INTERNAL_OPERATION_LINE_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
+    "claim.create_and_submit": frozenset(
+        {
+            "expense_date",
+            "category_id",
+            "cost_center_id",
+            "description",
+            "amount",
+            "tax_amount",
+        }
+    ),
+}
 _DECISION_STATES: frozenset[str] = frozenset(
     {"awaiting_confirmation", "awaiting_approval"}
 )
@@ -271,8 +314,97 @@ def _sync_linked_requests(session: Session, task: Task) -> None:
     session.flush()
 
 
+def _is_hub_origin_task_fields(task: Task) -> bool:
+    if task.execution_mode != "governed_resource_access":
+        return False
+    sla_doc = task.sla if isinstance(task.sla, Mapping) else {}
+    if sla_doc.get("decision_auth_source") != "hub":
+        return False
+    if extract_task_auth_source(task.result) is None:
+        return False
+    return True
+
+
+def _require_hub_origin_task(
+    session: Session, task: Task
+) -> BusinessOperationTask:
+    if task.execution_mode != "governed_resource_access":
+        raise ApiError(
+            403,
+            "execution_mode_mismatch",
+            "only governed_resource_access Hub tasks can be accessed here",
+        )
+    sla_doc = task.sla if isinstance(task.sla, Mapping) else {}
+    if (
+        sla_doc.get("decision_auth_source") != "hub"
+        or extract_task_auth_source(task.result) is None
+    ):
+        raise ApiError(
+            403,
+            "hub_origin_required",
+            "task was not created through the independent Hub boundary",
+        )
+    link = _find_task_operation_link(
+        session, company_id=task.company_id, task_id=task.task_id
+    )
+    if link is None:
+        raise ApiError(
+            403,
+            "hub_origin_required",
+            "task has no linked Hub business operation",
+        )
+    return link
+
+
+def _validate_no_forbidden_payload_keys(value: Any, *, path: str = "payload") -> None:
+    if isinstance(value, Mapping):
+        for raw_key, child in value.items():
+            key_str = str(raw_key)
+            if key_str.lower() in _FORBIDDEN_PAYLOAD_KEYS:
+                raise ApiError(
+                    400,
+                    "invalid_request",
+                    f"{path} must not include reserved key {key_str!r}",
+                )
+            _validate_no_forbidden_payload_keys(child, path=f"{path}.{key_str}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _validate_no_forbidden_payload_keys(item, path=f"{path}[{idx}]")
+
+
+def _validate_operation_payload_keys(
+    payload: Mapping[str, Any], *, internal_operation: str
+) -> None:
+    allowed_top = _INTERNAL_OPERATION_ALLOWED_KEYS.get(internal_operation)
+    if allowed_top is not None:
+        unknown = sorted(str(k) for k in payload if str(k) not in allowed_top)
+        if unknown:
+            raise ApiError(
+                400,
+                "invalid_request",
+                f"payload contains unsupported keys for {internal_operation}: {', '.join(unknown)}",
+            )
+    allowed_line = _INTERNAL_OPERATION_LINE_ALLOWED_KEYS.get(internal_operation)
+    if allowed_line is not None and "lines" in payload:
+        raw_lines = payload.get("lines")
+        if isinstance(raw_lines, list):
+            for idx, item in enumerate(raw_lines):
+                if isinstance(item, Mapping):
+                    unknown_line = sorted(
+                        str(k) for k in item if str(k) not in allowed_line
+                    )
+                    if unknown_line:
+                        raise ApiError(
+                            400,
+                            "invalid_request",
+                            f"payload.lines[{idx}] contains unsupported keys: {', '.join(unknown_line)}",
+                        )
+
+
 def _decision_url_for_task(session: Session, task: Task) -> str | None:
     if task.state not in _DECISION_STATES:
+        return None
+    if not _is_hub_origin_task_fields(task):
         return None
     confirmation_id: str | None = None
     if task.state == "awaiting_confirmation":
@@ -348,6 +480,7 @@ def _load_company_task(
     )
     if not allowed:
         raise ApiError(403, "forbidden", "actor cannot access this task")
+    _require_hub_origin_task(session, task)
     return task
 
 
@@ -550,13 +683,7 @@ def submit_hub_request(
     if not isinstance(payload, Mapping):
         raise ApiError(400, "invalid_request", "payload must be an object")
 
-    for forbidden_key in _RESERVED_PAYLOAD_KEYS:
-        if forbidden_key in payload:
-            raise ApiError(
-                400,
-                "invalid_request",
-                f"payload must not include reserved key {forbidden_key!r}",
-            )
+    _validate_no_forbidden_payload_keys(payload)
 
     clean_idem = idempotency_key.strip()
     clean_payload = dict(payload)
@@ -581,6 +708,9 @@ def submit_hub_request(
             "adapter_operation_missing",
             "internal capability operation is not configured",
         )
+    _validate_operation_payload_keys(
+        clean_payload, internal_operation=cap_row.internal_operation
+    )
 
     company_id = actor.company_id
     assert company_id is not None
@@ -882,7 +1012,19 @@ def list_hub_tasks(
     )
     stmt = (
         select(Task)
-        .where(Task.company_id == actor.company_id, participant_filter)
+        .where(
+            Task.company_id == actor.company_id,
+            participant_filter,
+            Task.execution_mode == "governed_resource_access",
+            Task.sla["decision_auth_source"].astext == "hub",
+            Task.result[HUB_AUTH_RESULT_KEY].is_not(None),
+            exists(
+                select(BusinessOperationTask.id).where(
+                    BusinessOperationTask.company_id == Task.company_id,
+                    BusinessOperationTask.task_id == Task.task_id,
+                )
+            ),
+        )
         .order_by(Task.id.desc())
         .limit(bounded_limit)
         .execution_options(populate_existing=True)
@@ -1141,32 +1283,7 @@ def execute_hub_task(
     )
     current_time = _utcnow(now)
 
-    # H-1: Fail closed on non-Hub or non-governed tasks (prevent B1 advisory elevation)
-    if task_preview.execution_mode != "governed_resource_access":
-        raise ApiError(
-            403,
-            "execution_mode_mismatch",
-            "only governed_resource_access Hub tasks can execute here",
-        )
-    sla_doc = task_preview.sla if isinstance(task_preview.sla, Mapping) else {}
-    if (
-        sla_doc.get("decision_auth_source") != "hub"
-        or extract_task_auth_source(task_preview.result) is None
-    ):
-        raise ApiError(
-            403,
-            "hub_origin_required",
-            "task was not created through the independent Hub boundary",
-        )
-    link = _find_task_operation_link(
-        session, company_id=task_preview.company_id, task_id=task_preview.task_id
-    )
-    if link is None:
-        raise ApiError(
-            403,
-            "hub_origin_required",
-            "task has no linked Hub business operation",
-        )
+    link = _require_hub_origin_task(session, task_preview)
 
     caps = list(task_preview.requested_capabilities or ())
     if len(caps) != 1 or "@" not in caps[0]:
@@ -1199,7 +1316,7 @@ def execute_hub_task(
             403, "adapter_operation_missing", "internal operation metadata missing"
         )
 
-    # H-5: Enforce global lock DAG: BusinessOperation -> AuthorizationSource -> Task -> TaskLease
+    # Global lock DAG: BusinessOperation -> AuthorizationSource -> Task -> TaskLease
     try:
         locked_op, _siblings, _parent = lock_business_operation_scope(
             session,
@@ -1210,14 +1327,19 @@ def execute_hub_task(
     except PlanError as exc:
         raise _translate_plan_error(exc) from exc
 
-    task = session.scalar(
-        select(Task)
-        .where(Task.task_id == task_preview.task_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if task is None or task.company_id != actor.company_id:
+    try:
+        task = load_task_with_locked_auth_source(
+            session,
+            task_id=task_preview.task_id,
+            now=current_time,
+        )
+    except (TaskError, GovernanceError) as exc:
+        raise _translate_task_error(exc) from exc
+    if task.company_id != actor.company_id:
         raise ApiError(404, "task_not_found", "task not found")
+    if not _actor_can_mutate_task(actor, task):
+        raise ApiError(403, "forbidden", "actor cannot access this task")
+    _require_hub_origin_task(session, task)
     if expected_revision is not None and task.state_revision != expected_revision:
         raise ApiError(409, "revision_mismatch", "task state_revision mismatch")
     if task.state != "queued":

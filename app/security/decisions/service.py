@@ -85,6 +85,7 @@ from app.security.decisions.session import (
     refresh_decision_session_token,
     verify_decision_session_token,
 )
+from app.plans.errors import PlanError
 from app.plans.models import BusinessOperation, BusinessOperationTask, HubRequest
 from app.plans.service import lock_business_operation_scope, release_operation_writer
 from app.tasks.errors import TaskError
@@ -1499,13 +1500,14 @@ class HubDecisionService:
             .execution_options(populate_existing=True)
         )
         if active_op is not None:
-            lock_business_operation_scope(
+            locked_op, _siblings, _parent = lock_business_operation_scope(
                 session,
                 company_id=task.company_id,
                 operation_id=active_op.id,
                 include_parent=False,
             )
-        return active_op
+            return locked_op
+        return None
 
     @staticmethod
     def _finalize_operation_and_requests(
@@ -1517,6 +1519,7 @@ class HubDecisionService:
     ) -> None:
         if (
             active_op is not None
+            and active_op.active_writer_task_id == updated_task.task_id
             and updated_task.state == "denied"
             and updated_task.attempt == 0
         ):
@@ -1709,7 +1712,7 @@ class HubDecisionService:
                     active_op=active_op,
                     now_dt=now_dt,
                 )
-        except (TaskError, GovernanceError) as exc:
+        except (TaskError, GovernanceError, PlanError) as exc:
             reason = getattr(exc, "reason_code", None) or "task_rejected"
             status_code = (
                 409
@@ -1877,7 +1880,7 @@ class HubDecisionService:
                     active_op=active_op,
                     now_dt=now_dt,
                 )
-        except (TaskError, GovernanceError) as exc:
+        except (TaskError, GovernanceError, PlanError) as exc:
             reason_code = getattr(exc, "reason_code", None) or "task_rejected"
             status_code = (
                 403

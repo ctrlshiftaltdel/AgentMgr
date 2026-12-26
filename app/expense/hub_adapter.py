@@ -64,6 +64,29 @@ INTERNAL_REIMBURSEMENT_SPEC = InProcessAdapterSpec(
 )
 
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_CREATE_AND_SUBMIT_ALLOWED_KEYS: frozenset[str] = frozenset({"currency", "lines"})
+_CREATE_AND_SUBMIT_LINE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "expense_date",
+        "category_id",
+        "cost_center_id",
+        "description",
+        "amount",
+        "tax_amount",
+    }
+)
+_READ_ALLOWED_KEYS: frozenset[str] = frozenset({"claim_id"})
+
+
+def _reject_unknown_keys(
+    mapping: Mapping[str, Any], *, allowed: frozenset[str], scope: str
+) -> None:
+    unknown = sorted(str(k) for k in mapping if str(k) not in allowed)
+    if unknown:
+        raise InternalReimbursementAdapterError(
+            "invalid_input",
+            f"{scope} contains unsupported keys: {', '.join(unknown)}",
+        )
 
 
 class InternalReimbursementAdapterError(InProcessAdapterExecutionError):
@@ -141,6 +164,9 @@ def _handle_create_and_submit(
         raise InternalReimbursementAdapterError(
             "invalid_input", "payload must be an object"
         )
+    _reject_unknown_keys(
+        payload, allowed=_CREATE_AND_SUBMIT_ALLOWED_KEYS, scope="payload"
+    )
 
     raw_currency = payload.get("currency", "CNY")
     if not isinstance(raw_currency, str) or not _CURRENCY_RE.fullmatch(
@@ -168,6 +194,11 @@ def _handle_create_and_submit(
             raise InternalReimbursementAdapterError(
                 "invalid_input", f"lines[{idx}] must be an object"
             )
+        _reject_unknown_keys(
+            item,
+            allowed=_CREATE_AND_SUBMIT_LINE_ALLOWED_KEYS,
+            scope=f"lines[{idx}]",
+        )
         expense_date = _parse_iso_date(
             item.get("expense_date"), field=f"lines[{idx}].expense_date"
         )
@@ -290,6 +321,7 @@ def _handle_read(
         raise InternalReimbursementAdapterError(
             "invalid_input", "payload must be an object"
         )
+    _reject_unknown_keys(payload, allowed=_READ_ALLOWED_KEYS, scope="payload")
     claim_id = payload.get("claim_id")
     if not _is_positive_int(claim_id):
         raise InternalReimbursementAdapterError(

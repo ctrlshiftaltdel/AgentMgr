@@ -44,6 +44,7 @@ from app.api.hub_service import (
 )
 from app.db.session import SessionLocal
 from app.dispatch.registry import ConnectorRegistry
+from app.identity.hub_tokens import AUDIENCE_HUB
 
 __all__ = ["build_hub_v1_router"]
 
@@ -93,6 +94,15 @@ def _auth(
         raise AuthError()
     existing = getattr(request.state, "hub_actor", None)
     if isinstance(existing, HubActor):
+        if existing.auth_source.audience != AUDIENCE_HUB:
+            _record_hub_auth_rejection(
+                session,
+                reason="audience_mismatch",
+                actor_id=existing.employee_id,
+                token_id=existing.auth_source.token_id,
+                request_id=request_id,
+            )
+            raise AuthError()
         if required_scopes and not has_required_scopes(existing.scopes, required_scopes):
             _record_hub_auth_rejection(
                 session,

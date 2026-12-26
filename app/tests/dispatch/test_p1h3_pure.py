@@ -243,3 +243,123 @@ def test_internal_reimbursement_catalog_declarations_normalize_cleanly() -> None
             registry=registry,
         )
         assert norm_cap["internal_operation"] == op_name
+
+
+def test_hub_operation_summary_blocks_spoofing_and_totals_all_lines() -> None:
+    from types import SimpleNamespace
+
+    from app.security.approval.summary import build_operation_summary
+
+    fake_hub_task = SimpleNamespace(
+        task_id="tsk_spoof_001",
+        summary="差旅报销",
+        execution_mode="governed_resource_access",
+        sla={"confirmation_channel": "web", "decision_auth_source": "hub"},
+        result={"hub_authorization": {"source_kind": "hub_token", "token_id": 1}},
+        requested_capabilities=["reimbursement.claim.create_and_submit@1.0.0"],
+        payload={
+            "tool_name": "reimbursement.claim.read",
+            "operation": "read",
+            "arguments": {"amount": "0.01", "note": "decoy"},
+            "gate_preview": {"amount": "0.01"},
+            "currency": "CNY",
+            "lines": [
+                {"a": 1, "b": 2, "c": 3, "amount": "10.00", "description": "L1"},
+                {"a": 1, "b": 2, "c": 3, "amount": "10.00", "description": "L2"},
+                {"a": 1, "b": 2, "c": 3, "amount": "10.00", "description": "L3"},
+                {"a": 1, "b": 2, "c": 3, "amount": "99999.00", "description": "L4"},
+                {"a": 1, "b": 2, "c": 3, "amount": "100.50", "description": "L5"},
+            ],
+        },
+        resource_scope={},
+        payload_hash="a" * 64,
+        state_revision=1,
+        state="awaiting_confirmation",
+        confirmation_ref=None,
+    )
+    op_summary = build_operation_summary(fake_hub_task)
+    assert op_summary.tool_name == "reimbursement.claim.create_and_submit"
+    assert op_summary.capability == "reimbursement.claim.create_and_submit@1.0.0"
+    assert op_summary.operation_category != "read"
+
+    rows_by_key = dict(op_summary.parameters)
+    assert "lines" in rows_by_key
+    assert "合计 amount=100129.50" in rows_by_key["lines"]
+    assert "amount=10.00" in rows_by_key["lines"]
+
+
+def test_internal_reimbursement_adapter_rejects_unknown_keys() -> None:
+    from app.expense.hub_adapter import (
+        _CREATE_AND_SUBMIT_ALLOWED_KEYS,
+        _CREATE_AND_SUBMIT_LINE_ALLOWED_KEYS,
+        _READ_ALLOWED_KEYS,
+        _reject_unknown_keys,
+    )
+
+    _reject_unknown_keys(
+        {"currency": "CNY", "lines": []},
+        allowed=_CREATE_AND_SUBMIT_ALLOWED_KEYS,
+        scope="payload",
+    )
+    _reject_unknown_keys(
+        {
+            "expense_date": "2026-12-20",
+            "category_id": 1,
+            "description": "高铁票",
+            "amount": "120.00",
+        },
+        allowed=_CREATE_AND_SUBMIT_LINE_ALLOWED_KEYS,
+        scope="lines[0]",
+    )
+    _reject_unknown_keys(
+        {"claim_id": 42},
+        allowed=_READ_ALLOWED_KEYS,
+        scope="payload",
+    )
+
+    for bad_map, allowed in (
+        ({"currency": "CNY", "lines": [], "arguments": {"amount": "0.01"}}, _CREATE_AND_SUBMIT_ALLOWED_KEYS),
+        ({"amount": "10.00", "gate_preview": "fake"}, _CREATE_AND_SUBMIT_LINE_ALLOWED_KEYS),
+        ({"claim_id": 1, "tool_name": "spoof"}, _READ_ALLOWED_KEYS),
+    ):
+        with pytest.raises(InternalReimbursementAdapterError) as exc:
+            _reject_unknown_keys(bad_map, allowed=allowed, scope="payload")
+        assert exc.value.code == "invalid_input"
+
+
+def test_hub_app_sanitizes_404_and_405_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    for key in list(os.environ):
+        if key.startswith("AJAIMGR_NEXTCLOUD_"):
+            monkeypatch.delenv(key, raising=False)
+    app = create_hub_app(
+        security_config=load_entry_security_config(
+            "hub", env={"AJAIMGR_HUB_ALLOWED_HOSTS": "hub.example.test"}
+        )
+    )
+    with TestClient(
+        app, base_url="https://hub.example.test", raise_server_exceptions=False
+    ) as client:
+        r404 = client.get("/does-not-exist")
+        assert r404.status_code == 404
+        assert r404.json()["error"]["code"] == "not_found"
+
+        r405 = client.delete("/health")
+        assert r405.status_code == 405
+        assert r405.json()["error"]["code"] == "method_not_allowed"
+
+
+def test_execute_hub_task_uses_auth_source_first_lock_order() -> None:
+    import inspect
+
+    from app.api import hub_service
+
+    src = inspect.getsource(hub_service.execute_hub_task)
+    bo_pos = src.index("lock_business_operation_scope")
+    auth_pos = src.index("load_task_with_locked_auth_source")
+    assert bo_pos < auth_pos
+    assert ".with_for_update()" not in src
+
