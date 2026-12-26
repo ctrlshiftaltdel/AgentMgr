@@ -672,7 +672,7 @@ def test_p1h3_full_internal_reimbursement_loop_zero_nextcloud_rest_and_mcp(
         )
         assert op_row is not None
         assert op_row.status == "succeeded"
-        assert op_row.active_writer_task_id is None
+        assert op_row.active_writer_task_id == task_id
 
         # 10. MCP /mcp parity: submit + execute + result for read-only claim.read
         mcp_sub = _mcp_call(
