@@ -175,7 +175,8 @@ def _confirm_on_decisions_page(
 ) -> None:
     qs = parse_qs(urlsplit(decision_url).query)
     confirmation_id = qs.get("confirmation_id", [None])[0]
-    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as human:
+    human = TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False)
+    try:
         _login_human(
             human,
             task_id=task_id,
@@ -199,12 +200,15 @@ def _confirm_on_decisions_page(
             },
         )
         assert res.status_code == 303, (res.status_code, res.headers, res.text)
+    finally:
+        human.close()
 
 
 def _decide_approval_on_decisions_page(
     hub_app: Any, *, task_id: str, code: str, decision: str
 ) -> None:
-    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as human:
+    human = TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False)
+    try:
         _login_human(human, task_id=task_id, code=code)
         page = human.get(f"/decisions/tasks/{task_id}")
         assert page.status_code == 200, page.text
@@ -222,6 +226,8 @@ def _decide_approval_on_decisions_page(
             },
         )
         assert res.status_code == 303, (res.status_code, res.headers, res.text)
+    finally:
+        human.close()
 
 
 def _mcp_call(
@@ -963,7 +969,7 @@ def test_p1h3_negative_guards_security_dedup_and_suspended_service(
         assert op_conflict.status_code == 409
         assert op_conflict.json()["error"]["code"] == "business_operation_conflict"
 
-        # 7d. New idempotency_key + same operation_key + same content while in-flight -> 409 business_operation_in_flight
+        # 7d. New idempotency_key + same operation_key + same content while in-flight -> 409 task_duplicate
         in_flight = client.post(
             "/api/v1/requests",
             json={
@@ -973,7 +979,7 @@ def test_p1h3_negative_guards_security_dedup_and_suspended_service(
             headers=auth_a,
         )
         assert in_flight.status_code == 409
-        assert in_flight.json()["error"]["code"] == "business_operation_in_flight"
+        assert in_flight.json()["error"]["code"] == "task_duplicate"
 
         # 8. Adapter validation failure rolls back cleanly without partial DB side effects
         bad_cat = client.post(

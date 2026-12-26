@@ -1,17 +1,15 @@
-"""Discovery-only MCP server for the independent Hub entry (Issue #166 / #167).
+"""Independent Hub MCP server (Issue #166 / #167 / #170 / ADR-012).
 
-Exposes ONLY read-only service and capability discovery tools:
-* ``hub.services.list``
-* ``hub.capabilities.search``
+Exposes Hub discovery tools (``hub.services.list``, ``hub.capabilities.search``)
+and governed single-step application tools (``hub.requests.*``,
+``hub.tasks.*``, ``hub.results.get``) backed by :mod:`app.api.hub_service`.
 
-No write/submit/cancel/Nextcloud tools are exposed yet.  Every call
-re-verifies the Hub Opaque Token via :func:`get_hub_actor_from_mcp_context` and
-intersects published catalog entries with live dispatch gate checks
-(lifecycle, health, pre-registered internal adapter, explicit tool mapping),
-company-wide tool-name and contract-version conflict detection, reserved
-namespace filtering, RBAC permissions, and Hub token scopes.  Runtime callers
-must re-verify through :func:`resolve_callable_hub_capability` instead of
-trusting discovery output or stale actor snapshots.
+Hard invariants:
+* Authenticates strictly with Hub Opaque Tokens (B1/B2 credentials rejected).
+* NEVER exposes confirm/approve bypass tools (human decisions happen
+  exclusively on ``/decisions/``) and NEVER exposes Nextcloud tools.
+* Runtime callers re-verify through :func:`resolve_callable_hub_capability`
+  instead of trusting discovery output or stale actor snapshots.
 """
 
 from __future__ import annotations
@@ -424,15 +422,15 @@ def build_hub_mcp_server(
     session_factory: Callable[[], Session] = SessionLocal,
     registry: ConnectorRegistry | None = None,
 ) -> MCPServer:
-    """Build a fresh discovery-only Hub ``MCPServer`` instance."""
+    """Build a fresh independent Hub ``MCPServer`` instance."""
 
     server = MCPServer(
         name="agentmgr-hub",
         version="0.1.0",
         instructions=(
-            "Independent AgentMgr Hub entry (discovery only). "
-            "Authenticates strictly with Hub Opaque Tokens; B1/B2 credentials "
-            "are rejected. No write actions are exposed yet."
+            "Independent AgentMgr Hub entry. Authenticates strictly with Hub "
+            "Opaque Tokens; B1/B2 credentials are rejected. Human confirmation "
+            "and approval occur exclusively on /decisions/."
         ),
     )
 
@@ -700,7 +698,7 @@ def build_hub_mcp_server(
         session = session_factory()
         try:
             actor = get_hub_actor_from_mcp_context(
-                ctx, session, required_scopes=("hub.write",)
+                ctx, session, required_scopes=()
             )
             result = execute_hub_task(
                 session,

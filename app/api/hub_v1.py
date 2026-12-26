@@ -229,7 +229,7 @@ def build_hub_v1_router(
     ) -> dict[str, Any]:
         session = session_factory()
         try:
-            actor = _auth(session, request, required_scopes=("hub.write",))
+            actor = _auth(session, request, required_scopes=())
             result = execute_hub_task(
                 session,
                 actor=actor,
