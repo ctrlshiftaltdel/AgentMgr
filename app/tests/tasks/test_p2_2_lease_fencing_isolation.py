@@ -14,7 +14,7 @@ Covers:
 4. Global lock ordering & concurrent token revocation vs ``recheck_execution``
    without deadlock (revocation wins & blocks upstream send; commit-before-send
    boundary).
-5. Alembic ``0021_task_dispatch_mode_and_lease_fencing`` self-containment,
+5. Alembic ``0021_task_lease_fencing`` self-containment,
    ``upgrade / downgrade / upgrade`` round-trip, CHECK constraint, and
    pre-adoption downgrade guard.
 """
@@ -842,6 +842,21 @@ def test_0021_migration_is_self_contained() -> None:
             imported.append(node.module)
     offenders = [name for name in imported if name == "app" or name.startswith("app.")]
     assert offenders == [], f"0021 must not import application code: {offenders}"
+    rev_val: str | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "revision":
+                    rev_val = ast.literal_eval(node.value)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "revision"
+            and node.value is not None
+        ):
+            rev_val = ast.literal_eval(node.value)
+    assert rev_val == "0021_task_lease_fencing"
+    assert len(rev_val) <= 32
 
 
 def _assert_0021_schema(engine: Engine) -> None:
@@ -855,12 +870,11 @@ def _assert_0021_schema(engine: Engine) -> None:
 
 
 def test_0021_upgrade_downgrade_upgrade_round_trip_and_guard(
-    engine: Engine, session: Session, world: TaskWorld
+    engine: Engine,
 ) -> None:
     config = alembic_config()
     try:
         # Start from empty tasks table for clean downgrade/upgrade round-trip.
-        session.close()
         reset_task_state(engine)
 
         command.upgrade(config, "head")
@@ -924,7 +938,7 @@ def test_0021_upgrade_downgrade_upgrade_round_trip_and_guard(
             s.rollback()
 
         with pytest.raises(
-            RuntimeError, match="cannot downgrade 0021_task_dispatch_mode_and_lease_fencing"
+            RuntimeError, match="cannot downgrade 0021_task_lease_fencing"
         ):
             command.downgrade(config, "0020_dispatch_drivers_gates")
         _assert_0021_schema(engine)

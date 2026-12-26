@@ -1,6 +1,6 @@
 """task dispatch_mode isolation and lease fencing index
 
-Revision ID: 0021_task_dispatch_mode_and_lease_fencing
+Revision ID: 0021_task_lease_fencing
 Revises: 0020_dispatch_drivers_gates
 Create Date: 2026-12-26
 
@@ -28,7 +28,7 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision = "0021_task_dispatch_mode_and_lease_fencing"
+revision = "0021_task_lease_fencing"
 down_revision = "0020_dispatch_drivers_gates"
 branch_labels = None
 depends_on = None
@@ -71,7 +71,7 @@ def downgrade() -> None:
                     WHERE dispatch_mode <> 'background'
                 ) THEN
                     RAISE EXCEPTION
-                        'cannot downgrade 0021_task_dispatch_mode_and_lease_fencing while online tasks exist';
+                        'cannot downgrade 0021_task_lease_fencing while online tasks exist';
                 END IF;
             END $$;
             """
@@ -87,7 +87,7 @@ def downgrade() -> None:
         )
         if online_task_count > 0:
             raise RuntimeError(
-                "cannot downgrade 0021_task_dispatch_mode_and_lease_fencing while "
+                "cannot downgrade 0021_task_lease_fencing while "
                 f"online tasks exist (online_tasks={online_task_count}); "
                 "pre-adoption rollback requires no online dispatch_mode rows"
             )
