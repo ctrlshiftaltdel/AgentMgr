@@ -1,8 +1,10 @@
-"""Independent Hub ASGI application factory (Issue #166 / #174 / ADR-012).
+"""Independent Hub ASGI application factory (Issue #166 / #174 / #170 / ADR-012).
 
 Serves ONLY:
-* ``/mcp`` and ``/mcp/`` -- Streamable HTTP MCP (discovery-only, zero 3xx redirect,
+* ``/mcp`` and ``/mcp/`` -- Streamable HTTP MCP (zero 3xx redirect,
   authenticated strictly via :class:`app.api.hub_auth.HubAuthMiddleware`);
+* ``/api/v1/...`` -- Hub application REST surface (authenticated strictly via
+  Hub Opaque Tokens; zero confirm/approve bypass endpoints);
 * ``/decisions/...`` -- independent trusted human decision surface (Scheme A
   OIDC/IdP + short-lived ``HttpOnly; Secure; SameSite=Lax`` session cookie,
   strictly isolated from Hub Tokens and legacy ``/admin/governance/...``);
@@ -18,7 +20,9 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -27,10 +31,13 @@ from app.api.entry_security import (
     EntrySecurityMiddleware,
     load_entry_security_config,
 )
+from app.api.errors import ApiError, error_body
 from app.api.hub_auth import HubAuthMiddleware
 from app.api.hub_decisions import DECISION_SECURITY_HEADERS, build_hub_decisions_router
 from app.api.hub_mcp import build_hub_mcp_server
+from app.api.hub_v1 import build_hub_v1_router
 from app.db.session import SessionLocal
+from app.dispatch.registry import ConnectorRegistry
 from app.security.decisions.service import HubDecisionService
 
 __all__ = ["create_hub_app"]
@@ -90,11 +97,15 @@ def create_hub_app(
     session_factory: Callable[[], Session] = SessionLocal,
     security_config: EntrySecurityConfig | None = None,
     decision_service: HubDecisionService | None = None,
+    registry: ConnectorRegistry | None = None,
 ) -> FastAPI:
     """Build and return the independent Hub ASGI application."""
 
     config = security_config or load_entry_security_config("hub")
-    mcp_server = build_hub_mcp_server(session_factory=session_factory)
+    mcp_server = build_hub_mcp_server(
+        session_factory=session_factory,
+        registry=registry,
+    )
     mcp_raw_app = mcp_server.streamable_http_app(
         streamable_http_path="/",
         stateless_http=True,
@@ -110,12 +121,34 @@ def create_hub_app(
 
     app = FastAPI(title="ajaimgr hub", version="0.1.0", lifespan=lifespan)
 
+    @app.exception_handler(ApiError)
+    async def handle_api_error(_request: Request, exc: ApiError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=error_body(exc.code, exc.message),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content=error_body("validation_error", "invalid request payload"),
+        )
+
     @app.get("/health")
     @app.get("/health/")
     def health() -> dict[str, str]:
         """Minimal liveness probe: never touches the database or leaks internals."""
         return {"status": "ok"}
 
+    app.include_router(
+        build_hub_v1_router(
+            session_factory=session_factory,
+            registry=registry,
+        )
+    )
     app.include_router(
         build_hub_decisions_router(
             session_factory=session_factory,

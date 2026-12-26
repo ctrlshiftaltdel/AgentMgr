@@ -1,0 +1,248 @@
+"""Independent Hub ``/api/v1/`` REST router (Issue #170 / P1H-3 / ADR-012).
+
+Exposes ONLY Hub discovery, request submission/query/cancel, and task
+query/result/cancel/execute endpoints authenticated strictly with Hub Opaque
+Tokens (:func:`app.api.hub_auth.authenticate_hub_token`).
+
+Hard boundary:
+* NEVER exposes ``/confirm`` or ``/approve`` endpoints.  Human confirmation and
+  independent approval MUST occur exclusively via ``/decisions/...``.
+* NEVER mounts or proxies B1 (``/governance/``, ``/claims/``) or B2
+  (``/apps/mcp/``) routes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from fastapi import APIRouter, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.orm import Session
+
+from app.api.hub_auth import authenticate_hub_token
+from app.api.hub_service import (
+    cancel_hub_request,
+    cancel_hub_task,
+    execute_hub_task,
+    get_hub_request,
+    get_hub_task,
+    get_hub_task_result,
+    list_hub_services,
+    list_hub_tasks,
+    search_hub_capabilities,
+    submit_hub_request,
+)
+from app.db.session import SessionLocal
+from app.dispatch.registry import ConnectorRegistry
+
+__all__ = ["build_hub_v1_router"]
+
+
+class SubmitHubRequestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    hub_tool_name: str | None = Field(default=None, max_length=128)
+    tool_contract_id: str | None = Field(default=None, max_length=128)
+    tool_contract_version: str | None = Field(default=None, max_length=64)
+    summary: str | None = Field(default=None, max_length=500)
+    operation_key: str | None = Field(default=None, max_length=255)
+    natural_id: str | None = Field(default=None, max_length=255)
+    approver_employee_id: int | None = Field(default=None, ge=1)
+
+
+class TaskActionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int | None = Field(default=None, ge=0)
+
+
+def _auth(
+    session: Session,
+    request: Request,
+    *,
+    required_scopes: tuple[str, ...],
+):
+    return authenticate_hub_token(
+        session,
+        authorization=request.headers.get("authorization"),
+        headers=request.scope.get("headers"),
+        required_scopes=required_scopes,
+        request_id=request.headers.get("x-request-id"),
+    )
+
+
+def build_hub_v1_router(
+    *,
+    session_factory: Callable[[], Session] = SessionLocal,
+    registry: ConnectorRegistry | None = None,
+) -> APIRouter:
+    """Create the ``/api/v1`` router for the independent Hub."""
+
+    router = APIRouter(prefix="/api/v1", tags=["hub-v1"])
+
+    @router.get("/services")
+    def get_services(request: Request) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=("hub.read",))
+            return list_hub_services(session, actor=actor, registry=registry)
+        finally:
+            session.close()
+
+    @router.get("/capabilities")
+    def get_capabilities(
+        request: Request,
+        query: str | None = Query(default=None, max_length=128),
+        service_key: str | None = Query(default=None, max_length=128),
+        limit: int = Query(default=50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=("hub.read",))
+            return search_hub_capabilities(
+                session,
+                actor=actor,
+                query=query,
+                service_key=service_key,
+                limit=limit,
+                registry=registry,
+            )
+        finally:
+            session.close()
+
+    @router.post("/requests")
+    def post_request(
+        request: Request,
+        body: SubmitHubRequestBody,
+    ) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=())
+            result = submit_hub_request(
+                session,
+                actor=actor,
+                idempotency_key=body.idempotency_key,
+                payload=body.payload,
+                hub_tool_name=body.hub_tool_name,
+                tool_contract_id=body.tool_contract_id,
+                tool_contract_version=body.tool_contract_version,
+                summary=body.summary,
+                operation_key=body.operation_key,
+                natural_id=body.natural_id,
+                approver_employee_id=body.approver_employee_id,
+                source="hub_api",
+                registry=registry,
+            )
+            session.commit()
+            return result
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @router.get("/requests/{request_id}")
+    def get_request_detail(request: Request, request_id: str) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=("hub.read",))
+            return get_hub_request(session, actor=actor, request_id=request_id)
+        finally:
+            session.close()
+
+    @router.post("/requests/{request_id}/cancel")
+    def post_cancel_request(request: Request, request_id: str) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=("hub.write",))
+            result = cancel_hub_request(session, actor=actor, request_id=request_id)
+            session.commit()
+            return result
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @router.get("/tasks")
+    def get_tasks(
+        request: Request,
+        state: str | None = Query(default=None, max_length=64),
+        limit: int = Query(default=50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=("hub.read",))
+            return list_hub_tasks(session, actor=actor, state=state, limit=limit)
+        finally:
+            session.close()
+
+    @router.get("/tasks/{task_id}")
+    def get_task_detail(request: Request, task_id: str) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=("hub.read",))
+            return get_hub_task(session, actor=actor, task_id=task_id)
+        finally:
+            session.close()
+
+    @router.get("/tasks/{task_id}/result")
+    def get_task_result(request: Request, task_id: str) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=("hub.read",))
+            return get_hub_task_result(session, actor=actor, task_id=task_id)
+        finally:
+            session.close()
+
+    @router.post("/tasks/{task_id}/cancel")
+    def post_cancel_task(
+        request: Request,
+        task_id: str,
+        body: TaskActionBody | None = None,
+    ) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=("hub.write",))
+            result = cancel_hub_task(
+                session,
+                actor=actor,
+                task_id=task_id,
+                expected_revision=body.expected_revision if body is not None else None,
+            )
+            session.commit()
+            return result
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @router.post("/tasks/{task_id}/execute")
+    def post_execute_task(
+        request: Request,
+        task_id: str,
+        body: TaskActionBody | None = None,
+    ) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=("hub.write",))
+            result = execute_hub_task(
+                session,
+                actor=actor,
+                task_id=task_id,
+                expected_revision=body.expected_revision if body is not None else None,
+                registry=registry,
+            )
+            session.commit()
+            return result
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    return router
