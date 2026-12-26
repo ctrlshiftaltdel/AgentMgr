@@ -66,6 +66,7 @@ from app.security.decisions.oidc import (
 from app.security.decisions.service import HubDecisionService
 from app.security.decisions.session import DECISION_SESSION_COOKIE_NAME
 from app.tasks.service import submit_task
+from app.tests.catalog_helpers import publish_catalog_capabilities
 from app.tests.conftest import (
     alembic_config,
     reset_business_state,
@@ -1214,6 +1215,12 @@ def test_p1h3_negative_guards_security_dedup_and_suspended_service(
         assert in_flight.json()["error"]["code"] == "task_duplicate"
 
         # 10. B1 advisory task cannot be elevated into Hub execution (403 execution_mode_mismatch)
+        publish_catalog_capabilities(
+            session,
+            company_id=world["co_a"].id,
+            approver_employee_id=world["admin_a"].id,
+            capabilities=("expense.read@1.0.0",),
+        )
         req_gov = resolve_employee_principal(
             session, employee_id=world["requester_a"].id
         )
