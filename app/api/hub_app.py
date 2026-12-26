@@ -1,8 +1,11 @@
-"""Independent Hub ASGI application factory (Issue #166 / P1H-1 / ADR-012).
+"""Independent Hub ASGI application factory (Issue #166 / #174 / ADR-012).
 
 Serves ONLY:
 * ``/mcp`` and ``/mcp/`` -- Streamable HTTP MCP (discovery-only, zero 3xx redirect,
   authenticated strictly via :class:`app.api.hub_auth.HubAuthMiddleware`);
+* ``/decisions/...`` -- independent trusted human decision surface (Scheme A
+  OIDC/IdP + short-lived ``HttpOnly; Secure; SameSite=Lax`` session cookie,
+  strictly isolated from Hub Tokens and legacy ``/admin/governance/...``);
 * ``/health`` and ``/health/`` -- minimal liveness probe (no database details,
   zero 3xx redirect).
 
@@ -25,12 +28,43 @@ from app.api.entry_security import (
     load_entry_security_config,
 )
 from app.api.hub_auth import HubAuthMiddleware
+from app.api.hub_decisions import DECISION_SECURITY_HEADERS, build_hub_decisions_router
 from app.api.hub_mcp import build_hub_mcp_server
 from app.db.session import SessionLocal
+from app.security.decisions.service import HubDecisionService
 
 __all__ = ["create_hub_app"]
 
 _HUB_MCP_PATHS: frozenset[str] = frozenset({"/mcp", "/mcp/"})
+
+
+class _DecisionSecurityHeadersMiddleware:
+    """Guarantee strict anti-framing/no-store headers on every ``/decisions`` response."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path") or ""
+        if path != "/decisions" and not path.startswith("/decisions/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict) -> None:  # type: ignore[type-arg]
+            if message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers") or ())
+                existing_keys = {k.lower() for k, _v in raw_headers}
+                for key, value in DECISION_SECURITY_HEADERS.items():
+                    key_bytes = key.lower().encode("latin-1")
+                    if key_bytes not in existing_keys:
+                        raw_headers.append((key_bytes, value.encode("latin-1")))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 class _HubMCPDispatchMiddleware:
@@ -55,6 +89,7 @@ def create_hub_app(
     *,
     session_factory: Callable[[], Session] = SessionLocal,
     security_config: EntrySecurityConfig | None = None,
+    decision_service: HubDecisionService | None = None,
 ) -> FastAPI:
     """Build and return the independent Hub ASGI application."""
 
@@ -81,8 +116,18 @@ def create_hub_app(
         """Minimal liveness probe: never touches the database or leaks internals."""
         return {"status": "ok"}
 
+    app.include_router(
+        build_hub_decisions_router(
+            session_factory=session_factory,
+            security_config=config,
+            service=decision_service,
+        )
+    )
+
     # Starlette runs middleware in LIFO order: EntrySecurityMiddleware executes
-    # FIRST (outermost), before _HubMCPDispatchMiddleware and HubAuthMiddleware.
+    # FIRST (outermost), before _DecisionSecurityHeadersMiddleware,
+    # _HubMCPDispatchMiddleware, and HubAuthMiddleware.
     app.add_middleware(_HubMCPDispatchMiddleware, mcp_app=protected_mcp)
+    app.add_middleware(_DecisionSecurityHeadersMiddleware)
     app.add_middleware(EntrySecurityMiddleware, config=config)
     return app

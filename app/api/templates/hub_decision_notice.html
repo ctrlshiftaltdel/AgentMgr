@@ -1,0 +1,10 @@
+{% extends "hub_decision_base.html" %}
+{% block content %}
+<div class="card" style="max-width:640px;margin:48px auto">
+  <h1>{{ heading }}</h1>
+  <p>{{ detail }}</p>
+  {% if action_url and action_label %}
+  <p><a class="btn" href="{{ action_url }}">{{ action_label }}</a></p>
+  {% endif %}
+</div>
+{% endblock %}

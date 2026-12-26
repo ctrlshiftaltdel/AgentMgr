@@ -24,6 +24,7 @@ immediately before a call and the task confirmation is consumed at most once.
 
 from __future__ import annotations
 
+import hmac
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -298,7 +299,7 @@ def _load_task(
 ) -> Task:
     stmt = select(Task).where(Task.task_id == task_id)
     if for_update:
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
     task = session.scalar(stmt)
     if task is None:
         raise TaskNotFound(task_id)
@@ -966,6 +967,15 @@ def _normalize_sla(sla: Mapping[str, Any] | None) -> dict[str, Any]:
                 context={"field": "sla.confirmation_channel"},
             )
         out["confirmation_channel"] = channel
+    auth_source = sla.get("decision_auth_source")
+    if auth_source is not None:
+        if not isinstance(auth_source, str) or not auth_source.strip():
+            raise TaskError(
+                "required_input_missing",
+                "SLA decision_auth_source must be a non-empty string",
+                context={"field": "sla.decision_auth_source"},
+            )
+        out["decision_auth_source"] = auth_source.strip()
     escalation = sla.get("escalation_after_minutes")
     if escalation is not None:
         if not isinstance(escalation, int) or isinstance(escalation, bool) or escalation < 1:
@@ -3193,39 +3203,277 @@ def _after_evaluated(
     )
 
 
+def _resolve_web_binding_channel_domain(
+    task: Task, *, hub_channel_type: str | None = None
+) -> tuple[str, str, int | None]:
+    """Dispatch web confirmation binding by task service and auth source (fail closed).
+
+    Returns ``(domain, channel_type, expected_binding_id)`` where ``domain`` is
+    either ``"nextcloud"`` (preserving the legacy B2 ``chan_nc_<id>`` contract)
+    or ``"hub"`` (independent Hub human decision ``chan_hub_<id>`` contract).
+    Unknown sources, conflicting hints, or ambiguous tasks fail closed with
+    :class:`ConfirmationError`.
+    """
+    from app.security.decisions.config import (
+        HubDecisionConfigError,
+        hub_decision_channel_type,
+    )
+
+    sla = task.sla if isinstance(task.sla, Mapping) else {}
+    raw_explicit = sla.get("decision_auth_source")
+    explicit_source: str | None = None
+    if raw_explicit is not None:
+        if not isinstance(raw_explicit, str) or not raw_explicit.strip():
+            raise ConfirmationError(
+                "task_confirmation_channel_mismatch",
+                "invalid decision_auth_source on web-channel task",
+                context={"task_id": task.task_id},
+            )
+        explicit_source = raw_explicit.strip().lower()
+
+    auth_source = extract_task_auth_source(task.result)
+    tool_contract = task.tool_contract_binding
+    service_key = (
+        str(tool_contract.get("service_key") or "").strip().lower()
+        if isinstance(tool_contract, Mapping)
+        else ""
+    )
+    capabilities = [
+        str(cap).strip().lower()
+        for cap in (task.requested_capabilities or ())
+        if str(cap).strip()
+    ]
+    has_nextcloud_cap = any(cap.startswith("nextcloud.") for cap in capabilities)
+    all_nextcloud_caps = bool(capabilities) and all(
+        cap.startswith("nextcloud.") for cap in capabilities
+    )
+    is_nextcloud_key = (
+        service_key == "nextcloud"
+        or service_key.startswith("nextcloud_")
+        or service_key.startswith("nextcloud-")
+    )
+    if has_nextcloud_cap and not all_nextcloud_caps:
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "mixed nextcloud and non-nextcloud capabilities are ambiguous",
+            context={"task_id": task.task_id},
+        )
+    if is_nextcloud_key and capabilities and not all_nextcloud_caps:
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "nextcloud service_key conflicts with non-nextcloud capability",
+            context={"task_id": task.task_id},
+        )
+    is_nextcloud_service = is_nextcloud_key or all_nextcloud_caps
+
+    def _hub_channel_and_aliases() -> tuple[str, frozenset[str]]:
+        if hub_channel_type is not None:
+            hc = hub_channel_type.strip().lower()
+            if not hc or hc == "nextcloud":
+                raise ConfirmationError(
+                    "task_confirmation_channel_mismatch",
+                    "hub decision channel configuration is invalid",
+                    context={"task_id": task.task_id},
+                )
+        else:
+            try:
+                hc = hub_decision_channel_type()
+            except HubDecisionConfigError as exc:
+                raise ConfirmationError(
+                    "task_confirmation_channel_mismatch",
+                    "hub decision channel configuration is invalid",
+                    context={"task_id": task.task_id},
+                ) from exc
+        return hc, frozenset({"hub", "hub_oidc", "oidc", hc})
+
+    if auth_source is not None:
+        source_kind = auth_source.get("source_kind")
+        if source_kind == "channel_binding":
+            channel_type = str(auth_source.get("channel_type") or "").strip().lower()
+            binding_id_raw = auth_source.get("channel_binding_id")
+            expected_bid = (
+                int(binding_id_raw)
+                if isinstance(binding_id_raw, int) and not isinstance(binding_id_raw, bool)
+                else None
+            )
+            if channel_type == "nextcloud":
+                if explicit_source not in {None, "nextcloud"}:
+                    raise ConfirmationError(
+                        "task_confirmation_channel_mismatch",
+                        "decision_auth_source conflicts with nextcloud channel binding",
+                        context={"task_id": task.task_id},
+                    )
+                return ("nextcloud", "nextcloud", expected_bid)
+            hub_channel, hub_source_aliases = _hub_channel_and_aliases()
+            if channel_type == hub_channel:
+                if is_nextcloud_service:
+                    raise ConfirmationError(
+                        "task_confirmation_channel_mismatch",
+                        "nextcloud service task cannot use hub human channel binding",
+                        context={"task_id": task.task_id},
+                    )
+                if explicit_source is not None and explicit_source not in hub_source_aliases:
+                    raise ConfirmationError(
+                        "task_confirmation_channel_mismatch",
+                        "decision_auth_source conflicts with hub human channel binding",
+                        context={"task_id": task.task_id},
+                    )
+                return ("hub", hub_channel, expected_bid)
+            raise ConfirmationError(
+                "task_confirmation_channel_mismatch",
+                "unsupported channel_binding auth source for web confirmation",
+                context={"task_id": task.task_id, "channel_type": channel_type},
+            )
+        if source_kind == "hub_token":
+            if is_nextcloud_service:
+                raise ConfirmationError(
+                    "task_confirmation_channel_mismatch",
+                    "nextcloud service task cannot use hub_token web confirmation",
+                    context={"task_id": task.task_id},
+                )
+            hub_channel, hub_source_aliases = _hub_channel_and_aliases()
+            if explicit_source is not None and explicit_source not in hub_source_aliases:
+                raise ConfirmationError(
+                    "task_confirmation_channel_mismatch",
+                    "decision_auth_source conflicts with hub_token auth source",
+                    context={"task_id": task.task_id},
+                )
+            return ("hub", hub_channel, None)
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "unknown task auth_source for web confirmation",
+            context={"task_id": task.task_id},
+        )
+
+    # Legacy tasks without persisted hub_authorization:
+    if is_nextcloud_service:
+        if explicit_source not in {None, "nextcloud"}:
+            raise ConfirmationError(
+                "task_confirmation_channel_mismatch",
+                "decision_auth_source conflicts with nextcloud service task",
+                context={"task_id": task.task_id},
+            )
+        return ("nextcloud", "nextcloud", None)
+
+    hub_channel, hub_source_aliases = _hub_channel_and_aliases()
+    if explicit_source in hub_source_aliases:
+        return ("hub", hub_channel, None)
+
+    if service_key and not is_nextcloud_key and explicit_source is None:
+        return ("hub", hub_channel, None)
+
+    raise ConfirmationError(
+        "task_confirmation_channel_mismatch",
+        "cannot determine web confirmation auth source for task",
+        context={"task_id": task.task_id},
+    )
+
+
+def resolve_task_decision_domain(
+    task: Task, *, hub_channel_type: str | None = None
+) -> str:
+    """Return ``"hub"`` or ``"nextcloud"`` for a task's decision domain (fail closed)."""
+    domain, _channel_type, _expected_bid = _resolve_web_binding_channel_domain(
+        task, hub_channel_type=hub_channel_type
+    )
+    return domain
+
+
 def web_channel_binding_for_task(
     session: Session, task: Task
 ) -> dict[str, str] | None:
     """Return the trusted-page binding for a task that names the web channel.
 
     Only a task whose ``sla.confirmation_channel`` is ``"web"`` carries a bound
-    confirmation (ADR-011 §3.6, 契约 §6.1); any other task keeps the previous
-    unbound behaviour (``None``).  The decision maker of a governed task is its
-    requester (accountable owner and requester are the server-resolved same
-    person, ADR-011 §3.4 第 3 条), so ``channel_identity_ref`` is derived from
-    that employee's single active, verified ``nextcloud`` binding
-    (``chan_nc_<binding_id>``).  Ambiguity fails closed: a task that declares
-    the web channel without exactly one such binding cannot be confirmed.
+    confirmation (ADR-011 §3.6, ADR-012 / Issue #174); any other task keeps the
+    unbound behaviour (``None``).
+
+    Dispatches strictly by task service and auth source:
+    * Nextcloud B2 tasks resolve the requester's single active, verified
+      ``nextcloud`` binding to ``chan_nc_<binding_id>`` (preserving the exact
+      B2 contract unchanged).
+    * Independent Hub / non-Nextcloud tasks resolve the requester's single
+      active, verified human IdP binding (default ``oidc``) to
+      ``chan_hub_<binding_id>``.
+    * Unknown auth sources, conflicting hints, missing bindings, inactive
+      employee/company, or ambiguous (>1) bindings fail closed with
+      :class:`ConfirmationError`.
     """
     if (task.sla or {}).get("confirmation_channel") != "web":
         return None
+    if task.requester_employee_id is None:
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "web-channel task has no requester employee",
+            context={"task_id": task.task_id},
+        )
+
+    domain, channel_type, expected_binding_id = _resolve_web_binding_channel_domain(task)
+
     rows = session.scalars(
-        select(EmployeeChannelBinding).where(
+        select(EmployeeChannelBinding)
+        .where(
             EmployeeChannelBinding.employee_id == task.requester_employee_id,
-            EmployeeChannelBinding.channel_type == "nextcloud",
+            EmployeeChannelBinding.channel_type == channel_type,
             EmployeeChannelBinding.status == "active",
             EmployeeChannelBinding.verified_at.is_not(None),
         )
+        .execution_options(populate_existing=True)
     ).all()
     if len(rows) != 1:
         raise ConfirmationError(
             "task_confirmation_channel_mismatch",
-            "the task has no single verified nextcloud binding for the web channel",
+            f"the task has no single verified {channel_type} binding for the web channel",
+            context={"task_id": task.task_id, "channel_type": channel_type},
+        )
+    binding = rows[0]
+    if expected_binding_id is not None and binding.id != expected_binding_id:
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "the task auth_source binding does not match the requester's active binding",
+            context={"task_id": task.task_id, "channel_type": channel_type},
+        )
+
+    if domain == "nextcloud":
+        return {
+            "channel": "web",
+            "channel_identity_ref": channel_identity_ref_for_binding(binding.id),
+        }
+
+    from app.db.models.organization import Company, Employee
+    from app.security.decisions.identity import hub_channel_identity_ref_for_binding
+
+    employee = session.scalar(
+        select(Employee)
+        .where(Employee.id == task.requester_employee_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        employee is None
+        or employee.status != "active"
+        or task.company_id is None
+        or employee.company_id != task.company_id
+    ):
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "the task requester is inactive or cross-company for hub web binding",
             context={"task_id": task.task_id},
         )
+    company = session.scalar(
+        select(Company)
+        .where(Company.id == employee.company_id)
+        .execution_options(populate_existing=True)
+    )
+    if company is None or company.status != "active":
+        raise ConfirmationError(
+            "task_confirmation_channel_mismatch",
+            "the task company is inactive for hub web binding",
+            context={"task_id": task.task_id},
+        )
+
     return {
         "channel": "web",
-        "channel_identity_ref": channel_identity_ref_for_binding(rows[0].id),
+        "channel_identity_ref": hub_channel_identity_ref_for_binding(binding.id),
     }
 
 
@@ -7324,6 +7572,7 @@ def _confirmation_for_task(
             TaskConfirmation.task_id == task.task_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if row is None:
         raise ConfirmationError(
@@ -7466,6 +7715,7 @@ def confirm_task(
     payload: Mapping[str, Any] | None = None,
     channel: str | None = None,
     expected_revision: int | None = None,
+    expected_payload_hash: str | None = None,
     now: datetime | None = None,
 ) -> Task:
     """Satisfy a confirmation and re-evaluate the task (T15).
@@ -7486,6 +7736,23 @@ def confirm_task(
             reason="company_scope_missing" if task.company_id is None else "company_scope_mismatch",
             message="confirmation actor must belong to the task company",
         )
+    if expected_revision is not None and task.state_revision != expected_revision:
+        raise TaskStateConflict(
+            task.task_id,
+            expected=expected_revision,
+            actual=task.state_revision,
+        )
+    if expected_payload_hash is not None:
+        actual_hash = task.payload_hash or ""
+        if not actual_hash or not hmac.compare_digest(
+            expected_payload_hash.encode("utf-8"),
+            actual_hash.encode("utf-8"),
+        ):
+            raise ConfirmationError(
+                "payload_hash_mismatch",
+                "the submitted payload hash does not match the current task payload",
+                context={"task_id": task.task_id},
+            )
     if task.state != "awaiting_confirmation":
         if task.state in {"evaluated", "queued", "awaiting_approval"} and task.confirmation_ref:
             return task
@@ -7684,6 +7951,7 @@ def record_approval(
     reason: str | None = None,
     ttl_seconds: int = APPROVAL_TTL_SECONDS,
     expected_revision: int | None = None,
+    expected_payload_hash: str | None = None,
     now: datetime | None = None,
 ) -> Task:
     """Record an independent approval through the existing workflow service.
@@ -7704,9 +7972,28 @@ def record_approval(
             reason="company_scope_missing" if task.company_id is None else "company_scope_mismatch",
             message="approver must belong to the task company",
         )
+    if expected_revision is not None and task.state_revision != expected_revision:
+        raise TaskStateConflict(
+            task.task_id,
+            expected=expected_revision,
+            actual=task.state_revision,
+        )
+    if expected_payload_hash is not None:
+        actual_hash = task.payload_hash or ""
+        if not actual_hash or not hmac.compare_digest(
+            expected_payload_hash.encode("utf-8"),
+            actual_hash.encode("utf-8"),
+        ):
+            raise ConfirmationError(
+                "payload_hash_mismatch",
+                "the submitted payload hash does not match the current task payload",
+                context={"task_id": task.task_id},
+            )
     if task.state != "awaiting_approval":
         if task.approval_ref and task.state in {"evaluated", "queued"}:
-            return task
+            expected_ref_decision = "approved" if decision == "approve" else "rejected"
+            if task.approval_ref.get("decision") == expected_ref_decision:
+                return task
         raise TaskError(
             "task_invalid_transition",
             "approval is not expected in this state",
@@ -7769,7 +8056,12 @@ def record_approval(
                 "field": "approver",
             },
         )
-    instance = session.get(WorkflowInstance, task.workflow_instance_id)
+    instance = session.scalar(
+        select(WorkflowInstance)
+        .where(WorkflowInstance.id == task.workflow_instance_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if instance is None:
         raise ConfirmationError(
             "task_approval_not_found",
@@ -7785,6 +8077,8 @@ def record_approval(
         )
         .order_by(ApprovalStep.step_no)
         .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if step is None:
         # Already decided: idempotent for the same outcome.
@@ -7805,7 +8099,14 @@ def record_approval(
             actor_id=int(actor.employee_id or 0),
         )
     except StepAlreadyDecidedError:
-        return task
+        expected_inst_status = "approved" if decision == "approve" else "rejected"
+        if instance.status == expected_inst_status:
+            return task
+        raise TaskError(
+            "task_approval_not_found",
+            "the approval was already decided differently",
+            context={"instance_status": instance.status},
+        ) from None
 
     if decision == "reject":
         task.approval_ref = {
