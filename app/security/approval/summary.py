@@ -221,7 +221,16 @@ def _summarize_value(value: Any) -> str:
         return f"[共 {count} 项]"
     if isinstance(value, Mapping):
         keys = list(value.keys())[:5]
-        rendered_keys = ", ".join(_text(str(key), 24) for key in keys)
+        rendered_keys = ", ".join(
+            (
+                f"{_text(str(key), 24)}=（已提供，不展示）"
+                if "plan_state" in str(key)
+                else f"{_text(str(key), 24)}=（已隐藏）"
+            )
+            if _SENSITIVE_KEY.search(str(key))
+            else _text(str(key), 24)
+            for key in keys
+        )
         suffix = "…" if len(value) > len(keys) else ""
         return f"{{共 {len(value)} 个字段: {rendered_keys}{suffix}}}"
     return f"<{type(value).__name__}>"

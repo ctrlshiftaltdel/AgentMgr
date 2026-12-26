@@ -989,7 +989,9 @@ def test_p1h3_cancel_and_reject_full_paths(
 
     # Recovery check: re-submitting same operation_key with identical content
     # after cancel/reject succeeds with a fresh task on the released operation.
-    with TestClient(hub_app, base_url=HUB_BASE, follow_redirects=False) as client:
+    with TestClient(
+        _make_hub_app(engine, clock), base_url=HUB_BASE, follow_redirects=False
+    ) as client:
         retry_after_cancel = client.post(
             "/api/v1/requests",
             json=_base_payload("p1h3-retry-after-cancel-1", "op-cancel-conf-1"),
@@ -1366,11 +1368,14 @@ def test_p1h3_negative_guards_security_dedup_and_suspended_service(
                 "summary": "B2 non-Hub task",
                 "completion_criteria": [
                     {
-                        "criterion_id": "crit_b2",
+                        "criterion_id": "crit_b2_nonhub",
                         "type": "verifier_result",
-                        "verifier": {"verifier_id": "ver_b2", "version": "1.0.0"},
+                        "verifier": {
+                            "verifier_id": "ver_b2_nonhub",
+                            "version": "1.0.0",
+                        },
                         "expected": "passed",
-                        "evidence_ref": "evidence:b2",
+                        "evidence_ref": "evidence:b2:nonhub",
                     }
                 ],
             },
@@ -1596,8 +1601,11 @@ def test_p1h3_approver_unresolved_fails_closed(
 ) -> None:
     _unset_nextcloud_env(monkeypatch)
     world = _seed_reimbursement_world(session)
-    # Deactivate the only eligible approver so directory resolution returns None.
+    # Deactivate all eligible company approvers so directory resolution returns None.
     world["approver_a"].status = "inactive"
+    world["org"].finance.status = "inactive"
+    world["org"].admin.status = "inactive"
+    world["org"].auditor.status = "inactive"
     world["requester_a"].manager_id = None
     session.commit()
 
