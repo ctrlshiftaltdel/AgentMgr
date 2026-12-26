@@ -79,8 +79,8 @@ MCP_HEADERS = {
 
 
 class _FakeClock:
-    def __init__(self, start: float = 1_750_000_000.0) -> None:
-        self.now = start
+    def __init__(self, start: float | None = None) -> None:
+        self.now = datetime.now(UTC).timestamp() if start is None else start
 
     def __call__(self) -> float:
         return self.now
