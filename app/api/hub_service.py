@@ -45,12 +45,13 @@ from app.api.hub_mcp import (
     resolve_callable_hub_capability,
 )
 from app.dispatch.contracts import (
-    TEST_DOUBLE_EVIDENCE_PREFIX,
+    LIVE_ACCEPTANCE_OUTCOMES,
     ConnectorOutcomeCategory,
     EvidenceProvenance,
     InProcessAdapterContext,
     InProcessAdapterExecutionError,
     SideEffectDisposition,
+    normalize_evidence_ref,
 )
 from app.dispatch.registry import (
     ConnectorRegistry,
@@ -119,7 +120,10 @@ HUB_TEST_DOUBLE_EVIDENCE_REF = "evidence:test_double:hub:in_process:verified"
 _ALLOWED_SOURCES: frozenset[str] = frozenset({"hub_api", "hub_mcp"})
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(token|secret|passw|pwd|credential|auth|cookie|session|signature|"
-    r"verifier|private|csrf|plan_state|(?:^|[_-])keys?(?:$|[_-]))"
+    r"verifier|private|csrf|plan_state|bearer|apikey|"
+    r"(?:^|[_-])(?:api|access|secret|private|signing|encryption|client|"
+    r"session|auth|master|ssh|pem)[_-]?keys?(?:$|[_-])|"
+    r"^keys?$)"
 )
 _RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset(
     {
@@ -1394,13 +1398,16 @@ def execute_hub_task(
     adapter_spec = effective_registry.get(
         svc_row.internal_adapter_id, svc_row.internal_adapter_version
     )
-    is_test_double = bool(adapter_spec.is_test_double) if adapter_spec is not None else False
-    evidence_provenance = (
-        adapter_spec.evidence_provenance.value
-        if adapter_spec is not None
-        else EvidenceProvenance.INTERNAL_PRODUCTION.value
-    )
-    live_acceptance_eligible = not is_test_double
+    if adapter_spec is None:
+        raise ApiError(
+            403,
+            "internal_adapter_unregistered",
+            "internal adapter is not registered",
+        )
+    registered_provenance = adapter_spec.evidence_provenance
+    is_test_double = bool(adapter_spec.is_test_double)
+    evidence_provenance = registered_provenance.value
+    live_acceptance_eligible_on_success = not is_test_double
     running_evidence_ref = (
         "evidence:test_double:hub:in_process:running"
         if is_test_double
@@ -1477,7 +1484,7 @@ def execute_hub_task(
         **dict(task.result or {}),
         "evidence_provenance": evidence_provenance,
         "is_test_double": is_test_double,
-        "live_acceptance_eligible": live_acceptance_eligible,
+        "live_acceptance_eligible": False,
     }
     session.flush()
 
@@ -1495,27 +1502,22 @@ def execute_hub_task(
     )
 
     def _normalize_ref(raw_ref: str) -> str:
-        if is_test_double and not raw_ref.startswith(TEST_DOUBLE_EVIDENCE_PREFIX):
-            suffix = (
-                raw_ref[len("evidence:") :]
-                if raw_ref.startswith("evidence:")
-                else raw_ref
-            )
-            return f"{TEST_DOUBLE_EVIDENCE_PREFIX}{suffix}"
-        return raw_ref
+        return normalize_evidence_ref(raw_ref, provenance=registered_provenance)
 
+    normalized_exec_evidence: list[str] = []
     try:
         with session.begin_nested():
-            exec_result = effective_registry.invoke(
+            executed_spec, exec_result = effective_registry.invoke_with_spec(
                 session,
                 adapter_id=svc_row.internal_adapter_id,
                 version=svc_row.internal_adapter_version,
                 context=adapter_ctx,
+                expected_provenance=registered_provenance,
             )
             if (
                 exec_result.evidence_provenance is not None
-                and adapter_spec is not None
-                and exec_result.evidence_provenance is not adapter_spec.evidence_provenance
+                and exec_result.evidence_provenance
+                is not executed_spec.evidence_provenance
             ):
                 raise InProcessAdapterExecutionError(
                     "evidence_provenance_spoofing_blocked",
@@ -1523,7 +1525,29 @@ def execute_hub_task(
                     outcome_category=ConnectorOutcomeCategory.FAILED,
                     side_effect_disposition=SideEffectDisposition.NONE,
                 )
-            if exec_result.outcome_category is ConnectorOutcomeCategory.UNKNOWN:
+            if exec_result.outcome_category is ConnectorOutcomeCategory.FAILED:
+                raise InProcessAdapterExecutionError(
+                    exec_result.reason_code or "adapter_returned_failed",
+                    "adapter returned a failed execution outcome",
+                    outcome_category=ConnectorOutcomeCategory.FAILED,
+                    side_effect_disposition=exec_result.side_effect_disposition,
+                    evidence_refs=tuple(exec_result.evidence_refs),
+                )
+            if exec_result.outcome_category is ConnectorOutcomeCategory.ACCEPTED:
+                accepted_disposition = (
+                    exec_result.side_effect_disposition
+                    if exec_result.side_effect_disposition
+                    is not SideEffectDisposition.NONE
+                    else SideEffectDisposition.UNKNOWN
+                )
+                raise InProcessAdapterExecutionError(
+                    exec_result.reason_code or "adapter_accepted_unverified",
+                    "adapter returned ACCEPTED without synchronous completion verification",
+                    outcome_category=ConnectorOutcomeCategory.UNKNOWN,
+                    side_effect_disposition=accepted_disposition,
+                    evidence_refs=tuple(exec_result.evidence_refs),
+                )
+            if exec_result.outcome_category not in LIVE_ACCEPTANCE_OUTCOMES:
                 raise InProcessAdapterExecutionError(
                     exec_result.reason_code or "adapter_outcome_unknown",
                     "adapter reported an unknown execution outcome",
@@ -1531,6 +1555,17 @@ def execute_hub_task(
                     side_effect_disposition=exec_result.side_effect_disposition,
                     evidence_refs=tuple(exec_result.evidence_refs),
                 )
+            try:
+                normalized_exec_evidence = [
+                    _normalize_ref(r) for r in exec_result.evidence_refs
+                ]
+            except ValueError as exc:
+                raise InProcessAdapterExecutionError(
+                    "evidence_provenance_spoofing_blocked",
+                    f"adapter returned invalid evidence_ref: {exc}",
+                    outcome_category=ConnectorOutcomeCategory.FAILED,
+                    side_effect_disposition=SideEffectDisposition.NONE,
+                ) from exc
     except (InProcessAdapterExecutionError, LookupError) as exc:
         err_code = (
             exc.code
@@ -1542,22 +1577,42 @@ def execute_hub_task(
             if isinstance(exc, InProcessAdapterExecutionError)
             else str(exc)
         )
-        is_unknown = (
-            isinstance(exc, InProcessAdapterExecutionError)
-            and exc.outcome_category is ConnectorOutcomeCategory.UNKNOWN
+        err_outcome = (
+            exc.outcome_category
+            if isinstance(exc, InProcessAdapterExecutionError)
+            else ConnectorOutcomeCategory.FAILED
+        )
+        err_disposition = (
+            exc.side_effect_disposition
+            if isinstance(exc, InProcessAdapterExecutionError)
+            else SideEffectDisposition.NONE
         )
         raw_err_refs = (
             tuple(exc.evidence_refs)
             if isinstance(exc, InProcessAdapterExecutionError) and exc.evidence_refs
             else (failed_evidence_ref,)
         )
-        err_evidence_refs = tuple(_normalize_ref(r) for r in raw_err_refs)
-        if is_unknown:
-            disposition = (
-                exc.side_effect_disposition.value
-                if isinstance(exc, InProcessAdapterExecutionError)
-                else SideEffectDisposition.UNKNOWN.value
-            )
+        try:
+            err_evidence_refs = tuple(_normalize_ref(r) for r in raw_err_refs)
+        except ValueError:
+            err_evidence_refs = (failed_evidence_ref,)
+
+        # Never mark side_effects_reconciled=True or release the writer lock as
+        # failed_no_side_effects unless we have an explicit FAILED + NONE proof.
+        must_hold_writer = (
+            err_outcome is not ConnectorOutcomeCategory.FAILED
+            or err_disposition is not SideEffectDisposition.NONE
+        )
+        task.result = {
+            **dict(task.result or {}),
+            "outcome_category": err_outcome.value,
+            "side_effect_disposition": err_disposition.value,
+            "evidence_provenance": evidence_provenance,
+            "is_test_double": is_test_double,
+            "live_acceptance_eligible": False,
+        }
+        session.flush()
+        if must_hold_writer:
             task = record_attempt_result(
                 session,
                 task_id=task.task_id,
@@ -1572,15 +1627,6 @@ def execute_hub_task(
                 reason=err_msg,
                 now=current_time,
             )
-            task.result = {
-                **dict(task.result or {}),
-                "outcome_category": ConnectorOutcomeCategory.UNKNOWN.value,
-                "side_effect_disposition": disposition,
-                "evidence_provenance": evidence_provenance,
-                "is_test_double": is_test_double,
-                "live_acceptance_eligible": live_acceptance_eligible,
-            }
-            session.flush()
             task_worker.release_lease(
                 session,
                 task_id=task.task_id,
@@ -1634,10 +1680,7 @@ def execute_hub_task(
         )
 
     all_evidence = tuple(
-        dict.fromkeys(
-            [_normalize_ref(r) for r in exec_result.evidence_refs]
-            + [verified_evidence_ref]
-        )
+        dict.fromkeys(normalized_exec_evidence + [verified_evidence_ref])
     )
     try:
         task = record_attempt_result(
@@ -1664,7 +1707,7 @@ def execute_hub_task(
         )
         merged_result["evidence_provenance"] = evidence_provenance
         merged_result["is_test_double"] = is_test_double
-        merged_result["live_acceptance_eligible"] = live_acceptance_eligible
+        merged_result["live_acceptance_eligible"] = live_acceptance_eligible_on_success
         if exec_result.business_resource_ref is not None:
             merged_result["business_resource_ref"] = exec_result.business_resource_ref
         task.result = merged_result

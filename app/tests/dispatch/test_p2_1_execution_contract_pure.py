@@ -34,9 +34,13 @@ from app.dispatch.assembly import (
     assemble_finance_test_double,
 )
 from app.dispatch.contracts import (
+    EVIDENCE_REF_MAX_LEN,
     TEST_DOUBLE_EVIDENCE_PREFIX,
     InProcessAdapterContext,
     InProcessAdapterExecutionError,
+    InProcessAdapterSpec,
+    InProcessExecutionResult,
+    normalize_evidence_ref,
     sanitize_evidence_payload,
 )
 from app.dispatch.fakes import (
@@ -53,6 +57,7 @@ from app.tasks.connectors.nextcloud import (
     B2_EXECUTION_MODE,
     B2_VERIFIER_ID,
     B2_VERIFIER_VERSION,
+    PLAN_CHANGED_CODE,
     B2ConnectorConfig,
     ConnectorOutcome,
     build_write_call_plan,
@@ -247,16 +252,159 @@ def test_execution_result_blocks_mixed_provenance_and_sanitizes_output() -> None
     assert audit["live_acceptance_eligible"] is False
 
 
-def test_sanitize_evidence_payload_nested() -> None:
+def test_sanitize_evidence_payload_nested_preserves_business_keys_and_strips_secrets() -> None:
     cleaned = sanitize_evidence_payload(
         {
             "safe": "ok",
+            "operation_key": "op_123",
+            "service_key": "fake_finance",
+            "idempotency_key": "idem_456",
             "password": "p",
             "api_key": "k",
+            "access_key": "ak",
+            "secret_key": "sk",
+            "private_key": "pk",
+            "key": "raw_secret",
             "items": [{"authorization": "Bearer x", "amount": "10.00"}],
         }
     )
-    assert cleaned == {"safe": "ok", "items": [{"amount": "10.00"}]}
+    assert cleaned == {
+        "safe": "ok",
+        "operation_key": "op_123",
+        "service_key": "fake_finance",
+        "idempotency_key": "idem_456",
+        "items": [{"amount": "10.00"}],
+    }
+
+
+def test_normalize_evidence_ref_validation_and_truncation() -> None:
+    with pytest.raises(ValueError, match="non-empty identifier"):
+        normalize_evidence_ref(
+            TEST_DOUBLE_EVIDENCE_PREFIX,
+            provenance=EvidenceProvenance.TEST_DOUBLE,
+        )
+    for prov in (EvidenceProvenance.REAL_UPSTREAM, EvidenceProvenance.INTERNAL_PRODUCTION):
+        with pytest.raises(ValueError, match="evidence:test_double:"):
+            normalize_evidence_ref(
+                "EVIDENCE:TEST_DOUBLE:spoofed",
+                provenance=prov,
+            )
+    long_raw = "evidence:test_double:" + ("x" * 200)
+    norm1 = normalize_evidence_ref(long_raw, provenance=EvidenceProvenance.TEST_DOUBLE)
+    norm2 = normalize_evidence_ref(long_raw, provenance=EvidenceProvenance.TEST_DOUBLE)
+    assert norm1 == norm2
+    assert len(norm1) <= EVIDENCE_REF_MAX_LEN
+    assert norm1.startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
+
+
+def test_execution_result_live_eligibility_and_immutability() -> None:
+    real_ev = SanitizedEvidence(
+        evidence_ref="evidence:nextcloud:call_imm_1",
+        provenance=EvidenceProvenance.REAL_UPSTREAM,
+        is_test_double=False,
+        live_acceptance_eligible=True,
+        source_adapter_id="external.nextcloud",
+        source_adapter_version="1.0.0",
+        summary={"nested": {"a": 1}, "items": [{"b": 2}]},
+    )
+    with pytest.raises(TypeError):
+        real_ev.summary["nested"]["a"] = 999  # type: ignore[index]
+    assert isinstance(real_ev.summary["items"], tuple)
+    assert real_ev.to_audit_dict()["summary"] == {"nested": {"a": 1}, "items": [{"b": 2}]}
+
+    with pytest.raises(ValueError, match="at least one evidence entry"):
+        ConnectorExecutionResult(
+            call_id="call_empty_ev",
+            outcome_category=ConnectorOutcomeCategory.VERIFIED,
+            reason_code="ok",
+            side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_provenance=EvidenceProvenance.REAL_UPSTREAM,
+            is_test_double=False,
+            live_acceptance_eligible=True,
+            tool_contract_id="nextcloud.files.read",
+            tool_contract_version="1.0.0",
+            tool_contract_hash=VALID_HASH,
+            driver_kind="mcp_streamable_http",
+            evidence=(),
+        )
+
+    for bad_cat in (
+        ConnectorOutcomeCategory.FAILED,
+        ConnectorOutcomeCategory.UNKNOWN,
+        ConnectorOutcomeCategory.ACCEPTED,
+    ):
+        with pytest.raises(ValueError, match="VERIFIED or REPORTED_SUCCESS"):
+            ConnectorExecutionResult(
+                call_id="call_bad_cat",
+                outcome_category=bad_cat,
+                reason_code="err",
+                side_effect_disposition=SideEffectDisposition.NONE,
+                evidence_provenance=EvidenceProvenance.REAL_UPSTREAM,
+                is_test_double=False,
+                live_acceptance_eligible=True,
+                tool_contract_id="nextcloud.files.read",
+                tool_contract_version="1.0.0",
+                tool_contract_hash=VALID_HASH,
+                driver_kind="mcp_streamable_http",
+                evidence=(real_ev,),
+            )
+
+    failed_real = ConnectorExecutionResult(
+        call_id="call_fail_real",
+        outcome_category=ConnectorOutcomeCategory.FAILED,
+        reason_code="upstream_502",
+        side_effect_disposition=SideEffectDisposition.UNKNOWN,
+        evidence_provenance=EvidenceProvenance.REAL_UPSTREAM,
+        is_test_double=False,
+        live_acceptance_eligible=False,
+        tool_contract_id="nextcloud.files.write",
+        tool_contract_version="1.0.0",
+        tool_contract_hash=VALID_HASH,
+        driver_kind="mcp_streamable_http",
+        evidence=(real_ev,),
+        output={"nested": {"k": "v"}},
+    )
+    assert is_live_acceptance_evidence(failed_real) is False
+    with pytest.raises(TypeError):
+        failed_real.output["nested"]["k"] = "mutated"  # type: ignore[index]
+
+
+def test_registry_invoke_with_spec_blocks_provenance_mismatch() -> None:
+    reg = ConnectorRegistry()
+    spec = InProcessAdapterSpec(
+        adapter_id="fake.prov_check",
+        version="1.0.0",
+        operations=frozenset({"voucher_draft.create"}),
+        evidence_provenance=EvidenceProvenance.TEST_DOUBLE,
+    )
+    reg.register(
+        spec,
+        handler=lambda _s, _c: InProcessExecutionResult(
+            result_ref="res_1",
+            evidence_refs=("evidence:test_double:fake.prov_check:1",),
+            business_state="draft",
+            output={},
+            evidence_provenance=EvidenceProvenance.TEST_DOUBLE,
+        ),
+    )
+    returned_spec, res = reg.invoke_with_spec(
+        None,  # type: ignore[arg-type]
+        adapter_id=spec.adapter_id,
+        version=spec.version,
+        context=_ctx(),
+        expected_provenance=EvidenceProvenance.TEST_DOUBLE,
+    )
+    assert returned_spec is spec
+    assert res.result_ref == "res_1"
+
+    with pytest.raises(LookupError, match="provenance drifted"):
+        reg.invoke_with_spec(
+            None,  # type: ignore[arg-type]
+            adapter_id=spec.adapter_id,
+            version=spec.version,
+            context=_ctx(),
+            expected_provenance=EvidenceProvenance.REAL_UPSTREAM,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -428,7 +576,7 @@ def test_fake_finance_business_rejection_timeout_unknown_and_timeout_after_write
     )
     assert fake_rej.list_drafts() == ()
 
-    # Validation rejections: float/bool amount, over-limit, invalid currency
+    # Validation rejections: float/bool/over-precision/huge/non-finite amount, over-limit, invalid currency/payee
     fake_norm = FakeFinanceAdapter(max_amount=Decimal("100.00"))
     for bad_payload, expected_code in (
         (
@@ -440,11 +588,35 @@ def test_fake_finance_business_rejection_timeout_unknown_and_timeout_after_write
             "invalid_input",
         ),
         (
+            {"invoice_ref": "INV-1", "currency": "CNY", "amount": "0.001"},
+            "invalid_input",
+        ),
+        (
+            {"invoice_ref": "INV-1", "currency": "CNY", "amount": "10.005"},
+            "invalid_input",
+        ),
+        (
+            {"invoice_ref": "INV-1", "currency": "CNY", "amount": "1e100"},
+            "amount_exceeds_limit",
+        ),
+        (
+            {"invoice_ref": "INV-1", "currency": "CNY", "amount": "NaN"},
+            "invalid_input",
+        ),
+        (
+            {"invoice_ref": "INV-1", "currency": "CNY", "amount": "Infinity"},
+            "invalid_input",
+        ),
+        (
             {"invoice_ref": "INV-1", "currency": "CNY", "amount": "150.00"},
             "amount_exceeds_limit",
         ),
         (
             {"invoice_ref": "INV-1", "currency": "cn", "amount": "10.00"},
+            "invalid_input",
+        ),
+        (
+            {"invoice_ref": "INV-1", "currency": "CNY", "amount": "10.00", "payee": 123},
             "invalid_input",
         ),
     ):
@@ -453,6 +625,88 @@ def test_fake_finance_business_rejection_timeout_unknown_and_timeout_after_write
         assert exc.value.code == expected_code
         assert exc.value.outcome_category is ConnectorOutcomeCategory.FAILED
         assert exc.value.side_effect_disposition is SideEffectDisposition.NONE
+        assert all(
+            r.startswith(TEST_DOUBLE_EVIDENCE_PREFIX) for r in exc.value.evidence_refs
+        )
+
+    # Fingerprint hardening: newline boundary & invoice_file_id changes trigger conflict
+    fake_fp = FakeFinanceAdapter()
+    d1 = fake_fp(
+        None,  # type: ignore[arg-type]
+        _ctx(
+            operation_key="op_fp_1",
+            payload={
+                "invoice_ref": "INV-FP",
+                "invoice_file_id": "file_1",
+                "currency": "CNY",
+                "amount": "10.00",
+                "payee": "a\nb",
+                "memo": "c",
+            },
+        ),
+    )
+    with pytest.raises(InProcessAdapterExecutionError) as nl_conflict:
+        fake_fp(
+            None,  # type: ignore[arg-type]
+            _ctx(
+                operation_key="op_fp_1",
+                payload={
+                    "invoice_ref": "INV-FP",
+                    "invoice_file_id": "file_1",
+                    "currency": "CNY",
+                    "amount": "10.00",
+                    "payee": "a",
+                    "memo": "b\nc",
+                },
+            ),
+        )
+    assert nl_conflict.value.code == "idempotency_content_conflict"
+
+    with pytest.raises(InProcessAdapterExecutionError) as file_conflict:
+        fake_fp(
+            None,  # type: ignore[arg-type]
+            _ctx(
+                operation_key="op_fp_1",
+                payload={
+                    "invoice_ref": "INV-FP",
+                    "invoice_file_id": "file_2",
+                    "currency": "CNY",
+                    "amount": "10.00",
+                    "payee": "a\nb",
+                    "memo": "c",
+                },
+            ),
+        )
+    assert file_conflict.value.code == "idempotency_content_conflict"
+
+    # Read lookup validation: non-str draft_id & conflicting draft_id + operation_key
+    d2 = fake_fp(
+        None,  # type: ignore[arg-type]
+        _ctx(
+            operation_key="op_fp_2",
+            payload={"invoice_ref": "INV-FP-2", "currency": "CNY", "amount": "20.00"},
+        ),
+    )
+    with pytest.raises(InProcessAdapterExecutionError) as bad_read:
+        fake_fp(
+            None,  # type: ignore[arg-type]
+            _ctx(operation="voucher_draft.read", payload={"draft_id": 12345}),
+        )
+    assert bad_read.value.code == "invalid_input"
+
+    with pytest.raises(InProcessAdapterExecutionError) as conflict_read:
+        fake_fp(
+            None,  # type: ignore[arg-type]
+            _ctx(
+                operation="voucher_draft.read",
+                payload={
+                    "draft_id": d1.output["draft_id"],
+                    "operation_key": "op_fp_2",
+                },
+            ),
+        )
+    assert conflict_read.value.code == "lookup_conflict"
+    assert d2.output["draft_id"] != d1.output["draft_id"]
 
     # Timeout scenario
     fake_to = FakeFinanceAdapter(default_scenario=FakeFinanceScenario.TIMEOUT)
@@ -576,7 +830,7 @@ def test_nextcloud_b2_baseline_constants_and_real_upstream_projection() -> None:
     assert projected_timeout.evidence_provenance is EvidenceProvenance.REAL_UPSTREAM
     assert projected_timeout.is_test_double is False
 
-    # Tool error / jsonrpc_error / failed -> FAILED with NONE side-effect disposition
+    # Tool error / jsonrpc_error / failed on read-only -> FAILED with NONE disposition
     for kind, err in (
         ("tool_error", "upstream_tool_error"),
         ("jsonrpc_error", "upstream_jsonrpc_error"),
@@ -595,11 +849,55 @@ def test_nextcloud_b2_baseline_constants_and_real_upstream_projection() -> None:
             tool_contract_id="nextcloud.files.read",
             tool_contract_version="1.0.0",
             tool_contract_hash=VALID_HASH,
+            read_only=True,
         )
         assert proj.outcome_category is ConnectorOutcomeCategory.FAILED
         assert proj.reason_code == err
         assert proj.side_effect_disposition is SideEffectDisposition.NONE
         assert proj.evidence_provenance is EvidenceProvenance.REAL_UPSTREAM
+        assert proj.live_acceptance_eligible is False
+
+    # Non-read-only write failure defaults to SideEffectDisposition.UNKNOWN unless PLAN_CHANGED_CODE
+    write_err_502 = ConnectorOutcome(
+        kind="failed",
+        error_code="upstream_502",
+        outcome=None,
+        task_id="task_nc_4",
+        task_state="failed",
+        call_id="custom_call_id_without_prefix",
+    )
+    proj_write_502 = connector_outcome_to_execution_result(
+        write_err_502,
+        tool_contract_id="nextcloud.files.write",
+        tool_contract_version="1.0.0",
+        tool_contract_hash=VALID_HASH,
+        read_only=False,
+        result_ref="res_explicit_ref",
+    )
+    assert proj_write_502.outcome_category is ConnectorOutcomeCategory.FAILED
+    assert proj_write_502.side_effect_disposition is SideEffectDisposition.UNKNOWN
+    assert proj_write_502.live_acceptance_eligible is False
+    assert proj_write_502.result_ref == "res_explicit_ref"
+
+    write_err_plan = ConnectorOutcome(
+        kind="tool_error",
+        error_code=PLAN_CHANGED_CODE,
+        outcome=None,
+        task_id="task_nc_5",
+        task_state="failed",
+        call_id="custom_call_id_without_prefix",
+    )
+    proj_write_plan = connector_outcome_to_execution_result(
+        write_err_plan,
+        tool_contract_id="nextcloud.files.write",
+        tool_contract_version="1.0.0",
+        tool_contract_hash=VALID_HASH,
+        read_only=False,
+    )
+    assert proj_write_plan.outcome_category is ConnectorOutcomeCategory.FAILED
+    assert proj_write_plan.side_effect_disposition is SideEffectDisposition.NONE
+    assert proj_write_plan.result_ref is None
+    assert proj_write_plan.evidence_refs == ("evidence:nextcloud:stop:custom_call_id_without_prefix",)
 
 
 # ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ import threading
 from sqlalchemy.orm import Session
 
 from app.dispatch.contracts import (
+    EvidenceProvenance,
     InProcessAdapterContext,
     InProcessAdapterHandler,
     InProcessAdapterSpec,
@@ -106,6 +107,38 @@ class ConnectorRegistry:
             spec = self._specs.get((adapter_id, version))
             return spec is not None and spec.is_test_double
 
+    def invoke_with_spec(
+        self,
+        session: Session,
+        *,
+        adapter_id: str,
+        version: str,
+        context: InProcessAdapterContext,
+        expected_provenance: EvidenceProvenance | None = None,
+    ) -> tuple[InProcessAdapterSpec, InProcessExecutionResult]:
+        """Atomically resolve spec + handler under lock, verify provenance, and invoke."""
+        with self._lock:
+            spec = self._specs.get((adapter_id, version))
+            handler = self._handlers.get((adapter_id, version))
+        if spec is None:
+            raise LookupError(f"internal adapter not registered: {adapter_id}@{version}")
+        if (
+            expected_provenance is not None
+            and spec.evidence_provenance is not expected_provenance
+        ):
+            raise LookupError(
+                f"internal adapter provenance drifted: {adapter_id}@{version}"
+            )
+        if context.operation not in spec.operations:
+            raise LookupError(
+                f"internal operation not declared: {adapter_id}@{version}:{context.operation}"
+            )
+        if handler is None:
+            raise LookupError(
+                f"internal adapter has no executable handler: {adapter_id}@{version}"
+            )
+        return spec, handler(session, context)
+
     def invoke(
         self,
         session: Session,
@@ -115,20 +148,13 @@ class ConnectorRegistry:
         context: InProcessAdapterContext,
     ) -> InProcessExecutionResult:
         """Invoke a pre-registered in-process adapter operation fail-closed."""
-        with self._lock:
-            spec = self._specs.get((adapter_id, version))
-            handler = self._handlers.get((adapter_id, version))
-        if spec is None:
-            raise LookupError(f"internal adapter not registered: {adapter_id}@{version}")
-        if context.operation not in spec.operations:
-            raise LookupError(
-                f"internal operation not declared: {adapter_id}@{version}:{context.operation}"
-            )
-        if handler is None:
-            raise LookupError(
-                f"internal adapter has no executable handler: {adapter_id}@{version}"
-            )
-        return handler(session, context)
+        _spec, result = self.invoke_with_spec(
+            session,
+            adapter_id=adapter_id,
+            version=version,
+            context=context,
+        )
+        return result
 
     def list_specs(self) -> tuple[InProcessAdapterSpec, ...]:
         """Return all registered specs in deterministic sorted order."""

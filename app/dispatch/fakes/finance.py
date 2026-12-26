@@ -29,11 +29,12 @@ Hard safety invariant:
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import Enum
 from typing import Any
 
@@ -133,38 +134,107 @@ class FakeFinanceDraft:
         }
 
 
-def _parse_amount(value: Any) -> Decimal:
+def _parse_amount(
+    value: Any, *, max_amount: Decimal, call_id: str
+) -> Decimal:
+    err_ref = (_double_evidence_ref("voucher_draft.create", f"amount_{call_id}"),)
     if isinstance(value, (bool, float)):
         raise FakeFinanceError(
             "invalid_input",
             "amount must be a fixed-precision decimal string or integer",
             outcome_category=ConnectorOutcomeCategory.FAILED,
             side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_refs=err_ref,
         )
     try:
-        dec = Decimal(str(value).strip()) if isinstance(value, str) else Decimal(value)
+        dec = Decimal(value.strip()) if isinstance(value, str) else Decimal(value)
     except (InvalidOperation, ValueError, TypeError) as exc:
         raise FakeFinanceError(
             "invalid_input",
             "amount is not a valid decimal",
             outcome_category=ConnectorOutcomeCategory.FAILED,
             side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_refs=err_ref,
         ) from exc
-    if not dec.is_finite() or dec <= Decimal("0"):
+    if not dec.is_finite():
+        raise FakeFinanceError(
+            "invalid_input",
+            "amount must be a finite decimal",
+            outcome_category=ConnectorOutcomeCategory.FAILED,
+            side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_refs=err_ref,
+        )
+    if dec <= Decimal("0"):
         raise FakeFinanceError(
             "business_rejected",
             "amount must be strictly positive",
             outcome_category=ConnectorOutcomeCategory.FAILED,
             side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_refs=err_ref,
         )
-    return dec.quantize(Decimal("0.01"))
+    if dec > max_amount:
+        raise FakeFinanceError(
+            "amount_exceeds_limit",
+            "voucher draft amount exceeds test double ceiling",
+            outcome_category=ConnectorOutcomeCategory.FAILED,
+            side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_refs=(
+                _double_evidence_ref("voucher_draft.create", f"limit_{call_id}"),
+            ),
+        )
+    exp = dec.normalize().as_tuple().exponent
+    if isinstance(exp, int) and exp < -2:
+        raise FakeFinanceError(
+            "invalid_input",
+            "amount must have at most 2 decimal places",
+            outcome_category=ConnectorOutcomeCategory.FAILED,
+            side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_refs=err_ref,
+        )
+    try:
+        quantized = dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise FakeFinanceError(
+            "invalid_input",
+            "amount is out of supported decimal precision range",
+            outcome_category=ConnectorOutcomeCategory.FAILED,
+            side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_refs=err_ref,
+        ) from exc
+    if quantized <= Decimal("0"):
+        raise FakeFinanceError(
+            "business_rejected",
+            "amount must be strictly positive",
+            outcome_category=ConnectorOutcomeCategory.FAILED,
+            side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_refs=err_ref,
+        )
+    return quantized
 
 
 def _content_fingerprint(
-    *, invoice_ref: str, amount: str, currency: str, payee: str, memo: str
+    *,
+    invoice_ref: str,
+    invoice_file_id: str | None,
+    amount: str,
+    currency: str,
+    payee: str,
+    memo: str,
 ) -> str:
-    material = f"{invoice_ref}\n{amount}\n{currency}\n{payee}\n{memo}"
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+    canonical = json.dumps(
+        {
+            "invoice_ref": invoice_ref,
+            "invoice_file_id": invoice_file_id,
+            "amount": amount,
+            "currency": currency,
+            "payee": payee,
+            "memo": memo,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _double_evidence_ref(operation: str, identifier: str) -> str:
@@ -323,7 +393,30 @@ class FakeFinanceAdapter:
                 ),
             )
 
-        invoice_ref_raw = payload.get("invoice_ref") or payload.get("invoice_file_id")
+        raw_invoice_ref = payload.get("invoice_ref")
+        raw_invoice_file_id = payload.get("invoice_file_id")
+        if raw_invoice_ref is not None and (not isinstance(raw_invoice_ref, str) or not raw_invoice_ref.strip()):
+            raise FakeFinanceError(
+                "invalid_input",
+                "invoice_ref must be a non-empty string",
+                outcome_category=ConnectorOutcomeCategory.FAILED,
+                side_effect_disposition=SideEffectDisposition.NONE,
+                evidence_refs=(
+                    _double_evidence_ref("voucher_draft.create", f"invalid_{context.call_id}"),
+                ),
+            )
+        if raw_invoice_file_id is not None and (not isinstance(raw_invoice_file_id, str) or not raw_invoice_file_id.strip()):
+            raise FakeFinanceError(
+                "invalid_input",
+                "invoice_file_id must be a non-empty string",
+                outcome_category=ConnectorOutcomeCategory.FAILED,
+                side_effect_disposition=SideEffectDisposition.NONE,
+                evidence_refs=(
+                    _double_evidence_ref("voucher_draft.create", f"invalid_{context.call_id}"),
+                ),
+            )
+        invoice_file_id = raw_invoice_file_id.strip() if isinstance(raw_invoice_file_id, str) else None
+        invoice_ref_raw = raw_invoice_ref or raw_invoice_file_id
         if not isinstance(invoice_ref_raw, str) or not invoice_ref_raw.strip():
             raise FakeFinanceError(
                 "invalid_input",
@@ -351,22 +444,39 @@ class FakeFinanceAdapter:
             )
         currency = raw_currency.strip()
 
-        amount = _parse_amount(payload.get("amount"))
-        if amount > self._max_amount:
+        amount = _parse_amount(
+            payload.get("amount"),
+            max_amount=self._max_amount,
+            call_id=context.call_id,
+        )
+
+        raw_payee = payload.get("payee")
+        if raw_payee is not None and not isinstance(raw_payee, str):
             raise FakeFinanceError(
-                "amount_exceeds_limit",
-                "voucher draft amount exceeds test double ceiling",
+                "invalid_input",
+                "payee must be a string",
                 outcome_category=ConnectorOutcomeCategory.FAILED,
                 side_effect_disposition=SideEffectDisposition.NONE,
                 evidence_refs=(
-                    _double_evidence_ref("voucher_draft.create", f"limit_{context.call_id}"),
+                    _double_evidence_ref("voucher_draft.create", f"invalid_{context.call_id}"),
                 ),
             )
-
-        payee = str(payload.get("payee") or "default_payee").strip()
-        memo = str(payload.get("memo") or "").strip()
+        raw_memo = payload.get("memo")
+        if raw_memo is not None and not isinstance(raw_memo, str):
+            raise FakeFinanceError(
+                "invalid_input",
+                "memo must be a string",
+                outcome_category=ConnectorOutcomeCategory.FAILED,
+                side_effect_disposition=SideEffectDisposition.NONE,
+                evidence_refs=(
+                    _double_evidence_ref("voucher_draft.create", f"invalid_{context.call_id}"),
+                ),
+            )
+        payee = (raw_payee.strip() if isinstance(raw_payee, str) and raw_payee.strip() else "default_payee")
+        memo = (raw_memo.strip() if isinstance(raw_memo, str) else "")
         fingerprint = _content_fingerprint(
             invoice_ref=invoice_ref,
+            invoice_file_id=invoice_file_id,
             amount=str(amount),
             currency=currency,
             payee=payee,
@@ -462,13 +572,48 @@ class FakeFinanceAdapter:
                 ),
             )
 
-        draft_id = payload.get("draft_id")
-        op_key = payload.get("operation_key") or context.operation_key
+        raw_draft_id = payload.get("draft_id")
+        if raw_draft_id is not None and (not isinstance(raw_draft_id, str) or not raw_draft_id.strip()):
+            raise FakeFinanceError(
+                "invalid_input",
+                "draft_id must be a non-empty string",
+                outcome_category=ConnectorOutcomeCategory.FAILED,
+                side_effect_disposition=SideEffectDisposition.NONE,
+                evidence_refs=(
+                    _double_evidence_ref("voucher_draft.read", f"invalid_{context.call_id}"),
+                ),
+            )
+        raw_op_key = payload.get("operation_key")
+        if raw_op_key is not None and (not isinstance(raw_op_key, str) or not raw_op_key.strip()):
+            raise FakeFinanceError(
+                "invalid_input",
+                "operation_key must be a non-empty string",
+                outcome_category=ConnectorOutcomeCategory.FAILED,
+                side_effect_disposition=SideEffectDisposition.NONE,
+                evidence_refs=(
+                    _double_evidence_ref("voucher_draft.read", f"invalid_{context.call_id}"),
+                ),
+            )
+        draft_id = raw_draft_id.strip() if isinstance(raw_draft_id, str) else None
+        explicit_op_key = raw_op_key.strip() if isinstance(raw_op_key, str) else None
+        fallback_op_key = context.operation_key.strip() if isinstance(context.operation_key, str) and context.operation_key.strip() else None
         draft: FakeFinanceDraft | None = None
-        if isinstance(draft_id, str) and draft_id.strip():
-            draft = self._drafts_by_id.get((context.company_id, draft_id.strip()))
-        elif isinstance(op_key, str) and op_key.strip():
-            draft = self._drafts_by_op.get((context.company_id, op_key.strip()))
+        if draft_id is not None:
+            draft = self._drafts_by_id.get((context.company_id, draft_id))
+            if draft is not None and explicit_op_key is not None and draft.operation_key != explicit_op_key:
+                raise FakeFinanceError(
+                    "lookup_conflict",
+                    "draft_id and operation_key refer to different voucher drafts",
+                    outcome_category=ConnectorOutcomeCategory.FAILED,
+                    side_effect_disposition=SideEffectDisposition.NONE,
+                    evidence_refs=(
+                        _double_evidence_ref("voucher_draft.read", f"conflict_{context.call_id}"),
+                    ),
+                )
+        elif explicit_op_key is not None:
+            draft = self._drafts_by_op.get((context.company_id, explicit_op_key))
+        elif fallback_op_key is not None:
+            draft = self._drafts_by_op.get((context.company_id, fallback_op_key))
         else:
             raise FakeFinanceError(
                 "invalid_input",

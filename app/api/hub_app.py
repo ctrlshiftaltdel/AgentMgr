@@ -237,6 +237,7 @@ def create_hub_app(
             session_factory=session_factory,
             security_config=config,
             service=decision_service,
+            registry=registry,
         )
     )
 

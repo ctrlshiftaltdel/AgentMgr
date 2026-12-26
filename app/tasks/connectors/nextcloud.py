@@ -2406,13 +2406,14 @@ def connector_outcome_to_execution_result(
     read_only: bool = True,
     operation_key: str | None = None,
     evidence_ref: str | None = None,
+    result_ref: str | None = None,
 ) -> ConnectorExecutionResult:
     """Project an existing Nextcloud B2 :class:`ConnectorOutcome` into the P2-1 contract.
 
     Pure, side-effect-free view that reuses the B2 baseline verbatim while
     tagging evidence as ``EvidenceProvenance.REAL_UPSTREAM``
-    (``is_test_double=False``, ``live_acceptance_eligible=True``) so real
-    Nextcloud evidence remains strictly separated from test-double evidence.
+    (``is_test_double=False``) so real Nextcloud evidence remains strictly
+    separated from test-double evidence.
     """
     effective_config = config if config is not None else B2ConnectorConfig()
     if outcome.kind == "completed":
@@ -2429,7 +2430,12 @@ def connector_outcome_to_execution_result(
         reason_code = outcome.error_code or "upstream_timeout"
     else:
         category = ConnectorOutcomeCategory.FAILED
-        disposition = SideEffectDisposition.NONE
+        if read_only or outcome.error_code == PLAN_CHANGED_CODE:
+            disposition = SideEffectDisposition.NONE
+        else:
+            # Non-read-only failures without explicit pre-write proof (e.g.
+            # upstream_502 or response disconnect) must not claim NONE.
+            disposition = SideEffectDisposition.UNKNOWN
         reason_code = outcome.error_code or outcome.kind or "upstream_failed"
 
     call_id = outcome.call_id or "call_nextcloud_b2"
@@ -2438,11 +2444,23 @@ def connector_outcome_to_execution_result(
         if outcome.kind == "completed"
         else _stop_evidence_ref(call_id)
     )
+    if result_ref is not None:
+        resolved_result_ref: str | None = result_ref
+    elif outcome.kind == "completed":
+        resolved_result_ref = (
+            _result_ref(call_id)
+            if call_id.startswith("call_")
+            else f"result_{call_id}"
+        )
+    else:
+        resolved_result_ref = None
+
+    live_eligible = category is ConnectorOutcomeCategory.VERIFIED
     evidence_entry = SanitizedEvidence(
         evidence_ref=resolved_evidence_ref,
         provenance=EvidenceProvenance.REAL_UPSTREAM,
         is_test_double=False,
-        live_acceptance_eligible=True,
+        live_acceptance_eligible=live_eligible,
         source_adapter_id="external.nextcloud",
         source_adapter_version=B2_VERIFIER_VERSION,
         summary={
@@ -2462,12 +2480,12 @@ def connector_outcome_to_execution_result(
         side_effect_disposition=disposition,
         evidence_provenance=EvidenceProvenance.REAL_UPSTREAM,
         is_test_double=False,
-        live_acceptance_eligible=True,
+        live_acceptance_eligible=live_eligible,
         tool_contract_id=tool_contract_id,
         tool_contract_version=tool_contract_version,
         tool_contract_hash=tool_contract_hash,
         driver_kind="mcp_streamable_http",
-        result_ref=(_result_ref(call_id) if outcome.kind == "completed" else None),
+        result_ref=resolved_result_ref,
         evidence=(evidence_entry,),
         business_state=outcome.task_state or outcome.kind,
         governed_bypass_possible=bool(effective_config.governed_bypass_possible),

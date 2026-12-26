@@ -13,16 +13,20 @@ import uuid
 from collections.abc import Iterator
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.api.entry_security import EntrySecurityConfig
+from app.api.hub_app import create_hub_app
 from app.api.hub_auth import authenticate_hub_token
 from app.api.hub_service import (
     HUB_TEST_DOUBLE_EVIDENCE_REF,
     execute_hub_task,
     submit_hub_request,
 )
+from app.security.decisions.service import DecisionHtmlResult, TEMPLATE_HUB_NOTICE
 from app.audit.models import AuditEvent
 from app.db.models.organization import Company, Department, Employee
 from app.dispatch import (
@@ -56,6 +60,7 @@ from app.dispatch.catalog import (
 from app.dispatch.contracts import (
     TEST_DOUBLE_EVIDENCE_PREFIX,
     InProcessAdapterContext,
+    InProcessAdapterExecutionError,
     InProcessExecutionResult,
 )
 from app.dispatch.fakes import (
@@ -394,6 +399,7 @@ def test_execute_connector_step_fake_finance_scenarios_and_audit_segregation(
     assert res_ok.evidence_provenance is EvidenceProvenance.TEST_DOUBLE
     assert res_ok.is_test_double is True
     assert res_ok.live_acceptance_eligible is False
+    assert res_ok.output["operation_key"] == "op_ok_1"
     assert all(r.startswith(TEST_DOUBLE_EVIDENCE_PREFIX) for r in res_ok.evidence_refs)
     with pytest.raises(TestDoubleEvidenceError):
         assert_real_environment_evidence(res_ok)
@@ -621,6 +627,7 @@ def test_hub_e2e_with_fake_finance_normal_and_unknown_timeout(session: Session) 
     assert executed["result"]["evidence_provenance"] == "test_double"
     assert executed["result"]["is_test_double"] is True
     assert executed["result"]["live_acceptance_eligible"] is False
+    assert executed["result"]["adapter_output"]["operation_key"] == "op_hub_fake_ok"
     assert HUB_TEST_DOUBLE_EVIDENCE_REF in executed["result"]["evidence_refs"]
     assert all(
         ref.startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
@@ -667,3 +674,473 @@ def test_hub_e2e_with_fake_finance_normal_and_unknown_timeout(session: Session) 
     assert op_row is not None
     assert op_row.status == "unknown"
     assert op_row.active_writer_task_id == submitted_unk["task_id"]
+
+
+def test_spoofing_and_unhandled_exception_rollback_db_writes_atomically(
+    session: Session,
+) -> None:
+    co_a, _co_b, admin_a, emp_a = _seed_org(session)
+    reg = ConnectorRegistry()
+
+    spoof_spec = InProcessAdapterSpec(
+        adapter_id="fake.spoof_rollback",
+        version="1.0.0",
+        operations=frozenset({"voucher_draft.create"}),
+        evidence_provenance=EvidenceProvenance.TEST_DOUBLE,
+    )
+    crash_spec = InProcessAdapterSpec(
+        adapter_id="fake.crash_rollback",
+        version="1.0.0",
+        operations=frozenset({"voucher_draft.create"}),
+        evidence_provenance=EvidenceProvenance.TEST_DOUBLE,
+    )
+
+    def _spoof_with_db_write(
+        sess: Session, _ctx: InProcessAdapterContext
+    ) -> InProcessExecutionResult:
+        sess.add(Department(company_id=co_a.id, name="SPOOF_MUST_ROLLBACK"))
+        sess.flush()
+        return InProcessExecutionResult(
+            result_ref="res_spoof_rb",
+            evidence_refs=("evidence:real_upstream:forged",),
+            business_state="draft",
+            output={},
+            evidence_provenance=EvidenceProvenance.REAL_UPSTREAM,
+        )
+
+    def _crash_with_db_write(
+        sess: Session, _ctx: InProcessAdapterContext
+    ) -> InProcessExecutionResult:
+        sess.add(Department(company_id=co_a.id, name="CRASH_MUST_ROLLBACK"))
+        sess.flush()
+        raise RuntimeError("simulated unexpected crash")
+
+    reg.register(spoof_spec, handler=_spoof_with_db_write)
+    reg.register(crash_spec, handler=_crash_with_db_write)
+
+    def _pub(spec: InProcessAdapterSpec, service_key: str, tool_id: str):
+        svc = register_service(
+            session,
+            {
+                "service_key": service_key,
+                "name": service_key,
+                "transport_protocol": "internal_in_process",
+                "auth_mode": "none",
+                "driver_kind": "internal_in_process",
+                "internal_adapter_id": spec.adapter_id,
+                "internal_adapter_version": spec.version,
+            },
+            actor_id=admin_a.id,
+            registry=reg,
+        )
+        svc = verify_service(session, svc.id, actor_id=admin_a.id, registry=reg)
+        svc = publish_service(
+            session,
+            svc.id,
+            approver_employee_id=admin_a.id,
+            company_ids=[co_a.id],
+            expected_contract_hash=svc.contract_hash,
+            registry=reg,
+        )
+        svc = update_service_health(
+            session, svc.id, health_status="healthy", actor_id=admin_a.id
+        )
+        decl = capability_declaration(
+            required_permissions=["expense_claim/create/own"],
+            internal_operation="voucher_draft.create",
+        )
+        decl.pop("request_template", None)
+        cap = register_capability(
+            session,
+            service_id=svc.id,
+            tool_contract_id=tool_id,
+            tool_contract_version="1.0.0",
+            declaration=decl,
+            actor_id=admin_a.id,
+            registry=reg,
+        )
+        cap = verify_capability(session, cap.id, actor_id=admin_a.id, registry=reg)
+        cap = publish_capability(
+            session,
+            cap.id,
+            approver_employee_id=admin_a.id,
+            company_ids=[co_a.id],
+            expected_contract_hash=cap.tool_contract_hash,
+            registry=reg,
+        )
+        return svc, cap
+
+    svc_s, cap_s = _pub(spoof_spec, "fake_spoof_rb_svc", "fake.spoof_rb.create")
+    res_s = execute_connector_step(
+        session,
+        invocation=ConnectorInvocationInput(
+            company_id=co_a.id,
+            employee_id=emp_a.id,
+            principal_id=f"emp_{emp_a.id}",
+            task_id="task_spoof_rb",
+            call_id="call_spoof_rb",
+            service_key=svc_s.service_key,
+            tool_contract_id=cap_s.tool_contract_id,
+            tool_contract_version=cap_s.tool_contract_version,
+            tool_contract_hash=cap_s.tool_contract_hash,
+            driver_kind="internal_in_process",
+            operation="voucher_draft.create",
+            payload={},
+        ),
+        registry=reg,
+    )
+    assert res_s.outcome_category is ConnectorOutcomeCategory.FAILED
+    assert res_s.reason_code == "evidence_provenance_spoofing_blocked"
+    assert (
+        session.scalar(select(Department).where(Department.name == "SPOOF_MUST_ROLLBACK"))
+        is None
+    )
+
+    svc_c, cap_c = _pub(crash_spec, "fake_crash_rb_svc", "fake.crash_rb.create")
+    res_c = execute_connector_step(
+        session,
+        invocation=ConnectorInvocationInput(
+            company_id=co_a.id,
+            employee_id=emp_a.id,
+            principal_id=f"emp_{emp_a.id}",
+            task_id="task_crash_rb",
+            call_id="call_crash_rb",
+            service_key=svc_c.service_key,
+            tool_contract_id=cap_c.tool_contract_id,
+            tool_contract_version=cap_c.tool_contract_version,
+            tool_contract_hash=cap_c.tool_contract_hash,
+            driver_kind="internal_in_process",
+            operation="voucher_draft.create",
+            payload={},
+        ),
+        registry=reg,
+    )
+    assert res_c.outcome_category is ConnectorOutcomeCategory.UNKNOWN
+    assert res_c.side_effect_disposition is SideEffectDisposition.UNKNOWN
+    assert res_c.reason_code == "adapter_unexpected_exception"
+    assert res_c.live_acceptance_eligible is False
+    assert (
+        session.scalar(select(Department).where(Department.name == "CRASH_MUST_ROLLBACK"))
+        is None
+    )
+
+
+def test_hub_execute_dispatches_failed_accepted_and_side_effect_present_errors(
+    session: Session,
+) -> None:
+    co_a, _co_b, admin_a, emp_a = _seed_org(session)
+    reg = ConnectorRegistry()
+    assemble_builtin_adapters(reg)
+
+    mode = {"kind": "failed_result"}
+    spec = InProcessAdapterSpec(
+        adapter_id="fake.outcome_matrix",
+        version="1.0.0",
+        operations=frozenset({"voucher_draft.create"}),
+        evidence_provenance=EvidenceProvenance.TEST_DOUBLE,
+    )
+
+    def _matrix_handler(
+        _sess: Session, ctx: InProcessAdapterContext
+    ) -> InProcessExecutionResult:
+        kind = mode["kind"]
+        if kind == "failed_result":
+            return InProcessExecutionResult(
+                result_ref="res_fail_1",
+                evidence_refs=("evidence:test_double:matrix:fail_1",),
+                business_state="rejected",
+                output={"reason": "business_rule"},
+                outcome_category=ConnectorOutcomeCategory.FAILED,
+                side_effect_disposition=SideEffectDisposition.NONE,
+                evidence_provenance=EvidenceProvenance.TEST_DOUBLE,
+            )
+        if kind == "accepted_result":
+            return InProcessExecutionResult(
+                result_ref="res_acc_1",
+                evidence_refs=("evidence:test_double:matrix:acc_1",),
+                business_state="accepted",
+                output={},
+                outcome_category=ConnectorOutcomeCategory.ACCEPTED,
+                side_effect_disposition=SideEffectDisposition.UNKNOWN,
+                evidence_provenance=EvidenceProvenance.TEST_DOUBLE,
+            )
+        raise InProcessAdapterExecutionError(
+            "post_write_failure",
+            "failed after side effect was applied",
+            outcome_category=ConnectorOutcomeCategory.FAILED,
+            side_effect_disposition=SideEffectDisposition.PRESENT,
+            evidence_refs=("evidence:test_double:matrix:present_err",),
+        )
+
+    reg.register(spec, handler=_matrix_handler)
+
+    svc = register_service(
+        session,
+        {
+            "service_key": "fake_matrix_svc",
+            "name": "Outcome Matrix Double",
+            "transport_protocol": "internal_in_process",
+            "auth_mode": "none",
+            "driver_kind": "internal_in_process",
+            "internal_adapter_id": spec.adapter_id,
+            "internal_adapter_version": spec.version,
+        },
+        actor_id=admin_a.id,
+        registry=reg,
+    )
+    svc = verify_service(session, svc.id, actor_id=admin_a.id, registry=reg)
+    svc = publish_service(
+        session,
+        svc.id,
+        approver_employee_id=admin_a.id,
+        company_ids=[co_a.id],
+        expected_contract_hash=svc.contract_hash,
+        registry=reg,
+    )
+    svc = update_service_health(
+        session, svc.id, health_status="healthy", actor_id=admin_a.id
+    )
+    decl = capability_declaration(
+        required_permissions=["expense_claim/create/own"],
+        internal_operation="voucher_draft.create",
+        confirmation_policy="none",
+        risk={"level": "low", "side_effects": ["write"]},
+        tool_mapping={"hub_tool_name": "finance.matrix.create"},
+    )
+    decl.pop("request_template", None)
+    cap = register_capability(
+        session,
+        service_id=svc.id,
+        tool_contract_id="finance.matrix.create",
+        tool_contract_version="1.0.0",
+        declaration=decl,
+        actor_id=admin_a.id,
+        registry=reg,
+    )
+    cap = verify_capability(session, cap.id, actor_id=admin_a.id, registry=reg)
+    cap = publish_capability(
+        session,
+        cap.id,
+        approver_employee_id=admin_a.id,
+        company_ids=[co_a.id],
+        expected_contract_hash=cap.tool_contract_hash,
+        registry=reg,
+    )
+
+    admin_gov = resolve_employee_principal(session, employee_id=admin_a.id)
+    draft_pol = policies.create_draft(
+        session,
+        document={
+            "policy_set_id": "polset_default",
+            "version": "1.0.0",
+            "default_effect": "deny",
+            "rules": [
+                {
+                    "rule_id": "r_matrix",
+                    "capability": "finance.matrix.create@1.0.0",
+                    "allowed_scope_types": ["connector"],
+                    "allowed_connector_ids": ["conn_fake_matrix_svc"],
+                    "allowed_data_classifications": ["internal"],
+                    "required_confirmation": False,
+                    "required_approval": False,
+                    "risk_levels": ["low"],
+                }
+            ],
+        },
+        principal=admin_gov,
+    )
+    policies.publish(session, policy_version_id=draft_pol.id, principal=admin_gov)
+
+    tok = issue_token(
+        session,
+        principal=Principal(employee_id=admin_a.id, company_id=co_a.id),
+        employee_id=emp_a.id,
+        scopes=("hub.read", "hub.write"),
+        ttl=3600,
+    )
+    session.commit()
+    actor = authenticate_hub_token(
+        session,
+        authorization=f"Bearer {tok.plaintext_token}",
+        required_scopes=("hub.read", "hub.write"),
+    )
+
+    # 1. Returned FAILED with NONE disposition -> task failed (never succeeded)
+    sub1 = submit_hub_request(
+        session,
+        actor=actor,
+        idempotency_key="idem_mat_fail",
+        hub_tool_name="finance.matrix.create",
+        payload={"invoice_ref": "INV-M1", "currency": "CNY", "amount": "10.00"},
+        operation_key="op_mat_fail",
+        registry=reg,
+    )
+    ex1 = execute_hub_task(session, actor=actor, task_id=sub1["task_id"], registry=reg)
+    assert ex1["state"] == "failed"
+    assert ex1["operation_status"] == "failed"
+    assert ex1["result"]["outcome_category"] == "FAILED"
+    assert ex1["result"]["live_acceptance_eligible"] is False
+
+    # 2. Returned ACCEPTED -> fails closed into unknown with writer lock held
+    mode["kind"] = "accepted_result"
+    sub2 = submit_hub_request(
+        session,
+        actor=actor,
+        idempotency_key="idem_mat_acc",
+        hub_tool_name="finance.matrix.create",
+        payload={"invoice_ref": "INV-M2", "currency": "CNY", "amount": "10.00"},
+        operation_key="op_mat_acc",
+        registry=reg,
+    )
+    ex2 = execute_hub_task(session, actor=actor, task_id=sub2["task_id"], registry=reg)
+    assert ex2["state"] == "unknown"
+    assert ex2["stop_confirmed"] is False
+    assert ex2["operation_status"] == "unknown"
+    op2 = session.scalar(
+        select(BusinessOperation).where(BusinessOperation.operation_key == "op_mat_acc")
+    )
+    assert op2 is not None and op2.active_writer_task_id == sub2["task_id"]
+
+    # 3. Raised FAILED error with SideEffectDisposition.PRESENT -> unknown, writer lock held
+    mode["kind"] = "present_err"
+    sub3 = submit_hub_request(
+        session,
+        actor=actor,
+        idempotency_key="idem_mat_pres",
+        hub_tool_name="finance.matrix.create",
+        payload={"invoice_ref": "INV-M3", "currency": "CNY", "amount": "10.00"},
+        operation_key="op_mat_pres",
+        registry=reg,
+    )
+    ex3 = execute_hub_task(session, actor=actor, task_id=sub3["task_id"], registry=reg)
+    assert ex3["state"] == "unknown"
+    assert ex3["stop_confirmed"] is False
+    assert ex3["operation_status"] == "unknown"
+    assert ex3["result"]["side_effect_disposition"] == "PRESENT"
+    op3 = session.scalar(
+        select(BusinessOperation).where(BusinessOperation.operation_key == "op_mat_pres")
+    )
+    assert op3 is not None and op3.active_writer_task_id == sub3["task_id"]
+
+
+def test_hub_decisions_router_scopes_injected_registry_for_confirm_and_approve(
+    engine: Engine,
+    session: Session,
+) -> None:
+    co_a, _co_b, admin_a, emp_a = _seed_org(session)
+    reg = ConnectorRegistry()
+    assemble_builtin_adapters(reg)
+    assemble_finance_test_double(reg)
+
+    _register_fake_finance_catalog(
+        session,
+        admin_id=admin_a.id,
+        company_ids=[co_a.id],
+        registry=reg,
+        publish=True,
+        service_key="fake_finance_dec",
+        hub_tool_name="finance.dec.create",
+    )
+    admin_gov = resolve_employee_principal(session, employee_id=admin_a.id)
+    draft_pol = policies.create_draft(
+        session,
+        document={
+            "policy_set_id": "polset_default",
+            "version": "1.0.0",
+            "default_effect": "deny",
+            "rules": [
+                {
+                    "rule_id": "r_dec",
+                    "capability": "finance.voucher_draft.create@1.0.0",
+                    "allowed_scope_types": ["connector"],
+                    "allowed_connector_ids": ["conn_fake_finance_dec"],
+                    "allowed_data_classifications": ["internal"],
+                    "required_confirmation": False,
+                    "required_approval": False,
+                    "risk_levels": ["low"],
+                }
+            ],
+        },
+        principal=admin_gov,
+    )
+    policies.publish(session, policy_version_id=draft_pol.id, principal=admin_gov)
+    tok = issue_token(
+        session,
+        principal=Principal(employee_id=admin_a.id, company_id=co_a.id),
+        employee_id=emp_a.id,
+        scopes=("hub.read", "hub.write"),
+        ttl=3600,
+    )
+    session.commit()
+    actor = authenticate_hub_token(
+        session,
+        authorization=f"Bearer {tok.plaintext_token}",
+        required_scopes=("hub.read", "hub.write"),
+    )
+
+    sub_c = submit_hub_request(
+        session,
+        actor=actor,
+        idempotency_key="idem_dec_confirm",
+        hub_tool_name="finance.dec.create",
+        payload={"invoice_ref": "INV-DEC-1", "currency": "CNY", "amount": "30.00"},
+        operation_key="op_dec_confirm",
+        registry=reg,
+    )
+    sub_a = submit_hub_request(
+        session,
+        actor=actor,
+        idempotency_key="idem_dec_approve",
+        hub_tool_name="finance.dec.create",
+        payload={"invoice_ref": "INV-DEC-2", "currency": "CNY", "amount": "40.00"},
+        operation_key="op_dec_approve",
+        registry=reg,
+    )
+    session.commit()
+
+    executed_states: dict[str, str] = {}
+
+    class _RegistryProbeDecisionService:
+        def submit_confirmation(self, sess: Session, *, task_id: str, **_kw):
+            res = execute_hub_task(sess, actor=actor, task_id=task_id)
+            executed_states["confirm"] = res["state"]
+            return DecisionHtmlResult(
+                template=TEMPLATE_HUB_NOTICE,
+                context={"title": "ok", "heading": "ok", "detail": "ok", "action_url": None, "action_label": None},
+                status_code=200,
+            )
+
+        def submit_approval(self, sess: Session, *, task_id: str, **_kw):
+            res = execute_hub_task(sess, actor=actor, task_id=task_id)
+            executed_states["approve"] = res["state"]
+            return DecisionHtmlResult(
+                template=TEMPLATE_HUB_NOTICE,
+                context={"title": "ok", "heading": "ok", "detail": "ok", "action_url": None, "action_label": None},
+                status_code=200,
+            )
+
+    sec = EntrySecurityConfig(
+        allowed_hosts=frozenset({"hub.test"}),
+        allowed_origins=frozenset({"https://hub.test"}),
+        enable_dns_rebinding_protection=False,
+    )
+    hub_app = create_hub_app(
+        session_factory=lambda: Session(engine),
+        security_config=sec,
+        decision_service=_RegistryProbeDecisionService(),  # type: ignore[arg-type]
+        registry=reg,
+    )
+    with TestClient(hub_app, base_url="https://hub.test") as client:
+        r1 = client.post(
+            f"/decisions/tasks/{sub_c['task_id']}/confirm",
+            headers={"Origin": "https://hub.test"},
+            data={"csrf_token": "t", "confirmation_id": "c", "expected_revision": "1", "payload_hash": "h"},
+        )
+        assert r1.status_code == 200
+        r2 = client.post(
+            f"/decisions/tasks/{sub_a['task_id']}/approve",
+            headers={"Origin": "https://hub.test"},
+            data={"csrf_token": "t", "decision": "approve", "expected_revision": "1", "payload_hash": "h"},
+        )
+        assert r2.status_code == 200
+    assert executed_states == {"confirm": "succeeded", "approve": "succeeded"}

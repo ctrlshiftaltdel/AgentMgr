@@ -22,10 +22,12 @@ execution contract:
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Protocol
 
 from sqlalchemy.orm import Session
@@ -34,7 +36,9 @@ __all__ = [
     "ADAPTER_ID_PATTERN",
     "ADAPTER_VERSION_PATTERN",
     "ALLOWED_EXECUTION_DRIVERS",
+    "EVIDENCE_REF_MAX_LEN",
     "EVIDENCE_REF_PATTERN",
+    "LIVE_ACCEPTANCE_OUTCOMES",
     "OPERATION_NAME_PATTERN",
     "SHA256_HEX_PATTERN",
     "TEST_DOUBLE_EVIDENCE_PREFIX",
@@ -52,6 +56,7 @@ __all__ = [
     "TestDoubleEvidenceError",
     "assert_real_environment_evidence",
     "is_live_acceptance_evidence",
+    "normalize_evidence_ref",
     "sanitize_evidence_payload",
     "validate_internal_identifier",
     "validate_internal_version",
@@ -61,8 +66,10 @@ ADAPTER_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
 ADAPTER_VERSION_PATTERN = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 OPERATION_NAME_PATTERN = ADAPTER_ID_PATTERN
 SHA256_HEX_PATTERN = re.compile(r"^[a-f0-9]{64}$")
+EVIDENCE_REF_MAX_LEN = 137
 EVIDENCE_REF_PATTERN = re.compile(r"^evidence:[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
 TEST_DOUBLE_EVIDENCE_PREFIX = "evidence:test_double:"
+_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 
 ALLOWED_EXECUTION_DRIVERS: frozenset[str] = frozenset(
     {"internal_in_process", "http_template", "mcp_streamable_http"}
@@ -72,7 +79,10 @@ _FORBIDDEN_FRAGMENTS: tuple[str, ...] = ("/", "\\", ":", "..")
 
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(token|secret|passw|pwd|credential|auth|cookie|session|signature|"
-    r"verifier|private|csrf|plan_state|bearer|apikey|access_key|(?:^|[_-])keys?(?:$|[_-]))"
+    r"verifier|private|csrf|plan_state|bearer|apikey|"
+    r"(?:^|[_-])(?:api|access|secret|private|signing|encryption|client|"
+    r"session|auth|master|ssh|pem)[_-]?keys?(?:$|[_-])|"
+    r"^keys?$)"
 )
 
 
@@ -84,6 +94,14 @@ class ConnectorOutcomeCategory(str, Enum):
     VERIFIED = "VERIFIED"
     FAILED = "FAILED"
     UNKNOWN = "UNKNOWN"
+
+
+LIVE_ACCEPTANCE_OUTCOMES: frozenset[ConnectorOutcomeCategory] = frozenset(
+    {
+        ConnectorOutcomeCategory.VERIFIED,
+        ConnectorOutcomeCategory.REPORTED_SUCCESS,
+    }
+)
 
 
 class EvidenceProvenance(str, Enum):
@@ -164,6 +182,78 @@ def sanitize_evidence_payload(value: Any) -> Any:
     return value
 
 
+def _freeze_value(value: Any) -> Any:
+    """Recursively wrap mappings/lists into immutable views."""
+
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(k): _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    return value
+
+
+def _thaw_value(value: Any) -> Any:
+    """Convert frozen MappingProxyType/tuple structures back to plain JSON-safe types."""
+
+    if isinstance(value, Mapping):
+        return {str(k): _thaw_value(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_value(item) for item in value]
+    return value
+
+
+def normalize_evidence_ref(
+    raw_ref: str, *, provenance: EvidenceProvenance
+) -> str:
+    """Normalize and bound an evidence reference according to provenance rules.
+
+    * ``TEST_DOUBLE`` refs are unconditionally prefixed with
+      ``evidence:test_double:`` and must carry a non-empty identifier suffix.
+    * Non-``TEST_DOUBLE`` refs reject ``evidence:test_double:`` (case-insensitive).
+    * Overlong refs (>137 chars) are deterministically truncated with a SHA-256
+      digest suffix so they always satisfy :data:`EVIDENCE_REF_PATTERN`.
+    """
+    if not isinstance(raw_ref, str) or not raw_ref.strip():
+        raise ValueError("invalid evidence_ref")
+    lowered = raw_ref.lower()
+    if provenance is EvidenceProvenance.TEST_DOUBLE:
+        if lowered.startswith(TEST_DOUBLE_EVIDENCE_PREFIX):
+            suffix = raw_ref[len(TEST_DOUBLE_EVIDENCE_PREFIX) :]
+        elif lowered.startswith("evidence:"):
+            suffix = raw_ref[len("evidence:") :]
+        else:
+            suffix = raw_ref
+        if not suffix or not _ALNUM_RE.search(suffix):
+            raise ValueError(
+                "test_double evidence_ref must contain a non-empty identifier"
+            )
+        candidate = f"{TEST_DOUBLE_EVIDENCE_PREFIX}{suffix}"
+        if len(candidate) > EVIDENCE_REF_MAX_LEN:
+            digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:12]
+            keep = (
+                EVIDENCE_REF_MAX_LEN
+                - len(TEST_DOUBLE_EVIDENCE_PREFIX)
+                - 1
+                - len(digest)
+            )
+            candidate = f"{TEST_DOUBLE_EVIDENCE_PREFIX}{suffix[:keep]}:{digest}"
+    else:
+        if lowered.startswith(TEST_DOUBLE_EVIDENCE_PREFIX):
+            raise ValueError(
+                "non-test_double evidence_ref must not use 'evidence:test_double:' prefix"
+            )
+        candidate = raw_ref
+        if len(candidate) > EVIDENCE_REF_MAX_LEN and candidate.startswith("evidence:"):
+            digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:12]
+            body = candidate[len("evidence:") :]
+            keep = EVIDENCE_REF_MAX_LEN - len("evidence:") - 1 - len(digest)
+            candidate = f"evidence:{body[:keep]}:{digest}"
+
+    if not EVIDENCE_REF_PATTERN.fullmatch(candidate):
+        raise ValueError("invalid evidence_ref")
+    return candidate
+
+
 @dataclass(frozen=True)
 class SanitizedEvidence:
     """Sanitized, provenance-tagged execution evidence entry."""
@@ -207,12 +297,17 @@ class SanitizedEvidence:
                 raise ValueError(
                     "test_double evidence_ref must start with 'evidence:test_double:'"
                 )
+            suffix = self.evidence_ref[len(TEST_DOUBLE_EVIDENCE_PREFIX) :]
+            if not suffix or not _ALNUM_RE.search(suffix):
+                raise ValueError(
+                    "test_double evidence_ref must contain a non-empty identifier"
+                )
         else:
             if self.is_test_double:
                 raise ValueError(
                     "non-test_double provenance must set is_test_double=False"
                 )
-            if self.evidence_ref.startswith(TEST_DOUBLE_EVIDENCE_PREFIX):
+            if self.evidence_ref.lower().startswith(TEST_DOUBLE_EVIDENCE_PREFIX):
                 raise ValueError(
                     "non-test_double evidence_ref must not use 'evidence:test_double:' prefix"
                 )
@@ -220,7 +315,9 @@ class SanitizedEvidence:
         if not isinstance(self.summary, Mapping):
             raise ValueError("summary must be a mapping")
         object.__setattr__(
-            self, "summary", sanitize_evidence_payload(dict(self.summary))
+            self,
+            "summary",
+            _freeze_value(sanitize_evidence_payload(dict(self.summary))),
         )
 
     def to_audit_dict(self) -> dict[str, Any]:
@@ -232,7 +329,7 @@ class SanitizedEvidence:
             "live_acceptance_eligible": self.live_acceptance_eligible,
             "source_adapter_id": self.source_adapter_id,
             "source_adapter_version": self.source_adapter_version,
-            "summary": dict(self.summary),
+            "summary": _thaw_value(self.summary),
         }
 
 
@@ -366,12 +463,23 @@ class ConnectorExecutionResult:
                 raise ValueError(
                     "evidence entry provenance must match execution result provenance"
                 )
+        if self.live_acceptance_eligible:
+            if self.outcome_category not in LIVE_ACCEPTANCE_OUTCOMES:
+                raise ValueError(
+                    "only VERIFIED or REPORTED_SUCCESS results can be live_acceptance_eligible"
+                )
+            if not evidence_tuple:
+                raise ValueError(
+                    "live_acceptance_eligible result must include at least one evidence entry"
+                )
         object.__setattr__(self, "evidence", evidence_tuple)
 
         if not isinstance(self.output, Mapping):
             raise ValueError("output must be a mapping")
         object.__setattr__(
-            self, "output", sanitize_evidence_payload(dict(self.output))
+            self,
+            "output",
+            _freeze_value(sanitize_evidence_payload(dict(self.output))),
         )
 
     @property
@@ -409,19 +517,21 @@ class ConnectorExecutionResult:
 def is_live_acceptance_evidence(
     item: SanitizedEvidence | ConnectorExecutionResult,
 ) -> bool:
-    """Return True only when evidence originates from a real (non-double) boundary."""
+    """Return True only when verified/reported-success evidence originates from a real boundary."""
     if isinstance(item, SanitizedEvidence):
         return (
             not item.is_test_double
             and item.live_acceptance_eligible
             and item.provenance is not EvidenceProvenance.TEST_DOUBLE
-            and not item.evidence_ref.startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
+            and not item.evidence_ref.lower().startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
         )
     if isinstance(item, ConnectorExecutionResult):
         return (
             not item.is_test_double
             and item.live_acceptance_eligible
             and item.evidence_provenance is not EvidenceProvenance.TEST_DOUBLE
+            and item.outcome_category in LIVE_ACCEPTANCE_OUTCOMES
+            and bool(item.evidence)
             and all(is_live_acceptance_evidence(ev) for ev in item.evidence)
         )
     return False
@@ -430,7 +540,7 @@ def is_live_acceptance_evidence(
 def assert_real_environment_evidence(
     item: SanitizedEvidence | ConnectorExecutionResult,
 ) -> None:
-    """Fail closed if test-double evidence is passed to a real-environment gate."""
+    """Fail closed if test-double or non-live-eligible evidence reaches a real-environment gate."""
     if not is_live_acceptance_evidence(item):
         raise TestDoubleEvidenceError(
             "test_double_evidence_not_eligible_for_live_acceptance"

@@ -30,6 +30,7 @@ from app.audit.service import record_event
 from app.dispatch.catalog.models import DispatchCapability
 from app.dispatch.catalog.service import check_dispatch_gate, get_service_by_key
 from app.dispatch.contracts import (
+    LIVE_ACCEPTANCE_OUTCOMES,
     TEST_DOUBLE_EVIDENCE_PREFIX,
     ConnectorExecutionResult,
     ConnectorInvocationInput,
@@ -40,6 +41,7 @@ from app.dispatch.contracts import (
     InProcessAdapterSpec,
     SanitizedEvidence,
     SideEffectDisposition,
+    normalize_evidence_ref,
 )
 from app.dispatch.registry import ConnectorRegistry, default_connector_registry
 
@@ -48,20 +50,19 @@ __all__ = ["AUDIT_CONNECTOR_STEP", "execute_connector_step"]
 AUDIT_CONNECTOR_STEP = "dispatch.connector.step_executed"
 
 
+class _StepContractViolation(Exception):
+    """Internal rollback trigger raised inside ``session.begin_nested()``."""
+
+    def __init__(self, reason_code: str, *, provenance: EvidenceProvenance) -> None:
+        self.reason_code = reason_code
+        self.provenance = provenance
+        super().__init__(reason_code)
+
+
 def _normalize_evidence_ref(
     raw_ref: str, *, provenance: EvidenceProvenance
 ) -> str:
-    if provenance is EvidenceProvenance.TEST_DOUBLE:
-        if raw_ref.startswith(TEST_DOUBLE_EVIDENCE_PREFIX):
-            return raw_ref
-        # Never allow a test double to emit a real-looking evidence ref.
-        suffix = raw_ref[len("evidence:") :] if raw_ref.startswith("evidence:") else raw_ref
-        return f"{TEST_DOUBLE_EVIDENCE_PREFIX}{suffix}"
-    if raw_ref.startswith(TEST_DOUBLE_EVIDENCE_PREFIX):
-        raise ValueError(
-            "production adapter cannot emit test_double evidence_ref"
-        )
-    return raw_ref
+    return normalize_evidence_ref(raw_ref, provenance=provenance)
 
 
 def _build_sanitized_evidence(
@@ -74,7 +75,9 @@ def _build_sanitized_evidence(
 ) -> tuple[SanitizedEvidence, ...]:
     provenance = spec.evidence_provenance
     is_double = spec.is_test_double
-    live_eligible = not is_double
+    live_eligible = (
+        not is_double and outcome_category in LIVE_ACCEPTANCE_OUTCOMES
+    )
     entries: list[SanitizedEvidence] = []
     for raw_ref in refs:
         normalized_ref = _normalize_evidence_ref(raw_ref, provenance=provenance)
@@ -287,26 +290,99 @@ def execute_connector_step(
 
     try:
         with session.begin_nested():
-            raw_result = effective_registry.invoke(
+            executed_spec, raw_result = effective_registry.invoke_with_spec(
                 session,
                 adapter_id=spec.adapter_id,
                 version=spec.version,
                 context=adapter_ctx,
+                expected_provenance=spec.evidence_provenance,
             )
+            # Enforce non-spoofable provenance inside the savepoint so any DB
+            # writes made by a spoofing adapter are rolled back atomically.
+            if (
+                raw_result.evidence_provenance is not None
+                and raw_result.evidence_provenance
+                is not executed_spec.evidence_provenance
+            ):
+                raise _StepContractViolation(
+                    "evidence_provenance_spoofing_blocked",
+                    provenance=executed_spec.evidence_provenance,
+                )
+            try:
+                evidence = _build_sanitized_evidence(
+                    tuple(raw_result.evidence_refs),
+                    spec=executed_spec,
+                    call_id=invocation.call_id,
+                    outcome_category=raw_result.outcome_category,
+                    reason_code=raw_result.reason_code,
+                )
+            except ValueError as exc:
+                raise _StepContractViolation(
+                    "invalid_adapter_evidence",
+                    provenance=executed_spec.evidence_provenance,
+                ) from exc
+
+            live_eligible = (
+                not executed_spec.is_test_double
+                and raw_result.outcome_category in LIVE_ACCEPTANCE_OUTCOMES
+                and bool(evidence)
+            )
+            result = ConnectorExecutionResult(
+                call_id=invocation.call_id,
+                operation_key=invocation.operation_key,
+                outcome_category=raw_result.outcome_category,
+                reason_code=raw_result.reason_code,
+                side_effect_disposition=raw_result.side_effect_disposition,
+                evidence_provenance=executed_spec.evidence_provenance,
+                is_test_double=executed_spec.is_test_double,
+                live_acceptance_eligible=live_eligible,
+                tool_contract_id=invocation.tool_contract_id,
+                tool_contract_version=invocation.tool_contract_version,
+                tool_contract_hash=invocation.tool_contract_hash,
+                driver_kind=invocation.driver_kind,
+                result_ref=raw_result.result_ref,
+                evidence=evidence,
+                business_state=raw_result.business_state,
+                business_resource_ref=raw_result.business_resource_ref,
+                output=raw_result.output,
+                governed_bypass_possible=bypass_possible,
+            )
+    except _StepContractViolation as exc:
+        result = _blocked_result(
+            invocation,
+            reason_code=exc.reason_code,
+            provenance=exc.provenance,
+            governed_bypass_possible=bypass_possible,
+        )
+        if audit:
+            _record_step_audit(session, invocation=invocation, result=result)
+        return result
     except InProcessAdapterExecutionError as exc:
-        default_ref = (
-            f"{TEST_DOUBLE_EVIDENCE_PREFIX}{spec.adapter_id}:{invocation.call_id}:{exc.code}"
-            if spec.is_test_double
-            else f"evidence:{spec.adapter_id}:{invocation.call_id}:{exc.code}"
+        default_ref = _normalize_evidence_ref(
+            (
+                f"{TEST_DOUBLE_EVIDENCE_PREFIX}{spec.adapter_id}:{invocation.call_id}:{exc.code}"
+                if spec.is_test_double
+                else f"evidence:{spec.adapter_id}:{invocation.call_id}:{exc.code}"
+            ),
+            provenance=spec.evidence_provenance,
         )
         raw_refs = exc.evidence_refs or (default_ref,)
-        evidence = _build_sanitized_evidence(
-            raw_refs,
-            spec=spec,
-            call_id=invocation.call_id,
-            outcome_category=exc.outcome_category,
-            reason_code=exc.code,
-        )
+        try:
+            evidence = _build_sanitized_evidence(
+                raw_refs,
+                spec=spec,
+                call_id=invocation.call_id,
+                outcome_category=exc.outcome_category,
+                reason_code=exc.code,
+            )
+        except ValueError:
+            evidence = _build_sanitized_evidence(
+                (default_ref,),
+                spec=spec,
+                call_id=invocation.call_id,
+                outcome_category=exc.outcome_category,
+                reason_code=exc.code,
+            )
         result = ConnectorExecutionResult(
             call_id=invocation.call_id,
             operation_key=invocation.operation_key,
@@ -315,7 +391,7 @@ def execute_connector_step(
             side_effect_disposition=exc.side_effect_disposition,
             evidence_provenance=spec.evidence_provenance,
             is_test_double=spec.is_test_double,
-            live_acceptance_eligible=not spec.is_test_double,
+            live_acceptance_eligible=False,
             tool_contract_id=invocation.tool_contract_id,
             tool_contract_version=invocation.tool_contract_version,
             tool_contract_hash=invocation.tool_contract_hash,
@@ -336,50 +412,42 @@ def execute_connector_step(
         if audit:
             _record_step_audit(session, invocation=invocation, result=result)
         return result
-
-    # Enforce non-spoofable provenance: a registered test double can NEVER
-    # declare itself as real_upstream or internal_production.
-    if (
-        raw_result.evidence_provenance is not None
-        and raw_result.evidence_provenance is not spec.evidence_provenance
-    ):
-        result = _blocked_result(
-            invocation,
-            reason_code="evidence_provenance_spoofing_blocked",
+    except Exception:  # noqa: BLE001 - fail closed into audited UNKNOWN outcome
+        default_ref = _normalize_evidence_ref(
+            (
+                f"{TEST_DOUBLE_EVIDENCE_PREFIX}{spec.adapter_id}:{invocation.call_id}:unexpected_error"
+                if spec.is_test_double
+                else f"evidence:{spec.adapter_id}:{invocation.call_id}:unexpected_error"
+            ),
             provenance=spec.evidence_provenance,
+        )
+        evidence = _build_sanitized_evidence(
+            (default_ref,),
+            spec=spec,
+            call_id=invocation.call_id,
+            outcome_category=ConnectorOutcomeCategory.UNKNOWN,
+            reason_code="adapter_unexpected_error",
+        )
+        result = ConnectorExecutionResult(
+            call_id=invocation.call_id,
+            operation_key=invocation.operation_key,
+            outcome_category=ConnectorOutcomeCategory.UNKNOWN,
+            reason_code="adapter_unexpected_error",
+            side_effect_disposition=SideEffectDisposition.UNKNOWN,
+            evidence_provenance=spec.evidence_provenance,
+            is_test_double=spec.is_test_double,
+            live_acceptance_eligible=False,
+            tool_contract_id=invocation.tool_contract_id,
+            tool_contract_version=invocation.tool_contract_version,
+            tool_contract_hash=invocation.tool_contract_hash,
+            driver_kind=invocation.driver_kind,
+            evidence=evidence,
             governed_bypass_possible=bypass_possible,
         )
         if audit:
             _record_step_audit(session, invocation=invocation, result=result)
         return result
 
-    evidence = _build_sanitized_evidence(
-        tuple(raw_result.evidence_refs),
-        spec=spec,
-        call_id=invocation.call_id,
-        outcome_category=raw_result.outcome_category,
-        reason_code=raw_result.reason_code,
-    )
-    result = ConnectorExecutionResult(
-        call_id=invocation.call_id,
-        operation_key=invocation.operation_key,
-        outcome_category=raw_result.outcome_category,
-        reason_code=raw_result.reason_code,
-        side_effect_disposition=raw_result.side_effect_disposition,
-        evidence_provenance=spec.evidence_provenance,
-        is_test_double=spec.is_test_double,
-        live_acceptance_eligible=not spec.is_test_double,
-        tool_contract_id=invocation.tool_contract_id,
-        tool_contract_version=invocation.tool_contract_version,
-        tool_contract_hash=invocation.tool_contract_hash,
-        driver_kind=invocation.driver_kind,
-        result_ref=raw_result.result_ref,
-        evidence=evidence,
-        business_state=raw_result.business_state,
-        business_resource_ref=raw_result.business_resource_ref,
-        output=raw_result.output,
-        governed_bypass_possible=bypass_possible,
-    )
     if audit:
         _record_step_audit(session, invocation=invocation, result=result)
     return result
