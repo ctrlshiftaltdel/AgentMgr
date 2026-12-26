@@ -562,6 +562,16 @@ def test_pure_normalize_sla_validation() -> None:
 
 def test_service_and_sibling_modules_import_cleanly() -> None:
     for mod_name in (
+        "app.tasks._service.core",
+        "app.tasks._service.context",
+        "app.tasks._service.evaluation",
+        "app.tasks._service.submission",
+        "app.tasks._service.responsibility",
+        "app.tasks._service.gates",
+        "app.tasks._service.execution_ops",
+        "app.tasks._service.recovery",
+        "app.tasks._service.escalation",
+        "app.tasks._service.verification_ops",
         "app.tasks.service",
         "app.tasks.auth_source",
         "app.tasks.worker",
@@ -570,3 +580,38 @@ def test_service_and_sibling_modules_import_cleanly() -> None:
     ):
         mod = importlib.import_module(mod_name)
         assert mod is not None
+
+
+def test_internal_service_submodules_form_strict_dag() -> None:
+    import ast
+    from pathlib import Path
+
+    pkg_dir = Path(__file__).resolve().parents[2] / "tasks" / "_service"
+    submodules = {p.stem: p for p in pkg_dir.glob("*.py") if p.stem != "__init__"}
+    assert len(submodules) == 10
+
+    graph: dict[str, set[str]] = {name: set() for name in submodules}
+    for name, path in submodules.items():
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.startswith("app.tasks._service."):
+                    target = node.module.split(".")[-1]
+                    if target in graph and target != name:
+                        graph[name].add(target)
+
+    # Kahn's topological sort fails if any cycle exists
+    indegree = {u: 0 for u in graph}
+    for deps in graph.values():
+        for v in deps:
+            indegree[v] += 1
+    queue = [u for u, d in indegree.items() if d == 0]
+    visited = 0
+    while queue:
+        u = queue.pop()
+        visited += 1
+        for v in graph[u]:
+            indegree[v] -= 1
+            if indegree[v] == 0:
+                queue.append(v)
+    assert visited == len(graph), f"Cycle detected in app.tasks._service: {graph}"
