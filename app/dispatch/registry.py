@@ -6,11 +6,16 @@ contract and never import concrete vendor integrations directly.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import threading
 
 from sqlalchemy.orm import Session
 
 from app.dispatch.contracts import (
+    AdapterLookupError,
+    EvidenceProvenance,
     InProcessAdapterContext,
     InProcessAdapterHandler,
     InProcessAdapterSpec,
@@ -21,6 +26,7 @@ __all__ = [
     "ConnectorRegistry",
     "default_connector_registry",
     "reset_default_connector_registry",
+    "scoped_connector_registry",
 ]
 
 
@@ -94,6 +100,46 @@ class ConnectorRegistry:
             spec = self._specs.get((adapter_id, version))
             return spec is not None and operation in spec.operations
 
+    def is_test_double(self, adapter_id: str, version: str) -> bool:
+        """Return whether ``(adapter_id, version)`` is registered as a test double."""
+        if not isinstance(adapter_id, str) or not isinstance(version, str):
+            return False
+        with self._lock:
+            spec = self._specs.get((adapter_id, version))
+            return spec is not None and spec.is_test_double
+
+    def invoke_with_spec(
+        self,
+        session: Session,
+        *,
+        adapter_id: str,
+        version: str,
+        context: InProcessAdapterContext,
+        expected_provenance: EvidenceProvenance | None = None,
+    ) -> tuple[InProcessAdapterSpec, InProcessExecutionResult]:
+        """Atomically resolve spec + handler under lock, verify provenance, and invoke."""
+        with self._lock:
+            spec = self._specs.get((adapter_id, version))
+            handler = self._handlers.get((adapter_id, version))
+        if spec is None:
+            raise AdapterLookupError(f"internal adapter not registered: {adapter_id}@{version}")
+        if (
+            expected_provenance is not None
+            and spec.evidence_provenance is not expected_provenance
+        ):
+            raise AdapterLookupError(
+                f"internal adapter provenance drifted: {adapter_id}@{version}"
+            )
+        if context.operation not in spec.operations:
+            raise AdapterLookupError(
+                f"internal operation not declared: {adapter_id}@{version}:{context.operation}"
+            )
+        if handler is None:
+            raise AdapterLookupError(
+                f"internal adapter has no executable handler: {adapter_id}@{version}"
+            )
+        return spec, handler(session, context)
+
     def invoke(
         self,
         session: Session,
@@ -103,20 +149,13 @@ class ConnectorRegistry:
         context: InProcessAdapterContext,
     ) -> InProcessExecutionResult:
         """Invoke a pre-registered in-process adapter operation fail-closed."""
-        with self._lock:
-            spec = self._specs.get((adapter_id, version))
-            handler = self._handlers.get((adapter_id, version))
-        if spec is None:
-            raise LookupError(f"internal adapter not registered: {adapter_id}@{version}")
-        if context.operation not in spec.operations:
-            raise LookupError(
-                f"internal operation not declared: {adapter_id}@{version}:{context.operation}"
-            )
-        if handler is None:
-            raise LookupError(
-                f"internal adapter has no executable handler: {adapter_id}@{version}"
-            )
-        return handler(session, context)
+        _spec, result = self.invoke_with_spec(
+            session,
+            adapter_id=adapter_id,
+            version=version,
+            context=context,
+        )
+        return result
 
     def list_specs(self) -> tuple[InProcessAdapterSpec, ...]:
         """Return all registered specs in deterministic sorted order."""
@@ -128,10 +167,37 @@ class ConnectorRegistry:
 
 _DEFAULT_LOCK = threading.RLock()
 _DEFAULT_REGISTRY: ConnectorRegistry | None = None
+_SCOPED_REGISTRY: ContextVar[ConnectorRegistry | None] = ContextVar(
+    "agentmgr_scoped_connector_registry",
+    default=None,
+)
+
+
+@contextmanager
+def scoped_connector_registry(
+    registry: ConnectorRegistry | None,
+) -> Iterator[ConnectorRegistry]:
+    """Temporarily bind ``registry`` as the active default in this context.
+
+    Allows callers (such as Hub endpoints or test-double harnesses) to inject
+    a scoped :class:`ConnectorRegistry` into downstream governance/task checks
+    without mutating the process-wide default registry singleton.
+    """
+    if registry is None:
+        yield default_connector_registry()
+        return
+    token = _SCOPED_REGISTRY.set(registry)
+    try:
+        yield registry
+    finally:
+        _SCOPED_REGISTRY.reset(token)
 
 
 def default_connector_registry() -> ConnectorRegistry:
-    """Return the process-wide registry populated by :mod:`app.dispatch.assembly`."""
+    """Return the active scoped registry, or the process-wide builtin registry."""
+    scoped = _SCOPED_REGISTRY.get()
+    if scoped is not None:
+        return scoped
     global _DEFAULT_REGISTRY
     with _DEFAULT_LOCK:
         if _DEFAULT_REGISTRY is None:

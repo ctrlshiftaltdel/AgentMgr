@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 from app.api.entry_security import EntrySecurityConfig
 from app.api.hub_auth import find_forged_identity_headers
 from app.db.session import SessionLocal
+from app.dispatch.registry import ConnectorRegistry, scoped_connector_registry
 from app.security.decisions.service import (
     DecisionHtmlResult,
     DecisionRedirectResult,
@@ -201,6 +202,7 @@ def build_hub_decisions_router(
     session_factory: Callable[[], Session] = SessionLocal,
     security_config: EntrySecurityConfig,
     service: HubDecisionService | None = None,
+    registry: ConnectorRegistry | None = None,
 ) -> APIRouter:
     """Construct the ``/decisions`` router for the independent Hub app."""
     svc = service or build_default_hub_decision_service()
@@ -293,16 +295,17 @@ def build_hub_decisions_router(
             return guard
         session = session_factory()
         try:
-            result = svc.submit_confirmation(
-                session,
-                task_id=task_id,
-                confirmation_id=confirmation_id,
-                csrf_token=csrf_token,
-                expected_revision=expected_revision,
-                submitted_payload_hash=payload_hash,
-                session_cookie=request.cookies.get(DECISION_SESSION_COOKIE_NAME),
-                request_id=_request_id(request),
-            )
+            with scoped_connector_registry(registry):
+                result = svc.submit_confirmation(
+                    session,
+                    task_id=task_id,
+                    confirmation_id=confirmation_id,
+                    csrf_token=csrf_token,
+                    expected_revision=expected_revision,
+                    submitted_payload_hash=payload_hash,
+                    session_cookie=request.cookies.get(DECISION_SESSION_COOKIE_NAME),
+                    request_id=_request_id(request),
+                )
             return _render_result(request, result)
         finally:
             session.close()
@@ -323,17 +326,18 @@ def build_hub_decisions_router(
             return guard
         session = session_factory()
         try:
-            result = svc.submit_approval(
-                session,
-                task_id=task_id,
-                decision=decision,
-                reason=None,
-                csrf_token=csrf_token,
-                expected_revision=expected_revision,
-                submitted_payload_hash=payload_hash,
-                session_cookie=request.cookies.get(DECISION_SESSION_COOKIE_NAME),
-                request_id=_request_id(request),
-            )
+            with scoped_connector_registry(registry):
+                result = svc.submit_approval(
+                    session,
+                    task_id=task_id,
+                    decision=decision,
+                    reason=None,
+                    csrf_token=csrf_token,
+                    expected_revision=expected_revision,
+                    submitted_payload_hash=payload_hash,
+                    session_cookie=request.cookies.get(DECISION_SESSION_COOKIE_NAME),
+                    request_id=_request_id(request),
+                )
             return _render_result(request, result)
         finally:
             session.close()
