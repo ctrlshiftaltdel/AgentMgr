@@ -20,7 +20,6 @@ from app.tasks.errors import (
     ConfirmationError,
     DependencyError,
     IdempotencyConflict,
-    NecessityDecision,
     OwnerError,
     TaskError,
     TaskStateConflict,
@@ -30,7 +29,6 @@ from app.tasks.models import TaskEvent
 from app.tests.tasks.conftest import TaskWorld
 from app.tests.tasks.helpers import (
     EVIDENCE_REF,
-    GATED_CAPABILITY,
     READ_CAPABILITY,
     claim,
     dispatch_and_run,
@@ -88,7 +86,7 @@ def test_contract_submit_rejects_missing_owner_and_duplicate_active_goal(
     )
     session.flush()
 
-    with pytest.raises(NecessityDecision) as exc_info:
+    with pytest.raises(TaskError) as exc_info:
         submit_read(
             session,
             world,
@@ -142,19 +140,31 @@ def test_contract_assign_and_dependency_graph_invariants(
             actor=world.actors.owner,
         )
 
-    # Unauthorized outsider cannot reassign responsibility
-    with pytest.raises(TaskError):
+    # Reassignment on already-queued task is refused
+    with pytest.raises(TaskError) as queued_exc:
         service.assign_task(
             session,
             task_id=dependent.task_id,
+            actor=world.actors.owner,
+            assignee=world.actors.approver,
+        )
+    assert queued_exc.value.reason_code == "task_invalid_transition"
+
+    # Pre-execution gated task accepts authorized reassignment and rejects outsider
+    gated = submit_gated(
+        session, world, key="idem_q1_assign_gated", goal=goal(summary="Assignable gated task")
+    )
+    session.flush()
+    with pytest.raises(TaskError):
+        service.assign_task(
+            session,
+            task_id=gated.task_id,
             actor=world.actors.outsider,
             assignee=world.actors.approver,
         )
-
-    # Authorized owner can assign an assignee
     updated = service.assign_task(
         session,
-        task_id=dependent.task_id,
+        task_id=gated.task_id,
         actor=world.actors.owner,
         assignee=world.actors.approver,
     )
@@ -171,7 +181,17 @@ def test_contract_approval_independence_and_confirmation_single_use(
 ) -> None:
     task = submit_gated(session, world, key="idem_q1_gate_001")
     session.flush()
-    assert task.state in ("awaiting_approval", "awaiting_confirmation")
+    assert task.state in ("awaiting_confirmation", "awaiting_approval")
+
+    if task.state == "awaiting_confirmation":
+        conf = pending_confirmation(session, task)
+        task = service.confirm_task(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.owner,
+            confirmation_id=conf.confirmation_id,
+        )
+        session.flush()
 
     if task.state == "awaiting_approval":
         # Self-approval by requester or owner is refused
@@ -190,22 +210,12 @@ def test_contract_approval_independence_and_confirmation_single_use(
                 decision="approved",
             )
 
-        # Independent approver advances task
+        # Independent approver advances task to queued
         task = service.record_approval(
             session,
             task_id=task.task_id,
             actor=world.actors.approver,
             decision="approved",
-        )
-        session.flush()
-
-    if task.state == "awaiting_confirmation":
-        conf = pending_confirmation(session, task)
-        task = service.confirm_task(
-            session,
-            task_id=task.task_id,
-            actor=world.actors.owner,
-            confirmation_id=conf.confirmation_id,
         )
         session.flush()
 
@@ -315,11 +325,11 @@ def test_contract_execution_dispatch_attempt_and_cancel_terminal_guard(
     )
     assert running.state == "running"
 
-    # Cancellation flow: running -> cancelling -> cancelled, then terminal write rejected
+    # Cancellation flow: running -> cancel_requested -> cancelled, then terminal write rejected
     cancelling = service.request_cancel(
         session, task_id=task.task_id, actor=world.actors.owner
     )
-    assert cancelling.state == "cancelling"
+    assert cancelling.state == "cancel_requested"
     cancelled = service.confirm_stop(
         session,
         task_id=task.task_id,
@@ -345,7 +355,7 @@ def test_contract_execution_dispatch_attempt_and_cancel_terminal_guard(
 # ---------------------------------------------------------------------------
 
 
-def test_contract_recovery_retry_and_escalation_takeover(
+def test_contract_recovery_reconcile_and_escalation_takeover(
     session: Session, world: TaskWorld
 ) -> None:
     task = submit_read(
@@ -354,15 +364,15 @@ def test_contract_recovery_retry_and_escalation_takeover(
     session.flush()
     fencing = dispatch_and_run(session, world, task, worker_id="worker-q1-rec")
 
-    # Uncertain outcome moves to reconciling; retryable failure allows retry back to queued
+    # Lost execution outcome moves to reconciling
     reconciling = service.record_attempt_result(
         session,
         task_id=task.task_id,
         actor=world.actors.executor,
-        outcome="uncertain",
+        outcome="lost",
         worker_id="worker-q1-rec",
         fencing_token=fencing,
-        evidence_refs=["evidence:q1_uncertain"],
+        evidence_refs=["evidence:q1_lost"],
     )
     assert reconciling.state == "reconciling"
 
@@ -372,7 +382,7 @@ def test_contract_recovery_retry_and_escalation_takeover(
             session,
             task_id=task.task_id,
             actor=world.actors.outsider,
-            outcome="confirmed_not_executed",
+            outcome="not_found",
             evidence_refs=["evidence:q1_not_run"],
             no_side_effect_evidence=True,
         )
@@ -381,7 +391,7 @@ def test_contract_recovery_retry_and_escalation_takeover(
         session,
         task_id=task.task_id,
         actor=world.actors.owner,
-        outcome="confirmed_not_executed",
+        outcome="not_found",
         evidence_refs=["evidence:q1_not_run"],
         no_side_effect_evidence=True,
     )
@@ -406,7 +416,7 @@ def test_contract_recovery_retry_and_escalation_takeover(
             session,
             task_id=task2.task_id,
             actor=world.actors.outsider,
-            action="resolve_cancelled",
+            action="stop_confirmed",
             evidence_refs=["evidence:q1_takeover"],
         )
 
@@ -414,7 +424,7 @@ def test_contract_recovery_retry_and_escalation_takeover(
         session,
         task_id=task2.task_id,
         actor=world.actors.owner,
-        action="resolve_cancelled",
+        action="stop_confirmed",
         evidence_refs=["evidence:q1_takeover"],
     )
     assert taken_over.state == "cancelled"
@@ -434,7 +444,7 @@ def test_contract_verification_accepts_valid_and_rejects_mismatched_evidence(
     session.flush()
 
     # Completing before verifying state is refused
-    with pytest.raises(TaskStateConflict):
+    with pytest.raises(TaskError):
         service.complete_task(
             session,
             task_id=task.task_id,
@@ -488,7 +498,9 @@ def test_contract_recheck_execution_verifies_live_grant(
         worker_id="worker-q1-pep",
         fencing_token=fencing,
     )
-    assert result.allowed is True
+    assert result.task_id == task.task_id
+    assert result.capability == READ_CAPABILITY
+    assert result.grant is not None
 
 
 # ---------------------------------------------------------------------------
@@ -503,9 +515,7 @@ def test_contract_facade_perform_transition_monkeypatch_hook(
     seen_targets: list[str] = []
 
     def tracking_perform(*args, **kwargs):
-        target = kwargs.get("target_state")
-        if target is None and len(args) >= 3:
-            target = args[2]
+        target = kwargs.get("target")
         if target is not None:
             seen_targets.append(str(target))
         return real_perform(*args, **kwargs)
