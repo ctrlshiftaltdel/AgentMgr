@@ -15,7 +15,11 @@ from app.dispatch.contracts import (
     is_live_acceptance_evidence,
 )
 from app.dispatch.executor import AUDIT_CONNECTOR_STEP, execute_connector_step
-from app.dispatch.registry import ConnectorRegistry, default_connector_registry
+from app.dispatch.registry import (
+    ConnectorRegistry,
+    default_connector_registry,
+    scoped_connector_registry,
+)
 
 __all__ = [
     "AUDIT_CONNECTOR_STEP",
@@ -32,4 +36,5 @@ __all__ = [
     "default_connector_registry",
     "execute_connector_step",
     "is_live_acceptance_evidence",
+    "scoped_connector_registry",
 ]

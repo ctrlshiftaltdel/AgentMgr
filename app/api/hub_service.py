@@ -55,6 +55,7 @@ from app.dispatch.contracts import (
 from app.dispatch.registry import (
     ConnectorRegistry,
     default_connector_registry,
+    scoped_connector_registry,
 )
 from app.governance.errors import GovernanceError
 from app.governance.policies import payload_hash
@@ -885,28 +886,29 @@ def submit_hub_request(
     task_idem_key = f"idem_{task_idem_digest}"
 
     try:
-        task = submit_task(
-            session,
-            requester=actor.governance,
-            idempotency_key=task_idem_key,
-            goal=goal,
-            owner=actor.governance,
-            executor=actor.governance,
-            approver=approver_principal,
-            summary=effective_summary,
-            sla={"confirmation_channel": "web", "decision_auth_source": "hub"},
-            execution_mode="governed_resource_access",
-            resource_scope=resource_scope,
-            requested_capabilities=(capability_id,),
-            payload=clean_payload,
-            max_calls=1,
-            auth_source=actor.auth_source.to_task_binding(),
-            request_record_id=req_reg.request.id,
-            business_operation_id=op_res.operation.id,
-            business_content=business_content,
-            call_role=call_role,
-            now=current_time,
-        )
+        with scoped_connector_registry(registry):
+            task = submit_task(
+                session,
+                requester=actor.governance,
+                idempotency_key=task_idem_key,
+                goal=goal,
+                owner=actor.governance,
+                executor=actor.governance,
+                approver=approver_principal,
+                summary=effective_summary,
+                sla={"confirmation_channel": "web", "decision_auth_source": "hub"},
+                execution_mode="governed_resource_access",
+                resource_scope=resource_scope,
+                requested_capabilities=(capability_id,),
+                payload=clean_payload,
+                max_calls=1,
+                auth_source=actor.auth_source.to_task_binding(),
+                request_record_id=req_reg.request.id,
+                business_operation_id=op_res.operation.id,
+                business_content=business_content,
+                call_role=call_role,
+                now=current_time,
+            )
     except PlanError as exc:
         raise _translate_plan_error(exc) from exc
     except (TaskError, GovernanceError) as exc:
@@ -1440,22 +1442,23 @@ def execute_hub_task(
             expected_revision=expected_revision,
             now=current_time,
         )
-        recheck_execution(
-            session,
-            task_id=task.task_id,
-            actor=actor.governance,
-            capability=capability_id,
-            call_id=call_id,
-            payload_hash_value=computed_payload_hash,
-            resource_scope=task.resource_scope,
-            tool_contract_id=cap_row.tool_contract_id,
-            tool_contract_version=cap_row.tool_contract_version,
-            tool_contract_hash=cap_row.tool_contract_hash,
-            channel="web" if task.confirmation_ref else None,
-            worker_id=lease_worker_id,
-            fencing_token=lease_fencing_token,
-            now=current_time,
-        )
+        with scoped_connector_registry(registry):
+            recheck_execution(
+                session,
+                task_id=task.task_id,
+                actor=actor.governance,
+                capability=capability_id,
+                call_id=call_id,
+                payload_hash_value=computed_payload_hash,
+                resource_scope=task.resource_scope,
+                tool_contract_id=cap_row.tool_contract_id,
+                tool_contract_version=cap_row.tool_contract_version,
+                tool_contract_hash=cap_row.tool_contract_hash,
+                channel="web" if task.confirmation_ref else None,
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                now=current_time,
+            )
         task = mark_running(
             session,
             task_id=task.task_id,

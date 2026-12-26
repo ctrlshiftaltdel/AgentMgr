@@ -26,6 +26,7 @@ from app.dispatch import (
     assert_real_environment_evidence,
     default_connector_registry,
     is_live_acceptance_evidence,
+    scoped_connector_registry,
 )
 from app.dispatch.assembly import (
     BUILTIN_IN_PROCESS_ADAPTERS,
@@ -281,6 +282,23 @@ def test_default_registry_excludes_test_doubles_and_opt_in_assembly_works() -> N
         FAKE_FINANCE_ADAPTER_ID, FAKE_FINANCE_ADAPTER_VERSION
     )
     assert FAKE_FINANCE_SPEC.evidence_provenance is EvidenceProvenance.TEST_DOUBLE
+
+    # Scoped registry binds only within context and restores default on exit/error.
+    with scoped_connector_registry(isolated) as active:
+        assert active is isolated
+        assert default_connector_registry() is isolated
+        assert default_connector_registry().is_test_double(
+            FAKE_FINANCE_ADAPTER_ID, FAKE_FINANCE_ADAPTER_VERSION
+        )
+    assert default_connector_registry() is default_reg
+    assert not default_connector_registry().has_adapter(
+        FAKE_FINANCE_ADAPTER_ID, FAKE_FINANCE_ADAPTER_VERSION
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        with scoped_connector_registry(isolated):
+            assert default_connector_registry() is isolated
+            raise RuntimeError("boom")
+    assert default_connector_registry() is default_reg
 
 
 def _ctx(
