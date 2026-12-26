@@ -179,7 +179,8 @@ def test_contract_assign_and_dependency_graph_invariants(
 def test_contract_approval_independence_and_confirmation_single_use(
     session: Session, world: TaskWorld
 ) -> None:
-    task = submit_gated(session, world, key="idem_q1_gate_001")
+    payload = {"amount": 100, "currency": "CNY"}
+    task = submit_gated(session, world, key="idem_q1_gate_001", payload=payload)
     session.flush()
     assert task.state in ("awaiting_confirmation", "awaiting_approval")
 
@@ -231,7 +232,6 @@ def test_contract_approval_independence_and_confirmation_single_use(
             ttl_seconds=service.CONFIRMATION_MAX_TTL_SECONDS + 1,
         )
 
-    payload = {"amount": 100, "currency": "CNY"}
     created = service.create_confirmation(
         session,
         task_id=task.task_id,
