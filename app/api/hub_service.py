@@ -193,6 +193,9 @@ def _translate_task_error(exc: TaskError | GovernanceError) -> ApiError:
         "task_state_revision_conflict",
         "revision_mismatch",
         "idempotency_conflict",
+        "task_idempotency_conflict",
+        "task_duplicate",
+        "task_already_satisfied",
         "grant_consumed",
         "task_lease_conflict",
         "task_already_terminal",
@@ -207,7 +210,7 @@ def _request_status_for_task(task: Task) -> str:
         return "awaiting_input"
     if state in {"queued", "dispatched", "running", "verifying", "cancel_requested"}:
         return "in_progress"
-    if state in {"completed", "partial"}:
+    if state in {"succeeded", "partial_success"}:
         return "completed"
     if state == "cancelled":
         return "cancelled"
@@ -587,12 +590,7 @@ def submit_hub_request(
         "operation_key": operation_key,
         "natural_id": natural_id,
     }
-    business_content: dict[str, Any] = {
-        "service_key": svc_row.service_key,
-        "capability": capability_id,
-        "operation": cap_row.internal_operation,
-        "payload": clean_payload,
-    }
+    business_content: dict[str, Any] = dict(clean_payload)
     current_time = _utcnow(now)
 
     try:
@@ -1144,12 +1142,14 @@ def execute_hub_task(
             execution_mode=task.execution_mode,
             now=current_time,
         )
+        lease_worker_id = claim.lease.worker_id
+        lease_fencing_token = claim.lease.fencing_token
         task = start_attempt(
             session,
             task_id=task.task_id,
             actor=actor.governance,
-            worker_id=claim.worker_id,
-            fencing_token=claim.fencing_token,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
             execution_ref=execution_ref,
             now=current_time,
         )
@@ -1165,16 +1165,16 @@ def execute_hub_task(
             tool_contract_version=cap_row.tool_contract_version,
             tool_contract_hash=cap_row.tool_contract_hash,
             channel="web" if task.confirmation_ref else None,
-            worker_id=claim.worker_id,
-            fencing_token=claim.fencing_token,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
             now=current_time,
         )
         task = mark_running(
             session,
             task_id=task.task_id,
             actor=actor.governance,
-            worker_id=claim.worker_id,
-            fencing_token=claim.fencing_token,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
             evidence_ref="evidence:hub:in_process:running",
             now=current_time,
         )
@@ -1217,8 +1217,8 @@ def execute_hub_task(
             task_id=task.task_id,
             actor=actor.governance,
             outcome="failed",
-            worker_id=claim.worker_id,
-            fencing_token=claim.fencing_token,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
             evidence_refs=("evidence:hub_adapter_failed",),
             stop_confirmed=True,
             side_effects_reconciled=True,
@@ -1229,8 +1229,8 @@ def execute_hub_task(
         task_worker.release_lease(
             session,
             task_id=task.task_id,
-            worker_id=claim.worker_id,
-            fencing_token=claim.fencing_token,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
             now=current_time,
         )
         if active_op is not None:
@@ -1253,9 +1253,9 @@ def execute_hub_task(
             session,
             task_id=task.task_id,
             actor=actor.governance,
-            outcome="succeeded",
-            worker_id=claim.worker_id,
-            fencing_token=claim.fencing_token,
+            outcome="completed",
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
             result_ref=exec_result.result_ref,
             evidence_refs=all_evidence,
             stop_confirmed=True,
@@ -1294,8 +1294,8 @@ def execute_hub_task(
     task_worker.release_lease(
         session,
         task_id=task.task_id,
-        worker_id=claim.worker_id,
-        fencing_token=claim.fencing_token,
+        worker_id=lease_worker_id,
+        fencing_token=lease_fencing_token,
         now=current_time,
     )
     if active_op is not None:

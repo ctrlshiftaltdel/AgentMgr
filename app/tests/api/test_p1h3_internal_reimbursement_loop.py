@@ -625,7 +625,7 @@ def test_p1h3_full_internal_reimbursement_loop_zero_nextcloud_rest_and_mcp(
         )
         assert exec_res.status_code == 200, exec_res.text
         exec_data = exec_res.json()
-        assert exec_data["state"] == "completed"
+        assert exec_data["state"] == "succeeded"
         adapter_out = exec_data["result"]["adapter_output"]
         assert adapter_out["status"] == "submitted"
         assert adapter_out["currency"] == "CNY"
@@ -643,7 +643,7 @@ def test_p1h3_full_internal_reimbursement_loop_zero_nextcloud_rest_and_mcp(
         assert req_get.json()["tasks"][0]["task_id"] == task_id
 
         tasks_list = client.get(
-            "/api/v1/tasks", params={"state": "completed"}, headers=auth_headers
+            "/api/v1/tasks", params={"state": "succeeded"}, headers=auth_headers
         )
         assert tasks_list.status_code == 200
         assert any(t["task_id"] == task_id for t in tasks_list.json()["tasks"])
@@ -688,7 +688,7 @@ def test_p1h3_full_internal_reimbursement_loop_zero_nextcloud_rest_and_mcp(
             arguments={"task_id": mcp_sub["task_id"]},
             rpc_id=22,
         )
-        assert mcp_exec["state"] == "completed"
+        assert mcp_exec["state"] == "succeeded"
         assert mcp_exec["result"]["adapter_output"]["claim_id"] == claim_id
         assert mcp_exec["result"]["adapter_output"]["total_amount"] == "128.50"
 
@@ -699,7 +699,7 @@ def test_p1h3_full_internal_reimbursement_loop_zero_nextcloud_rest_and_mcp(
             arguments={"task_id": mcp_sub["task_id"]},
             rpc_id=23,
         )
-        assert mcp_res["state"] == "completed"
+        assert mcp_res["state"] == "succeeded"
 
     # 11. Sanitized audit check: no plaintext Hub token anywhere in audit_events
     all_audits = json.dumps(
