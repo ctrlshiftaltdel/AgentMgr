@@ -1191,10 +1191,10 @@ def test_round1_security_hardening_regressions(
         b_req.status = "active"
         session.commit()
 
-        # Inactive company mid-session -> 401.
+        # Inactive (suspended) company mid-session -> 401.
         co_a = session.get(Company, world["co_a"].id)
         assert co_a is not None
-        co_a.status = "inactive"
+        co_a.status = "suspended"
         session.commit()
         assert exp_client.get(f"/decisions/tasks/{t_exp.task_id}").status_code == 401
         co_a.status = "active"
