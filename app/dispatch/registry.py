@@ -94,6 +94,14 @@ class ConnectorRegistry:
             spec = self._specs.get((adapter_id, version))
             return spec is not None and operation in spec.operations
 
+    def is_test_double(self, adapter_id: str, version: str) -> bool:
+        """Return whether ``(adapter_id, version)`` is registered as a test double."""
+        if not isinstance(adapter_id, str) or not isinstance(version, str):
+            return False
+        with self._lock:
+            spec = self._specs.get((adapter_id, version))
+            return spec is not None and spec.is_test_double
+
     def invoke(
         self,
         session: Session,
