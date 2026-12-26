@@ -20,7 +20,16 @@ from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app.api.hub_auth import authenticate_hub_token
+from app.api.errors import AuthError, ForbiddenError
+from app.api.hub_auth import (
+    HubActor,
+    _record_hub_auth_rejection,
+    _server_request_id,
+    authenticate_hub_token,
+    find_forged_identity_headers,
+    has_duplicate_authorization_headers,
+    has_required_scopes,
+)
 from app.api.hub_service import (
     cancel_hub_request,
     cancel_hub_task,
@@ -50,7 +59,6 @@ class SubmitHubRequestBody(BaseModel):
     summary: str | None = Field(default=None, max_length=500)
     operation_key: str | None = Field(default=None, max_length=255)
     natural_id: str | None = Field(default=None, max_length=255)
-    approver_employee_id: int | None = Field(default=None, ge=1)
 
 
 class TaskActionBody(BaseModel):
@@ -64,13 +72,44 @@ def _auth(
     request: Request,
     *,
     required_scopes: tuple[str, ...],
-):
+) -> HubActor:
+    raw_headers = request.scope.get("headers") or ()
+    request_id = _server_request_id(request.scope)
+    forged = find_forged_identity_headers(raw_headers)
+    if forged:
+        _record_hub_auth_rejection(
+            session,
+            reason="forged_identity_header",
+            request_id=request_id,
+            details={"headers": list(forged)},
+        )
+        raise AuthError()
+    if has_duplicate_authorization_headers(raw_headers):
+        _record_hub_auth_rejection(
+            session,
+            reason="duplicate_authorization_header",
+            request_id=request_id,
+        )
+        raise AuthError()
+    existing = getattr(request.state, "hub_actor", None)
+    if isinstance(existing, HubActor):
+        if required_scopes and not has_required_scopes(existing.scopes, required_scopes):
+            _record_hub_auth_rejection(
+                session,
+                reason="scope_denied",
+                actor_id=existing.employee_id,
+                token_id=existing.auth_source.token_id,
+                request_id=request_id,
+                details={"required_scopes": sorted(set(required_scopes))},
+            )
+            raise ForbiddenError()
+        return existing
     return authenticate_hub_token(
         session,
         authorization=request.headers.get("authorization"),
-        headers=request.scope.get("headers"),
+        headers=raw_headers,
         required_scopes=required_scopes,
-        request_id=request.headers.get("x-request-id"),
+        request_id=request_id,
     )
 
 
@@ -132,7 +171,6 @@ def build_hub_v1_router(
                 summary=body.summary,
                 operation_key=body.operation_key,
                 natural_id=body.natural_id,
-                approver_employee_id=body.approver_employee_id,
                 source="hub_api",
                 registry=registry,
             )

@@ -131,6 +131,26 @@ def _summarize_value(value: Any) -> str:
         if len(scalars) == count and count > 0:
             rendered = ", ".join(_summarize_value(item) for item in scalars)
             return _text(f"[共 {count} 项: {rendered}]", _MAX_VALUE_LENGTH * 2)
+        mappings = [item for item in value[:3] if isinstance(item, Mapping)]
+        if len(mappings) == min(count, 3) and count > 0:
+            previews: list[str] = []
+            for item in mappings:
+                parts: list[str] = []
+                for k, v in item.items():
+                    if _SENSITIVE_KEY.search(str(k)):
+                        continue
+                    if isinstance(v, (str, int, float, bool)):
+                        parts.append(f"{_text(str(k), 20)}={_text(str(v), 24)}")
+                    if len(parts) >= 4:
+                        break
+                if parts:
+                    previews.append("{" + ", ".join(parts) + "}")
+            if previews:
+                suffix = ", …" if count > len(previews) else ""
+                return _text(
+                    f"[共 {count} 项: {'; '.join(previews)}{suffix}]",
+                    _MAX_VALUE_LENGTH * 2,
+                )
         return f"[共 {count} 项]"
     if isinstance(value, Mapping):
         keys = list(value.keys())[:5]
@@ -159,7 +179,12 @@ def build_operation_summary(task: Task) -> OperationSummary:
     capabilities = list(task.requested_capabilities or [])
     capability = capabilities[0] if capabilities else None
 
-    tool_name = _first_text(sources, _TOOL_KEYS)
+    fallback_tool = task.tool_contract_id or (
+        capability.split("@", 1)[0].strip() if capability else None
+    )
+    tool_name = _first_text(sources, _TOOL_KEYS) or (
+        _text(fallback_tool, _MAX_VALUE_LENGTH) if fallback_tool else None
+    )
     operation = _first_text(sources, _OPERATION_KEYS) or _operation_from_capability(
         capability
     )
@@ -171,7 +196,12 @@ def build_operation_summary(task: Task) -> OperationSummary:
         summary_text = _first_text(
             sources, ("parameter_summary", "parameters_summary")
         )
-        rows = [("摘要", summary_text)] if summary_text else []
+        if summary_text:
+            rows = [("摘要", summary_text)]
+        elif payload:
+            rows = _parameter_rows(payload)
+        else:
+            rows = []
 
     omitted = max(0, len(rows) - MAX_PARAMETERS_SHOWN)
     return OperationSummary(

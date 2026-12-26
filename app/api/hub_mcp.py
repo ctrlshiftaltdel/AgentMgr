@@ -434,6 +434,19 @@ def build_hub_mcp_server(
         ),
     )
 
+    from app.api.hub_service import (
+        cancel_hub_request,
+        cancel_hub_task,
+        execute_hub_task,
+        get_hub_request,
+        get_hub_task,
+        get_hub_task_result,
+        list_hub_services,
+        list_hub_tasks,
+        search_hub_capabilities,
+        submit_hub_request,
+    )
+
     def list_services(ctx: Context) -> dict[str, Any]:
         """List published service modules visible to the authenticated Hub actor."""
         session = session_factory()
@@ -441,32 +454,7 @@ def build_hub_mcp_server(
             actor = get_hub_actor_from_mcp_context(
                 ctx, session, required_scopes=("hub.read",)
             )
-            company_id = actor.company_id
-            if company_id is None:
-                raise ToolError("forbidden: company scope missing")
-            entries = _visible_entries(
-                session,
-                company_id=company_id,
-                effective_permissions=actor.governance.effective_permissions,
-                token_scopes=actor.scopes,
-                registry=registry,
-            )
-            by_service: dict[str, dict[str, Any]] = {}
-            for svc_row, _cap_row, _is_ro in entries:
-                bucket = by_service.get(svc_row.service_key)
-                if bucket is None:
-                    bucket = {
-                        "service_key": svc_row.service_key,
-                        "name": svc_row.name,
-                        "transport_protocol": svc_row.transport_protocol,
-                        "driver_kind": svc_row.driver_kind,
-                        "lifecycle_status": svc_row.lifecycle_status,
-                        "health_status": svc_row.health_status,
-                        "visible_capability_count": 0,
-                    }
-                    by_service[svc_row.service_key] = bucket
-                bucket["visible_capability_count"] += 1
-            return {"services": list(by_service.values())}
+            return list_hub_services(session, actor=actor, registry=registry)
         except ApiError as exc:
             raise ToolError(f"{exc.code}: {exc.message}") from exc
         finally:
@@ -484,69 +472,18 @@ def build_hub_mcp_server(
             actor = get_hub_actor_from_mcp_context(
                 ctx, session, required_scopes=("hub.read",)
             )
-            company_id = actor.company_id
-            if company_id is None:
-                raise ToolError("forbidden: company scope missing")
-            entries = _visible_entries(
+            return search_hub_capabilities(
                 session,
-                company_id=company_id,
-                effective_permissions=actor.governance.effective_permissions,
-                token_scopes=actor.scopes,
+                actor=actor,
+                query=query,
+                service_key=service_key,
+                limit=limit,
                 registry=registry,
             )
-            needle = query.strip().lower() if isinstance(query, str) and query.strip() else None
-            svc_filter = (
-                service_key.strip()
-                if isinstance(service_key, str) and service_key.strip()
-                else None
-            )
-            items: list[dict[str, Any]] = []
-            for svc_row, cap_row, is_ro in entries:
-                if svc_filter is not None and svc_row.service_key != svc_filter:
-                    continue
-                capability_id = (
-                    f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
-                )
-                hub_tool_name = _effective_hub_tool_name(cap_row)
-                if needle is not None and (
-                    needle not in capability_id.lower()
-                    and needle not in svc_row.service_key.lower()
-                    and needle not in hub_tool_name.lower()
-                ):
-                    continue
-                items.append(
-                    {
-                        "service_key": svc_row.service_key,
-                        "tool_contract_id": cap_row.tool_contract_id,
-                        "tool_contract_version": cap_row.tool_contract_version,
-                        "capability": capability_id,
-                        "hub_tool_name": hub_tool_name,
-                        "mapping_version": cap_row.mapping_version,
-                        "risk_level": cap_row.risk_level,
-                        "confirmation_policy": cap_row.confirmation_policy,
-                        "driver_kind": svc_row.driver_kind,
-                        "health_status": svc_row.health_status,
-                        "read_only": is_ro,
-                    }
-                )
-                if len(items) >= limit:
-                    break
-            return {"capabilities": items}
         except ApiError as exc:
             raise ToolError(f"{exc.code}: {exc.message}") from exc
         finally:
             session.close()
-
-    from app.api.hub_service import (
-        cancel_hub_request,
-        cancel_hub_task,
-        execute_hub_task,
-        get_hub_request,
-        get_hub_task,
-        get_hub_task_result,
-        list_hub_tasks,
-        submit_hub_request,
-    )
 
     def submit_request(
         ctx: Context,
@@ -558,7 +495,6 @@ def build_hub_mcp_server(
         summary: Annotated[str | None, Field(default=None, max_length=500)] = None,
         operation_key: Annotated[str | None, Field(default=None, max_length=255)] = None,
         natural_id: Annotated[str | None, Field(default=None, max_length=255)] = None,
-        approver_employee_id: Annotated[int | None, Field(default=None, ge=1)] = None,
     ) -> dict[str, Any]:
         """Submit a governed single-step request via 3-layer deduplication."""
         session = session_factory()
@@ -575,7 +511,6 @@ def build_hub_mcp_server(
                 summary=summary,
                 operation_key=operation_key,
                 natural_id=natural_id,
-                approver_employee_id=approver_employee_id,
                 source="hub_mcp",
                 registry=registry,
             )

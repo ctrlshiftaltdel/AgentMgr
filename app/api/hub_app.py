@@ -74,6 +74,29 @@ class _DecisionSecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+class _HubV1AuthMiddleware:
+    """Enforce Hub Opaque Token auth on ``/api/v1`` BEFORE FastAPI/Pydantic."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        session_factory: Callable[[], Session] = SessionLocal,
+    ) -> None:
+        self.app = app
+        self._auth_gate = HubAuthMiddleware(
+            app, session_factory=session_factory, required_scopes=()
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            path = scope.get("path") or ""
+            if path == "/api/v1" or path.startswith("/api/v1/"):
+                await self._auth_gate(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 class _HubMCPDispatchMiddleware:
     """Route exact ``/mcp`` and ``/mcp/`` directly to the Hub MCP app (no 3xx)."""
 
@@ -159,7 +182,8 @@ def create_hub_app(
 
     # Starlette runs middleware in LIFO order: EntrySecurityMiddleware executes
     # FIRST (outermost), before _DecisionSecurityHeadersMiddleware,
-    # _HubMCPDispatchMiddleware, and HubAuthMiddleware.
+    # _HubMCPDispatchMiddleware, and _HubV1AuthMiddleware.
+    app.add_middleware(_HubV1AuthMiddleware, session_factory=session_factory)
     app.add_middleware(_HubMCPDispatchMiddleware, mcp_app=protected_mcp)
     app.add_middleware(_DecisionSecurityHeadersMiddleware)
     app.add_middleware(EntrySecurityMiddleware, config=config)

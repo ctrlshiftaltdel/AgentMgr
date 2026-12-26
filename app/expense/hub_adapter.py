@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -75,7 +75,7 @@ def _is_positive_int(value: Any) -> bool:
 
 
 def _parse_iso_date(value: Any, *, field: str) -> date:
-    if isinstance(value, date):
+    if isinstance(value, date) and not isinstance(value, datetime):
         return value
     if not isinstance(value, str) or not value.strip():
         raise InternalReimbursementAdapterError(
@@ -128,6 +128,14 @@ def _handle_create_and_submit(
     principal: Principal,
     context: InProcessAdapterContext,
 ) -> InProcessExecutionResult:
+    if not (
+        has_permission(session, principal, "expense_claim", "create", "own")
+        and has_permission(session, principal, "expense_claim", "submit", "own")
+    ):
+        raise InternalReimbursementAdapterError(
+            "forbidden",
+            "insufficient permission to create and submit expense claim",
+        )
     payload = context.payload
     if not isinstance(payload, Mapping):
         raise InternalReimbursementAdapterError(
