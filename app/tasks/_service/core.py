@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
@@ -531,7 +531,21 @@ def _assert_lease(
         .limit(1)
         .with_for_update()
     )
-    if lease is None or lease.worker_id != worker_id:
+    if lease is None:
+        highest = session.scalar(
+            select(func.max(TaskLease.fencing_token)).where(
+                TaskLease.task_id == task.task_id
+            )
+        )
+        if highest is not None and fencing_token < int(highest):
+            raise TaskError(
+                "task_fencing_token_stale",
+                "the fencing token has been superseded by a newer lease",
+                context={
+                    "task_id": task.task_id,
+                    "current_token": int(highest),
+                },
+            )
         raise TaskError(
             "task_lease_not_held",
             "no active lease is held by this worker",
@@ -546,6 +560,12 @@ def _assert_lease(
                 "current_token": lease.fencing_token,
             },
         )
+    if lease.worker_id != worker_id:
+        raise TaskError(
+            "task_lease_not_held",
+            "no active lease is held by this worker",
+            context={"task_id": task.task_id, "worker_id": worker_id},
+        )
     if _to_utc(lease.lease_expires_at) <= now:  # type: ignore[operator]
         raise TaskError(
             "task_lease_expired",
@@ -553,6 +573,83 @@ def _assert_lease(
             context={"task_id": task.task_id},
         )
     return lease
+
+def _assert_execution_lease(
+    session: Session,
+    task: Task,
+    *,
+    actor: GovernancePrincipal,
+    worker_id: str | None,
+    fencing_token: int | None,
+    now: datetime,
+    allow_unleased_pre_exec: bool = False,
+    require_managed_lease: bool = True,
+) -> TaskLease | None:
+    """Enforce lease + fencing-token ownership across online and background writes.
+
+    Rules (Phase 2 · P2-2):
+    * Whenever ``worker_id`` or ``fencing_token`` is supplied on any mode, the
+      current unexpired lease and exact token/worker match are mandatory.
+    * ``managed_execution`` requires a service/runtime actor and an active lease
+      whenever ``require_managed_lease`` is true.
+    * ``dispatch_mode == 'online'`` always requires an active lease and current
+      fencing token, except pre-execution cancellation/timeout (``attempt == 0``
+      in ``queued``/``cancel_requested``) when no unreleased lease exists.
+    """
+    if worker_id is not None or fencing_token is not None:
+        if require_managed_lease and task.execution_mode == "managed_execution":
+            if actor.principal_type not in {"service", "runtime"}:
+                raise TaskError(
+                    "task_unauthorized_actor",
+                    "Managed Execution facts require a trusted service/runtime producer",
+                    context={"actor": actor.principal_id},
+                )
+        return _assert_lease(
+            session,
+            task,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+            now=now,
+        )
+    if require_managed_lease and task.execution_mode == "managed_execution":
+        if actor.principal_type not in {"service", "runtime"}:
+            raise TaskError(
+                "task_unauthorized_actor",
+                "Managed Execution facts require a trusted service/runtime producer",
+                context={"actor": actor.principal_id},
+            )
+        return _assert_lease(
+            session,
+            task,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+            now=now,
+        )
+    if task.dispatch_mode == "online":
+        if (
+            allow_unleased_pre_exec
+            and task.attempt == 0
+            and task.state in {"queued", "cancel_requested"}
+        ):
+            active_lease_id = session.scalar(
+                select(TaskLease.id)
+                .where(
+                    TaskLease.task_id == task.task_id,
+                    TaskLease.released_at.is_(None),
+                )
+                .limit(1)
+                .with_for_update()
+            )
+            if active_lease_id is None:
+                return None
+        return _assert_lease(
+            session,
+            task,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+            now=now,
+        )
+    return None
 
 def _assert_managed_lease(
     session: Session,
@@ -563,32 +660,11 @@ def _assert_managed_lease(
     fencing_token: int | None,
     now: datetime,
 ) -> None:
-    """Managed Execution writes must hold the current lease/fencing token.
-
-    Advisory/Governed boundaries are client/PEP-driven and do not necessarily
-    hold a worker lease; Managed Execution is inside the runtime adapter, where
-    a stale worker must never write an execution or stop fact (F23/C9).  There
-    is deliberately no "expired lease is still mine" escape hatch: an expired
-    or released lease can never authorise a fact write.
-
-    After a crash the task has no live worker, so a service/runtime recovery
-    writer first calls :func:`acquire_recovery_lease` (a fresh, higher-token
-    lease) and passes its ``worker_id``/``fencing_token`` here.  The human
-    T63/T64 path (``takeover_task``) is deliberately lease-free: it is a person
-    acting on ``needs_human`` with owner/identity authority, not a boundary
-    producer claiming a managed fact.
-    """
-    if task.execution_mode != "managed_execution":
-        return
-    if actor.principal_type not in {"service", "runtime"}:
-        raise TaskError(
-            "task_unauthorized_actor",
-            "Managed Execution facts require a trusted service/runtime producer",
-            context={"actor": actor.principal_id},
-        )
-    _assert_lease(
+    """Backward-compatible wrapper delegating to :func:`_assert_execution_lease`."""
+    _assert_execution_lease(
         session,
         task,
+        actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
         now=now,

@@ -30,7 +30,7 @@ from app.tasks.errors import (
     OwnerError,
     TaskError,
 )
-from app.tasks.models import TASK_TERMINAL_STATES, Task
+from app.tasks.models import TASK_DISPATCH_MODES, TASK_TERMINAL_STATES, Task
 from app.tasks._service.context import (
     TaskEvidenceVerifier,
     _approver_has_live_business_authority,
@@ -212,30 +212,32 @@ def _request_fingerprint(
     due_at: datetime | None,
     sla: Mapping[str, Any],
     execution_mode: str,
+    dispatch_mode: str = "background",
     scope: Mapping[str, Any],
     capabilities: Sequence[str],
     max_calls: int = 1,
     max_runtime_seconds: int = 300,
     max_cost_units: float | None = None,
 ) -> str:
-    return payload_hash(
-        {
-            "goal_hash": goal_hash,
-            "payload_hash": payload_hash_value,
-            "owner": owner.principal_id,
-            "executor": executor.principal_id,
-            "approver": approver.principal_id if approver else None,
-            "priority": priority,
-            "due_at": _rfc3339(_to_utc(due_at)) if due_at else None,
-            "sla": dict(sla),
-            "execution_mode": execution_mode,
-            "scope": dict(scope),
-            "capabilities": sorted(capabilities),
-            "max_calls": max_calls,
-            "max_runtime_seconds": max_runtime_seconds,
-            "max_cost_units": max_cost_units,
-        }
-    )
+    body: dict[str, Any] = {
+        "goal_hash": goal_hash,
+        "payload_hash": payload_hash_value,
+        "owner": owner.principal_id,
+        "executor": executor.principal_id,
+        "approver": approver.principal_id if approver else None,
+        "priority": priority,
+        "due_at": _rfc3339(_to_utc(due_at)) if due_at else None,
+        "sla": dict(sla),
+        "execution_mode": execution_mode,
+        "scope": dict(scope),
+        "capabilities": sorted(capabilities),
+        "max_calls": max_calls,
+        "max_runtime_seconds": max_runtime_seconds,
+        "max_cost_units": max_cost_units,
+    }
+    if dispatch_mode != "background":
+        body["dispatch_mode"] = dispatch_mode
+    return payload_hash(body)
 
 def submit_task(
     session: Session,
@@ -254,6 +256,7 @@ def submit_task(
     due_at: datetime | None = None,
     sla: Mapping[str, Any] | None = None,
     execution_mode: str = "advisory",
+    dispatch_mode: str = "background",
     resource_scope: Mapping[str, Any] | None = None,
     requested_capabilities: Sequence[str] = (),
     policy_set_id: str = DEFAULT_POLICY_SET_ID,
@@ -290,6 +293,12 @@ def submit_task(
     """
     timestamp = now or _utcnow()
     _require_actor(requester)
+    if dispatch_mode not in TASK_DISPATCH_MODES:
+        raise TaskError(
+            "required_input_missing",
+            f"dispatch_mode must be one of {TASK_DISPATCH_MODES}",
+            context={"field": "dispatch_mode", "dispatch_mode": dispatch_mode},
+        )
     if not idempotency_key.startswith("idem_") or len(idempotency_key) < 9:
         raise TaskError(
             "required_input_missing",
@@ -716,6 +725,7 @@ def submit_task(
         due_at=due_at,
         sla=sla_value,
         execution_mode=execution_mode,
+        dispatch_mode=dispatch_mode,
         scope=scope,
         capabilities=capabilities,
         max_calls=max_calls,
@@ -934,6 +944,7 @@ def submit_task(
         due_at=_to_utc(due_at),
         sla=sla_value,
         execution_mode=execution_mode,
+        dispatch_mode=dispatch_mode,
         resource_scope=scope,
         requested_capabilities=list(capabilities),
         policy_set_id=policy_set_id,

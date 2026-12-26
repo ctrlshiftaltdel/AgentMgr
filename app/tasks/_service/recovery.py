@@ -42,7 +42,7 @@ from app.tasks._service.context import (
 from app.tasks._service.core import (
     _BudgetClamp,
     _apply_budget_clamp,
-    _assert_managed_lease,
+    _assert_execution_lease,
     _clamp_budget,
     _close_attempt,
     _current_attempt,
@@ -495,7 +495,7 @@ def reconcile_task(
         allow_managed_service=True,
         operation="reconcile_task",
     )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,

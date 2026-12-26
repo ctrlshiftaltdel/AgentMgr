@@ -618,6 +618,7 @@ def prepare_read_call(
         summary=goal["summary"],
         priority="normal",
         execution_mode=B2_EXECUTION_MODE,
+        dispatch_mode="online",
         resource_scope=scope,
         requested_capabilities=(capability,),
         policy_set_id=NEXTCLOUD_POLICY_SET_ID,
@@ -683,6 +684,8 @@ def prepare_read_call(
         capability=capability,
         call_id=call_id,
         payload_hash_value=task.payload_hash,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
         now=timestamp,
     )
     return PreparedReadCall(
@@ -976,6 +979,8 @@ def _record_tool_outcome(
                 actor=actor,
                 result_ref=result_ref,
                 evidence_refs=(evidence_ref,),
+                worker_id=prepared.worker_id,
+                fencing_token=prepared.fencing_token,
                 evidence=[
                     EvidenceRecord(
                         criterion_id=prepared.criterion_id,
@@ -1381,6 +1386,7 @@ def open_write_task(
                     priority="normal",
                     sla=sla,
                     execution_mode=B2_EXECUTION_MODE,
+                    dispatch_mode="online",
                     resource_scope=effective.resource_scope,
                     requested_capabilities=(effective.capability,),
                     policy_set_id=NEXTCLOUD_POLICY_SET_ID,
@@ -1867,6 +1873,8 @@ def _dispatch_queued_write(
         call_id=call_id,
         payload_hash_value=plan.payload_hash,
         channel="web",
+        worker_id=worker_id,
+        fencing_token=fencing_token,
         now=now,
     )
     confirmation_ref = task.confirmation_ref if isinstance(task.confirmation_ref, Mapping) else {}

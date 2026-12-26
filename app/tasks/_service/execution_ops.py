@@ -33,8 +33,8 @@ from app.tasks._service.context import (
 from app.tasks._service.core import (
     DEFAULT_LEASE_SECONDS,
     _EVIDENCE_NEVER_STARTED,
+    _assert_execution_lease,
     _assert_lease,
-    _assert_managed_lease,
     _assert_task_budget,
     _audit,
     _boundary_fields,
@@ -186,7 +186,7 @@ def start_attempt(
     _assert_lease(
         session, task, worker_id=worker_id, fencing_token=fencing_token, now=timestamp
     )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
@@ -373,7 +373,7 @@ def mark_running(
     _assert_lease(
         session, task, worker_id=worker_id, fencing_token=fencing_token, now=timestamp
     )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
@@ -436,7 +436,7 @@ def record_attempt_result(
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
     _require_execution_producer(session, actor, task, operation="record_attempt_result")
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
@@ -619,13 +619,14 @@ def record_dispatch_failure(
     _require_execution_producer(
         session, actor, task, operation="record_dispatch_failure"
     )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
         now=timestamp,
+        allow_unleased_pre_exec=True,
     )
     if task.state != "queued":
         raise TaskError(
@@ -868,13 +869,14 @@ def confirm_stop(
         allow_managed_service=True,
         operation="confirm_stop",
     )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
         now=timestamp,
+        allow_unleased_pre_exec=True,
     )
     if task.state == "cancelled":
         return task

@@ -34,7 +34,7 @@ from app.governance.principal import (
 )
 from app.tasks import priority as scheduling
 from app.tasks import service
-from app.tasks.errors import TaskError, TaskNotFound
+from app.tasks.errors import TaskError, TaskNotFound, TaskStateConflict
 from app.tasks.models import Task, TaskAttempt, TaskLease
 from app.tasks.service import DEFAULT_LEASE_SECONDS
 from app.workflow.service import enqueue_event
@@ -212,7 +212,9 @@ def claim_task(
                     },
                 )
     candidate_query = select(Task).where(
-        Task.state == "queued", Task.company_id.is_not(None)
+        Task.state == "queued",
+        Task.company_id.is_not(None),
+        Task.dispatch_mode == "background",
     )
     if actor is not None:
         candidate_query = candidate_query.where(
@@ -649,10 +651,19 @@ def renew_lease(
     worker_id: str,
     fencing_token: int,
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    expected_revision: int | None = None,
     now: datetime | None = None,
 ) -> TaskLease:
-    """Extend the current lease; a stale token can never renew."""
+    """Extend the current lease; a stale token or expired lease can never renew."""
     timestamp = now or _utcnow()
+    if expected_revision is not None:
+        task = session.scalar(
+            select(Task).where(Task.task_id == task_id).with_for_update()
+        )
+        if task is None:
+            raise TaskNotFound(task_id)
+        if task.state_revision != expected_revision:
+            raise TaskStateConflict(task_id, expected_revision, task.state_revision)
     lease = session.scalar(
         select(TaskLease)
         .where(
@@ -661,7 +672,18 @@ def renew_lease(
         )
         .with_for_update()
     )
-    if lease is None or lease.worker_id != worker_id:
+    if lease is None:
+        highest = session.scalar(
+            select(func.max(TaskLease.fencing_token)).where(
+                TaskLease.task_id == task_id
+            )
+        )
+        if highest is not None and int(highest) > fencing_token:
+            raise TaskError(
+                "task_fencing_token_stale",
+                "the fencing token is not the current lease",
+                context={"task_id": task_id, "current_token": int(highest)},
+            )
         raise TaskError(
             "task_lease_not_held",
             "no active lease is held by this worker",
@@ -672,6 +694,12 @@ def renew_lease(
             "task_fencing_token_stale",
             "the fencing token is not the current lease",
             context={"task_id": task_id, "current_token": lease.fencing_token},
+        )
+    if lease.worker_id != worker_id:
+        raise TaskError(
+            "task_lease_not_held",
+            "no active lease is held by this worker",
+            context={"task_id": task_id, "worker_id": worker_id},
         )
     if _to_utc(lease.lease_expires_at) <= timestamp:
         raise TaskError(
@@ -690,21 +718,47 @@ def release_lease(
     task_id: str,
     worker_id: str,
     fencing_token: int,
+    expected_revision: int | None = None,
     now: datetime | None = None,
 ) -> None:
-    """Release a lease the worker still owns (idempotent)."""
+    """Release a lease the worker still owns (idempotent for the latest token)."""
     timestamp = now or _utcnow()
+    if expected_revision is not None:
+        task = session.scalar(
+            select(Task).where(Task.task_id == task_id).with_for_update()
+        )
+        if task is None:
+            raise TaskNotFound(task_id)
+        if task.state_revision != expected_revision:
+            raise TaskStateConflict(task_id, expected_revision, task.state_revision)
     lease = session.scalar(
         select(TaskLease)
         .where(TaskLease.task_id == task_id, TaskLease.released_at.is_(None))
         .with_for_update()
     )
     if lease is None:
+        highest = session.scalar(
+            select(func.max(TaskLease.fencing_token)).where(
+                TaskLease.task_id == task_id
+            )
+        )
+        if highest is not None and int(highest) > fencing_token:
+            raise TaskError(
+                "task_fencing_token_stale",
+                "only the current lease holder may release the lease",
+                context={"task_id": task_id, "current_token": int(highest)},
+            )
         return
     if lease.fencing_token != fencing_token or lease.worker_id != worker_id:
         raise TaskError(
             "task_fencing_token_stale",
             "only the current lease holder may release the lease",
+            context={"task_id": task_id, "current_token": lease.fencing_token},
+        )
+    if _to_utc(lease.lease_expires_at) <= timestamp:
+        raise TaskError(
+            "task_lease_expired",
+            "an expired lease cannot be released directly; recover it first",
             context={"task_id": task_id},
         )
     lease.released_at = timestamp
@@ -1056,9 +1110,12 @@ def _recovery_writer(
     the expired one.  The old worker's token is therefore stale immediately.
     """
     resolved = actor if actor is not None else _service_principal(task)
-    if task.execution_mode != "managed_execution":
+    if task.execution_mode != "managed_execution" and task.dispatch_mode != "online":
         return resolved, None, None, None
-    if resolved.principal_type not in {"service", "runtime"}:
+    if (
+        task.execution_mode == "managed_execution"
+        and resolved.principal_type not in {"service", "runtime"}
+    ):
         resolved = _service_principal(task)
     highest = session.scalar(
         select(func.max(TaskLease.fencing_token)).where(
@@ -1242,11 +1299,15 @@ def escalate_overdue_tasks(
                 if due_passed and dispatched_no_side_effect_evidence:
                     recovery_lease = None
                     try:
-                        if task.execution_mode == "managed_execution":
-                            # T34 for Managed Execution is authorised by the
-                            # current lease/fencing token, never by a caller
-                            # boolean.  The pass holds no worker lease, so it
-                            # takes a privileged recovery lease first.
+                        if (
+                            task.execution_mode == "managed_execution"
+                            or task.dispatch_mode == "online"
+                        ):
+                            # T34 for Managed Execution and online tasks is
+                            # authorised by the current lease/fencing token,
+                            # never by a caller boolean.  The pass holds no
+                            # worker lease, so it takes a privileged recovery
+                            # lease first.
                             recovery_lease = service.acquire_recovery_lease(
                                 session,
                                 task_id=task.task_id,

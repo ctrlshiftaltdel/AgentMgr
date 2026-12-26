@@ -904,6 +904,7 @@ def submit_hub_request(
                 summary=effective_summary,
                 sla={"confirmation_channel": "web", "decision_auth_source": "hub"},
                 execution_mode="governed_resource_access",
+                dispatch_mode="online",
                 resource_scope=resource_scope,
                 requested_capabilities=(capability_id,),
                 payload=clean_payload,
@@ -1768,6 +1769,8 @@ def execute_hub_task(
             actor=actor.governance,
             result_ref=exec_result.result_ref,
             evidence_refs=all_evidence,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
             evidence=(
                 EvidenceRecord(
                     criterion_id=HUB_IN_PROCESS_CRITERION_ID,

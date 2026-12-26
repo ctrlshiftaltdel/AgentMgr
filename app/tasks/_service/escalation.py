@@ -38,7 +38,8 @@ from app.tasks._service.core import (
     _ESCALATABLE_STATES,
     _EVIDENCE_NEVER_STARTED,
     _apply_budget_clamp,
-    _assert_managed_lease,
+    _assert_execution_lease,
+    _assert_lease,
     _close_attempt,
     _current_attempt,
     _is_participant,
@@ -86,7 +87,15 @@ def escalate_task(
         allow_managed_service=True,
         operation="escalate_task",
     )
-    if (
+    if worker_id is not None or fencing_token is not None:
+        _assert_lease(
+            session,
+            task,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+            now=timestamp,
+        )
+    elif (
         task.execution_mode == "managed_execution"
         and actor.principal_type in {"service", "runtime"}
         and not is_system_recovery_principal(actor, company_id=task.company_id)
@@ -95,7 +104,7 @@ def escalate_task(
         # A plain company ServiceIdentity may escalate a managed task only
         # while it is bound to the task as executor/participant or holds the
         # current lease/fencing token.
-        _assert_managed_lease(
+        _assert_execution_lease(
             session,
             task,
             actor=actor,
@@ -395,19 +404,15 @@ def dispatch_deadline_exceeded(
             "dispatch deadline expiry requires the dispatched state",
             context={"state": task.state},
         )
-    if task.execution_mode == "managed_execution":
-        # The current lease/fencing token *is* the no-side-effect authority for
-        # a managed submission: it proves this producer owned the accepted
-        # submission and observed the window close without acceptance.
-        _assert_managed_lease(
-            session,
-            task,
-            actor=actor,
-            worker_id=worker_id,
-            fencing_token=fencing_token,
-            now=timestamp,
-        )
-    elif no_side_effects_evidence is not True:
+    _assert_execution_lease(
+        session,
+        task,
+        actor=actor,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        now=timestamp,
+    )
+    if task.execution_mode != "managed_execution" and no_side_effects_evidence is not True:
         raise TaskError(
             "task_reconcile_evidence_missing",
             "a dispatch deadline needs verified no-side-effect evidence",
