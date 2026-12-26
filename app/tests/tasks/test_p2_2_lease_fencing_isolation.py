@@ -212,7 +212,7 @@ def test_online_task_without_lease_rejects_all_execution_writes_zero_side_effect
             actor=world.actors.executor,
             execution_ref="exec_no_lease",
         )
-    assert exc.value.reason_code == "task_lease_required"
+    assert exc.value.reason_code == "task_lease_not_held"
     session.refresh(task)
     assert task.state == "queued"
     assert task.state_revision == initial_rev
@@ -253,7 +253,7 @@ def test_online_task_without_lease_rejects_all_execution_writes_zero_side_effect
             call_id="call_no_lease_1",
         )
         upstream_sent += 1
-    assert recheck_err.value.reason_code == "task_lease_required"
+    assert recheck_err.value.reason_code == "task_lease_not_held"
     assert upstream_sent == 0
 
     with pytest.raises(TaskError) as result_err:
@@ -265,7 +265,7 @@ def test_online_task_without_lease_rejects_all_execution_writes_zero_side_effect
             result_ref="result_no_lease_1",
             evidence_refs=("evidence:no_lease_1",),
         )
-    assert result_err.value.reason_code == "task_lease_required"
+    assert result_err.value.reason_code == "task_lease_not_held"
 
     with pytest.raises(TaskError) as fail_err:
         task_service.fail_task(
@@ -276,7 +276,7 @@ def test_online_task_without_lease_rejects_all_execution_writes_zero_side_effect
             evidence_refs=("evidence:stop_no_lease",),
             stop_confirmed=True,
         )
-    assert fail_err.value.reason_code == "task_lease_required"
+    assert fail_err.value.reason_code == "task_lease_not_held"
 
     session.refresh(task)
     assert task.state == "running"
@@ -305,7 +305,7 @@ def test_online_task_without_lease_rejects_all_execution_writes_zero_side_effect
             evidence_refs=("evidence:p2_2_verified",),
             evidence=_passing_evidence(),
         )
-    assert complete_err.value.reason_code == "task_lease_required"
+    assert complete_err.value.reason_code == "task_lease_not_held"
     session.refresh(task)
     assert task.state == "verifying"
     assert task.state_revision == verifying_rev
