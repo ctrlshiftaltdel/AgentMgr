@@ -85,6 +85,9 @@ from app.security.decisions.session import (
     refresh_decision_session_token,
     verify_decision_session_token,
 )
+from app.plans.errors import PlanError
+from app.plans.models import BusinessOperation, BusinessOperationTask, HubRequest
+from app.plans.service import lock_business_operation_scope, release_operation_writer
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskConfirmation
 from app.tasks.service import (
@@ -1482,6 +1485,83 @@ class HubDecisionService:
 
     # -- Atomic Decision Submission -------------------------------------------
 
+    @staticmethod
+    def _lock_active_operation_for_task(
+        session: Session, task: Task
+    ) -> BusinessOperation | None:
+        if task.company_id is None:
+            return None
+        active_op = session.scalar(
+            select(BusinessOperation)
+            .where(
+                BusinessOperation.company_id == task.company_id,
+                BusinessOperation.active_writer_task_id == task.task_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if active_op is not None:
+            locked_op, _siblings, _parent = lock_business_operation_scope(
+                session,
+                company_id=task.company_id,
+                operation_id=active_op.id,
+                include_parent=False,
+            )
+            return locked_op
+        return None
+
+    @staticmethod
+    def _finalize_operation_and_requests(
+        session: Session,
+        *,
+        updated_task: Task,
+        active_op: BusinessOperation | None,
+        now_dt: datetime,
+    ) -> None:
+        if (
+            active_op is not None
+            and active_op.active_writer_task_id == updated_task.task_id
+            and updated_task.state == "denied"
+            and updated_task.attempt == 0
+        ):
+            release_operation_writer(
+                session,
+                company_id=updated_task.company_id,
+                operation_id=active_op.id,
+                task_id=updated_task.task_id,
+                outcome_status="failed_no_side_effects",
+                now=now_dt,
+            )
+        req_status: str | None = None
+        if updated_task.state == "denied":
+            req_status = "failed"
+        elif updated_task.state == "queued":
+            req_status = "in_progress"
+        elif updated_task.state in {"awaiting_confirmation", "awaiting_approval"}:
+            req_status = "awaiting_input"
+        if req_status is None or updated_task.company_id is None:
+            return
+        links = list(
+            session.scalars(
+                select(BusinessOperationTask)
+                .where(
+                    BusinessOperationTask.company_id == updated_task.company_id,
+                    BusinessOperationTask.task_id == updated_task.task_id,
+                    BusinessOperationTask.request_id.is_not(None),
+                )
+                .execution_options(populate_existing=True)
+            ).all()
+        )
+        for link in links:
+            if link.request_id is None:
+                continue
+            req_row = session.get(
+                HubRequest, link.request_id, populate_existing=True
+            )
+            if req_row is not None and req_row.company_id == updated_task.company_id:
+                req_row.status = req_status
+                req_row.updated_at = now_dt
+        session.flush()
+
     def submit_confirmation(
         self,
         session: Session,
@@ -1614,7 +1694,9 @@ class HubDecisionService:
 
         try:
             with session.begin_nested():
-                confirm_task(
+                now_dt = self._now_dt()
+                active_op = self._lock_active_operation_for_task(session, task)
+                updated_task = confirm_task(
                     session,
                     task_id=task.task_id,
                     actor=governance,
@@ -1622,9 +1704,15 @@ class HubDecisionService:
                     channel="web",
                     expected_revision=parsed_rev,
                     expected_payload_hash=submitted_hash,
-                    now=self._now_dt(),
+                    now=now_dt,
                 )
-        except (TaskError, GovernanceError) as exc:
+                self._finalize_operation_and_requests(
+                    session,
+                    updated_task=updated_task,
+                    active_op=active_op,
+                    now_dt=now_dt,
+                )
+        except (TaskError, GovernanceError, PlanError) as exc:
             reason = getattr(exc, "reason_code", None) or "task_rejected"
             status_code = (
                 409
@@ -1774,7 +1862,9 @@ class HubDecisionService:
 
         try:
             with session.begin_nested():
-                record_approval(
+                now_dt = self._now_dt()
+                active_op = self._lock_active_operation_for_task(session, task)
+                updated_task = record_approval(
                     session,
                     task_id=task.task_id,
                     actor=governance,
@@ -1782,9 +1872,15 @@ class HubDecisionService:
                     reason=None,
                     expected_revision=parsed_rev,
                     expected_payload_hash=submitted_hash,
-                    now=self._now_dt(),
+                    now=now_dt,
                 )
-        except (TaskError, GovernanceError) as exc:
+                self._finalize_operation_and_requests(
+                    session,
+                    updated_task=updated_task,
+                    active_op=active_op,
+                    now_dt=now_dt,
+                )
+        except (TaskError, GovernanceError, PlanError) as exc:
             reason_code = getattr(exc, "reason_code", None) or "task_rejected"
             status_code = (
                 403

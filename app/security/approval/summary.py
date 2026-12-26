@@ -112,6 +112,60 @@ def _operation_from_capability(capability: str | None) -> str | None:
     return _text(parts[-1], _MAX_KEY_LENGTH)
 
 
+from decimal import Decimal, InvalidOperation
+
+
+_PRIORITY_ITEM_KEYS: tuple[str, ...] = (
+    "amount",
+    "tax_amount",
+    "currency",
+    "expense_date",
+    "category_id",
+    "description",
+)
+
+
+def _is_hub_task(task: Task) -> bool:
+    raw_sla = getattr(task, "sla", None)
+    sla = raw_sla if isinstance(raw_sla, Mapping) else {}
+    if sla.get("decision_auth_source") == "hub":
+        return True
+    raw_result = getattr(task, "result", None)
+    result = raw_result if isinstance(raw_result, Mapping) else {}
+    return isinstance(result.get("hub_authorization"), Mapping)
+
+
+def _authoritative_tool_name(task: Task, capability: str | None) -> str | None:
+    binding = getattr(task, "tool_contract_binding", None)
+    if isinstance(binding, Mapping):
+        bound_id = binding.get("tool_contract_id")
+        if isinstance(bound_id, str) and bound_id.strip():
+            return _text(bound_id, _MAX_VALUE_LENGTH)
+    raw_tool_contract_id = getattr(task, "tool_contract_id", None)
+    if isinstance(raw_tool_contract_id, str) and raw_tool_contract_id.strip():
+        return _text(raw_tool_contract_id, _MAX_VALUE_LENGTH)
+    if capability:
+        base = capability.split("@", 1)[0].strip()
+        if base:
+            return _text(base, _MAX_VALUE_LENGTH)
+    return None
+
+
+def _sum_mapping_amounts(items: list[Mapping[str, Any]]) -> Decimal | None:
+    total = Decimal("0")
+    found = False
+    for item in items:
+        raw = item.get("amount")
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            total += Decimal(str(raw).strip())
+            found = True
+        except (InvalidOperation, ValueError):
+            continue
+    return total if found else None
+
+
 def _summarize_value(value: Any) -> str:
     if value is None:
         return "null"
@@ -131,10 +185,52 @@ def _summarize_value(value: Any) -> str:
         if len(scalars) == count and count > 0:
             rendered = ", ".join(_summarize_value(item) for item in scalars)
             return _text(f"[共 {count} 项: {rendered}]", _MAX_VALUE_LENGTH * 2)
+        all_mappings = [item for item in value if isinstance(item, Mapping)]
+        if len(all_mappings) == count and count > 0:
+            total_amount = _sum_mapping_amounts(all_mappings)
+            total_prefix = (
+                f", 合计 amount={total_amount}" if total_amount is not None else ""
+            )
+            previews: list[str] = []
+            for item in all_mappings[:3]:
+                ordered_keys: list[str] = []
+                for pkey in _PRIORITY_ITEM_KEYS:
+                    if pkey in item:
+                        ordered_keys.append(pkey)
+                for k in item.keys():
+                    ks = str(k)
+                    if ks not in ordered_keys:
+                        ordered_keys.append(ks)
+                parts: list[str] = []
+                for k in ordered_keys:
+                    if _SENSITIVE_KEY.search(k):
+                        continue
+                    v = item.get(k)
+                    if isinstance(v, (str, int, float, bool)):
+                        parts.append(f"{_text(k, 20)}={_text(str(v), 24)}")
+                    if len(parts) >= 4:
+                        break
+                if parts:
+                    previews.append("{" + ", ".join(parts) + "}")
+            if previews:
+                suffix = ", …" if count > len(previews) else ""
+                return _text(
+                    f"[共 {count} 项{total_prefix}: {'; '.join(previews)}{suffix}]",
+                    _MAX_VALUE_LENGTH * 3,
+                )
         return f"[共 {count} 项]"
     if isinstance(value, Mapping):
         keys = list(value.keys())[:5]
-        rendered_keys = ", ".join(_text(str(key), 24) for key in keys)
+        rendered_keys = ", ".join(
+            (
+                f"{_text(str(key), 24)}=（已提供，不展示）"
+                if "plan_state" in str(key)
+                else f"{_text(str(key), 24)}=（已隐藏）"
+            )
+            if _SENSITIVE_KEY.search(str(key))
+            else _text(str(key), 24)
+            for key in keys
+        )
         suffix = "…" if len(value) > len(keys) else ""
         return f"{{共 {len(value)} 个字段: {rendered_keys}{suffix}}}"
     return f"<{type(value).__name__}>"
@@ -155,23 +251,36 @@ def _parameter_rows(parameters: Mapping[str, Any]) -> list[tuple[str, str]]:
 def build_operation_summary(task: Task) -> OperationSummary:
     """从任务事实构造页面展示用的 :class:`OperationSummary`。"""
     payload = task.payload if isinstance(task.payload, Mapping) else {}
-    sources = _mapping_sources(payload)
     capabilities = list(task.requested_capabilities or [])
     capability = capabilities[0] if capabilities else None
+    auth_tool = _authoritative_tool_name(task, capability)
 
-    tool_name = _first_text(sources, _TOOL_KEYS)
-    operation = _first_text(sources, _OPERATION_KEYS) or _operation_from_capability(
-        capability
-    )
-
-    parameters = _first_mapping(sources, _ARGUMENT_KEYS)
-    if parameters is not None:
-        rows = _parameter_rows(parameters)
+    if _is_hub_task(task):
+        # Hub tasks MUST render authoritative server-side metadata and the full
+        # persisted payload so untrusted client keys can never spoof tool names
+        # or hide sibling financial fields behind decoy wrappers.
+        tool_name = auth_tool
+        operation = _operation_from_capability(capability)
+        rows = _parameter_rows(payload) if payload else []
     else:
-        summary_text = _first_text(
-            sources, ("parameter_summary", "parameters_summary")
+        sources = _mapping_sources(payload)
+        tool_name = _first_text(sources, _TOOL_KEYS) or auth_tool
+        operation = _first_text(sources, _OPERATION_KEYS) or _operation_from_capability(
+            capability
         )
-        rows = [("摘要", summary_text)] if summary_text else []
+        parameters = _first_mapping(sources, _ARGUMENT_KEYS)
+        if parameters is not None:
+            rows = _parameter_rows(parameters)
+        else:
+            summary_text = _first_text(
+                sources, ("parameter_summary", "parameters_summary")
+            )
+            if summary_text:
+                rows = [("摘要", summary_text)]
+            elif payload:
+                rows = _parameter_rows(payload)
+            else:
+                rows = []
 
     omitted = max(0, len(rows) - MAX_PARAMETERS_SHOWN)
     return OperationSummary(

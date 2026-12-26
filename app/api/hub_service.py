@@ -1,0 +1,1559 @@
+"""Independent Hub application service (Issue #170 / P1H-3 / ADR-012).
+
+Shared by both ``/api/v1/...`` REST endpoints (:mod:`app.api.hub_v1`) and the
+independent Hub ``/mcp`` server (:mod:`app.api.hub_mcp`).
+
+Hard invariants:
+* **Zero Nextcloud / external dependency**: drives pre-registered
+  ``internal_in_process`` adapters through :class:`ConnectorRegistry` without
+  importing any concrete connector or business adapter module (Q2 boundary).
+* **Zero decision bypass**: NEVER exposes confirm or approve methods.  Human
+  confirmation and independent approval MUST occur exclusively on PR #187's
+  ``/decisions/...`` trusted page with an authenticated human OIDC session.
+* **Server-side approver resolution**: approvers are ALWAYS resolved from
+  directory facts via :func:`app.identity.approver_resolution.resolve_approver`;
+  callers can never supply an approver ID.
+* **Existing task execution path**: reuses :mod:`app.tasks.worker` and
+  :mod:`app.tasks.service` (``submit_task``, ``claim_specific_task``,
+  ``start_attempt``, ``recheck_execution``, ``mark_running``,
+  ``record_attempt_result``, ``complete_task``, ``request_cancel``,
+  ``confirm_stop``) without premature Phase 2 background dispatch or Phase 4
+  multi-step plans.
+* **Global lock ordering**: any path mutating both ``BusinessOperation`` and
+  ``Task`` locks ``BusinessOperation`` via :func:`lock_business_operation_scope`
+  BEFORE locking ``AuthorizationSource`` / ``Task`` / ``TaskLease``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy import exists, or_, select
+from sqlalchemy.orm import Session
+
+from app.api.errors import ApiError
+from app.api.hub_auth import HubActor
+from app.api.hub_mcp import (
+    _effective_hub_tool_name,
+    _reverify_hub_actor,
+    _visible_entries,
+    resolve_callable_hub_capability,
+)
+from app.dispatch.contracts import (
+    InProcessAdapterContext,
+    InProcessAdapterExecutionError,
+)
+from app.dispatch.registry import (
+    ConnectorRegistry,
+    default_connector_registry,
+)
+from app.governance.errors import GovernanceError
+from app.governance.policies import payload_hash
+from app.identity.approver_resolution import resolve_approver
+from app.plans.errors import PlanError
+from app.plans.keys import canonical_operation_fingerprint
+from app.plans.models import BusinessOperation, BusinessOperationTask, HubRequest
+from app.plans.service import (
+    SIDE_EFFECT_CALL_ROLES,
+    lock_business_operation_scope,
+    register_or_get_request,
+    register_or_resolve_business_operation,
+    release_operation_writer,
+)
+from app.security.decisions.service import hub_decision_task_path
+from app.tasks import worker as task_worker
+from app.tasks.auth_source import (
+    HUB_AUTH_RESULT_KEY,
+    contract_declaration_is_read_only,
+    extract_task_auth_source,
+    load_task_with_locked_auth_source,
+)
+from app.tasks.errors import TaskError
+from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskEvent, TaskLease
+from app.tasks.service import (
+    complete_task,
+    confirm_stop,
+    mark_running,
+    recheck_execution,
+    record_attempt_result,
+    request_cancel,
+    start_attempt,
+    submit_task,
+)
+from app.tasks.verification import EvidenceRecord
+
+__all__ = [
+    "HUB_IN_PROCESS_CRITERION_ID",
+    "HUB_IN_PROCESS_EVIDENCE_REF",
+    "HUB_IN_PROCESS_VERIFIER_ID",
+    "HUB_IN_PROCESS_VERIFIER_VERSION",
+    "cancel_hub_request",
+    "cancel_hub_task",
+    "execute_hub_task",
+    "get_hub_request",
+    "get_hub_task",
+    "get_hub_task_result",
+    "list_hub_services",
+    "list_hub_tasks",
+    "search_hub_capabilities",
+    "submit_hub_request",
+]
+
+HUB_IN_PROCESS_CRITERION_ID = "crit_hub_exec"
+HUB_IN_PROCESS_VERIFIER_ID = "ver_hub_in_process"
+HUB_IN_PROCESS_VERIFIER_VERSION = "1.0.0"
+HUB_IN_PROCESS_EVIDENCE_REF = "evidence:hub:in_process:verified"
+
+_ALLOWED_SOURCES: frozenset[str] = frozenset({"hub_api", "hub_mcp"})
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(token|secret|passw|pwd|credential|auth|cookie|session|signature|"
+    r"verifier|private|csrf|plan_state|(?:^|[_-])keys?(?:$|[_-]))"
+)
+_RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "approver_employee_id",
+        "approver_principal_id",
+        "requester_employee_id",
+        "requester_principal_id",
+        "owner_employee_id",
+        "owner_principal_id",
+    }
+)
+_SUMMARY_CONTROL_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "tool",
+        "tool_name",
+        "upstream_tool",
+        "name",
+        "operation",
+        "operation_category",
+        "category",
+        "arguments",
+        "args",
+        "params",
+        "parameters",
+        "parameter_summary",
+        "parameters_summary",
+        "upstream_call",
+        "call",
+        "mcp_call",
+        "gate_preview",
+        "preview",
+    }
+)
+_FORBIDDEN_PAYLOAD_KEYS: frozenset[str] = (
+    _RESERVED_PAYLOAD_KEYS | _SUMMARY_CONTROL_PAYLOAD_KEYS
+)
+_INTERNAL_OPERATION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
+    "claim.create_and_submit": frozenset({"currency", "lines"}),
+    "claim.read": frozenset({"claim_id"}),
+}
+_INTERNAL_OPERATION_LINE_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
+    "claim.create_and_submit": frozenset(
+        {
+            "expense_date",
+            "category_id",
+            "cost_center_id",
+            "description",
+            "amount",
+            "tax_amount",
+        }
+    ),
+}
+_DECISION_STATES: frozenset[str] = frozenset(
+    {"awaiting_confirmation", "awaiting_approval"}
+)
+_PRE_EXEC_CANCEL_STATES: frozenset[str] = frozenset(
+    {"draft", "awaiting_clarification", "awaiting_confirmation", "awaiting_approval"}
+)
+
+
+def _utcnow(now: datetime | None = None) -> datetime:
+    if now is None:
+        return datetime.now(UTC)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=UTC)
+    return now.astimezone(UTC)
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return _utcnow(value).isoformat()
+
+
+def _sanitize_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            if _SENSITIVE_KEY_RE.search(str(k)):
+                continue
+            cleaned[str(k)] = _sanitize_value(v)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_value(item) for item in value]
+    return value
+
+
+def _translate_plan_error(exc: PlanError) -> ApiError:
+    code = exc.reason_code
+    if code in {
+        "request_idempotency_conflict",
+        "business_operation_conflict",
+        "business_operation_in_flight",
+        "business_operation_unknown",
+        "business_operation_already_succeeded",
+        "business_operation_writer_conflict",
+        "business_operation_clarification_required",
+    }:
+        return ApiError(409, code, str(exc))
+    if code == "business_operation_not_found":
+        return ApiError(404, code, str(exc))
+    if code == "business_operation_company_mismatch":
+        return ApiError(403, code, str(exc))
+    return ApiError(400, code, str(exc))
+
+
+def _translate_task_error(exc: TaskError | GovernanceError) -> ApiError:
+    code = getattr(exc, "reason_code", None) or "task_rejected"
+    if code == "identity_unverified":
+        return ApiError(401, code, str(exc))
+    if code in {
+        "task_not_found",
+        "grant_missing",
+    }:
+        return ApiError(404, code, str(exc))
+    if code in {
+        "task_unauthorized_actor",
+        "capability_not_granted",
+        "policy_denied",
+        "confirmation_missing",
+        "approval_missing",
+        "execution_mode_mismatch",
+        "approver_unresolved",
+        "task_approver_unresolved",
+        "self_approval_forbidden",
+        "separation_of_duties_violation",
+        "cross_company_forbidden",
+        "task_access_denied",
+        "grant_revoked",
+        "grant_expired",
+        "authorization_denied",
+        "managed_execution_downgrade_refused",
+        "runtime_capability_unverified",
+        "tool_contract_mismatch",
+    }:
+        return ApiError(403, code, str(exc))
+    if code in {
+        "task_invalid_transition",
+        "task_revision_conflict",
+        "task_state_revision_conflict",
+        "revision_mismatch",
+        "idempotency_conflict",
+        "task_idempotency_conflict",
+        "task_duplicate",
+        "task_already_satisfied",
+        "grant_consumed",
+        "task_lease_active",
+        "task_lease_conflict",
+        "task_fencing_token_stale",
+        "task_lease_expired",
+        "task_terminal_state_immutable",
+        "task_already_terminal",
+        "task_confirmation_expired",
+        "replay_detected",
+        "payload_hash_mismatch",
+    }:
+        return ApiError(409, code, str(exc))
+    return ApiError(400, code, str(exc))
+
+
+def _request_status_for_task(task: Task) -> str:
+    state = task.state
+    if state in {"awaiting_confirmation", "awaiting_approval"}:
+        return "awaiting_input"
+    if state in {"queued", "dispatched", "running", "verifying", "cancel_requested"}:
+        return "in_progress"
+    if state in {"succeeded", "partial_success"}:
+        return "completed"
+    if state == "cancelled":
+        return "cancelled"
+    if state in {"denied", "failed", "expired", "unknown"}:
+        return "failed"
+    return "accepted"
+
+
+def _sync_linked_requests(session: Session, task: Task) -> None:
+    links = list(
+        session.scalars(
+            select(BusinessOperationTask)
+            .where(
+                BusinessOperationTask.company_id == task.company_id,
+                BusinessOperationTask.task_id == task.task_id,
+                BusinessOperationTask.request_id.is_not(None),
+            )
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    if not links:
+        return
+    new_status = _request_status_for_task(task)
+    now_dt = _utcnow()
+    for link in links:
+        if link.request_id is None:
+            continue
+        req = session.get(HubRequest, link.request_id, populate_existing=True)
+        if req is not None and req.company_id == task.company_id:
+            req.status = new_status
+            req.updated_at = now_dt
+    session.flush()
+
+
+def _is_hub_origin_task_fields(task: Task) -> bool:
+    if task.execution_mode != "governed_resource_access":
+        return False
+    sla_doc = task.sla if isinstance(task.sla, Mapping) else {}
+    if sla_doc.get("decision_auth_source") != "hub":
+        return False
+    if extract_task_auth_source(task.result) is None:
+        return False
+    return True
+
+
+def _require_hub_origin_task(
+    session: Session, task: Task
+) -> BusinessOperationTask:
+    if task.execution_mode != "governed_resource_access":
+        raise ApiError(
+            403,
+            "execution_mode_mismatch",
+            "only governed_resource_access Hub tasks can be accessed here",
+        )
+    sla_doc = task.sla if isinstance(task.sla, Mapping) else {}
+    if (
+        sla_doc.get("decision_auth_source") != "hub"
+        or extract_task_auth_source(task.result) is None
+    ):
+        raise ApiError(
+            403,
+            "hub_origin_required",
+            "task was not created through the independent Hub boundary",
+        )
+    link = _find_task_operation_link(
+        session, company_id=task.company_id, task_id=task.task_id
+    )
+    if link is None:
+        raise ApiError(
+            403,
+            "hub_origin_required",
+            "task has no linked Hub business operation",
+        )
+    return link
+
+
+def _validate_no_forbidden_payload_keys(value: Any, *, path: str = "payload") -> None:
+    if isinstance(value, Mapping):
+        for raw_key, child in value.items():
+            key_str = str(raw_key)
+            if key_str.lower() in _FORBIDDEN_PAYLOAD_KEYS:
+                raise ApiError(
+                    400,
+                    "invalid_request",
+                    f"{path} must not include reserved key {key_str!r}",
+                )
+            _validate_no_forbidden_payload_keys(child, path=f"{path}.{key_str}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _validate_no_forbidden_payload_keys(item, path=f"{path}[{idx}]")
+
+
+def _validate_operation_payload_keys(
+    payload: Mapping[str, Any], *, internal_operation: str
+) -> None:
+    allowed_top = _INTERNAL_OPERATION_ALLOWED_KEYS.get(internal_operation)
+    if allowed_top is not None:
+        unknown = sorted(str(k) for k in payload if str(k) not in allowed_top)
+        if unknown:
+            raise ApiError(
+                400,
+                "invalid_request",
+                f"payload contains unsupported keys for {internal_operation}: {', '.join(unknown)}",
+            )
+    allowed_line = _INTERNAL_OPERATION_LINE_ALLOWED_KEYS.get(internal_operation)
+    if allowed_line is not None and "lines" in payload:
+        raw_lines = payload.get("lines")
+        if isinstance(raw_lines, list):
+            for idx, item in enumerate(raw_lines):
+                if isinstance(item, Mapping):
+                    unknown_line = sorted(
+                        str(k) for k in item if str(k) not in allowed_line
+                    )
+                    if unknown_line:
+                        raise ApiError(
+                            400,
+                            "invalid_request",
+                            f"payload.lines[{idx}] contains unsupported keys: {', '.join(unknown_line)}",
+                        )
+
+
+def _decision_url_for_task(session: Session, task: Task) -> str | None:
+    if task.state not in _DECISION_STATES:
+        return None
+    if not _is_hub_origin_task_fields(task):
+        return None
+    confirmation_id: str | None = None
+    if task.state == "awaiting_confirmation":
+        conf = session.scalar(
+            select(TaskConfirmation)
+            .where(
+                TaskConfirmation.task_id == task.task_id,
+                TaskConfirmation.status == "pending",
+            )
+            .order_by(TaskConfirmation.id.desc())
+            .execution_options(populate_existing=True)
+        )
+        if conf is not None:
+            confirmation_id = conf.confirmation_id
+    return hub_decision_task_path(task.task_id, confirmation_id=confirmation_id)
+
+
+def _actor_can_access_task(actor: HubActor, task: Task) -> bool:
+    if actor.company_id is None or task.company_id != actor.company_id:
+        return False
+    pid = actor.governance.principal_id
+    if pid in {
+        task.requester_principal_id,
+        task.owner_principal_id,
+        task.executor_principal_id,
+        task.approver_principal_id,
+        task.assignee_principal_id,
+    }:
+        return True
+    if actor.employee_id in {
+        task.requester_employee_id,
+        task.owner_employee_id,
+        task.executor_employee_id,
+        task.approver_employee_id,
+    }:
+        return True
+    return False
+
+
+def _actor_can_mutate_task(actor: HubActor, task: Task) -> bool:
+    if actor.company_id is None or task.company_id != actor.company_id:
+        return False
+    pid = actor.governance.principal_id
+    if pid in {
+        task.requester_principal_id,
+        task.owner_principal_id,
+        task.executor_principal_id,
+    }:
+        return True
+    if actor.employee_id in {
+        task.requester_employee_id,
+        task.owner_employee_id,
+        task.executor_employee_id,
+    }:
+        return True
+    return False
+
+
+def _load_company_task(
+    session: Session, *, actor: HubActor, task_id: str, require_mutate: bool = False
+) -> Task:
+    task = session.scalar(
+        select(Task)
+        .where(Task.task_id == task_id)
+        .execution_options(populate_existing=True)
+    )
+    if task is None or task.company_id != actor.company_id:
+        raise ApiError(404, "task_not_found", "task not found")
+    allowed = (
+        _actor_can_mutate_task(actor, task)
+        if require_mutate
+        else _actor_can_access_task(actor, task)
+    )
+    if not allowed:
+        raise ApiError(403, "forbidden", "actor cannot access this task")
+    _require_hub_origin_task(session, task)
+    return task
+
+
+def _task_link_info(
+    session: Session, task: Task
+) -> tuple[str | None, str | None, str | None, str | None]:
+    link = session.scalar(
+        select(BusinessOperationTask)
+        .where(
+            BusinessOperationTask.company_id == task.company_id,
+            BusinessOperationTask.task_id == task.task_id,
+        )
+        .order_by(BusinessOperationTask.id.asc())
+        .execution_options(populate_existing=True)
+    )
+    if link is None:
+        return None, None, None, None
+    op = session.get(BusinessOperation, link.operation_id, populate_existing=True)
+    req = (
+        session.get(HubRequest, link.request_id, populate_existing=True)
+        if link.request_id is not None
+        else None
+    )
+    return (
+        req.request_id if req is not None else None,
+        op.operation_id if op is not None else None,
+        op.operation_key if op is not None else None,
+        op.status if op is not None else None,
+    )
+
+
+def _serialize_task(session: Session, task: Task) -> dict[str, Any]:
+    req_id, op_id, op_key, op_status = _task_link_info(session, task)
+    return {
+        "task_id": task.task_id,
+        "request_id": req_id,
+        "operation_id": op_id,
+        "operation_key": op_key,
+        "operation_status": op_status,
+        "state": task.state,
+        "state_revision": task.state_revision,
+        "summary": task.summary,
+        "execution_mode": task.execution_mode,
+        "requested_capabilities": list(task.requested_capabilities or ()),
+        "attempt": task.attempt,
+        "stop_confirmed": task.stop_confirmed,
+        "decision_url": _decision_url_for_task(session, task),
+        "submitted_at": _iso(task.submitted_at),
+        "queued_at": _iso(task.queued_at),
+        "completed_at": _iso(task.completed_at),
+    }
+
+
+def _find_task_operation_link(
+    session: Session, *, company_id: int, task_id: str
+) -> BusinessOperationTask | None:
+    return session.scalar(
+        select(BusinessOperationTask)
+        .where(
+            BusinessOperationTask.company_id == company_id,
+            BusinessOperationTask.task_id == task_id,
+        )
+        .order_by(BusinessOperationTask.id.asc())
+        .execution_options(populate_existing=True)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+
+def list_hub_services(
+    session: Session,
+    *,
+    actor: HubActor,
+    registry: ConnectorRegistry | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    live_permissions, live_scopes = _reverify_hub_actor(session, actor, now=now)
+    company_id = actor.company_id
+    assert company_id is not None
+    entries = _visible_entries(
+        session,
+        company_id=company_id,
+        effective_permissions=live_permissions,
+        token_scopes=live_scopes,
+        registry=registry,
+    )
+    by_service: dict[str, dict[str, Any]] = {}
+    for svc_row, _cap_row, _is_ro in entries:
+        bucket = by_service.get(svc_row.service_key)
+        if bucket is None:
+            bucket = {
+                "service_key": svc_row.service_key,
+                "name": svc_row.name,
+                "transport_protocol": svc_row.transport_protocol,
+                "driver_kind": svc_row.driver_kind,
+                "lifecycle_status": svc_row.lifecycle_status,
+                "health_status": svc_row.health_status,
+                "visible_capability_count": 0,
+            }
+            by_service[svc_row.service_key] = bucket
+        bucket["visible_capability_count"] += 1
+    return {"services": list(by_service.values())}
+
+
+def search_hub_capabilities(
+    session: Session,
+    *,
+    actor: HubActor,
+    query: str | None = None,
+    service_key: str | None = None,
+    limit: int = 50,
+    registry: ConnectorRegistry | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    live_permissions, live_scopes = _reverify_hub_actor(session, actor, now=now)
+    company_id = actor.company_id
+    assert company_id is not None
+    bounded_limit = max(1, min(int(limit), 100))
+    entries = _visible_entries(
+        session,
+        company_id=company_id,
+        effective_permissions=live_permissions,
+        token_scopes=live_scopes,
+        registry=registry,
+    )
+    needle = query.strip().lower() if isinstance(query, str) and query.strip() else None
+    svc_filter = (
+        service_key.strip()
+        if isinstance(service_key, str) and service_key.strip()
+        else None
+    )
+    items: list[dict[str, Any]] = []
+    for svc_row, cap_row, is_ro in entries:
+        if svc_filter is not None and svc_row.service_key != svc_filter:
+            continue
+        capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
+        hub_tool_name = _effective_hub_tool_name(cap_row)
+        if needle is not None and (
+            needle not in capability_id.lower()
+            and needle not in svc_row.service_key.lower()
+            and needle not in hub_tool_name.lower()
+        ):
+            continue
+        items.append(
+            {
+                "service_key": svc_row.service_key,
+                "tool_contract_id": cap_row.tool_contract_id,
+                "tool_contract_version": cap_row.tool_contract_version,
+                "capability": capability_id,
+                "hub_tool_name": hub_tool_name,
+                "mapping_version": cap_row.mapping_version,
+                "risk_level": cap_row.risk_level,
+                "confirmation_policy": cap_row.confirmation_policy,
+                "driver_kind": svc_row.driver_kind,
+                "health_status": svc_row.health_status,
+                "read_only": is_ro,
+            }
+        )
+        if len(items) >= bounded_limit:
+            break
+    return {"capabilities": items}
+
+
+# ---------------------------------------------------------------------------
+# Submit / Read / Cancel / Execute
+# ---------------------------------------------------------------------------
+
+
+def submit_hub_request(
+    session: Session,
+    *,
+    actor: HubActor,
+    idempotency_key: str,
+    payload: Mapping[str, Any],
+    hub_tool_name: str | None = None,
+    tool_contract_id: str | None = None,
+    tool_contract_version: str | None = None,
+    summary: str | None = None,
+    operation_key: str | None = None,
+    natural_id: str | None = None,
+    source: str = "hub_api",
+    registry: ConnectorRegistry | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Submit a single-step request through 3-layer dedup and existing task governance."""
+
+    if source not in _ALLOWED_SOURCES:
+        raise ApiError(400, "invalid_request", "unsupported request source")
+    if (
+        not isinstance(idempotency_key, str)
+        or not idempotency_key.strip()
+        or len(idempotency_key.strip()) > 128
+    ):
+        raise ApiError(
+            400, "invalid_request", "idempotency_key must be 1..128 characters"
+        )
+    if not isinstance(payload, Mapping):
+        raise ApiError(400, "invalid_request", "payload must be an object")
+
+    _validate_no_forbidden_payload_keys(payload)
+
+    clean_idem = idempotency_key.strip()
+    clean_payload = dict(payload)
+    svc_row, cap_row = resolve_callable_hub_capability(
+        session,
+        actor=actor,
+        hub_tool_name=hub_tool_name,
+        tool_contract_id=tool_contract_id,
+        tool_contract_version=tool_contract_version,
+        registry=registry,
+        now=now,
+    )
+    if svc_row.driver_kind != "internal_in_process":
+        raise ApiError(
+            403,
+            "driver_not_supported",
+            "only pre-registered internal_in_process capabilities are enabled on this Hub",
+        )
+    if not cap_row.internal_operation:
+        raise ApiError(
+            403,
+            "adapter_operation_missing",
+            "internal capability operation is not configured",
+        )
+    _validate_operation_payload_keys(
+        clean_payload, internal_operation=cap_row.internal_operation
+    )
+
+    company_id = actor.company_id
+    assert company_id is not None
+    capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
+    eff_hub_tool_name = _effective_hub_tool_name(cap_row)
+    is_ro = contract_declaration_is_read_only(
+        cap_row.declaration, driver_kind=svc_row.driver_kind
+    )
+    call_role = "preview" if is_ro else "primary_write"
+
+    # Server-side directory approver resolution (ADR-011 §3.4 #6): clients
+    # never supply approvers.  Fail closed when approval policy requires one.
+    requires_approval_policy = cap_row.confirmation_policy in {
+        "approve",
+        "confirm_and_approve",
+    }
+    approver_principal = resolve_approver(
+        session,
+        employee_id=actor.employee_id,
+        company_id=company_id,
+        capability=capability_id,
+    )
+    if requires_approval_policy and approver_principal is None:
+        raise ApiError(
+            403,
+            "approver_unresolved",
+            "no eligible independent approver resolved from directory",
+        )
+
+    effective_summary = (
+        summary.strip()
+        if isinstance(summary, str) and summary.strip()
+        else f"Hub {eff_hub_tool_name}"
+    )[:500]
+    normalized_input: dict[str, Any] = {
+        "service_key": svc_row.service_key,
+        "tool_contract_id": cap_row.tool_contract_id,
+        "tool_contract_version": cap_row.tool_contract_version,
+        "hub_tool_name": eff_hub_tool_name,
+        "summary": effective_summary,
+        "payload": clean_payload,
+        "operation_key": operation_key,
+        "natural_id": natural_id,
+    }
+    business_content: dict[str, Any] = dict(clean_payload)
+    current_time = _utcnow(now)
+
+    try:
+        req_reg = register_or_get_request(
+            session,
+            company_id=company_id,
+            requester_principal_id=actor.governance.principal_id,
+            source=source,
+            idempotency_key=clean_idem,
+            normalized_input=normalized_input,
+            requester_employee_id=actor.employee_id,
+            source_channel_binding_id=actor.auth_source.channel_binding_id,
+            source_token_id=actor.auth_source.token_id,
+            now=current_time,
+        )
+    except PlanError as exc:
+        raise _translate_plan_error(exc) from exc
+
+    if not req_reg.created:
+        existing_link = session.scalar(
+            select(BusinessOperationTask)
+            .where(
+                BusinessOperationTask.company_id == company_id,
+                BusinessOperationTask.request_id == req_reg.request.id,
+            )
+            .order_by(BusinessOperationTask.id.asc())
+            .execution_options(populate_existing=True)
+        )
+        if existing_link is None:
+            raise ApiError(
+                409,
+                "request_in_progress",
+                "idempotent request exists without a linked task",
+            )
+        existing_task = session.scalar(
+            select(Task)
+            .where(
+                Task.company_id == company_id,
+                Task.task_id == existing_link.task_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        existing_op = session.get(
+            BusinessOperation, existing_link.operation_id, populate_existing=True
+        )
+        if existing_task is None or existing_op is None:
+            raise ApiError(404, "task_not_found", "linked task not found")
+        return {
+            "request_id": req_reg.request.request_id,
+            "request_status": req_reg.request.status,
+            "operation_id": existing_op.operation_id,
+            "operation_key": existing_op.operation_key,
+            "operation_status": existing_op.status,
+            "task_id": existing_task.task_id,
+            "service_key": svc_row.service_key,
+            "capability": capability_id,
+            "hub_tool_name": eff_hub_tool_name,
+            "state": existing_task.state,
+            "state_revision": existing_task.state_revision,
+            "decision_url": _decision_url_for_task(session, existing_task),
+            "replayed": True,
+        }
+
+    try:
+        op_res = register_or_resolve_business_operation(
+            session,
+            company_id=company_id,
+            service_id=svc_row.id,
+            business_domain=svc_row.service_key,
+            action=cap_row.internal_operation,
+            business_content=business_content,
+            natural_id=natural_id,
+            explicit_operation_key=operation_key,
+            first_request_id=req_reg.request.id,
+            now=current_time,
+        )
+    except PlanError as exc:
+        raise _translate_plan_error(exc) from exc
+
+    goal = {
+        "summary": effective_summary,
+        "completion_criteria": [
+            {
+                "criterion_id": HUB_IN_PROCESS_CRITERION_ID,
+                "type": "verifier_result",
+                "verifier": {
+                    "verifier_id": HUB_IN_PROCESS_VERIFIER_ID,
+                    "version": HUB_IN_PROCESS_VERIFIER_VERSION,
+                },
+                "expected": "passed",
+                "evidence_ref": HUB_IN_PROCESS_EVIDENCE_REF,
+            }
+        ],
+    }
+    connector_slug = svc_row.service_key.replace(".", "_").replace("-", "_")[:58]
+    resource_scope = {
+        "scope_type": "connector",
+        "resource_ids": [],
+        "connector_ids": [f"conn_{connector_slug}"],
+        "data_classifications": ["internal"],
+        "exclude_resource_ids": [],
+    }
+    task_idem_digest = hashlib.sha256(
+        f"{req_reg.request.request_id}:{op_res.operation.operation_id}".encode("utf-8")
+    ).hexdigest()[:32]
+    task_idem_key = f"idem_{task_idem_digest}"
+
+    try:
+        task = submit_task(
+            session,
+            requester=actor.governance,
+            idempotency_key=task_idem_key,
+            goal=goal,
+            owner=actor.governance,
+            executor=actor.governance,
+            approver=approver_principal,
+            summary=effective_summary,
+            sla={"confirmation_channel": "web", "decision_auth_source": "hub"},
+            execution_mode="governed_resource_access",
+            resource_scope=resource_scope,
+            requested_capabilities=(capability_id,),
+            payload=clean_payload,
+            max_calls=1,
+            auth_source=actor.auth_source.to_task_binding(),
+            request_record_id=req_reg.request.id,
+            business_operation_id=op_res.operation.id,
+            business_content=business_content,
+            call_role=call_role,
+            now=current_time,
+        )
+    except PlanError as exc:
+        raise _translate_plan_error(exc) from exc
+    except (TaskError, GovernanceError) as exc:
+        raise _translate_task_error(exc) from exc
+
+    if (
+        task.state == "denied"
+        and task.attempt == 0
+        and call_role in SIDE_EFFECT_CALL_ROLES
+    ):
+        release_operation_writer(
+            session,
+            company_id=company_id,
+            operation_id=op_res.operation.id,
+            task_id=task.task_id,
+            outcome_status="failed_no_side_effects",
+            now=current_time,
+        )
+
+    req_reg.request.status = _request_status_for_task(task)
+    req_reg.request.updated_at = current_time
+    session.flush()
+
+    refreshed_op = session.get(
+        BusinessOperation, op_res.operation.id, populate_existing=True
+    )
+    return {
+        "request_id": req_reg.request.request_id,
+        "request_status": req_reg.request.status,
+        "operation_id": op_res.operation.operation_id,
+        "operation_key": op_res.operation.operation_key,
+        "operation_status": (
+            refreshed_op.status if refreshed_op is not None else op_res.operation.status
+        ),
+        "task_id": task.task_id,
+        "service_key": svc_row.service_key,
+        "capability": capability_id,
+        "hub_tool_name": eff_hub_tool_name,
+        "state": task.state,
+        "state_revision": task.state_revision,
+        "decision_url": _decision_url_for_task(session, task),
+        "replayed": False,
+    }
+
+
+def get_hub_request(
+    session: Session,
+    *,
+    actor: HubActor,
+    request_id: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    _reverify_hub_actor(session, actor, now=now)
+    req = session.scalar(
+        select(HubRequest)
+        .where(HubRequest.request_id == request_id)
+        .execution_options(populate_existing=True)
+    )
+    if req is None or req.company_id != actor.company_id:
+        raise ApiError(404, "request_not_found", "request not found")
+    if (
+        req.requester_principal_id != actor.governance.principal_id
+        and req.requester_employee_id != actor.employee_id
+    ):
+        raise ApiError(403, "forbidden", "actor cannot access this request")
+
+    links = list(
+        session.scalars(
+            select(BusinessOperationTask)
+            .where(
+                BusinessOperationTask.company_id == req.company_id,
+                BusinessOperationTask.request_id == req.id,
+            )
+            .order_by(BusinessOperationTask.id.asc())
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    tasks_out: list[dict[str, Any]] = []
+    for link in links:
+        task = session.scalar(
+            select(Task)
+            .where(
+                Task.company_id == req.company_id,
+                Task.task_id == link.task_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if task is not None:
+            tasks_out.append(_serialize_task(session, task))
+
+    return {
+        "request_id": req.request_id,
+        "status": req.status,
+        "source": req.source,
+        "idempotency_key": req.idempotency_key,
+        "created_at": _iso(req.created_at),
+        "updated_at": _iso(req.updated_at),
+        "tasks": tasks_out,
+    }
+
+
+def list_hub_tasks(
+    session: Session,
+    *,
+    actor: HubActor,
+    state: str | None = None,
+    limit: int = 50,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    _reverify_hub_actor(session, actor, now=now)
+    bounded_limit = max(1, min(int(limit), 100))
+    pid = actor.governance.principal_id
+    emp_id = actor.employee_id
+    participant_filter = or_(
+        Task.requester_principal_id == pid,
+        Task.owner_principal_id == pid,
+        Task.executor_principal_id == pid,
+        Task.approver_principal_id == pid,
+        Task.assignee_principal_id == pid,
+        Task.requester_employee_id == emp_id,
+        Task.owner_employee_id == emp_id,
+        Task.executor_employee_id == emp_id,
+        Task.approver_employee_id == emp_id,
+    )
+    stmt = (
+        select(Task)
+        .where(
+            Task.company_id == actor.company_id,
+            participant_filter,
+            Task.execution_mode == "governed_resource_access",
+            Task.sla["decision_auth_source"].astext == "hub",
+            Task.result[HUB_AUTH_RESULT_KEY].is_not(None),
+            exists(
+                select(BusinessOperationTask.id).where(
+                    BusinessOperationTask.company_id == Task.company_id,
+                    BusinessOperationTask.task_id == Task.task_id,
+                )
+            ),
+        )
+        .order_by(Task.id.desc())
+        .limit(bounded_limit)
+        .execution_options(populate_existing=True)
+    )
+    if isinstance(state, str) and state.strip():
+        stmt = stmt.where(Task.state == state.strip())
+
+    items = [_serialize_task(session, task) for task in session.scalars(stmt).all()]
+    return {"tasks": items}
+
+
+def get_hub_task(
+    session: Session,
+    *,
+    actor: HubActor,
+    task_id: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    _reverify_hub_actor(session, actor, now=now)
+    task = _load_company_task(session, actor=actor, task_id=task_id)
+    return _serialize_task(session, task)
+
+
+def get_hub_task_result(
+    session: Session,
+    *,
+    actor: HubActor,
+    task_id: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    _reverify_hub_actor(session, actor, now=now)
+    task = _load_company_task(session, actor=actor, task_id=task_id)
+    attempts = list(
+        session.scalars(
+            select(TaskAttempt)
+            .where(TaskAttempt.task_id == task.task_id)
+            .order_by(TaskAttempt.attempt_number.asc())
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    events = list(
+        session.scalars(
+            select(TaskEvent)
+            .where(TaskEvent.task_id == task.task_id)
+            .order_by(TaskEvent.sequence.asc())
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    base = _serialize_task(session, task)
+    base["result"] = _sanitize_value(task.result or {})
+    base["attempts"] = [
+        {
+            "attempt_number": att.attempt_number,
+            "state": att.state,
+            "result_ref": att.result_ref,
+            "evidence_refs": list(att.evidence_refs or ()),
+            "stop_confirmed": att.stop_confirmed,
+            "error_code": att.error_code,
+            "reason": att.reason,
+            "started_at": _iso(att.started_at),
+            "ended_at": _iso(att.ended_at),
+        }
+        for att in attempts
+    ]
+    base["audit_events"] = [
+        {
+            "event_id": ev.event_id,
+            "sequence": ev.sequence,
+            "event_type": ev.event_type,
+            "from_state": ev.from_state,
+            "to_state": ev.to_state,
+            "actor_principal_id": ev.actor_principal_id,
+            "payload": _sanitize_value(ev.payload or {}),
+            "created_at": _iso(ev.created_at),
+        }
+        for ev in events
+    ]
+    return base
+
+
+def cancel_hub_task(
+    session: Session,
+    *,
+    actor: HubActor,
+    task_id: str,
+    expected_revision: int | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Cancel a Hub task, releasing any unexecuted BusinessOperation writer lock."""
+    _reverify_hub_actor(session, actor, now=now)
+    task_preview = _load_company_task(
+        session, actor=actor, task_id=task_id, require_mutate=True
+    )
+    current_time = _utcnow(now)
+
+    # Enforce global lock DAG: BusinessOperation -> AuthorizationSource -> Task
+    link = _find_task_operation_link(
+        session, company_id=task_preview.company_id, task_id=task_preview.task_id
+    )
+    locked_op: BusinessOperation | None = None
+    if link is not None:
+        try:
+            locked_op, _siblings, _parent = lock_business_operation_scope(
+                session,
+                company_id=task_preview.company_id,
+                operation_id=link.operation_id,
+                include_parent=False,
+            )
+        except PlanError as exc:
+            raise _translate_plan_error(exc) from exc
+
+    task = session.scalar(
+        select(Task)
+        .where(Task.task_id == task_preview.task_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if task is None or task.company_id != actor.company_id:
+        raise ApiError(404, "task_not_found", "task not found")
+    if not _actor_can_mutate_task(actor, task):
+        raise ApiError(403, "forbidden", "actor cannot access this task")
+    if expected_revision is not None and task.state_revision != expected_revision:
+        raise ApiError(409, "revision_mismatch", "task state_revision mismatch")
+
+    try:
+        if task.state in _PRE_EXEC_CANCEL_STATES:
+            task = request_cancel(
+                session,
+                task_id=task.task_id,
+                actor=actor.governance,
+                expected_revision=expected_revision,
+                now=current_time,
+            )
+        elif task.state == "queued" and task.attempt == 0:
+            active_lease = session.scalar(
+                select(TaskLease.id)
+                .where(
+                    TaskLease.task_id == task.task_id,
+                    TaskLease.released_at.is_(None),
+                )
+                .limit(1)
+            )
+            existing_attempt = session.scalar(
+                select(TaskAttempt.id)
+                .where(TaskAttempt.task_id == task.task_id)
+                .limit(1)
+            )
+            task = request_cancel(
+                session,
+                task_id=task.task_id,
+                actor=actor.governance,
+                expected_revision=expected_revision,
+                now=current_time,
+            )
+            if (
+                active_lease is None
+                and existing_attempt is None
+                and task.state == "cancel_requested"
+                and task.attempt == 0
+            ):
+                task = confirm_stop(
+                    session,
+                    task_id=task.task_id,
+                    actor=actor.governance,
+                    evidence_refs=("evidence:hub_cancel_before_exec",),
+                    stop_confirmed=True,
+                    side_effects_reconciled=True,
+                    now=current_time,
+                )
+        else:
+            task = request_cancel(
+                session,
+                task_id=task.task_id,
+                actor=actor.governance,
+                expected_revision=expected_revision,
+                now=current_time,
+            )
+    except (TaskError, GovernanceError) as exc:
+        raise _translate_task_error(exc) from exc
+
+    if (
+        locked_op is not None
+        and locked_op.active_writer_task_id == task.task_id
+        and task.state == "cancelled"
+        and task.attempt == 0
+    ):
+        release_operation_writer(
+            session,
+            company_id=task.company_id,
+            operation_id=locked_op.id,
+            task_id=task.task_id,
+            outcome_status="failed_no_side_effects",
+            now=current_time,
+        )
+
+    _sync_linked_requests(session, task)
+    return _serialize_task(session, task)
+
+
+def cancel_hub_request(
+    session: Session,
+    *,
+    actor: HubActor,
+    request_id: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    _reverify_hub_actor(session, actor, now=now)
+    req = session.scalar(
+        select(HubRequest)
+        .where(HubRequest.request_id == request_id)
+        .execution_options(populate_existing=True)
+    )
+    if req is None or req.company_id != actor.company_id:
+        raise ApiError(404, "request_not_found", "request not found")
+    if (
+        req.requester_principal_id != actor.governance.principal_id
+        and req.requester_employee_id != actor.employee_id
+    ):
+        raise ApiError(403, "forbidden", "actor cannot cancel this request")
+
+    link = session.scalar(
+        select(BusinessOperationTask)
+        .where(
+            BusinessOperationTask.company_id == req.company_id,
+            BusinessOperationTask.request_id == req.id,
+        )
+        .order_by(BusinessOperationTask.id.desc())
+        .execution_options(populate_existing=True)
+    )
+    if link is None:
+        raise ApiError(404, "task_not_found", "no task linked to this request")
+    return cancel_hub_task(session, actor=actor, task_id=link.task_id, now=now)
+
+
+def execute_hub_task(
+    session: Session,
+    *,
+    actor: HubActor,
+    task_id: str,
+    expected_revision: int | None = None,
+    registry: ConnectorRegistry | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Execute a ``queued`` Hub task via existing task path and in-process adapter.
+
+    Strictly refuses:
+    * non-Hub or non-``governed_resource_access`` tasks (e.g. B1 ``advisory``),
+    * tasks that have not completed required human confirmation and approval
+      on ``/decisions/``, or have been cancelled/denied/completed,
+    * tasks whose ``BusinessOperation`` writer slot or payload fingerprint no
+      longer matches.
+    """
+    _reverify_hub_actor(session, actor, now=now)
+    task_preview = _load_company_task(
+        session, actor=actor, task_id=task_id, require_mutate=True
+    )
+    current_time = _utcnow(now)
+
+    link = _require_hub_origin_task(session, task_preview)
+
+    caps = list(task_preview.requested_capabilities or ())
+    if len(caps) != 1 or "@" not in caps[0]:
+        raise ApiError(
+            400, "invalid_task_capability", "task must declare one versioned capability"
+        )
+    cap_id, cap_version = caps[0].rsplit("@", 1)
+
+    effective_registry = (
+        registry if registry is not None else default_connector_registry()
+    )
+    svc_row, cap_row = resolve_callable_hub_capability(
+        session,
+        actor=actor,
+        tool_contract_id=cap_id,
+        tool_contract_version=cap_version,
+        registry=effective_registry,
+        now=current_time,
+    )
+    if svc_row.driver_kind != "internal_in_process":
+        raise ApiError(
+            403,
+            "driver_not_supported",
+            "only internal_in_process capabilities can execute on this Hub",
+        )
+    if not svc_row.internal_adapter_id or not svc_row.internal_adapter_version:
+        raise ApiError(403, "adapter_not_configured", "adapter metadata missing")
+    if not cap_row.internal_operation:
+        raise ApiError(
+            403, "adapter_operation_missing", "internal operation metadata missing"
+        )
+
+    # Global lock DAG: BusinessOperation -> AuthorizationSource -> Task -> TaskLease
+    try:
+        locked_op, _siblings, _parent = lock_business_operation_scope(
+            session,
+            company_id=task_preview.company_id,
+            operation_id=link.operation_id,
+            include_parent=False,
+        )
+    except PlanError as exc:
+        raise _translate_plan_error(exc) from exc
+
+    try:
+        task = load_task_with_locked_auth_source(
+            session,
+            task_id=task_preview.task_id,
+            now=current_time,
+        )
+    except (TaskError, GovernanceError) as exc:
+        raise _translate_task_error(exc) from exc
+    if task.company_id != actor.company_id:
+        raise ApiError(404, "task_not_found", "task not found")
+    if not _actor_can_mutate_task(actor, task):
+        raise ApiError(403, "forbidden", "actor cannot access this task")
+    _require_hub_origin_task(session, task)
+    if expected_revision is not None and task.state_revision != expected_revision:
+        raise ApiError(409, "revision_mismatch", "task state_revision mismatch")
+    if task.state != "queued":
+        raise ApiError(
+            409,
+            "task_not_executable",
+            f"task in state {task.state!r} cannot be executed; must be 'queued'",
+        )
+
+    actual_payload = dict(task.payload or {})
+    if link.call_role in SIDE_EFFECT_CALL_ROLES:
+        if (
+            locked_op.status != "in_flight"
+            or locked_op.active_writer_task_id != task.task_id
+        ):
+            raise ApiError(
+                409,
+                "business_operation_writer_conflict",
+                "task does not hold the active in-flight business operation writer slot",
+            )
+        _cleaned, live_fingerprint = canonical_operation_fingerprint(actual_payload)
+        if live_fingerprint != locked_op.operation_fingerprint:
+            raise ApiError(
+                409,
+                "business_operation_conflict",
+                "task payload fingerprint does not match locked business operation",
+            )
+
+    computed_payload_hash = payload_hash(actual_payload)
+    worker_id = f"hub_inproc_{actor.employee_id}"
+    execution_ref = f"exec_hub_{uuid4().hex[:16]}"
+    call_id = f"call_hub_{uuid4().hex[:16]}"
+    capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
+    is_writer = link.call_role in SIDE_EFFECT_CALL_ROLES
+
+    try:
+        claim = task_worker.claim_specific_task(
+            session,
+            task_id=task.task_id,
+            worker_id=worker_id,
+            execution_mode="governed_resource_access",
+            now=current_time,
+        )
+        lease_worker_id = claim.lease.worker_id
+        lease_fencing_token = claim.lease.fencing_token
+        task = start_attempt(
+            session,
+            task_id=task.task_id,
+            actor=actor.governance,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
+            execution_ref=execution_ref,
+            expected_revision=expected_revision,
+            now=current_time,
+        )
+        recheck_execution(
+            session,
+            task_id=task.task_id,
+            actor=actor.governance,
+            capability=capability_id,
+            call_id=call_id,
+            payload_hash_value=computed_payload_hash,
+            resource_scope=task.resource_scope,
+            tool_contract_id=cap_row.tool_contract_id,
+            tool_contract_version=cap_row.tool_contract_version,
+            tool_contract_hash=cap_row.tool_contract_hash,
+            channel="web" if task.confirmation_ref else None,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
+            now=current_time,
+        )
+        task = mark_running(
+            session,
+            task_id=task.task_id,
+            actor=actor.governance,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
+            evidence_ref="evidence:hub:in_process:running",
+            now=current_time,
+        )
+    except (TaskError, GovernanceError) as exc:
+        raise _translate_task_error(exc) from exc
+
+    req_id, _op_id, _op_key, _op_status = _task_link_info(session, task)
+    adapter_ctx = InProcessAdapterContext(
+        company_id=task.company_id,
+        employee_id=actor.employee_id,
+        principal_id=actor.governance.principal_id,
+        task_id=task.task_id,
+        operation=cap_row.internal_operation,
+        payload=actual_payload,
+        call_id=call_id,
+        request_id=req_id,
+    )
+
+    try:
+        with session.begin_nested():
+            exec_result = effective_registry.invoke(
+                session,
+                adapter_id=svc_row.internal_adapter_id,
+                version=svc_row.internal_adapter_version,
+                context=adapter_ctx,
+            )
+    except (InProcessAdapterExecutionError, LookupError) as exc:
+        err_code = (
+            exc.code
+            if isinstance(exc, InProcessAdapterExecutionError)
+            else "adapter_unavailable"
+        )
+        err_msg = (
+            exc.message
+            if isinstance(exc, InProcessAdapterExecutionError)
+            else str(exc)
+        )
+        task = record_attempt_result(
+            session,
+            task_id=task.task_id,
+            actor=actor.governance,
+            outcome="failed",
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
+            evidence_refs=("evidence:hub_adapter_failed",),
+            stop_confirmed=True,
+            side_effects_reconciled=True,
+            error_code=err_code,
+            reason=err_msg,
+            now=current_time,
+        )
+        task_worker.release_lease(
+            session,
+            task_id=task.task_id,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
+            now=current_time,
+        )
+        if is_writer:
+            release_operation_writer(
+                session,
+                company_id=task.company_id,
+                operation_id=locked_op.id,
+                task_id=task.task_id,
+                outcome_status="failed_no_side_effects",
+                now=current_time,
+            )
+        _sync_linked_requests(session, task)
+        return get_hub_task_result(
+            session, actor=actor, task_id=task.task_id, now=current_time
+        )
+
+    all_evidence = tuple(
+        dict.fromkeys([*exec_result.evidence_refs, HUB_IN_PROCESS_EVIDENCE_REF])
+    )
+    try:
+        task = record_attempt_result(
+            session,
+            task_id=task.task_id,
+            actor=actor.governance,
+            outcome="completed",
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
+            result_ref=exec_result.result_ref,
+            evidence_refs=all_evidence,
+            stop_confirmed=True,
+            side_effects_reconciled=True,
+            now=current_time,
+        )
+        # L-4: Persist sanitized adapter output while task is still in
+        # ``verifying`` (before terminal ``succeeded`` transition).
+        merged_result = dict(task.result or {})
+        merged_result["adapter_output"] = _sanitize_value(dict(exec_result.output))
+        merged_result["business_state"] = exec_result.business_state
+        if exec_result.business_resource_ref is not None:
+            merged_result["business_resource_ref"] = exec_result.business_resource_ref
+        task.result = merged_result
+        session.flush()
+
+        task = complete_task(
+            session,
+            task_id=task.task_id,
+            actor=actor.governance,
+            result_ref=exec_result.result_ref,
+            evidence_refs=all_evidence,
+            evidence=(
+                EvidenceRecord(
+                    criterion_id=HUB_IN_PROCESS_CRITERION_ID,
+                    verifier_id=HUB_IN_PROCESS_VERIFIER_ID,
+                    verifier_version=HUB_IN_PROCESS_VERIFIER_VERSION,
+                    evidence_ref=HUB_IN_PROCESS_EVIDENCE_REF,
+                    observed="passed",
+                    source="verifier",
+                ),
+            ),
+            now=current_time,
+        )
+    except (TaskError, GovernanceError) as exc:
+        raise _translate_task_error(exc) from exc
+
+    task_worker.release_lease(
+        session,
+        task_id=task.task_id,
+        worker_id=lease_worker_id,
+        fencing_token=lease_fencing_token,
+        now=current_time,
+    )
+    if is_writer:
+        release_operation_writer(
+            session,
+            company_id=task.company_id,
+            operation_id=locked_op.id,
+            task_id=task.task_id,
+            outcome_status="succeeded",
+            now=current_time,
+        )
+    _sync_linked_requests(session, task)
+    return get_hub_task_result(
+        session, actor=actor, task_id=task.task_id, now=current_time
+    )

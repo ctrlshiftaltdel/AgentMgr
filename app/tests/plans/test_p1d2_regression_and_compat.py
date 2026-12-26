@@ -1339,8 +1339,10 @@ def test_legacy_b1_semantics_historical_evidence_and_entry_coexistence(
             headers=hub_headers,
         )
         assert hub_tools.status_code == 200, hub_tools.text
+        from app.api.hub_mcp import HUB_MCP_TOOLS
+
         hub_names = {t["name"] for t in _parse_mcp_json(hub_tools)["result"]["tools"]}
-        assert hub_names == {"hub.services.list", "hub.capabilities.search"}
+        assert hub_names == set(HUB_MCP_TOOLS)
 
     monkeypatch.setenv("AJAIMGR_INTERNAL_TOKEN", "p1d2-b1-internal-token")
     b1_app = create_app()

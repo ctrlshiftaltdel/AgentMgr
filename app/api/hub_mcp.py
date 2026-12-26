@@ -1,17 +1,15 @@
-"""Discovery-only MCP server for the independent Hub entry (Issue #166 / #167).
+"""Independent Hub MCP server (Issue #166 / #167 / #170 / ADR-012).
 
-Exposes ONLY read-only service and capability discovery tools:
-* ``hub.services.list``
-* ``hub.capabilities.search``
+Exposes Hub discovery tools (``hub.services.list``, ``hub.capabilities.search``)
+and governed single-step application tools (``hub.requests.*``,
+``hub.tasks.*``, ``hub.results.get``) backed by :mod:`app.api.hub_service`.
 
-No write/submit/cancel/Nextcloud tools are exposed yet.  Every call
-re-verifies the Hub Opaque Token via :func:`get_hub_actor_from_mcp_context` and
-intersects published catalog entries with live dispatch gate checks
-(lifecycle, health, pre-registered internal adapter, explicit tool mapping),
-company-wide tool-name and contract-version conflict detection, reserved
-namespace filtering, RBAC permissions, and Hub token scopes.  Runtime callers
-must re-verify through :func:`resolve_callable_hub_capability` instead of
-trusting discovery output or stale actor snapshots.
+Hard invariants:
+* Authenticates strictly with Hub Opaque Tokens (B1/B2 credentials rejected).
+* NEVER exposes confirm/approve bypass tools (human decisions happen
+  exclusively on ``/decisions/``) and NEVER exposes Nextcloud tools.
+* Runtime callers re-verify through :func:`resolve_callable_hub_capability`
+  instead of trusting discovery output or stale actor snapshots.
 """
 
 from __future__ import annotations
@@ -54,7 +52,9 @@ from app.tasks.auth_source import (
 )
 
 __all__ = [
+    "HUB_APPLICATION_TOOLS",
     "HUB_DISCOVERY_TOOLS",
+    "HUB_MCP_TOOLS",
     "build_hub_mcp_server",
     "resolve_callable_hub_capability",
 ]
@@ -62,6 +62,19 @@ __all__ = [
 HUB_DISCOVERY_TOOLS: frozenset[str] = frozenset(
     {"hub.services.list", "hub.capabilities.search"}
 )
+HUB_APPLICATION_TOOLS: frozenset[str] = frozenset(
+    {
+        "hub.requests.submit",
+        "hub.requests.get",
+        "hub.requests.cancel",
+        "hub.tasks.list",
+        "hub.tasks.get",
+        "hub.tasks.cancel",
+        "hub.tasks.execute",
+        "hub.results.get",
+    }
+)
+HUB_MCP_TOOLS: frozenset[str] = HUB_DISCOVERY_TOOLS | HUB_APPLICATION_TOOLS
 
 
 def _aware(value: datetime) -> datetime:
@@ -409,16 +422,29 @@ def build_hub_mcp_server(
     session_factory: Callable[[], Session] = SessionLocal,
     registry: ConnectorRegistry | None = None,
 ) -> MCPServer:
-    """Build a fresh discovery-only Hub ``MCPServer`` instance."""
+    """Build a fresh independent Hub ``MCPServer`` instance."""
 
     server = MCPServer(
         name="agentmgr-hub",
         version="0.1.0",
         instructions=(
-            "Independent AgentMgr Hub entry (discovery only). "
-            "Authenticates strictly with Hub Opaque Tokens; B1/B2 credentials "
-            "are rejected. No write actions are exposed yet."
+            "Independent AgentMgr Hub entry. Authenticates strictly with Hub "
+            "Opaque Tokens; B1/B2 credentials are rejected. Human confirmation "
+            "and approval occur exclusively on /decisions/."
         ),
+    )
+
+    from app.api.hub_service import (
+        cancel_hub_request,
+        cancel_hub_task,
+        execute_hub_task,
+        get_hub_request,
+        get_hub_task,
+        get_hub_task_result,
+        list_hub_services,
+        list_hub_tasks,
+        search_hub_capabilities,
+        submit_hub_request,
     )
 
     def list_services(ctx: Context) -> dict[str, Any]:
@@ -428,32 +454,7 @@ def build_hub_mcp_server(
             actor = get_hub_actor_from_mcp_context(
                 ctx, session, required_scopes=("hub.read",)
             )
-            company_id = actor.company_id
-            if company_id is None:
-                raise ToolError("forbidden: company scope missing")
-            entries = _visible_entries(
-                session,
-                company_id=company_id,
-                effective_permissions=actor.governance.effective_permissions,
-                token_scopes=actor.scopes,
-                registry=registry,
-            )
-            by_service: dict[str, dict[str, Any]] = {}
-            for svc_row, _cap_row, _is_ro in entries:
-                bucket = by_service.get(svc_row.service_key)
-                if bucket is None:
-                    bucket = {
-                        "service_key": svc_row.service_key,
-                        "name": svc_row.name,
-                        "transport_protocol": svc_row.transport_protocol,
-                        "driver_kind": svc_row.driver_kind,
-                        "lifecycle_status": svc_row.lifecycle_status,
-                        "health_status": svc_row.health_status,
-                        "visible_capability_count": 0,
-                    }
-                    by_service[svc_row.service_key] = bucket
-                bucket["visible_capability_count"] += 1
-            return {"services": list(by_service.values())}
+            return list_hub_services(session, actor=actor, registry=registry)
         except ApiError as exc:
             raise ToolError(f"{exc.code}: {exc.message}") from exc
         finally:
@@ -471,54 +472,198 @@ def build_hub_mcp_server(
             actor = get_hub_actor_from_mcp_context(
                 ctx, session, required_scopes=("hub.read",)
             )
-            company_id = actor.company_id
-            if company_id is None:
-                raise ToolError("forbidden: company scope missing")
-            entries = _visible_entries(
+            return search_hub_capabilities(
                 session,
-                company_id=company_id,
-                effective_permissions=actor.governance.effective_permissions,
-                token_scopes=actor.scopes,
+                actor=actor,
+                query=query,
+                service_key=service_key,
+                limit=limit,
                 registry=registry,
             )
-            needle = query.strip().lower() if isinstance(query, str) and query.strip() else None
-            svc_filter = (
-                service_key.strip()
-                if isinstance(service_key, str) and service_key.strip()
-                else None
+        except ApiError as exc:
+            raise ToolError(f"{exc.code}: {exc.message}") from exc
+        finally:
+            session.close()
+
+    def submit_request(
+        ctx: Context,
+        idempotency_key: Annotated[str, Field(min_length=1, max_length=128)],
+        payload: Annotated[dict[str, Any], Field(default_factory=dict)],
+        hub_tool_name: Annotated[str | None, Field(default=None, max_length=128)] = None,
+        tool_contract_id: Annotated[str | None, Field(default=None, max_length=128)] = None,
+        tool_contract_version: Annotated[str | None, Field(default=None, max_length=64)] = None,
+        summary: Annotated[str | None, Field(default=None, max_length=500)] = None,
+        operation_key: Annotated[str | None, Field(default=None, max_length=255)] = None,
+        natural_id: Annotated[str | None, Field(default=None, max_length=255)] = None,
+    ) -> dict[str, Any]:
+        """Submit a governed single-step request via 3-layer deduplication."""
+        session = session_factory()
+        try:
+            actor = get_hub_actor_from_mcp_context(ctx, session, required_scopes=())
+            result = submit_hub_request(
+                session,
+                actor=actor,
+                idempotency_key=idempotency_key,
+                payload=payload,
+                hub_tool_name=hub_tool_name,
+                tool_contract_id=tool_contract_id,
+                tool_contract_version=tool_contract_version,
+                summary=summary,
+                operation_key=operation_key,
+                natural_id=natural_id,
+                source="hub_mcp",
+                registry=registry,
             )
-            items: list[dict[str, Any]] = []
-            for svc_row, cap_row, is_ro in entries:
-                if svc_filter is not None and svc_row.service_key != svc_filter:
-                    continue
-                capability_id = (
-                    f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
-                )
-                hub_tool_name = _effective_hub_tool_name(cap_row)
-                if needle is not None and (
-                    needle not in capability_id.lower()
-                    and needle not in svc_row.service_key.lower()
-                    and needle not in hub_tool_name.lower()
-                ):
-                    continue
-                items.append(
-                    {
-                        "service_key": svc_row.service_key,
-                        "tool_contract_id": cap_row.tool_contract_id,
-                        "tool_contract_version": cap_row.tool_contract_version,
-                        "capability": capability_id,
-                        "hub_tool_name": hub_tool_name,
-                        "mapping_version": cap_row.mapping_version,
-                        "risk_level": cap_row.risk_level,
-                        "confirmation_policy": cap_row.confirmation_policy,
-                        "driver_kind": svc_row.driver_kind,
-                        "health_status": svc_row.health_status,
-                        "read_only": is_ro,
-                    }
-                )
-                if len(items) >= limit:
-                    break
-            return {"capabilities": items}
+            session.commit()
+            return result
+        except ApiError as exc:
+            session.rollback()
+            raise ToolError(f"{exc.code}: {exc.message}") from exc
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def get_request(
+        ctx: Context,
+        request_id: Annotated[str, Field(min_length=1, max_length=128)],
+    ) -> dict[str, Any]:
+        """Get a company-scoped Hub request and its linked tasks."""
+        session = session_factory()
+        try:
+            actor = get_hub_actor_from_mcp_context(
+                ctx, session, required_scopes=("hub.read",)
+            )
+            return get_hub_request(session, actor=actor, request_id=request_id)
+        except ApiError as exc:
+            raise ToolError(f"{exc.code}: {exc.message}") from exc
+        finally:
+            session.close()
+
+    def cancel_request(
+        ctx: Context,
+        request_id: Annotated[str, Field(min_length=1, max_length=128)],
+    ) -> dict[str, Any]:
+        """Cancel a Hub request and its linked task."""
+        session = session_factory()
+        try:
+            actor = get_hub_actor_from_mcp_context(
+                ctx, session, required_scopes=("hub.write",)
+            )
+            result = cancel_hub_request(session, actor=actor, request_id=request_id)
+            session.commit()
+            return result
+        except ApiError as exc:
+            session.rollback()
+            raise ToolError(f"{exc.code}: {exc.message}") from exc
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def list_tasks(
+        ctx: Context,
+        state: Annotated[str | None, Field(default=None, max_length=64)] = None,
+        limit: Annotated[int, Field(default=50, ge=1, le=100)] = 50,
+    ) -> dict[str, Any]:
+        """List Hub tasks visible to the authenticated actor."""
+        session = session_factory()
+        try:
+            actor = get_hub_actor_from_mcp_context(
+                ctx, session, required_scopes=("hub.read",)
+            )
+            return list_hub_tasks(session, actor=actor, state=state, limit=limit)
+        except ApiError as exc:
+            raise ToolError(f"{exc.code}: {exc.message}") from exc
+        finally:
+            session.close()
+
+    def get_task(
+        ctx: Context,
+        task_id: Annotated[str, Field(min_length=1, max_length=128)],
+    ) -> dict[str, Any]:
+        """Get a company-scoped Hub task summary."""
+        session = session_factory()
+        try:
+            actor = get_hub_actor_from_mcp_context(
+                ctx, session, required_scopes=("hub.read",)
+            )
+            return get_hub_task(session, actor=actor, task_id=task_id)
+        except ApiError as exc:
+            raise ToolError(f"{exc.code}: {exc.message}") from exc
+        finally:
+            session.close()
+
+    def cancel_task(
+        ctx: Context,
+        task_id: Annotated[str, Field(min_length=1, max_length=128)],
+        expected_revision: Annotated[int | None, Field(default=None, ge=0)] = None,
+    ) -> dict[str, Any]:
+        """Cancel a Hub task."""
+        session = session_factory()
+        try:
+            actor = get_hub_actor_from_mcp_context(
+                ctx, session, required_scopes=("hub.write",)
+            )
+            result = cancel_hub_task(
+                session,
+                actor=actor,
+                task_id=task_id,
+                expected_revision=expected_revision,
+            )
+            session.commit()
+            return result
+        except ApiError as exc:
+            session.rollback()
+            raise ToolError(f"{exc.code}: {exc.message}") from exc
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def execute_task(
+        ctx: Context,
+        task_id: Annotated[str, Field(min_length=1, max_length=128)],
+        expected_revision: Annotated[int | None, Field(default=None, ge=0)] = None,
+    ) -> dict[str, Any]:
+        """Execute a queued Hub task via existing task governance and in-process adapter."""
+        session = session_factory()
+        try:
+            actor = get_hub_actor_from_mcp_context(
+                ctx, session, required_scopes=()
+            )
+            result = execute_hub_task(
+                session,
+                actor=actor,
+                task_id=task_id,
+                expected_revision=expected_revision,
+                registry=registry,
+            )
+            session.commit()
+            return result
+        except ApiError as exc:
+            session.rollback()
+            raise ToolError(f"{exc.code}: {exc.message}") from exc
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def get_result(
+        ctx: Context,
+        task_id: Annotated[str, Field(min_length=1, max_length=128)],
+    ) -> dict[str, Any]:
+        """Get a sanitized Hub task result and audit trail."""
+        session = session_factory()
+        try:
+            actor = get_hub_actor_from_mcp_context(
+                ctx, session, required_scopes=("hub.read",)
+            )
+            return get_hub_task_result(session, actor=actor, task_id=task_id)
         except ApiError as exc:
             raise ToolError(f"{exc.code}: {exc.message}") from exc
         finally:
@@ -541,5 +686,59 @@ def build_hub_mcp_server(
             "Search published capabilities intersected with company applicability, "
             "live dispatch gates, RBAC permissions and Hub token scopes (read-only)."
         ),
+    )
+    _register_strict(
+        server,
+        submit_request,
+        name="hub.requests.submit",
+        description=(
+            "Submit a single-step request via 3-layer deduplication and governed "
+            "task lifecycle (human decisions occur exclusively on /decisions/)."
+        ),
+    )
+    _register_strict(
+        server,
+        get_request,
+        name="hub.requests.get",
+        description="Get a company-scoped Hub request and its linked task state.",
+    )
+    _register_strict(
+        server,
+        cancel_request,
+        name="hub.requests.cancel",
+        description="Cancel a Hub request and its linked task.",
+    )
+    _register_strict(
+        server,
+        list_tasks,
+        name="hub.tasks.list",
+        description="List company-scoped Hub tasks visible to the caller.",
+    )
+    _register_strict(
+        server,
+        get_task,
+        name="hub.tasks.get",
+        description="Get a company-scoped Hub task summary and decision_url if pending.",
+    )
+    _register_strict(
+        server,
+        cancel_task,
+        name="hub.tasks.cancel",
+        description="Cancel a Hub task before or during execution.",
+    )
+    _register_strict(
+        server,
+        execute_task,
+        name="hub.tasks.execute",
+        description=(
+            "Execute a queued Hub task via the existing task path and pre-registered "
+            "in-process adapter (requires completed /decisions/ gates)."
+        ),
+    )
+    _register_strict(
+        server,
+        get_result,
+        name="hub.results.get",
+        description="Get sanitized Hub task execution results, attempts, and audit events.",
     )
     return server

@@ -1,4 +1,4 @@
-"""In-process adapter contracts for the dispatch connector registry (P1H-2).
+"""In-process adapter contracts for the dispatch connector registry (P1H-2 / P1H-3).
 
 Only static, pre-registered internal adapters may be referenced by
 ``internal_in_process`` catalog entries.  Identifiers are strictly restricted
@@ -10,14 +10,21 @@ validation.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
+
+from sqlalchemy.orm import Session
 
 __all__ = [
     "ADAPTER_ID_PATTERN",
     "ADAPTER_VERSION_PATTERN",
     "OPERATION_NAME_PATTERN",
+    "InProcessAdapterContext",
+    "InProcessAdapterExecutionError",
+    "InProcessAdapterHandler",
     "InProcessAdapterSpec",
+    "InProcessExecutionResult",
     "validate_internal_identifier",
     "validate_internal_version",
 ]
@@ -74,3 +81,45 @@ class InProcessAdapterSpec:
         object.__setattr__(self, "operations", normalized_ops)
         if not isinstance(self.description, str):
             raise ValueError("description must be a string")
+
+
+@dataclass(frozen=True)
+class InProcessAdapterContext:
+    """Verified invocation context passed to an in-process adapter handler."""
+
+    company_id: int
+    employee_id: int
+    principal_id: str
+    task_id: str
+    operation: str
+    payload: Mapping[str, Any]
+    call_id: str
+    request_id: str | None = None
+
+
+@dataclass(frozen=True)
+class InProcessExecutionResult:
+    """Deterministic, structured outcome returned by an in-process adapter."""
+
+    result_ref: str
+    evidence_refs: tuple[str, ...]
+    business_state: str
+    output: Mapping[str, Any]
+    business_resource_ref: str | None = None
+
+
+class InProcessAdapterExecutionError(Exception):
+    """Deterministic business or authorization error raised by an in-process adapter."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(f"{code}: {message}")
+
+
+class InProcessAdapterHandler(Protocol):
+    """Callable contract for a pre-registered in-process adapter handler."""
+
+    def __call__(
+        self, session: Session, context: InProcessAdapterContext
+    ) -> InProcessExecutionResult: ...

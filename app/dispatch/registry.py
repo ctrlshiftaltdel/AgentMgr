@@ -1,4 +1,4 @@
-"""Thread-safe registry for pre-registered in-process dispatch adapters (P1H-2).
+"""Thread-safe registry for pre-registered in-process dispatch adapters (P1H-2 / P1H-3).
 
 Core dispatch, governance, task, and API modules query only this registry
 contract and never import concrete vendor integrations directly.
@@ -8,7 +8,14 @@ from __future__ import annotations
 
 import threading
 
-from app.dispatch.contracts import InProcessAdapterSpec
+from sqlalchemy.orm import Session
+
+from app.dispatch.contracts import (
+    InProcessAdapterContext,
+    InProcessAdapterHandler,
+    InProcessAdapterSpec,
+    InProcessExecutionResult,
+)
 
 __all__ = [
     "ConnectorRegistry",
@@ -23,13 +30,20 @@ class ConnectorRegistry:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._specs: dict[tuple[str, str], InProcessAdapterSpec] = {}
+        self._handlers: dict[tuple[str, str], InProcessAdapterHandler] = {}
 
     def register(
-        self, spec: InProcessAdapterSpec, *, replace: bool = False
+        self,
+        spec: InProcessAdapterSpec,
+        *,
+        handler: InProcessAdapterHandler | None = None,
+        replace: bool = False,
     ) -> InProcessAdapterSpec:
-        """Register an immutable in-process adapter specification."""
+        """Register an immutable in-process adapter specification and optional handler."""
         if not isinstance(spec, InProcessAdapterSpec):
             raise TypeError("spec must be an InProcessAdapterSpec")
+        if handler is not None and not callable(handler):
+            raise TypeError("handler must be callable")
         key = (spec.adapter_id, spec.version)
         with self._lock:
             if key in self._specs and not replace:
@@ -37,17 +51,29 @@ class ConnectorRegistry:
                     f"adapter already registered: {spec.adapter_id}@{spec.version}"
                 )
             self._specs[key] = spec
+            if handler is not None:
+                self._handlers[key] = handler
+            elif replace:
+                self._handlers.pop(key, None)
             return spec
 
     def unregister(self, adapter_id: str, version: str) -> bool:
         """Remove an adapter registration if present."""
         with self._lock:
+            self._handlers.pop((adapter_id, version), None)
             return self._specs.pop((adapter_id, version), None) is not None
 
     def get(self, adapter_id: str, version: str) -> InProcessAdapterSpec | None:
         """Return the registered spec for ``(adapter_id, version)``, or ``None``."""
         with self._lock:
             return self._specs.get((adapter_id, version))
+
+    def get_handler(
+        self, adapter_id: str, version: str
+    ) -> InProcessAdapterHandler | None:
+        """Return the registered executable handler for ``(adapter_id, version)``."""
+        with self._lock:
+            return self._handlers.get((adapter_id, version))
 
     def has_adapter(self, adapter_id: str, version: str) -> bool:
         """Return whether ``(adapter_id, version)`` is currently registered."""
@@ -67,6 +93,30 @@ class ConnectorRegistry:
         with self._lock:
             spec = self._specs.get((adapter_id, version))
             return spec is not None and operation in spec.operations
+
+    def invoke(
+        self,
+        session: Session,
+        *,
+        adapter_id: str,
+        version: str,
+        context: InProcessAdapterContext,
+    ) -> InProcessExecutionResult:
+        """Invoke a pre-registered in-process adapter operation fail-closed."""
+        with self._lock:
+            spec = self._specs.get((adapter_id, version))
+            handler = self._handlers.get((adapter_id, version))
+        if spec is None:
+            raise LookupError(f"internal adapter not registered: {adapter_id}@{version}")
+        if context.operation not in spec.operations:
+            raise LookupError(
+                f"internal operation not declared: {adapter_id}@{version}:{context.operation}"
+            )
+        if handler is None:
+            raise LookupError(
+                f"internal adapter has no executable handler: {adapter_id}@{version}"
+            )
+        return handler(session, context)
 
     def list_specs(self) -> tuple[InProcessAdapterSpec, ...]:
         """Return all registered specs in deterministic sorted order."""

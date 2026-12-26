@@ -332,7 +332,9 @@ def test_hub_entry_zero_nextcloud_isolation_no_redirect_and_th37_th38(
             assert init_res.status_code == 200, (mcp_path, init_res.text)
             assert "location" not in init_res.headers
 
-        # tools/list exposes ONLY the 2 discovery tools.
+        # tools/list exposes ONLY the registered Hub MCP tools (zero confirm/approve/nextcloud).
+        from app.api.hub_mcp import HUB_DISCOVERY_TOOLS, HUB_MCP_TOOLS
+
         tools_res = client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
@@ -340,7 +342,11 @@ def test_hub_entry_zero_nextcloud_isolation_no_redirect_and_th37_th38(
         )
         assert tools_res.status_code == 200
         tool_names = {t["name"] for t in tools_res.json()["result"]["tools"]}
-        assert tool_names == {"hub.services.list", "hub.capabilities.search"}
+        assert HUB_DISCOVERY_TOOLS.issubset(tool_names)
+        assert tool_names == HUB_MCP_TOOLS
+        assert not any(
+            kw in name for name in tool_names for kw in ("confirm", "approve", "nextcloud")
+        )
 
         # hub.services.list returns ONLY Co A service (never Co B).
         svc_res = client.post(
