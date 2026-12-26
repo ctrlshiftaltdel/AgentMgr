@@ -362,7 +362,7 @@ def _seed_reimbursement_world(session: Session) -> dict[str, Any]:
         },
         {
             "rule_id": "b1_advisory_rule",
-            "capability": "advisory.expense.draft@1.0.0",
+            "capability": "expense.read@1.0.0",
             "allowed_execution_modes": ["advisory"],
             "allowed_scope_types": ["self"],
             "allowed_data_classifications": ["internal"],
@@ -1245,7 +1245,7 @@ def test_p1h3_negative_guards_security_dedup_and_suspended_service(
                 "data_classifications": ["internal"],
                 "exclude_resource_ids": [],
             },
-            requested_capabilities=("advisory.expense.draft@1.0.0",),
+            requested_capabilities=("expense.read@1.0.0",),
             payload={"currency": "CNY", "lines": valid_lines},
         )
         session.commit()
