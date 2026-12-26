@@ -23,7 +23,7 @@ from app.api.hub_service import (
     execute_hub_task,
     submit_hub_request,
 )
-from app.audit.models import AuditLog
+from app.audit.models import AuditEvent
 from app.db.models.organization import Company, Department, Employee
 from app.dispatch import (
     AUDIT_CONNECTOR_STEP,
@@ -424,13 +424,13 @@ def test_execute_connector_step_fake_finance_scenarios_and_audit_segregation(
     assert res_to.is_test_double is True
     assert res_to.live_acceptance_eligible is False
 
-    # Verify AuditLog explicitly tags every test-double execution
+    # Verify AuditEvent explicitly tags every test-double execution
     session.flush()
     logs = list(
         session.scalars(
-            select(AuditLog)
-            .where(AuditLog.action == AUDIT_CONNECTOR_STEP)
-            .order_by(AuditLog.id.asc())
+            select(AuditEvent)
+            .where(AuditEvent.action == AUDIT_CONNECTOR_STEP)
+            .order_by(AuditEvent.id.asc())
         ).all()
     )
     assert len(logs) == 3
