@@ -362,4 +362,3 @@ def test_execute_hub_task_uses_auth_source_first_lock_order() -> None:
     auth_pos = src.index("load_task_with_locked_auth_source")
     assert bo_pos < auth_pos
     assert ".with_for_update()" not in src
-
