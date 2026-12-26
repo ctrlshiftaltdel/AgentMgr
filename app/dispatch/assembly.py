@@ -9,13 +9,18 @@ explicitly by deployment assembly outside core modules.
 from __future__ import annotations
 
 from app.dispatch.contracts import InProcessAdapterHandler, InProcessAdapterSpec
+from app.dispatch.fakes.finance import FAKE_FINANCE_SPEC, FakeFinanceAdapter
 from app.dispatch.registry import ConnectorRegistry
 from app.expense.hub_adapter import (
     INTERNAL_REIMBURSEMENT_SPEC,
     execute_internal_reimbursement,
 )
 
-__all__ = ["BUILTIN_IN_PROCESS_ADAPTERS", "assemble_builtin_adapters"]
+__all__ = [
+    "BUILTIN_IN_PROCESS_ADAPTERS",
+    "assemble_builtin_adapters",
+    "assemble_finance_test_double",
+]
 
 BUILTIN_IN_PROCESS_ADAPTERS: tuple[InProcessAdapterSpec, ...] = (
     InProcessAdapterSpec(
@@ -36,7 +41,11 @@ _BUILTIN_HANDLERS: dict[tuple[str, str], InProcessAdapterHandler] = {
 
 
 def assemble_builtin_adapters(registry: ConnectorRegistry) -> ConnectorRegistry:
-    """Register core built-in in-process adapter contracts idempotently."""
+    """Register core built-in in-process adapter contracts idempotently.
+
+    Deliberately excludes all test doubles; test doubles MUST be assembled
+    explicitly via opt-in helpers such as :func:`assemble_finance_test_double`.
+    """
     for spec in BUILTIN_IN_PROCESS_ADAPTERS:
         if not registry.has_adapter(spec.adapter_id, spec.version):
             registry.register(
@@ -44,3 +53,24 @@ def assemble_builtin_adapters(registry: ConnectorRegistry) -> ConnectorRegistry:
                 handler=_BUILTIN_HANDLERS.get((spec.adapter_id, spec.version)),
             )
     return registry
+
+
+def assemble_finance_test_double(
+    registry: ConnectorRegistry,
+    adapter: FakeFinanceAdapter | None = None,
+    *,
+    replace: bool = False,
+) -> FakeFinanceAdapter:
+    """Explicitly register the pluggable finance test double into ``registry``.
+
+    Never called by :func:`assemble_builtin_adapters` or production defaults.
+    All evidence emitted by this adapter is stamped with
+    ``EvidenceProvenance.TEST_DOUBLE`` and ``live_acceptance_eligible=False``.
+    """
+    instance = adapter if adapter is not None else FakeFinanceAdapter()
+    registry.register(
+        FAKE_FINANCE_SPEC,
+        handler=instance.handle,
+        replace=replace,
+    )
+    return instance

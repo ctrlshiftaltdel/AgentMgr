@@ -82,6 +82,13 @@ from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
 from app.db.session import SessionLocal
+from app.dispatch.contracts import (
+    ConnectorExecutionResult,
+    ConnectorOutcomeCategory,
+    EvidenceProvenance,
+    SanitizedEvidence,
+    SideEffectDisposition,
+)
 from app.governance.errors import GovernanceError
 from app.governance.models import GovernanceDecisionRecord
 from app.governance.nextcloud_catalog import (
@@ -146,6 +153,7 @@ __all__ = [
     "WriteCallPlan",
     "WriteGate",
     "build_write_call_plan",
+    "connector_outcome_to_execution_result",
     "describe_write_gate",
     "execute_read_call",
     "execute_write_call",
@@ -2380,5 +2388,88 @@ async def execute_write_call(
         ),
         task_id=prepared.task_id,
         payload_hash=plan.payload_hash,
+    )
+
+
+# ---------------------------------------------------------------------------
+# P2-1 unified execution contract projection (read-only view over B2 baseline)
+# ---------------------------------------------------------------------------
+
+
+def connector_outcome_to_execution_result(
+    outcome: ConnectorOutcome,
+    *,
+    tool_contract_id: str,
+    tool_contract_version: str,
+    tool_contract_hash: str,
+    config: B2ConnectorConfig | None = None,
+    read_only: bool = True,
+    operation_key: str | None = None,
+    evidence_ref: str | None = None,
+) -> ConnectorExecutionResult:
+    """Project an existing Nextcloud B2 :class:`ConnectorOutcome` into the P2-1 contract.
+
+    Pure, side-effect-free view that reuses the B2 baseline verbatim while
+    tagging evidence as ``EvidenceProvenance.REAL_UPSTREAM``
+    (``is_test_double=False``, ``live_acceptance_eligible=True``) so real
+    Nextcloud evidence remains strictly separated from test-double evidence.
+    """
+    effective_config = config if config is not None else B2ConnectorConfig()
+    if outcome.kind == "completed":
+        category = ConnectorOutcomeCategory.VERIFIED
+        disposition = (
+            SideEffectDisposition.NONE if read_only else SideEffectDisposition.PRESENT
+        )
+        reason_code = "ok"
+    elif outcome.kind == "timed_out":
+        category = ConnectorOutcomeCategory.UNKNOWN
+        disposition = (
+            SideEffectDisposition.NONE if read_only else SideEffectDisposition.UNKNOWN
+        )
+        reason_code = outcome.error_code or "upstream_timeout"
+    else:
+        category = ConnectorOutcomeCategory.FAILED
+        disposition = SideEffectDisposition.NONE
+        reason_code = outcome.error_code or outcome.kind or "upstream_failed"
+
+    call_id = outcome.call_id or "call_nextcloud_b2"
+    resolved_evidence_ref = evidence_ref or (
+        _evidence_ref(call_id)
+        if outcome.kind == "completed"
+        else _stop_evidence_ref(call_id)
+    )
+    evidence_entry = SanitizedEvidence(
+        evidence_ref=resolved_evidence_ref,
+        provenance=EvidenceProvenance.REAL_UPSTREAM,
+        is_test_double=False,
+        live_acceptance_eligible=True,
+        source_adapter_id="external.nextcloud",
+        source_adapter_version=B2_VERIFIER_VERSION,
+        summary={
+            "boundary": B2_BOUNDARY,
+            "connector_id": B2_CONNECTOR_ID,
+            "task_id": outcome.task_id,
+            "task_state": outcome.task_state,
+            "kind": outcome.kind,
+            "upstream_status": outcome.upstream_status,
+        },
+    )
+    return ConnectorExecutionResult(
+        call_id=call_id,
+        operation_key=operation_key,
+        outcome_category=category,
+        reason_code=reason_code,
+        side_effect_disposition=disposition,
+        evidence_provenance=EvidenceProvenance.REAL_UPSTREAM,
+        is_test_double=False,
+        live_acceptance_eligible=True,
+        tool_contract_id=tool_contract_id,
+        tool_contract_version=tool_contract_version,
+        tool_contract_hash=tool_contract_hash,
+        driver_kind="mcp_streamable_http",
+        result_ref=(_result_ref(call_id) if outcome.kind == "completed" else None),
+        evidence=(evidence_entry,),
+        business_state=outcome.task_state or outcome.kind,
+        governed_bypass_possible=bool(effective_config.governed_bypass_possible),
     )
 

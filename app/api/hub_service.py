@@ -45,8 +45,12 @@ from app.api.hub_mcp import (
     resolve_callable_hub_capability,
 )
 from app.dispatch.contracts import (
+    TEST_DOUBLE_EVIDENCE_PREFIX,
+    ConnectorOutcomeCategory,
+    EvidenceProvenance,
     InProcessAdapterContext,
     InProcessAdapterExecutionError,
+    SideEffectDisposition,
 )
 from app.dispatch.registry import (
     ConnectorRegistry,
@@ -92,6 +96,7 @@ __all__ = [
     "HUB_IN_PROCESS_EVIDENCE_REF",
     "HUB_IN_PROCESS_VERIFIER_ID",
     "HUB_IN_PROCESS_VERIFIER_VERSION",
+    "HUB_TEST_DOUBLE_EVIDENCE_REF",
     "cancel_hub_request",
     "cancel_hub_task",
     "execute_hub_task",
@@ -108,6 +113,7 @@ HUB_IN_PROCESS_CRITERION_ID = "crit_hub_exec"
 HUB_IN_PROCESS_VERIFIER_ID = "ver_hub_in_process"
 HUB_IN_PROCESS_VERIFIER_VERSION = "1.0.0"
 HUB_IN_PROCESS_EVIDENCE_REF = "evidence:hub:in_process:verified"
+HUB_TEST_DOUBLE_EVIDENCE_REF = "evidence:test_double:hub:in_process:verified"
 
 _ALLOWED_SOURCES: frozenset[str] = frozenset({"hub_api", "hub_mcp"})
 _SENSITIVE_KEY_RE = re.compile(
@@ -835,6 +841,21 @@ def submit_hub_request(
     except PlanError as exc:
         raise _translate_plan_error(exc) from exc
 
+    effective_registry = (
+        registry if registry is not None else default_connector_registry()
+    )
+    is_test_double_adapter = bool(
+        svc_row.internal_adapter_id
+        and svc_row.internal_adapter_version
+        and effective_registry.is_test_double(
+            svc_row.internal_adapter_id, svc_row.internal_adapter_version
+        )
+    )
+    expected_evidence_ref = (
+        HUB_TEST_DOUBLE_EVIDENCE_REF
+        if is_test_double_adapter
+        else HUB_IN_PROCESS_EVIDENCE_REF
+    )
     goal = {
         "summary": effective_summary,
         "completion_criteria": [
@@ -846,7 +867,7 @@ def submit_hub_request(
                     "version": HUB_IN_PROCESS_VERIFIER_VERSION,
                 },
                 "expected": "passed",
-                "evidence_ref": HUB_IN_PROCESS_EVIDENCE_REF,
+                "evidence_ref": expected_evidence_ref,
             }
         ],
     }
@@ -1368,6 +1389,30 @@ def execute_hub_task(
                 "task payload fingerprint does not match locked business operation",
             )
 
+    adapter_spec = effective_registry.get(
+        svc_row.internal_adapter_id, svc_row.internal_adapter_version
+    )
+    is_test_double = bool(adapter_spec.is_test_double) if adapter_spec is not None else False
+    evidence_provenance = (
+        adapter_spec.evidence_provenance.value
+        if adapter_spec is not None
+        else EvidenceProvenance.INTERNAL_PRODUCTION.value
+    )
+    live_acceptance_eligible = not is_test_double
+    running_evidence_ref = (
+        "evidence:test_double:hub:in_process:running"
+        if is_test_double
+        else "evidence:hub:in_process:running"
+    )
+    verified_evidence_ref = (
+        HUB_TEST_DOUBLE_EVIDENCE_REF if is_test_double else HUB_IN_PROCESS_EVIDENCE_REF
+    )
+    failed_evidence_ref = (
+        "evidence:test_double:hub_adapter_failed"
+        if is_test_double
+        else "evidence:hub_adapter_failed"
+    )
+
     computed_payload_hash = payload_hash(actual_payload)
     worker_id = f"hub_inproc_{actor.employee_id}"
     execution_ref = f"exec_hub_{uuid4().hex[:16]}"
@@ -1417,11 +1462,21 @@ def execute_hub_task(
             actor=actor.governance,
             worker_id=lease_worker_id,
             fencing_token=lease_fencing_token,
-            evidence_ref="evidence:hub:in_process:running",
+            evidence_ref=running_evidence_ref,
             now=current_time,
         )
     except (TaskError, GovernanceError) as exc:
         raise _translate_task_error(exc) from exc
+
+    # Stamp non-spoofable provenance metadata while task is running so every
+    # downstream outcome (succeeded / failed / unknown) preserves it.
+    task.result = {
+        **dict(task.result or {}),
+        "evidence_provenance": evidence_provenance,
+        "is_test_double": is_test_double,
+        "live_acceptance_eligible": live_acceptance_eligible,
+    }
+    session.flush()
 
     req_id, _op_id, _op_key, _op_status = _task_link_info(session, task)
     adapter_ctx = InProcessAdapterContext(
@@ -1433,7 +1488,18 @@ def execute_hub_task(
         payload=actual_payload,
         call_id=call_id,
         request_id=req_id,
+        operation_key=locked_op.operation_key,
     )
+
+    def _normalize_ref(raw_ref: str) -> str:
+        if is_test_double and not raw_ref.startswith(TEST_DOUBLE_EVIDENCE_PREFIX):
+            suffix = (
+                raw_ref[len("evidence:") :]
+                if raw_ref.startswith("evidence:")
+                else raw_ref
+            )
+            return f"{TEST_DOUBLE_EVIDENCE_PREFIX}{suffix}"
+        return raw_ref
 
     try:
         with session.begin_nested():
@@ -1443,6 +1509,25 @@ def execute_hub_task(
                 version=svc_row.internal_adapter_version,
                 context=adapter_ctx,
             )
+            if (
+                exec_result.evidence_provenance is not None
+                and adapter_spec is not None
+                and exec_result.evidence_provenance is not adapter_spec.evidence_provenance
+            ):
+                raise InProcessAdapterExecutionError(
+                    "evidence_provenance_spoofing_blocked",
+                    "adapter attempted to override registered evidence provenance",
+                    outcome_category=ConnectorOutcomeCategory.FAILED,
+                    side_effect_disposition=SideEffectDisposition.NONE,
+                )
+            if exec_result.outcome_category is ConnectorOutcomeCategory.UNKNOWN:
+                raise InProcessAdapterExecutionError(
+                    exec_result.reason_code or "adapter_outcome_unknown",
+                    "adapter reported an unknown execution outcome",
+                    outcome_category=ConnectorOutcomeCategory.UNKNOWN,
+                    side_effect_disposition=exec_result.side_effect_disposition,
+                    evidence_refs=tuple(exec_result.evidence_refs),
+                )
     except (InProcessAdapterExecutionError, LookupError) as exc:
         err_code = (
             exc.code
@@ -1454,43 +1539,102 @@ def execute_hub_task(
             if isinstance(exc, InProcessAdapterExecutionError)
             else str(exc)
         )
-        task = record_attempt_result(
-            session,
-            task_id=task.task_id,
-            actor=actor.governance,
-            outcome="failed",
-            worker_id=lease_worker_id,
-            fencing_token=lease_fencing_token,
-            evidence_refs=("evidence:hub_adapter_failed",),
-            stop_confirmed=True,
-            side_effects_reconciled=True,
-            error_code=err_code,
-            reason=err_msg,
-            now=current_time,
+        is_unknown = (
+            isinstance(exc, InProcessAdapterExecutionError)
+            and exc.outcome_category is ConnectorOutcomeCategory.UNKNOWN
         )
-        task_worker.release_lease(
-            session,
-            task_id=task.task_id,
-            worker_id=lease_worker_id,
-            fencing_token=lease_fencing_token,
-            now=current_time,
+        raw_err_refs = (
+            tuple(exc.evidence_refs)
+            if isinstance(exc, InProcessAdapterExecutionError) and exc.evidence_refs
+            else (failed_evidence_ref,)
         )
-        if is_writer:
-            release_operation_writer(
+        err_evidence_refs = tuple(_normalize_ref(r) for r in raw_err_refs)
+        if is_unknown:
+            disposition = (
+                exc.side_effect_disposition.value
+                if isinstance(exc, InProcessAdapterExecutionError)
+                else SideEffectDisposition.UNKNOWN.value
+            )
+            task = record_attempt_result(
                 session,
-                company_id=task.company_id,
-                operation_id=locked_op.id,
                 task_id=task.task_id,
-                outcome_status="failed_no_side_effects",
+                actor=actor.governance,
+                outcome="lost",
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                evidence_refs=err_evidence_refs,
+                stop_confirmed=False,
+                side_effects_reconciled=False,
+                error_code=err_code,
+                reason=err_msg,
                 now=current_time,
             )
+            task.result = {
+                **dict(task.result or {}),
+                "outcome_category": ConnectorOutcomeCategory.UNKNOWN.value,
+                "side_effect_disposition": disposition,
+                "evidence_provenance": evidence_provenance,
+                "is_test_double": is_test_double,
+                "live_acceptance_eligible": live_acceptance_eligible,
+            }
+            session.flush()
+            task_worker.release_lease(
+                session,
+                task_id=task.task_id,
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                now=current_time,
+            )
+            if is_writer:
+                release_operation_writer(
+                    session,
+                    company_id=task.company_id,
+                    operation_id=locked_op.id,
+                    task_id=task.task_id,
+                    outcome_status="unknown",
+                    now=current_time,
+                )
+        else:
+            task = record_attempt_result(
+                session,
+                task_id=task.task_id,
+                actor=actor.governance,
+                outcome="failed",
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                evidence_refs=err_evidence_refs,
+                stop_confirmed=True,
+                side_effects_reconciled=True,
+                error_code=err_code,
+                reason=err_msg,
+                now=current_time,
+            )
+            task_worker.release_lease(
+                session,
+                task_id=task.task_id,
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                now=current_time,
+            )
+            if is_writer:
+                release_operation_writer(
+                    session,
+                    company_id=task.company_id,
+                    operation_id=locked_op.id,
+                    task_id=task.task_id,
+                    outcome_status="failed_no_side_effects",
+                    now=current_time,
+                )
         _sync_linked_requests(session, task)
         return get_hub_task_result(
             session, actor=actor, task_id=task.task_id, now=current_time
         )
 
     all_evidence = tuple(
-        dict.fromkeys([*exec_result.evidence_refs, HUB_IN_PROCESS_EVIDENCE_REF])
+        dict.fromkeys(
+            [_normalize_ref(r) for r in exec_result.evidence_refs]
+            + [verified_evidence_ref]
+        )
     )
     try:
         task = record_attempt_result(
@@ -1511,6 +1655,13 @@ def execute_hub_task(
         merged_result = dict(task.result or {})
         merged_result["adapter_output"] = _sanitize_value(dict(exec_result.output))
         merged_result["business_state"] = exec_result.business_state
+        merged_result["outcome_category"] = exec_result.outcome_category.value
+        merged_result["side_effect_disposition"] = (
+            exec_result.side_effect_disposition.value
+        )
+        merged_result["evidence_provenance"] = evidence_provenance
+        merged_result["is_test_double"] = is_test_double
+        merged_result["live_acceptance_eligible"] = live_acceptance_eligible
         if exec_result.business_resource_ref is not None:
             merged_result["business_resource_ref"] = exec_result.business_resource_ref
         task.result = merged_result
@@ -1527,7 +1678,7 @@ def execute_hub_task(
                     criterion_id=HUB_IN_PROCESS_CRITERION_ID,
                     verifier_id=HUB_IN_PROCESS_VERIFIER_ID,
                     verifier_version=HUB_IN_PROCESS_VERIFIER_VERSION,
-                    evidence_ref=HUB_IN_PROCESS_EVIDENCE_REF,
+                    evidence_ref=verified_evidence_ref,
                     observed="passed",
                     source="verifier",
                 ),
