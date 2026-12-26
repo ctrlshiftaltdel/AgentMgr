@@ -23,12 +23,12 @@ from app.tasks.errors import (
     OwnerError,
     TaskError,
     TaskStateConflict,
-    VerificationError,
 )
 from app.tasks.models import TaskEvent
 from app.tests.tasks.conftest import TaskWorld
 from app.tests.tasks.helpers import (
     EVIDENCE_REF,
+    GATED_CAPABILITY,
     READ_CAPABILITY,
     claim,
     dispatch_and_run,
@@ -75,8 +75,9 @@ def test_contract_submit_idempotent_replay_and_conflict(
 def test_contract_submit_rejects_missing_owner_and_duplicate_active_goal(
     session: Session, world: TaskWorld
 ) -> None:
-    with pytest.raises((OwnerError, TaskError)):
+    with pytest.raises(OwnerError) as owner_exc:
         submit_read(session, world, key="idem_q1_no_owner", owner=None)  # type: ignore[arg-type]
+    assert owner_exc.value.reason_code == "accountable_owner_missing"
 
     submit_read(
         session,
@@ -182,44 +183,44 @@ def test_contract_approval_independence_and_confirmation_single_use(
     payload = {"amount": 100, "currency": "CNY"}
     task = submit_gated(session, world, key="idem_q1_gate_001", payload=payload)
     session.flush()
-    assert task.state in ("awaiting_confirmation", "awaiting_approval")
+    assert task.state == "awaiting_confirmation"
 
-    if task.state == "awaiting_confirmation":
-        conf = pending_confirmation(session, task)
-        task = service.confirm_task(
+    conf = pending_confirmation(session, task)
+    task = service.confirm_task(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.owner,
+        confirmation_id=conf.confirmation_id,
+    )
+    session.flush()
+    assert task.state == "awaiting_approval"
+
+    # Self-approval by requester or owner is refused
+    with pytest.raises(OwnerError) as req_exc:
+        service.record_approval(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.requester,
+            decision="approve",
+        )
+    assert req_exc.value.reason_code == "self_approval_forbidden"
+    with pytest.raises(OwnerError) as own_exc:
+        service.record_approval(
             session,
             task_id=task.task_id,
             actor=world.actors.owner,
-            confirmation_id=conf.confirmation_id,
-        )
-        session.flush()
-
-    if task.state == "awaiting_approval":
-        # Self-approval by requester or owner is refused
-        with pytest.raises(TaskError):
-            service.record_approval(
-                session,
-                task_id=task.task_id,
-                actor=world.actors.requester,
-                decision="approve",
-            )
-        with pytest.raises(TaskError):
-            service.record_approval(
-                session,
-                task_id=task.task_id,
-                actor=world.actors.owner,
-                decision="approve",
-            )
-
-        # Independent approver advances task to queued
-        task = service.record_approval(
-            session,
-            task_id=task.task_id,
-            actor=world.actors.approver,
             decision="approve",
         )
-        session.flush()
+    assert own_exc.value.reason_code == "self_approval_forbidden"
 
+    # Independent approver advances task to queued
+    task = service.record_approval(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.approver,
+        decision="approve",
+    )
+    session.flush()
     assert task.state == "queued"
 
     # Standalone confirmation TTL cap and single-use + payload hash checks
@@ -293,8 +294,20 @@ def test_contract_execution_dispatch_attempt_and_cancel_terminal_guard(
     initial_rev = task.state_revision
 
     lease = claim(session, world, worker_id="worker-q1")
-    # Wrong fencing token is rejected
-    with pytest.raises((TaskStateConflict, TaskError)):
+    # Stale expected_revision raises exact TaskStateConflict
+    with pytest.raises(TaskStateConflict):
+        service.start_attempt(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.executor,
+            worker_id="worker-q1",
+            fencing_token=lease.lease.fencing_token,
+            execution_ref="exec_q1_bad_rev",
+            expected_revision=initial_rev + 99,
+        )
+
+    # Wrong fencing token is rejected with exact reason code
+    with pytest.raises(TaskError) as fence_exc:
         service.start_attempt(
             session,
             task_id=task.task_id,
@@ -303,6 +316,7 @@ def test_contract_execution_dispatch_attempt_and_cancel_terminal_guard(
             fencing_token=lease.lease.fencing_token + 99,
             execution_ref="exec_q1_bad",
         )
+    assert fence_exc.value.reason_code == "task_fencing_token_stale"
 
     dispatched = service.start_attempt(
         session,
@@ -342,9 +356,19 @@ def test_contract_execution_dispatch_attempt_and_cancel_terminal_guard(
     )
     assert cancelled.state == "cancelled"
 
-    # Audit and outbox rows were emitted in-transaction
-    assert session.scalars(select(AuditEvent).where(AuditEvent.resource_id == task.task_id)).first() is not None
-    assert session.scalars(select(OutboxEvent)).first() is not None
+    # Audit and outbox rows were emitted in-transaction for this task
+    assert (
+        session.scalars(
+            select(AuditEvent).where(AuditEvent.resource_id == task.task_id)
+        ).first()
+        is not None
+    )
+    assert (
+        session.scalars(
+            select(OutboxEvent).where(OutboxEvent.aggregate_id == task.task_id)
+        ).first()
+        is not None
+    )
 
     # Terminal tasks refuse further mutations
     with pytest.raises(TaskError) as term_exc:
@@ -409,7 +433,7 @@ def test_contract_recovery_reconcile_and_escalation_takeover(
         stop_confirmed=True,
         evidence_refs=["evidence:q1_stopped_after_loss"],
     )
-    assert reconciled.state in ("cancelled", "failed", "needs_human", "queued")
+    assert reconciled.state == "cancelled"
 
     # Escalate -> takeover path on a second task
     task2 = submit_read(
@@ -508,6 +532,28 @@ def test_contract_recheck_execution_verifies_live_grant(
     )
     session.flush()
     fencing = dispatch_and_run(session, world, task, worker_id="worker-q1-pep")
+
+    # Negative PEP contracts: outsider actor and ungranted capability are refused
+    with pytest.raises(TaskError):
+        service.recheck_execution(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.outsider,
+            capability=READ_CAPABILITY,
+            call_id="call_q1_pep_outsider",
+            worker_id="worker-q1-pep",
+            fencing_token=fencing,
+        )
+    with pytest.raises(TaskError):
+        service.recheck_execution(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.executor,
+            capability=GATED_CAPABILITY,
+            call_id="call_q1_pep_wrong_cap",
+            worker_id="worker-q1-pep",
+            fencing_token=fencing,
+        )
 
     result = service.recheck_execution(
         session,

@@ -7,16 +7,18 @@ caught immediately in both local and CI runs.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import inspect
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from app.governance.principal import GovernancePrincipal
 from app.tasks import service
-from app.tasks.errors import NecessityDecision, TaskError, VerificationError
+from app.tasks.errors import NecessityDecision, TaskError
 
 EXPECTED_PUBLIC_EXPORTS: frozenset[str] = frozenset(
     {
@@ -148,6 +150,21 @@ def test_facade_constants_unchanged() -> None:
     [
         # 1. Submit / intake
         (
+            "classify_necessity",
+            (
+                "session",
+                "requester",
+                "goal",
+                "provided_inputs",
+                "goal_hash",
+                "operation_key",
+                "operation_fingerprint",
+                "call_role",
+                "service_id",
+                "natural_business_key",
+            ),
+        ),
+        (
             "submit_task",
             (
                 "session",
@@ -191,6 +208,19 @@ def test_facade_constants_unchanged() -> None:
                 "target_object_version",
                 "verification_target",
                 "verification_round",
+                "now",
+            ),
+        ),
+        (
+            "provide_clarification",
+            (
+                "session",
+                "task_id",
+                "actor",
+                "provided_inputs",
+                "resource_scope",
+                "payload",
+                "expected_revision",
                 "now",
             ),
         ),
@@ -255,6 +285,24 @@ def test_facade_constants_unchanged() -> None:
                 "now",
             ),
         ),
+        (
+            "revoke_approval",
+            ("session", "task_id", "actor", "reason_code", "expected_revision", "now"),
+        ),
+        (
+            "deny_task",
+            (
+                "session",
+                "task_id",
+                "actor",
+                "reason_code",
+                "evidence_refs",
+                "side_effects_reconciled",
+                "expected_revision",
+                "now",
+            ),
+        ),
+        ("web_channel_binding_for_task", ("session", "task")),
         # 4. Execution / dispatch / attempt
         (
             "acquire_recovery_lease",
@@ -325,6 +373,20 @@ def test_facade_constants_unchanged() -> None:
                 "now",
             ),
         ),
+        (
+            "dispatch_deadline_exceeded",
+            (
+                "session",
+                "task_id",
+                "actor",
+                "evidence_refs",
+                "no_side_effects_evidence",
+                "worker_id",
+                "fencing_token",
+                "expected_revision",
+                "now",
+            ),
+        ),
         ("request_cancel", ("session", "task_id", "actor", "cancel_id", "expected_revision", "now")),
         (
             "confirm_stop",
@@ -341,7 +403,7 @@ def test_facade_constants_unchanged() -> None:
                 "now",
             ),
         ),
-        # 5. Reconcile & recovery
+        # 5. Reconcile, recovery & escalation
         (
             "retry_task",
             ("session", "task_id", "actor", "capability", "action_safely_retryable", "expected_revision", "now"),
@@ -392,7 +454,15 @@ def test_facade_constants_unchanged() -> None:
                 "now",
             ),
         ),
-        # 6. Verification & PEP recheck
+        (
+            "escalate_owner_account",
+            ("session", "task_id", "actor", "status", "reason_code", "expected_revision", "now"),
+        ),
+        (
+            "resolve_owner_escalation",
+            ("session", "task_id", "actor", "owner", "expected_revision", "now"),
+        ),
+        # 6. Verification, PEP recheck & auth-source halts
         (
             "complete_task",
             (
@@ -426,6 +496,10 @@ def test_facade_constants_unchanged() -> None:
             ),
         ),
         (
+            "evidence_unavailable",
+            ("session", "task_id", "actor", "evidence_refs", "expected_revision", "now"),
+        ),
+        (
             "recheck_execution",
             (
                 "session",
@@ -445,6 +519,9 @@ def test_facade_constants_unchanged() -> None:
                 "now",
             ),
         ),
+        ("halt_tasks_for_revoked_token", ("session", "token_id", "actor", "now")),
+        ("halt_tasks_for_unbound_channel", ("session", "channel_binding_id", "actor", "now")),
+        ("reauthorize_task_auth_source", ("session", "task_id", "actor", "new_auth_source", "now")),
     ],
 )
 def test_public_entrypoint_signatures_preserved(
@@ -452,7 +529,12 @@ def test_public_entrypoint_signatures_preserved(
 ) -> None:
     fn = getattr(service, fn_name)
     sig = inspect.signature(fn)
-    assert tuple(sig.parameters.keys()) == expected_params
+    params = list(sig.parameters.values())
+    assert tuple(p.name for p in params) == expected_params
+    assert params[0].name == "session"
+    assert params[0].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+    if fn_name not in {"dependency_blockers", "web_channel_binding_for_task"}:
+        assert all(p.kind == inspect.Parameter.KEYWORD_ONLY for p in params[1:])
 
 
 def test_pure_request_fingerprint_is_deterministic_and_sensitive() -> None:
@@ -583,22 +665,55 @@ def test_service_and_sibling_modules_import_cleanly() -> None:
 
 
 def test_internal_service_submodules_form_strict_dag() -> None:
-    import ast
-    from pathlib import Path
-
     pkg_dir = Path(__file__).resolve().parents[2] / "tasks" / "_service"
     submodules = {p.stem: p for p in pkg_dir.glob("*.py") if p.stem != "__init__"}
     assert len(submodules) == 10
 
+    def _resolve_from(node: ast.ImportFrom, current_pkg: tuple[str, ...]) -> str:
+        if node.level == 0:
+            return node.module or ""
+        drop = node.level - 1
+        base = current_pkg[: len(current_pkg) - drop] if drop else current_pkg
+        parts = list(base)
+        if node.module:
+            parts.extend(node.module.split("."))
+        return ".".join(parts)
+
     graph: dict[str, set[str]] = {name: set() for name in submodules}
+    facade_back_imports: list[tuple[str, str]] = []
+    current_pkg = ("app", "tasks", "_service")
     for name, path in submodules.items():
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module:
-                if node.module.startswith("app.tasks._service."):
-                    target = node.module.split(".")[-1]
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    target_mod = alias.name
+                    if target_mod == "app.tasks.service" or target_mod.startswith("app.tasks.service."):
+                        facade_back_imports.append((name, target_mod))
+                    elif target_mod.startswith("app.tasks._service."):
+                        target = target_mod.split(".")[3]
+                        if target in graph and target != name:
+                            graph[name].add(target)
+            elif isinstance(node, ast.ImportFrom):
+                resolved = _resolve_from(node, current_pkg)
+                if resolved == "app.tasks.service" or resolved.startswith("app.tasks.service."):
+                    facade_back_imports.append((name, resolved))
+                elif resolved == "app.tasks":
+                    for alias in node.names:
+                        if alias.name == "service":
+                            facade_back_imports.append((name, "app.tasks.service"))
+                elif resolved == "app.tasks._service":
+                    for alias in node.names:
+                        if alias.name in graph and alias.name != name:
+                            graph[name].add(alias.name)
+                elif resolved.startswith("app.tasks._service."):
+                    target = resolved.split(".")[3]
                     if target in graph and target != name:
                         graph[name].add(target)
+
+    assert not facade_back_imports, (
+        f"Submodules must not import app.tasks.service facade: {facade_back_imports}"
+    )
 
     # Kahn's topological sort fails if any cycle exists
     indegree = {u: 0 for u in graph}
