@@ -266,7 +266,7 @@ def test_contract_approval_independence_and_confirmation_single_use(
         actor=world.actors.executor,
         confirmation_id=created.confirmation_id,
         call_id="call_q1_valid",
-        payload_hash_value=payload_hash(payload),
+        payload_hash_value=created.payload_hash,
     )
     assert consumed.status == "consumed"
     with pytest.raises(ConfirmationError):
@@ -276,7 +276,7 @@ def test_contract_approval_independence_and_confirmation_single_use(
             actor=world.actors.executor,
             confirmation_id=created.confirmation_id,
             call_id="call_q1_replay",
-            payload_hash_value=payload_hash(payload),
+            payload_hash_value=created.payload_hash,
         )
 
 
@@ -347,8 +347,9 @@ def test_contract_execution_dispatch_attempt_and_cancel_terminal_guard(
     assert session.scalars(select(OutboxEvent)).first() is not None
 
     # Terminal tasks refuse further mutations
-    with pytest.raises(TaskStateConflict):
+    with pytest.raises(TaskError) as term_exc:
         service.retry_task(session, task_id=task.task_id, actor=world.actors.owner)
+    assert term_exc.value.reason_code == "task_invalid_transition"
 
 
 # ---------------------------------------------------------------------------
