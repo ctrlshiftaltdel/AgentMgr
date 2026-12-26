@@ -817,7 +817,7 @@ def test_spoofing_and_unhandled_exception_rollback_db_writes_atomically(
     )
     assert res_c.outcome_category is ConnectorOutcomeCategory.UNKNOWN
     assert res_c.side_effect_disposition is SideEffectDisposition.UNKNOWN
-    assert res_c.reason_code == "adapter_unexpected_exception"
+    assert res_c.reason_code == "adapter_unexpected_error"
     assert res_c.live_acceptance_eligible is False
     assert (
         session.scalar(select(Department).where(Department.name == "CRASH_MUST_ROLLBACK"))
@@ -977,7 +977,7 @@ def test_hub_execute_dispatches_failed_accepted_and_side_effect_present_errors(
     )
     ex1 = execute_hub_task(session, actor=actor, task_id=sub1["task_id"], registry=reg)
     assert ex1["state"] == "failed"
-    assert ex1["operation_status"] == "failed"
+    assert ex1["operation_status"] == "failed_no_side_effects"
     assert ex1["result"]["outcome_category"] == "FAILED"
     assert ex1["result"]["live_acceptance_eligible"] is False
 
@@ -1120,9 +1120,9 @@ def test_hub_decisions_router_scopes_injected_registry_for_confirm_and_approve(
             )
 
     sec = EntrySecurityConfig(
-        allowed_hosts=frozenset({"hub.test"}),
-        allowed_origins=frozenset({"https://hub.test"}),
-        enable_dns_rebinding_protection=False,
+        surface="hub",
+        allowed_hosts=("hub.test",),
+        allowed_origins=("https://hub.test",),
     )
     hub_app = create_hub_app(
         session_factory=lambda: Session(engine),
