@@ -179,8 +179,11 @@ def build_operation_summary(task: Task) -> OperationSummary:
     capabilities = list(task.requested_capabilities or [])
     capability = capabilities[0] if capabilities else None
 
-    fallback_tool = task.tool_contract_id or (
-        capability.split("@", 1)[0].strip() if capability else None
+    raw_tool_contract_id = getattr(task, "tool_contract_id", None)
+    fallback_tool = (
+        raw_tool_contract_id
+        if isinstance(raw_tool_contract_id, str) and raw_tool_contract_id.strip()
+        else (capability.split("@", 1)[0].strip() if capability else None)
     )
     tool_name = _first_text(sources, _TOOL_KEYS) or (
         _text(fallback_tool, _MAX_VALUE_LENGTH) if fallback_tool else None

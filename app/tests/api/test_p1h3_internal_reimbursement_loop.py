@@ -1221,7 +1221,21 @@ def test_p1h3_negative_guards_security_dedup_and_suspended_service(
             session,
             requester=req_gov,
             idempotency_key="idem_b1_advisory_001",
-            goal={"summary": "B1 advisory task"},
+            goal={
+                "summary": "B1 advisory task",
+                "completion_criteria": [
+                    {
+                        "criterion_id": "crit_b1_adv",
+                        "type": "verifier_result",
+                        "verifier": {
+                            "verifier_id": "ver_b1_adv",
+                            "version": "1.0.0",
+                        },
+                        "expected": "passed",
+                        "evidence_ref": "evidence:b1:adv",
+                    }
+                ],
+            },
             owner=req_gov,
             executor=req_gov,
             execution_mode="advisory",
