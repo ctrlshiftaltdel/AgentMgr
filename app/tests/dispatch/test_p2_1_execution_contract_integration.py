@@ -1098,7 +1098,7 @@ def test_hub_execute_dispatches_failed_accepted_and_side_effect_present_errors(
     assert ex2["stop_confirmed"] is False
     assert ex2["operation_status"] == "unknown"
     assert ex2["result"]["outcome_category"] == "ACCEPTED"
-    assert ex2["attempts"][0]["error_code"] == "adapter_accepted_unverified"
+    assert ex2["result"]["error_code"] == "adapter_accepted_unverified"
     op2 = session.scalar(
         select(BusinessOperation).where(BusinessOperation.operation_key == "op_mat_acc")
     )
@@ -1163,9 +1163,9 @@ def test_hub_execute_dispatches_failed_accepted_and_side_effect_present_errors(
         assert ex_e["state"] == "unknown"
         assert ex_e["stop_confirmed"] is False
         assert ex_e["operation_status"] == "unknown"
-        assert ex_e["attempts"][0]["error_code"] == "adapter_unexpected_error"
-        assert "secret_internal_key" not in (ex_e["attempts"][0]["reason"] or "")
-        assert "unexpected_internal_crash" not in (ex_e["attempts"][0]["reason"] or "")
+        assert ex_e["result"]["error_code"] == "adapter_unexpected_error"
+        assert "secret_internal_key" not in str(ex_e)
+        assert "unexpected_internal_crash" not in str(ex_e)
         op_e = session.scalar(
             select(BusinessOperation).where(BusinessOperation.operation_key == opk)
         )
