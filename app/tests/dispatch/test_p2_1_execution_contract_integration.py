@@ -329,7 +329,7 @@ def test_execute_connector_step_gate_negative_checks(session: Session) -> None:
     detect_capability_drift(session, cap.id, observed_contract_hash="f" * 64)
     res_drift = execute_connector_step(session, invocation=_inv(), registry=reg)
     assert res_drift.outcome_category is ConnectorOutcomeCategory.FAILED
-    assert res_drift.reason_code == "capability_suspended"
+    assert res_drift.reason_code == "capability_suspended_contract_drift"
 
     # 9. Suspended & removed service blocked.
     suspend_service(session, svc.id, actor_id=admin_a.id, reason="p21_test")
@@ -559,7 +559,7 @@ def test_hub_e2e_with_fake_finance_normal_and_unknown_timeout(session: Session) 
     draft_pol = policies.create_draft(
         session,
         document={
-            "policy_set_id": "default",
+            "policy_set_id": "polset_default",
             "version": "1.0.0",
             "default_effect": "deny",
             "rules": [
