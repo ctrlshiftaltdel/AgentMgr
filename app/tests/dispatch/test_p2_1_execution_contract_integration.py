@@ -824,6 +824,94 @@ def test_spoofing_and_unhandled_exception_rollback_db_writes_atomically(
         is None
     )
 
+    # KeyError (LookupError subclass) with non-alnum call_id must NOT be misclassified as
+    # internal_adapter_unregistered, and must not crash evidence normalization (H-1 + M-2)
+    keyerr_spec = InProcessAdapterSpec(
+        adapter_id="fake.keyerr_rollback",
+        version="1.0.0",
+        operations=frozenset({"voucher_draft.create"}),
+        evidence_provenance=EvidenceProvenance.TEST_DOUBLE,
+    )
+
+    def _keyerr_handler(
+        sess: Session, _ctx: InProcessAdapterContext
+    ) -> InProcessExecutionResult:
+        sess.add(Department(company_id=co_a.id, name="KEYERR_MUST_ROLLBACK"))
+        sess.flush()
+        raise KeyError("missing_field")
+
+    reg.register(keyerr_spec, handler=_keyerr_handler)
+    svc_k, cap_k = _pub(keyerr_spec, "fake_keyerr_rb_svc", "fake.keyerr_rb.create")
+    res_k = execute_connector_step(
+        session,
+        invocation=ConnectorInvocationInput(
+            company_id=co_a.id,
+            employee_id=emp_a.id,
+            principal_id=f"emp_{emp_a.id}",
+            task_id="task_keyerr_rb",
+            call_id="call with spaces@#1",
+            service_key=svc_k.service_key,
+            tool_contract_id=cap_k.tool_contract_id,
+            tool_contract_version=cap_k.tool_contract_version,
+            tool_contract_hash=cap_k.tool_contract_hash,
+            driver_kind="internal_in_process",
+            operation="voucher_draft.create",
+            payload={},
+        ),
+        registry=reg,
+    )
+    assert res_k.outcome_category is ConnectorOutcomeCategory.UNKNOWN
+    assert res_k.side_effect_disposition is SideEffectDisposition.UNKNOWN
+    assert res_k.reason_code == "adapter_unexpected_error"
+    assert res_k.live_acceptance_eligible is False
+    assert (
+        session.scalar(select(Department).where(Department.name == "KEYERR_MUST_ROLLBACK"))
+        is None
+    )
+
+    # Malformed InProcessAdapterExecutionError (empty code + VERIFIED outcome) fails closed (M-2)
+    malformed_spec = InProcessAdapterSpec(
+        adapter_id="fake.malformed_err",
+        version="1.0.0",
+        operations=frozenset({"voucher_draft.create"}),
+        evidence_provenance=EvidenceProvenance.INTERNAL_PRODUCTION,
+    )
+
+    def _malformed_handler(
+        _sess: Session, _ctx: InProcessAdapterContext
+    ) -> InProcessExecutionResult:
+        raise InProcessAdapterExecutionError(
+            "",
+            "empty code",
+            outcome_category=ConnectorOutcomeCategory.VERIFIED,
+            side_effect_disposition=SideEffectDisposition.NONE,
+        )
+
+    reg.register(malformed_spec, handler=_malformed_handler)
+    svc_m, cap_m = _pub(malformed_spec, "fake_malformed_svc", "fake.malformed.create")
+    res_m = execute_connector_step(
+        session,
+        invocation=ConnectorInvocationInput(
+            company_id=co_a.id,
+            employee_id=emp_a.id,
+            principal_id=f"emp_{emp_a.id}",
+            task_id="task_malformed",
+            call_id="call with spaces@#2",
+            service_key=svc_m.service_key,
+            tool_contract_id=cap_m.tool_contract_id,
+            tool_contract_version=cap_m.tool_contract_version,
+            tool_contract_hash=cap_m.tool_contract_hash,
+            driver_kind="internal_in_process",
+            operation="voucher_draft.create",
+            payload={},
+        ),
+        registry=reg,
+    )
+    assert res_m.outcome_category is ConnectorOutcomeCategory.UNKNOWN
+    assert res_m.reason_code == "adapter_execution_error"
+    assert res_m.live_acceptance_eligible is False
+    assert all(ev.live_acceptance_eligible is False for ev in res_m.evidence)
+
 
 def test_hub_execute_dispatches_failed_accepted_and_side_effect_present_errors(
     session: Session,
@@ -864,6 +952,18 @@ def test_hub_execute_dispatches_failed_accepted_and_side_effect_present_errors(
                 side_effect_disposition=SideEffectDisposition.UNKNOWN,
                 evidence_provenance=EvidenceProvenance.TEST_DOUBLE,
             )
+        if kind == "dup_refs_err":
+            raise InProcessAdapterExecutionError(
+                "dup_ref_failure",
+                "failed with collapsing duplicate refs",
+                outcome_category=ConnectorOutcomeCategory.FAILED,
+                side_effect_disposition=SideEffectDisposition.NONE,
+                evidence_refs=("evidence:dup_x", "evidence:test_double:dup_x"),
+            )
+        if kind == "key_error":
+            raise KeyError("secret_internal_key")
+        if kind == "runtime_error":
+            raise RuntimeError("unexpected_internal_crash")
         raise InProcessAdapterExecutionError(
             "post_write_failure",
             "failed after side effect was applied",
@@ -980,8 +1080,9 @@ def test_hub_execute_dispatches_failed_accepted_and_side_effect_present_errors(
     assert ex1["operation_status"] == "failed_no_side_effects"
     assert ex1["result"]["outcome_category"] == "FAILED"
     assert ex1["result"]["live_acceptance_eligible"] is False
+    assert ex1["attempts"][0]["error_code"] == "adapter_returned_failed"
 
-    # 2. Returned ACCEPTED -> fails closed into unknown with writer lock held
+    # 2. Returned ACCEPTED -> fails closed into unknown with writer lock held, preserving ACCEPTED
     mode["kind"] = "accepted_result"
     sub2 = submit_hub_request(
         session,
@@ -996,6 +1097,8 @@ def test_hub_execute_dispatches_failed_accepted_and_side_effect_present_errors(
     assert ex2["state"] == "unknown"
     assert ex2["stop_confirmed"] is False
     assert ex2["operation_status"] == "unknown"
+    assert ex2["result"]["outcome_category"] == "ACCEPTED"
+    assert ex2["attempts"][0]["error_code"] == "adapter_accepted_unverified"
     op2 = session.scalar(
         select(BusinessOperation).where(BusinessOperation.operation_key == "op_mat_acc")
     )
@@ -1021,6 +1124,52 @@ def test_hub_execute_dispatches_failed_accepted_and_side_effect_present_errors(
         select(BusinessOperation).where(BusinessOperation.operation_key == "op_mat_pres")
     )
     assert op3 is not None and op3.active_writer_task_id == sub3["task_id"]
+
+    # 4. Collapsing duplicate evidence_refs on FAILED+NONE error deduplicates cleanly (M-4)
+    mode["kind"] = "dup_refs_err"
+    sub4 = submit_hub_request(
+        session,
+        actor=actor,
+        idempotency_key="idem_mat_dup",
+        hub_tool_name="finance.matrix.create",
+        payload={"invoice_ref": "INV-M4", "currency": "CNY", "amount": "10.00"},
+        operation_key="op_mat_dup",
+        registry=reg,
+    )
+    ex4 = execute_hub_task(session, actor=actor, task_id=sub4["task_id"], registry=reg)
+    assert ex4["state"] == "failed"
+    assert ex4["operation_status"] == "failed_no_side_effects"
+    assert ex4["attempts"][0]["evidence_refs"] == ["evidence:test_double:dup_x"]
+
+    # 5 & 6. Handler KeyError (H-1) and RuntimeError (M-1) both fail closed into unknown
+    for idx, (err_kind, idem, opk) in enumerate(
+        (
+            ("key_error", "idem_mat_keyerr", "op_mat_keyerr"),
+            ("runtime_error", "idem_mat_rterr", "op_mat_rterr"),
+        ),
+        start=5,
+    ):
+        mode["kind"] = err_kind
+        sub_e = submit_hub_request(
+            session,
+            actor=actor,
+            idempotency_key=idem,
+            hub_tool_name="finance.matrix.create",
+            payload={"invoice_ref": f"INV-M{idx}", "currency": "CNY", "amount": "10.00"},
+            operation_key=opk,
+            registry=reg,
+        )
+        ex_e = execute_hub_task(session, actor=actor, task_id=sub_e["task_id"], registry=reg)
+        assert ex_e["state"] == "unknown"
+        assert ex_e["stop_confirmed"] is False
+        assert ex_e["operation_status"] == "unknown"
+        assert ex_e["attempts"][0]["error_code"] == "adapter_unexpected_error"
+        assert "secret_internal_key" not in (ex_e["attempts"][0]["reason"] or "")
+        assert "unexpected_internal_crash" not in (ex_e["attempts"][0]["reason"] or "")
+        op_e = session.scalar(
+            select(BusinessOperation).where(BusinessOperation.operation_key == opk)
+        )
+        assert op_e is not None and op_e.active_writer_task_id == sub_e["task_id"]
 
 
 def test_hub_decisions_router_scopes_injected_registry_for_confirm_and_approve(

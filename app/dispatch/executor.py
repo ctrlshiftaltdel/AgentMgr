@@ -23,6 +23,8 @@ Hard invariants:
 
 from __future__ import annotations
 
+import re
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -32,6 +34,7 @@ from app.dispatch.catalog.service import check_dispatch_gate, get_service_by_key
 from app.dispatch.contracts import (
     LIVE_ACCEPTANCE_OUTCOMES,
     TEST_DOUBLE_EVIDENCE_PREFIX,
+    AdapterLookupError,
     ConnectorExecutionResult,
     ConnectorInvocationInput,
     ConnectorOutcomeCategory,
@@ -59,6 +62,26 @@ class _StepContractViolation(Exception):
         super().__init__(reason_code)
 
 
+_SAFE_REF_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _safe_ref_token(value: object, *, fallback: str) -> str:
+    text = value if isinstance(value, str) else ""
+    cleaned = _SAFE_REF_TOKEN_RE.sub("_", text).strip("_")[:64]
+    return cleaned or fallback
+
+
+def _safe_reason_code(value: object, *, fallback: str) -> str:
+    if (
+        isinstance(value, str)
+        and value.strip()
+        and len(value) <= 128
+        and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    ):
+        return value
+    return fallback
+
+
 def _normalize_evidence_ref(
     raw_ref: str, *, provenance: EvidenceProvenance
 ) -> str:
@@ -72,11 +95,14 @@ def _build_sanitized_evidence(
     call_id: str,
     outcome_category: ConnectorOutcomeCategory,
     reason_code: str,
+    allow_live_eligible: bool = True,
 ) -> tuple[SanitizedEvidence, ...]:
     provenance = spec.evidence_provenance
     is_double = spec.is_test_double
     live_eligible = (
-        not is_double and outcome_category in LIVE_ACCEPTANCE_OUTCOMES
+        allow_live_eligible
+        and not is_double
+        and outcome_category in LIVE_ACCEPTANCE_OUTCOMES
     )
     entries: list[SanitizedEvidence] = []
     for raw_ref in refs:
@@ -358,11 +384,25 @@ def execute_connector_step(
             _record_step_audit(session, invocation=invocation, result=result)
         return result
     except InProcessAdapterExecutionError as exc:
+        safe_code = _safe_reason_code(exc.code, fallback="adapter_execution_error")
+        safe_call_token = _safe_ref_token(invocation.call_id, fallback="call")
+        safe_code_token = _safe_ref_token(safe_code, fallback="err")
+        err_outcome = (
+            exc.outcome_category
+            if isinstance(exc.outcome_category, ConnectorOutcomeCategory)
+            and exc.outcome_category not in LIVE_ACCEPTANCE_OUTCOMES
+            else ConnectorOutcomeCategory.UNKNOWN
+        )
+        err_disposition = (
+            exc.side_effect_disposition
+            if isinstance(exc.side_effect_disposition, SideEffectDisposition)
+            else SideEffectDisposition.UNKNOWN
+        )
         default_ref = _normalize_evidence_ref(
             (
-                f"{TEST_DOUBLE_EVIDENCE_PREFIX}{spec.adapter_id}:{invocation.call_id}:{exc.code}"
+                f"{TEST_DOUBLE_EVIDENCE_PREFIX}{spec.adapter_id}:{safe_call_token}:{safe_code_token}"
                 if spec.is_test_double
-                else f"evidence:{spec.adapter_id}:{invocation.call_id}:{exc.code}"
+                else f"evidence:{spec.adapter_id}:{safe_call_token}:{safe_code_token}"
             ),
             provenance=spec.evidence_provenance,
         )
@@ -372,23 +412,25 @@ def execute_connector_step(
                 raw_refs,
                 spec=spec,
                 call_id=invocation.call_id,
-                outcome_category=exc.outcome_category,
-                reason_code=exc.code,
+                outcome_category=err_outcome,
+                reason_code=safe_code,
+                allow_live_eligible=False,
             )
         except ValueError:
             evidence = _build_sanitized_evidence(
                 (default_ref,),
                 spec=spec,
                 call_id=invocation.call_id,
-                outcome_category=exc.outcome_category,
-                reason_code=exc.code,
+                outcome_category=err_outcome,
+                reason_code=safe_code,
+                allow_live_eligible=False,
             )
         result = ConnectorExecutionResult(
             call_id=invocation.call_id,
             operation_key=invocation.operation_key,
-            outcome_category=exc.outcome_category,
-            reason_code=exc.code,
-            side_effect_disposition=exc.side_effect_disposition,
+            outcome_category=err_outcome,
+            reason_code=safe_code,
+            side_effect_disposition=err_disposition,
             evidence_provenance=spec.evidence_provenance,
             is_test_double=spec.is_test_double,
             live_acceptance_eligible=False,
@@ -402,7 +444,7 @@ def execute_connector_step(
         if audit:
             _record_step_audit(session, invocation=invocation, result=result)
         return result
-    except LookupError:
+    except AdapterLookupError:
         result = _blocked_result(
             invocation,
             reason_code="internal_adapter_unregistered",
@@ -413,11 +455,12 @@ def execute_connector_step(
             _record_step_audit(session, invocation=invocation, result=result)
         return result
     except Exception:  # noqa: BLE001 - fail closed into audited UNKNOWN outcome
+        safe_call_token = _safe_ref_token(invocation.call_id, fallback="call")
         default_ref = _normalize_evidence_ref(
             (
-                f"{TEST_DOUBLE_EVIDENCE_PREFIX}{spec.adapter_id}:{invocation.call_id}:unexpected_error"
+                f"{TEST_DOUBLE_EVIDENCE_PREFIX}{spec.adapter_id}:{safe_call_token}:unexpected_error"
                 if spec.is_test_double
-                else f"evidence:{spec.adapter_id}:{invocation.call_id}:unexpected_error"
+                else f"evidence:{spec.adapter_id}:{safe_call_token}:unexpected_error"
             ),
             provenance=spec.evidence_provenance,
         )
@@ -427,6 +470,7 @@ def execute_connector_step(
             call_id=invocation.call_id,
             outcome_category=ConnectorOutcomeCategory.UNKNOWN,
             reason_code="adapter_unexpected_error",
+            allow_live_eligible=False,
         )
         result = ConnectorExecutionResult(
             call_id=invocation.call_id,

@@ -182,15 +182,6 @@ def _parse_amount(
                 _double_evidence_ref("voucher_draft.create", f"limit_{call_id}"),
             ),
         )
-    exp = dec.normalize().as_tuple().exponent
-    if isinstance(exp, int) and exp < -2:
-        raise FakeFinanceError(
-            "invalid_input",
-            "amount must have at most 2 decimal places",
-            outcome_category=ConnectorOutcomeCategory.FAILED,
-            side_effect_disposition=SideEffectDisposition.NONE,
-            evidence_refs=err_ref,
-        )
     try:
         quantized = dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     except InvalidOperation as exc:
@@ -201,6 +192,14 @@ def _parse_amount(
             side_effect_disposition=SideEffectDisposition.NONE,
             evidence_refs=err_ref,
         ) from exc
+    if dec != quantized:
+        raise FakeFinanceError(
+            "invalid_input",
+            "amount must have at most 2 decimal places",
+            outcome_category=ConnectorOutcomeCategory.FAILED,
+            side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_refs=err_ref,
+        )
     if quantized <= Decimal("0"):
         raise FakeFinanceError(
             "business_rejected",

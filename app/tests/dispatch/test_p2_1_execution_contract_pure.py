@@ -36,6 +36,7 @@ from app.dispatch.assembly import (
 from app.dispatch.contracts import (
     EVIDENCE_REF_MAX_LEN,
     TEST_DOUBLE_EVIDENCE_PREFIX,
+    AdapterLookupError,
     InProcessAdapterContext,
     InProcessAdapterExecutionError,
     InProcessAdapterSpec,
@@ -295,6 +296,17 @@ def test_normalize_evidence_ref_validation_and_truncation() -> None:
     assert norm1 == norm2
     assert len(norm1) <= EVIDENCE_REF_MAX_LEN
     assert norm1.startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
+    # Overlong refs with disallowed characters past the truncation point are rejected (L-3)
+    with pytest.raises(ValueError, match="invalid evidence_ref"):
+        normalize_evidence_ref(
+            "evidence:test_double:" + ("x" * 200) + " bad!",
+            provenance=EvidenceProvenance.TEST_DOUBLE,
+        )
+    with pytest.raises(ValueError, match="invalid evidence_ref"):
+        normalize_evidence_ref(
+            "evidence:" + ("x" * 200) + " bad!",
+            provenance=EvidenceProvenance.REAL_UPSTREAM,
+        )
 
 
 def test_execution_result_live_eligibility_and_immutability() -> None:
@@ -368,6 +380,31 @@ def test_execution_result_live_eligibility_and_immutability() -> None:
     with pytest.raises(TypeError):
         failed_real.output["nested"]["k"] = "mutated"  # type: ignore[index]
 
+    # live_acceptance_eligible=True requires every evidence entry to be live-eligible (L-1)
+    non_live_real_ev = SanitizedEvidence(
+        evidence_ref="evidence:nextcloud:call_non_live",
+        provenance=EvidenceProvenance.REAL_UPSTREAM,
+        is_test_double=False,
+        live_acceptance_eligible=False,
+        source_adapter_id="external.nextcloud",
+        source_adapter_version="1.0.0",
+    )
+    with pytest.raises(ValueError, match="live-eligible evidence entries"):
+        ConnectorExecutionResult(
+            call_id="call_non_live_ev",
+            outcome_category=ConnectorOutcomeCategory.VERIFIED,
+            reason_code="ok",
+            side_effect_disposition=SideEffectDisposition.NONE,
+            evidence_provenance=EvidenceProvenance.REAL_UPSTREAM,
+            is_test_double=False,
+            live_acceptance_eligible=True,
+            tool_contract_id="nextcloud.files.read",
+            tool_contract_version="1.0.0",
+            tool_contract_hash=VALID_HASH,
+            driver_kind="mcp_streamable_http",
+            evidence=(non_live_real_ev,),
+        )
+
 
 def test_registry_invoke_with_spec_blocks_provenance_mismatch() -> None:
     reg = ConnectorRegistry()
@@ -397,7 +434,7 @@ def test_registry_invoke_with_spec_blocks_provenance_mismatch() -> None:
     assert returned_spec is spec
     assert res.result_ref == "res_1"
 
-    with pytest.raises(LookupError, match="provenance drifted"):
+    with pytest.raises(AdapterLookupError, match="provenance drifted"):
         reg.invoke_with_spec(
             None,  # type: ignore[arg-type]
             adapter_id=spec.adapter_id,
@@ -593,6 +630,10 @@ def test_fake_finance_business_rejection_timeout_unknown_and_timeout_after_write
         ),
         (
             {"invoice_ref": "INV-1", "currency": "CNY", "amount": "10.005"},
+            "invalid_input",
+        ),
+        (
+            {"invoice_ref": "INV-1", "currency": "CNY", "amount": "1.00000000000000000000000000000001"},
             "invalid_input",
         ),
         (

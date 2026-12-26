@@ -34,6 +34,7 @@ from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import exists, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
@@ -46,6 +47,7 @@ from app.api.hub_mcp import (
 )
 from app.dispatch.contracts import (
     LIVE_ACCEPTANCE_OUTCOMES,
+    AdapterLookupError,
     ConnectorOutcomeCategory,
     EvidenceProvenance,
     InProcessAdapterContext,
@@ -1504,6 +1506,100 @@ def execute_hub_task(
     def _normalize_ref(raw_ref: str) -> str:
         return normalize_evidence_ref(raw_ref, provenance=registered_provenance)
 
+    def _non_ok_reason(raw: str | None, fallback: str) -> str:
+        code = (raw or "").strip() if isinstance(raw, str) else ""
+        return fallback if (not code or code == "ok") else code
+
+    def _record_failed_or_unknown(
+        *,
+        err_code: str,
+        err_msg: str,
+        err_outcome: ConnectorOutcomeCategory,
+        err_disposition: SideEffectDisposition,
+        err_evidence_refs: tuple[str, ...],
+    ) -> dict[str, Any]:
+        # Never mark side_effects_reconciled=True or release the writer lock as
+        # failed_no_side_effects unless we have an explicit FAILED + NONE proof.
+        must_hold_writer = (
+            err_outcome is not ConnectorOutcomeCategory.FAILED
+            or err_disposition is not SideEffectDisposition.NONE
+        )
+        task.result = {
+            **dict(task.result or {}),
+            "outcome_category": err_outcome.value,
+            "side_effect_disposition": err_disposition.value,
+            "evidence_provenance": evidence_provenance,
+            "is_test_double": is_test_double,
+            "live_acceptance_eligible": False,
+        }
+        session.flush()
+        if must_hold_writer:
+            updated_task = record_attempt_result(
+                session,
+                task_id=task.task_id,
+                actor=actor.governance,
+                outcome="lost",
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                evidence_refs=err_evidence_refs,
+                stop_confirmed=False,
+                side_effects_reconciled=False,
+                error_code=err_code,
+                reason=err_msg,
+                now=current_time,
+            )
+            task_worker.release_lease(
+                session,
+                task_id=updated_task.task_id,
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                now=current_time,
+            )
+            if is_writer:
+                release_operation_writer(
+                    session,
+                    company_id=updated_task.company_id,
+                    operation_id=locked_op.id,
+                    task_id=updated_task.task_id,
+                    outcome_status="unknown",
+                    now=current_time,
+                )
+        else:
+            updated_task = record_attempt_result(
+                session,
+                task_id=task.task_id,
+                actor=actor.governance,
+                outcome="failed",
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                evidence_refs=err_evidence_refs,
+                stop_confirmed=True,
+                side_effects_reconciled=True,
+                error_code=err_code,
+                reason=err_msg,
+                now=current_time,
+            )
+            task_worker.release_lease(
+                session,
+                task_id=updated_task.task_id,
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                now=current_time,
+            )
+            if is_writer:
+                release_operation_writer(
+                    session,
+                    company_id=updated_task.company_id,
+                    operation_id=locked_op.id,
+                    task_id=updated_task.task_id,
+                    outcome_status="failed_no_side_effects",
+                    now=current_time,
+                )
+        _sync_linked_requests(session, updated_task)
+        return get_hub_task_result(
+            session, actor=actor, task_id=updated_task.task_id, now=current_time
+        )
+
     normalized_exec_evidence: list[str] = []
     try:
         with session.begin_nested():
@@ -1527,7 +1623,7 @@ def execute_hub_task(
                 )
             if exec_result.outcome_category is ConnectorOutcomeCategory.FAILED:
                 raise InProcessAdapterExecutionError(
-                    exec_result.reason_code or "adapter_returned_failed",
+                    _non_ok_reason(exec_result.reason_code, "adapter_returned_failed"),
                     "adapter returned a failed execution outcome",
                     outcome_category=ConnectorOutcomeCategory.FAILED,
                     side_effect_disposition=exec_result.side_effect_disposition,
@@ -1541,15 +1637,19 @@ def execute_hub_task(
                     else SideEffectDisposition.UNKNOWN
                 )
                 raise InProcessAdapterExecutionError(
-                    exec_result.reason_code or "adapter_accepted_unverified",
+                    _non_ok_reason(
+                        exec_result.reason_code, "adapter_accepted_unverified"
+                    ),
                     "adapter returned ACCEPTED without synchronous completion verification",
-                    outcome_category=ConnectorOutcomeCategory.UNKNOWN,
+                    outcome_category=ConnectorOutcomeCategory.ACCEPTED,
                     side_effect_disposition=accepted_disposition,
                     evidence_refs=tuple(exec_result.evidence_refs),
                 )
             if exec_result.outcome_category not in LIVE_ACCEPTANCE_OUTCOMES:
                 raise InProcessAdapterExecutionError(
-                    exec_result.reason_code or "adapter_outcome_unknown",
+                    _non_ok_reason(
+                        exec_result.reason_code, "adapter_outcome_unknown"
+                    ),
                     "adapter reported an unknown execution outcome",
                     outcome_category=ConnectorOutcomeCategory.UNKNOWN,
                     side_effect_disposition=exec_result.side_effect_disposition,
@@ -1566,26 +1666,36 @@ def execute_hub_task(
                     outcome_category=ConnectorOutcomeCategory.FAILED,
                     side_effect_disposition=SideEffectDisposition.NONE,
                 ) from exc
-    except (InProcessAdapterExecutionError, LookupError) as exc:
+    except (InProcessAdapterExecutionError, AdapterLookupError) as exc:
         err_code = (
-            exc.code
+            _non_ok_reason(exc.code, "adapter_execution_error")
             if isinstance(exc, InProcessAdapterExecutionError)
             else "adapter_unavailable"
         )
         err_msg = (
             exc.message
             if isinstance(exc, InProcessAdapterExecutionError)
-            else str(exc)
+            else "internal adapter unavailable"
         )
         err_outcome = (
             exc.outcome_category
             if isinstance(exc, InProcessAdapterExecutionError)
-            else ConnectorOutcomeCategory.FAILED
+            and isinstance(exc.outcome_category, ConnectorOutcomeCategory)
+            else (
+                ConnectorOutcomeCategory.FAILED
+                if isinstance(exc, AdapterLookupError)
+                else ConnectorOutcomeCategory.UNKNOWN
+            )
         )
         err_disposition = (
             exc.side_effect_disposition
             if isinstance(exc, InProcessAdapterExecutionError)
-            else SideEffectDisposition.NONE
+            and isinstance(exc.side_effect_disposition, SideEffectDisposition)
+            else (
+                SideEffectDisposition.NONE
+                if isinstance(exc, AdapterLookupError)
+                else SideEffectDisposition.UNKNOWN
+            )
         )
         raw_err_refs = (
             tuple(exc.evidence_refs)
@@ -1593,94 +1703,33 @@ def execute_hub_task(
             else (failed_evidence_ref,)
         )
         try:
-            err_evidence_refs = tuple(_normalize_ref(r) for r in raw_err_refs)
+            err_evidence_refs = tuple(
+                dict.fromkeys(_normalize_ref(r) for r in raw_err_refs)
+            )[:100]
         except ValueError:
             err_evidence_refs = (failed_evidence_ref,)
-
-        # Never mark side_effects_reconciled=True or release the writer lock as
-        # failed_no_side_effects unless we have an explicit FAILED + NONE proof.
-        must_hold_writer = (
-            err_outcome is not ConnectorOutcomeCategory.FAILED
-            or err_disposition is not SideEffectDisposition.NONE
+        if not err_evidence_refs:
+            err_evidence_refs = (failed_evidence_ref,)
+        return _record_failed_or_unknown(
+            err_code=err_code,
+            err_msg=err_msg,
+            err_outcome=err_outcome,
+            err_disposition=err_disposition,
+            err_evidence_refs=err_evidence_refs,
         )
-        task.result = {
-            **dict(task.result or {}),
-            "outcome_category": err_outcome.value,
-            "side_effect_disposition": err_disposition.value,
-            "evidence_provenance": evidence_provenance,
-            "is_test_double": is_test_double,
-            "live_acceptance_eligible": False,
-        }
-        session.flush()
-        if must_hold_writer:
-            task = record_attempt_result(
-                session,
-                task_id=task.task_id,
-                actor=actor.governance,
-                outcome="lost",
-                worker_id=lease_worker_id,
-                fencing_token=lease_fencing_token,
-                evidence_refs=err_evidence_refs,
-                stop_confirmed=False,
-                side_effects_reconciled=False,
-                error_code=err_code,
-                reason=err_msg,
-                now=current_time,
-            )
-            task_worker.release_lease(
-                session,
-                task_id=task.task_id,
-                worker_id=lease_worker_id,
-                fencing_token=lease_fencing_token,
-                now=current_time,
-            )
-            if is_writer:
-                release_operation_writer(
-                    session,
-                    company_id=task.company_id,
-                    operation_id=locked_op.id,
-                    task_id=task.task_id,
-                    outcome_status="unknown",
-                    now=current_time,
-                )
-        else:
-            task = record_attempt_result(
-                session,
-                task_id=task.task_id,
-                actor=actor.governance,
-                outcome="failed",
-                worker_id=lease_worker_id,
-                fencing_token=lease_fencing_token,
-                evidence_refs=err_evidence_refs,
-                stop_confirmed=True,
-                side_effects_reconciled=True,
-                error_code=err_code,
-                reason=err_msg,
-                now=current_time,
-            )
-            task_worker.release_lease(
-                session,
-                task_id=task.task_id,
-                worker_id=lease_worker_id,
-                fencing_token=lease_fencing_token,
-                now=current_time,
-            )
-            if is_writer:
-                release_operation_writer(
-                    session,
-                    company_id=task.company_id,
-                    operation_id=locked_op.id,
-                    task_id=task.task_id,
-                    outcome_status="failed_no_side_effects",
-                    now=current_time,
-                )
-        _sync_linked_requests(session, task)
-        return get_hub_task_result(
-            session, actor=actor, task_id=task.task_id, now=current_time
+    except SQLAlchemyError:
+        raise
+    except Exception:  # noqa: BLE001 - fail closed into unknown holding writer lock
+        return _record_failed_or_unknown(
+            err_code="adapter_unexpected_error",
+            err_msg="adapter encountered an unexpected error",
+            err_outcome=ConnectorOutcomeCategory.UNKNOWN,
+            err_disposition=SideEffectDisposition.UNKNOWN,
+            err_evidence_refs=(failed_evidence_ref,),
         )
 
     all_evidence = tuple(
-        dict.fromkeys(normalized_exec_evidence + [verified_evidence_ref])
+        dict.fromkeys(normalized_exec_evidence[:99] + [verified_evidence_ref])
     )
     try:
         task = record_attempt_result(

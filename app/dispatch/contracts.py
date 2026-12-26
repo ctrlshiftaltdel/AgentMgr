@@ -42,6 +42,7 @@ __all__ = [
     "OPERATION_NAME_PATTERN",
     "SHA256_HEX_PATTERN",
     "TEST_DOUBLE_EVIDENCE_PREFIX",
+    "AdapterLookupError",
     "ConnectorExecutionResult",
     "ConnectorInvocationInput",
     "ConnectorOutcomeCategory",
@@ -70,6 +71,7 @@ EVIDENCE_REF_MAX_LEN = 137
 EVIDENCE_REF_PATTERN = re.compile(r"^evidence:[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
 TEST_DOUBLE_EVIDENCE_PREFIX = "evidence:test_double:"
 _ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_EVIDENCE_BODY_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
 
 ALLOWED_EXECUTION_DRIVERS: frozenset[str] = frozenset(
     {"internal_in_process", "http_template", "mcp_streamable_http"}
@@ -227,6 +229,8 @@ def normalize_evidence_ref(
             raise ValueError(
                 "test_double evidence_ref must contain a non-empty identifier"
             )
+        if not _EVIDENCE_BODY_RE.fullmatch(suffix):
+            raise ValueError("invalid evidence_ref")
         candidate = f"{TEST_DOUBLE_EVIDENCE_PREFIX}{suffix}"
         if len(candidate) > EVIDENCE_REF_MAX_LEN:
             digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:12]
@@ -243,11 +247,14 @@ def normalize_evidence_ref(
                 "non-test_double evidence_ref must not use 'evidence:test_double:' prefix"
             )
         candidate = raw_ref
-        if len(candidate) > EVIDENCE_REF_MAX_LEN and candidate.startswith("evidence:"):
-            digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:12]
+        if candidate.startswith("evidence:"):
             body = candidate[len("evidence:") :]
-            keep = EVIDENCE_REF_MAX_LEN - len("evidence:") - 1 - len(digest)
-            candidate = f"evidence:{body[:keep]}:{digest}"
+            if not body or not _EVIDENCE_BODY_RE.fullmatch(body):
+                raise ValueError("invalid evidence_ref")
+            if len(candidate) > EVIDENCE_REF_MAX_LEN:
+                digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:12]
+                keep = EVIDENCE_REF_MAX_LEN - len("evidence:") - 1 - len(digest)
+                candidate = f"evidence:{body[:keep]}:{digest}"
 
     if not EVIDENCE_REF_PATTERN.fullmatch(candidate):
         raise ValueError("invalid evidence_ref")
@@ -472,6 +479,10 @@ class ConnectorExecutionResult:
                 raise ValueError(
                     "live_acceptance_eligible result must include at least one evidence entry"
                 )
+            if any(not item.live_acceptance_eligible for item in evidence_tuple):
+                raise ValueError(
+                    "live_acceptance_eligible result requires live-eligible evidence entries"
+                )
         object.__setattr__(self, "evidence", evidence_tuple)
 
         if not isinstance(self.output, Mapping):
@@ -609,6 +620,10 @@ class InProcessExecutionResult:
     reason_code: str = "ok"
     side_effect_disposition: SideEffectDisposition = SideEffectDisposition.PRESENT
     evidence_provenance: EvidenceProvenance | None = None
+
+
+class AdapterLookupError(LookupError):
+    """Raised when adapter/operation lookup or provenance check fails before invocation."""
 
 
 class InProcessAdapterExecutionError(Exception):

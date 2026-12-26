@@ -14,6 +14,7 @@ import threading
 from sqlalchemy.orm import Session
 
 from app.dispatch.contracts import (
+    AdapterLookupError,
     EvidenceProvenance,
     InProcessAdapterContext,
     InProcessAdapterHandler,
@@ -121,20 +122,20 @@ class ConnectorRegistry:
             spec = self._specs.get((adapter_id, version))
             handler = self._handlers.get((adapter_id, version))
         if spec is None:
-            raise LookupError(f"internal adapter not registered: {adapter_id}@{version}")
+            raise AdapterLookupError(f"internal adapter not registered: {adapter_id}@{version}")
         if (
             expected_provenance is not None
             and spec.evidence_provenance is not expected_provenance
         ):
-            raise LookupError(
+            raise AdapterLookupError(
                 f"internal adapter provenance drifted: {adapter_id}@{version}"
             )
         if context.operation not in spec.operations:
-            raise LookupError(
+            raise AdapterLookupError(
                 f"internal operation not declared: {adapter_id}@{version}:{context.operation}"
             )
         if handler is None:
-            raise LookupError(
+            raise AdapterLookupError(
                 f"internal adapter has no executable handler: {adapter_id}@{version}"
             )
         return spec, handler(session, context)
