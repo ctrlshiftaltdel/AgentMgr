@@ -200,14 +200,14 @@ def test_contract_approval_independence_and_confirmation_single_use(
                 session,
                 task_id=task.task_id,
                 actor=world.actors.requester,
-                decision="approved",
+                decision="approve",
             )
         with pytest.raises(TaskError):
             service.record_approval(
                 session,
                 task_id=task.task_id,
                 actor=world.actors.owner,
-                decision="approved",
+                decision="approve",
             )
 
         # Independent approver advances task to queued
@@ -215,7 +215,7 @@ def test_contract_approval_independence_and_confirmation_single_use(
             session,
             task_id=task.task_id,
             actor=world.actors.approver,
-            decision="approved",
+            decision="approve",
         )
         session.flush()
 
@@ -336,6 +336,7 @@ def test_contract_execution_dispatch_attempt_and_cancel_terminal_guard(
         actor=world.actors.executor,
         evidence_refs=["evidence:q1_stopped"],
         stop_confirmed=True,
+        side_effects_reconciled=True,
         worker_id="worker-q1",
         fencing_token=lease.lease.fencing_token,
     )
@@ -364,8 +365,8 @@ def test_contract_recovery_reconcile_and_escalation_takeover(
     session.flush()
     fencing = dispatch_and_run(session, world, task, worker_id="worker-q1-rec")
 
-    # Lost execution outcome moves to reconciling
-    reconciling = service.record_attempt_result(
+    # Lost execution outcome moves to unknown for reconciliation
+    unknown = service.record_attempt_result(
         session,
         task_id=task.task_id,
         actor=world.actors.executor,
@@ -374,7 +375,7 @@ def test_contract_recovery_reconcile_and_escalation_takeover(
         fencing_token=fencing,
         evidence_refs=["evidence:q1_lost"],
     )
-    assert reconciling.state == "reconciling"
+    assert unknown.state == "unknown"
 
     # Outsider cannot reconcile
     with pytest.raises(TaskError):
@@ -395,7 +396,7 @@ def test_contract_recovery_reconcile_and_escalation_takeover(
         evidence_refs=["evidence:q1_not_run"],
         no_side_effect_evidence=True,
     )
-    assert reconciled.state in ("queued", "failed", "escalated", "reconciling")
+    assert reconciled.state in ("queued", "failed", "needs_human", "unknown")
 
     # Escalate -> takeover path on a second task
     task2 = submit_read(
@@ -409,7 +410,7 @@ def test_contract_recovery_reconcile_and_escalation_takeover(
         reason_code="manual_intervention_required",
         evidence_refs=["evidence:q1_escalated"],
     )
-    assert escalated.state == "escalated"
+    assert escalated.state == "needs_human"
 
     with pytest.raises(TaskError):
         service.takeover_task(
@@ -454,30 +455,36 @@ def test_contract_verification_accepts_valid_and_rejects_mismatched_evidence(
             evidence=[evidence()],
         )
 
-    move_to_verifying(session, world, task, result_ref="result_q1_ok")
+    move_to_verifying(session, world, task, result_ref="result_q1_bad")
 
-    # Mismatched observed value fails verification and keeps task out of succeeded
-    with pytest.raises(VerificationError):
-        service.complete_task(
-            session,
-            task_id=task.task_id,
-            actor=world.actors.owner,
-            result_ref="result_q1_ok",
-            evidence_refs=[EVIDENCE_REF],
-            evidence=[evidence(observed="wrong_state")],
-        )
-    assert task.state == "verifying"
-
-    # Matching verified evidence completes task
-    done = service.complete_task(
+    # Mismatched observed value fails verification and transitions task to failed
+    failed = service.complete_task(
         session,
         task_id=task.task_id,
+        actor=world.actors.owner,
+        result_ref="result_q1_bad",
+        evidence_refs=[EVIDENCE_REF],
+        evidence=[evidence(observed="wrong_state")],
+    )
+    assert failed.state == "failed"
+    assert failed.result["all_criteria_passed"] is False
+
+    # Matching verified evidence completes a verifying task to succeeded
+    task_ok = submit_read(
+        session, world, key="idem_q1_ver_002", goal=goal(summary="Verifiable passing read task")
+    )
+    session.flush()
+    move_to_verifying(session, world, task_ok, result_ref="result_q1_ok")
+    done = service.complete_task(
+        session,
+        task_id=task_ok.task_id,
         actor=world.actors.owner,
         result_ref="result_q1_ok",
         evidence_refs=[EVIDENCE_REF],
         evidence=[evidence(observed="submitted")],
     )
     assert done.state == "succeeded"
+    assert done.result["all_criteria_passed"] is True
 
 
 def test_contract_recheck_execution_verifies_live_grant(
