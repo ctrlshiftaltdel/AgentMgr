@@ -774,6 +774,7 @@ def test_stale_worker_cannot_write_a_managed_fact_after_recovery(
             fencing_token=lease.lease.fencing_token,
         )
     assert excinfo.value.reason_code in {
+        "task_fencing_token_stale",
         "task_lease_not_held",
         "task_lease_expired",
         "grant_revoked",

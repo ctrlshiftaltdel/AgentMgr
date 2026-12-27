@@ -47,7 +47,13 @@ from app.tasks.models import Task, TaskAttempt, TaskLease
 from app.tasks.verification import EvidenceRecord
 from app.tests.governance.helpers import alembic_config, scope
 from app.tests.tasks.conftest import TaskWorld, reset_task_state
-from app.tests.tasks.helpers import goal, submit_read, utcnow
+from app.tests.tasks.helpers import (
+    EVIDENCE_REF,
+    evidence,
+    goal,
+    submit_read,
+    utcnow,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 READ_CAP = "expense.read@1.0.0"
@@ -59,7 +65,7 @@ def _submit_online_task(
     *,
     key: str,
     execution_mode: str = "governed_resource_access",
-    priority: str = "urgent",
+    priority: str = "high",
     auth_source: dict | None = None,
 ) -> Task:
     return task_service.submit_task(
@@ -89,17 +95,8 @@ def _expire_lease(session: Session, lease_id: int) -> None:
     session.flush()
 
 
-def _passing_evidence(ref: str = "evidence:p2_2_verified") -> list[EvidenceRecord]:
-    return [
-        EvidenceRecord(
-            criterion_id="crit_main",
-            verifier_id="ver_test",
-            verifier_version="1.0.0",
-            evidence_ref=ref,
-            observed="passed",
-            source="verifier",
-        )
-    ]
+def _passing_evidence(ref: str = EVIDENCE_REF) -> list[EvidenceRecord]:
+    return [evidence(evidence_ref=ref)]
 
 
 # ---------------------------------------------------------------------------
@@ -115,14 +112,14 @@ def test_background_worker_polling_strictly_isolates_online_tasks(
         world,
         key="idem_p2_2_iso_online_gov",
         execution_mode="governed_resource_access",
-        priority="urgent",
+        priority="high",
     )
     online_advisory = _submit_online_task(
         session,
         world,
         key="idem_p2_2_iso_online_adv",
         execution_mode="advisory",
-        priority="urgent",
+        priority="high",
     )
     session.commit()
 
@@ -291,7 +288,7 @@ def test_online_task_without_lease_rejects_all_execution_writes_zero_side_effect
         worker_id="online-w1",
         fencing_token=tok,
         result_ref="result_online_ok_1",
-        evidence_refs=("evidence:p2_2_verified",),
+        evidence_refs=(EVIDENCE_REF,),
     )
     session.commit()
     verifying_rev = task.state_revision
@@ -302,7 +299,7 @@ def test_online_task_without_lease_rejects_all_execution_writes_zero_side_effect
             task_id=task.task_id,
             actor=world.actors.owner,
             result_ref="result_online_ok_1",
-            evidence_refs=("evidence:p2_2_verified",),
+            evidence_refs=(EVIDENCE_REF,),
             evidence=_passing_evidence(),
         )
     assert complete_err.value.reason_code == "task_lease_not_held"
@@ -316,7 +313,7 @@ def test_online_task_without_lease_rejects_all_execution_writes_zero_side_effect
         task_id=task.task_id,
         actor=world.actors.owner,
         result_ref="result_online_ok_1",
-        evidence_refs=("evidence:p2_2_verified",),
+        evidence_refs=(EVIDENCE_REF,),
         evidence=_passing_evidence(),
         worker_id="online-w1",
         fencing_token=tok,
@@ -481,7 +478,7 @@ def test_stale_fencing_token_rejected_across_all_write_points_and_preserves_new_
             worker_id="w-gen-1",
             fencing_token=1,
             result_ref="result_stale_1",
-            evidence_refs=("evidence:p2_2_verified",),
+            evidence_refs=(EVIDENCE_REF,),
         )
     assert exc.value.reason_code == "task_fencing_token_stale"
 
@@ -493,7 +490,7 @@ def test_stale_fencing_token_rejected_across_all_write_points_and_preserves_new_
         worker_id="w-gen-2",
         fencing_token=2,
         result_ref="result_gen2_ok",
-        evidence_refs=("evidence:p2_2_verified",),
+        evidence_refs=(EVIDENCE_REF,),
     )
     session.commit()
 
@@ -504,7 +501,7 @@ def test_stale_fencing_token_rejected_across_all_write_points_and_preserves_new_
             task_id=task.task_id,
             actor=world.actors.owner,
             result_ref="result_gen2_ok",
-            evidence_refs=("evidence:p2_2_verified",),
+            evidence_refs=(EVIDENCE_REF,),
             evidence=_passing_evidence(),
             worker_id="w-gen-1",
             fencing_token=1,
@@ -537,7 +534,7 @@ def test_stale_fencing_token_rejected_across_all_write_points_and_preserves_new_
             task_id=task.task_id,
             actor=world.actors.owner,
             result_ref="result_gen2_ok",
-            evidence_refs=("evidence:p2_2_verified",),
+            evidence_refs=(EVIDENCE_REF,),
             evidence=_passing_evidence(),
             worker_id="w-gen-2",
             fencing_token=2,
@@ -616,7 +613,7 @@ def test_expired_lease_recovery_requires_higher_fencing_token_and_blocks_late_wr
             worker_id="online-crashed-w1",
             fencing_token=1,
             result_ref="result_late_w1",
-            evidence_refs=("evidence:p2_2_verified",),
+            evidence_refs=(EVIDENCE_REF,),
         )
     assert exc.value.reason_code == "task_lease_expired"
 
