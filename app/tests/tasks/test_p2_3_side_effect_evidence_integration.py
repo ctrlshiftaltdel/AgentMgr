@@ -92,6 +92,7 @@ def _submit_online(
     max_attempts: int = 3,
     retry_budget: int = 2,
     retry_safe: bool = True,
+    max_calls: int = 1,
 ) -> Task:
     return task_service.submit_task(
         session,
@@ -109,6 +110,7 @@ def _submit_online(
         max_attempts=max_attempts,
         retry_budget=retry_budget,
         retry_safe=retry_safe,
+        max_calls=max_calls,
         now=utcnow(),
     )
 
@@ -775,9 +777,9 @@ def test_consumed_confirmation_forbids_auto_requeue_and_supports_replacement_tas
     assert old_task.state == "cancelled"
     assert new_task.task_id != old_task.task_id
     assert new_task.state == "awaiting_confirmation"
-    op_meta = (new_task.goal or {}).get("operation") or {}
-    assert op_meta.get("operation_key") == op.operation_key
-    assert op_meta.get("operation_fingerprint") == op.operation_fingerprint
+    goal_doc = new_task.goal or {}
+    assert goal_doc.get("operation_key") == op.operation_key
+    assert goal_doc.get("operation_fingerprint") == op.operation_fingerprint
     assert new_task.retry_budget_remaining == old_task.retry_budget_remaining
 
     dep = session.scalar(
@@ -1457,7 +1459,12 @@ def test_r1_b1_b4_legacy_booleans_never_promote_to_none_and_t73_blocks_t61_at_at
     assert retried.state == "needs_human"
 
     # B4: T73 on attempt == 0 blocks T61 redispatch even with side_effect_conclusion=NONE.
-    t_t73 = submit_read(session, world, key="idem_p2_3_r1_b4_t73_att0")
+    t_t73 = submit_read(
+        session,
+        world,
+        key="idem_p2_3_r1_b4_t73_att0",
+        goal=goal(summary="P2-3 R1 B4 T73 attempt zero"),
+    )
     session.commit()
     task_service.record_dispatch_failure(
         session,
@@ -1734,8 +1741,9 @@ def test_r2_t33_consumed_confirmation_blocked_and_multi_call_and_t73_and_input_v
     assert missing_call_exc.value.reason_code == "task_reconcile_evidence_missing"
 
     # B2.2: multi-call attempt fails closed on T65 -> escalates to T70 needs_human.
-    t_multi = _submit_online(session, world, key="idem_p2_3_r2_b22_multicall")
-    t_multi.max_calls = 3
+    t_multi = _submit_online(
+        session, world, key="idem_p2_3_r2_b22_multicall", max_calls=3
+    )
     session.commit()
     c_multi = worker.claim_specific_task(
         session, task_id=t_multi.task_id, worker_id="r2-b22-w1"
@@ -2095,6 +2103,8 @@ def test_r3_t61_call_id_guard_no_orphan_grant_and_t73_abandoned_attempt_guard(
         task_id=t_t61.task_id,
         actor=world.actors.owner,
         reason_code="execution_deadline_exceeded",
+        worker_id="r3-t61-w1",
+        fencing_token=c_t61.lease.fencing_token,
     )
     session.commit()
     assert t_t61.state == "needs_human"

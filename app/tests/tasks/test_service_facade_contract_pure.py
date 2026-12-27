@@ -460,6 +460,8 @@ def test_facade_constants_unchanged() -> None:
                 "result_ref",
                 "evidence_refs",
                 "side_effects_reconciled",
+                "side_effect_conclusion",
+                "call_id",
                 "capability",
                 "expected_revision",
                 "now",
