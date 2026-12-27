@@ -942,3 +942,685 @@ def test_0021_upgrade_downgrade_upgrade_round_trip_and_guard(
     finally:
         reset_task_state(engine)
         command.upgrade(config, "head")
+
+
+# ---------------------------------------------------------------------------
+# 6. Round-1 adversarial review regression tests
+#    (background governed_resource_access, escalate_task, evidence_unavailable,
+#     renew/release hardening, dual-session expire_on_commit=False,
+#     concurrent halt_tasks_for_revoked_token lock order, 0021 backfill)
+# ---------------------------------------------------------------------------
+
+
+def test_background_governed_resource_access_requires_lease_and_recovers_with_higher_token(
+    session: Session, world: TaskWorld
+) -> None:
+    task = submit_read(
+        session,
+        world,
+        key="idem_p2_2_bg_gov_lease_1",
+        execution_mode="governed_resource_access",
+        priority="normal",
+        goal=goal(summary="Background governed resource access task"),
+    )
+    assert task.dispatch_mode == "background"
+    assert task.execution_mode == "governed_resource_access"
+    session.commit()
+
+    # Unleased start_attempt is rejected even on dispatch_mode="background".
+    with pytest.raises(TaskError) as exc:
+        task_service.start_attempt(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.executor,
+            execution_ref="exec_bg_gov_no_lease",
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    claim = worker.claim_task(
+        session,
+        worker_id="bg-gov-w1",
+        actor=world.actors.executor,
+        execution_mode="governed_resource_access",
+    )
+    assert claim is not None
+    assert claim.task.task_id == task.task_id
+    tok = claim.lease.fencing_token
+    assert tok == 1
+
+    task_service.start_attempt(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="bg-gov-w1",
+        fencing_token=tok,
+        execution_ref="exec_bg_gov_1",
+    )
+    task_service.mark_running(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="bg-gov-w1",
+        fencing_token=tok,
+        evidence_ref="evidence:bg_gov_start_1",
+    )
+    session.commit()
+
+    # Unleased recheck_execution, record_attempt_result, escalate_task are rejected.
+    with pytest.raises(TaskError) as exc:
+        task_service.recheck_execution(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.executor,
+            capability=READ_CAP,
+            call_id="call_bg_gov_no_lease",
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    with pytest.raises(TaskError) as exc:
+        task_service.record_attempt_result(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.executor,
+            outcome="completed",
+            result_ref="res_bg_gov_no_lease",
+            evidence_refs=(EVIDENCE_REF,),
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    with pytest.raises(TaskError) as exc:
+        task_service.escalate_task(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.executor,
+            reason_code="execution_failed",
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    # Expired lease recovery mints higher fencing_token (2) and flushes release.
+    _expire_lease(session, claim.lease.id)
+    session.commit()
+
+    recovery_actor = system_recovery_principal(world.org.company.id)
+    recovered = worker.recover_expired_leases(session, actor=recovery_actor)
+    session.commit()
+    assert len(recovered) == 1
+    assert recovered[0].task_id == task.task_id
+    assert recovered[0].action == "entered_unknown"
+
+    leases = list(
+        session.scalars(
+            select(TaskLease)
+            .where(TaskLease.task_id == task.task_id)
+            .order_by(TaskLease.fencing_token)
+        )
+    )
+    assert [row.fencing_token for row in leases] == [1, 2]
+    assert leases[1].released_at is not None
+
+
+def test_escalate_task_enforces_lease_in_active_and_leased_queued_states(
+    session: Session, world: TaskWorld
+) -> None:
+    task = _submit_online_task(session, world, key="idem_p2_2_esc_lease_guard")
+    session.commit()
+
+    # Claim queued task -> now queued with an active unreleased lease.
+    claim = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="esc-w1"
+    )
+    tok = claim.lease.fencing_token
+    session.commit()
+
+    # Participant/owner cannot escalate a leased queued online task without lease.
+    with pytest.raises(TaskError) as exc:
+        task_service.escalate_task(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.owner,
+            reason_code="manual_escalation",
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    # Advance to running and verify unleased & stale-token escalations fail closed.
+    task_service.start_attempt(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="esc-w1",
+        fencing_token=tok,
+        execution_ref="exec_esc_1",
+    )
+    task_service.mark_running(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="esc-w1",
+        fencing_token=tok,
+        evidence_ref="evidence:esc_start",
+    )
+    session.commit()
+
+    with pytest.raises(TaskError) as exc:
+        task_service.escalate_task(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.owner,
+            reason_code="manual_escalation",
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    with pytest.raises(TaskError) as exc:
+        task_service.escalate_task(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.executor,
+            reason_code="manual_escalation",
+            worker_id="esc-w1",
+            fencing_token=tok + 1,
+        )
+    assert exc.value.reason_code == "task_fencing_token_stale"
+
+    # system_recovery_principal is allowed to escalate without a worker lease.
+    recovery_actor = system_recovery_principal(world.org.company.id)
+    escalated = task_service.escalate_task(
+        session,
+        task_id=task.task_id,
+        actor=recovery_actor,
+        reason_code="execution_deadline_exceeded",
+    )
+    session.commit()
+    assert escalated.state == "needs_human"
+
+
+def test_evidence_unavailable_enforces_lease_and_verifying_recovery_mints_higher_token(
+    session: Session, world: TaskWorld
+) -> None:
+    task = _submit_online_task(session, world, key="idem_p2_2_ev_unavail_1")
+    claim = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="verifying-w1"
+    )
+    tok = claim.lease.fencing_token
+    task_service.start_attempt(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="verifying-w1",
+        fencing_token=tok,
+        execution_ref="exec_verifying_1",
+    )
+    task_service.mark_running(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="verifying-w1",
+        fencing_token=tok,
+        evidence_ref="evidence:verifying_start",
+    )
+    task_service.record_attempt_result(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        outcome="completed",
+        worker_id="verifying-w1",
+        fencing_token=tok,
+        result_ref="result_verifying_1",
+        evidence_refs=(EVIDENCE_REF,),
+    )
+    session.commit()
+    assert task.state == "verifying"
+
+    # Unleased or stale-token evidence_unavailable fails closed.
+    with pytest.raises(TaskError) as exc:
+        task_service.evidence_unavailable(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.owner,
+            evidence_refs=("evidence:missing_no_lease",),
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    with pytest.raises(TaskError) as exc:
+        task_service.evidence_unavailable(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.owner,
+            evidence_refs=("evidence:missing_stale",),
+            worker_id="verifying-w1",
+            fencing_token=tok + 5,
+        )
+    assert exc.value.reason_code == "task_fencing_token_stale"
+
+    # Expire lease 1 and run recover_expired_leases -> mints token 2 and flushes release.
+    _expire_lease(session, claim.lease.id)
+    session.commit()
+
+    recovery_actor = system_recovery_principal(world.org.company.id)
+    recovered = worker.recover_expired_leases(session, actor=recovery_actor)
+    session.commit()
+    assert len(recovered) == 1
+    assert recovered[0].action == "verifying_unknown"
+    session.refresh(task)
+    assert task.state == "unknown"
+
+    leases = list(
+        session.scalars(
+            select(TaskLease)
+            .where(TaskLease.task_id == task.task_id)
+            .order_by(TaskLease.fencing_token)
+        )
+    )
+    assert [row.fencing_token for row in leases] == [1, 2]
+    assert leases[1].released_at is not None
+
+
+def test_renew_and_release_lease_hardening_and_input_validation(
+    session: Session, world: TaskWorld
+) -> None:
+    task = _submit_online_task(session, world, key="idem_p2_2_lease_harden_1")
+    session.commit()
+
+    # Invalid worker_id / fencing_token arguments rejected immediately.
+    for bad_worker, bad_token in [("", 1), ("w1", 0), ("w1", -3), ("w1", True)]:
+        with pytest.raises(TaskError) as exc:
+            worker.renew_lease(
+                session,
+                task_id=task.task_id,
+                worker_id=bad_worker,
+                fencing_token=bad_token,  # type: ignore[arg-type]
+            )
+        assert exc.value.reason_code == "required_input_missing"
+        with pytest.raises(TaskError) as exc:
+            worker.release_lease(
+                session,
+                task_id=task.task_id,
+                worker_id=bad_worker,
+                fencing_token=bad_token,  # type: ignore[arg-type]
+            )
+        assert exc.value.reason_code == "required_input_missing"
+
+    # release_lease on a task with no lease ever acquired fails closed.
+    with pytest.raises(TaskError) as exc:
+        worker.release_lease(
+            session, task_id=task.task_id, worker_id="w1", fencing_token=1
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    # Claim, cleanly release, verify idempotency ONLY for matching (worker_id, token).
+    claim = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="w-clean-1"
+    )
+    tok = claim.lease.fencing_token
+    worker.release_lease(
+        session, task_id=task.task_id, worker_id="w-clean-1", fencing_token=tok
+    )
+    session.commit()
+
+    # Idempotent retry by the same worker & token succeeds.
+    worker.release_lease(
+        session, task_id=task.task_id, worker_id="w-clean-1", fencing_token=tok
+    )
+    # Wrong worker_id or forged higher token fails closed.
+    with pytest.raises(TaskError) as exc:
+        worker.release_lease(
+            session, task_id=task.task_id, worker_id="w-impostor", fencing_token=tok
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    with pytest.raises(TaskError) as exc:
+        worker.release_lease(
+            session, task_id=task.task_id, worker_id="w-clean-1", fencing_token=999
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    # Re-claim (token 2), advance to succeeded (terminal) while lease still unexpired ->
+    # renew_lease must reject terminal state.
+    claim2 = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="w-clean-2"
+    )
+    tok2 = claim2.lease.fencing_token
+    assert tok2 == 2
+    task_service.start_attempt(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="w-clean-2",
+        fencing_token=tok2,
+        execution_ref="exec_harden_done",
+    )
+    task_service.mark_running(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="w-clean-2",
+        fencing_token=tok2,
+        evidence_ref="evidence:harden_start",
+    )
+    task_service.record_attempt_result(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        outcome="completed",
+        worker_id="w-clean-2",
+        fencing_token=tok2,
+        result_ref="res_harden_done",
+        evidence_refs=(EVIDENCE_REF,),
+    )
+    task_service.complete_task(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.owner,
+        result_ref="res_harden_done",
+        evidence_refs=(EVIDENCE_REF,),
+        evidence=_passing_evidence(),
+        worker_id="w-clean-2",
+        fencing_token=tok2,
+    )
+    session.commit()
+    assert task.state == "succeeded"
+
+    with pytest.raises(TaskError) as exc:
+        worker.renew_lease(
+            session, task_id=task.task_id, worker_id="w-clean-2", fencing_token=tok2
+        )
+    assert exc.value.reason_code == "task_invalid_transition"
+
+
+def test_dual_session_expire_on_commit_false_sees_concurrent_revision_and_lease_updates(
+    engine: Engine, session: Session, world: TaskWorld
+) -> None:
+    task = _submit_online_task(session, world, key="idem_p2_2_dual_session_1")
+    claim1 = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="dual-w1"
+    )
+    session.commit()
+
+    with (
+        Session(engine, expire_on_commit=False) as s1,
+        Session(engine, expire_on_commit=False) as s2,
+    ):
+        # Populate s1 identity map with initial Task (rev R) and Lease (token 1).
+        t1 = s1.scalar(select(Task).where(Task.task_id == task.task_id))
+        l1 = s1.scalar(select(TaskLease).where(TaskLease.id == claim1.lease.id))
+        assert t1 is not None and l1 is not None
+        stale_rev = t1.state_revision
+        s1.commit()
+
+        # s2 expires lease 1, reclaims as token 2, and advances task revision.
+        _expire_lease(s2, claim1.lease.id)
+        claim2 = worker.claim_specific_task(
+            s2, task_id=task.task_id, worker_id="dual-w2"
+        )
+        assert claim2.lease.fencing_token == 2
+        actor2 = resolve_employee_principal(s2, employee_id=world.org.employee.id)
+        task_service.start_attempt(
+            s2,
+            task_id=task.task_id,
+            actor=actor2,
+            worker_id="dual-w2",
+            fencing_token=2,
+            execution_ref="exec_dual_2",
+        )
+        s2.commit()
+
+        # s1 has stale cached Task & TaskLease; populate_existing=True must catch both.
+        with pytest.raises(TaskStateConflict):
+            worker.renew_lease(
+                s1,
+                task_id=task.task_id,
+                worker_id="dual-w1",
+                fencing_token=1,
+                expected_revision=stale_rev,
+            )
+        s1.rollback()
+
+        with pytest.raises(TaskError) as exc:
+            worker.renew_lease(
+                s1,
+                task_id=task.task_id,
+                worker_id="dual-w1",
+                fencing_token=1,
+            )
+        assert exc.value.reason_code == "task_fencing_token_stale"
+        s1.rollback()
+
+
+def test_concurrent_halt_revoked_token_vs_lease_and_recheck_no_deadlock(
+    engine: Engine, session: Session, world: TaskWorld
+) -> None:
+    from app.tasks.auth_source import halt_tasks_for_revoked_token
+
+    issued = issue_token(
+        session,
+        principal=Principal(
+            employee_id=world.org.admin.id, company_id=world.org.company.id
+        ),
+        employee_id=world.org.employee.id,
+        scopes=("hub.read",),
+        ttl=3600,
+    )
+    session.commit()
+    auth_source = {
+        "source_kind": "hub_token",
+        "company_id": issued.company_id,
+        "employee_id": issued.employee_id,
+        "token_id": issued.token_id,
+        "audience": issued.audience,
+        "scopes": list(issued.scopes),
+        "expires_at": issued.expires_at,
+    }
+    task = _submit_online_task(
+        session,
+        world,
+        key="idem_p2_2_halt_race_1",
+        auth_source=auth_source,
+    )
+    claim = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="halt-race-w1"
+    )
+    tok = claim.lease.fencing_token
+    task_service.start_attempt(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="halt-race-w1",
+        fencing_token=tok,
+        execution_ref="exec_halt_race_1",
+    )
+    task_service.mark_running(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="halt-race-w1",
+        fencing_token=tok,
+        evidence_ref="evidence:halt_race_start",
+    )
+    session.commit()
+
+    barrier = threading.Barrier(3)
+    errors: list[BaseException] = []
+
+    def _revoke_and_halt() -> None:
+        try:
+            barrier.wait(timeout=5)
+            with Session(engine) as s1:
+                revoke_token(
+                    s1,
+                    principal=Principal(
+                        employee_id=world.org.admin.id,
+                        company_id=world.org.company.id,
+                    ),
+                    token_id=issued.token_id,
+                    reason="manual_revoke",
+                )
+                admin_actor = resolve_employee_principal(
+                    s1, employee_id=world.org.admin.id
+                )
+                halt_tasks_for_revoked_token(
+                    s1, token_id=issued.token_id, actor=admin_actor
+                )
+                s1.commit()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _renew_loop() -> None:
+        try:
+            barrier.wait(timeout=5)
+            for _ in range(3):
+                with Session(engine) as s2:
+                    try:
+                        worker.renew_lease(
+                            s2,
+                            task_id=task.task_id,
+                            worker_id="halt-race-w1",
+                            fencing_token=tok,
+                        )
+                        s2.commit()
+                    except TaskError:
+                        s2.rollback()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _recheck_loop() -> None:
+        try:
+            barrier.wait(timeout=5)
+            for idx in range(3):
+                with Session(engine) as s3:
+                    actor = resolve_employee_principal(
+                        s3, employee_id=world.org.employee.id
+                    )
+                    try:
+                        task_service.recheck_execution(
+                            s3,
+                            task_id=task.task_id,
+                            actor=actor,
+                            capability=READ_CAP,
+                            call_id=f"call_halt_race_{idx}",
+                            worker_id="halt-race-w1",
+                            fencing_token=tok,
+                        )
+                        s3.commit()
+                    except TaskError:
+                        s3.rollback()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_revoke_and_halt),
+        threading.Thread(target=_renew_loop),
+        threading.Thread(target=_recheck_loop),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+
+    assert not errors, f"unexpected concurrent error / deadlock: {errors!r}"
+    assert not any(isinstance(e, OperationalError) for e in errors)
+
+
+def test_0021_backfills_preexisting_online_b2_and_hub_rows(
+    engine: Engine,
+) -> None:
+    config = alembic_config()
+    try:
+        reset_task_state(engine)
+        command.upgrade(config, "head")
+
+        with Session(engine) as s:
+            from app.identity.seed import seed_permission_catalog
+            from app.tests.catalog_helpers import publish_catalog_capabilities
+            from app.tests.governance.helpers import make_org, publish_policy
+
+            seed_permission_catalog(s)
+            org = make_org(s)
+            pol = publish_policy(s, org)
+            publish_catalog_capabilities(
+                s,
+                company_id=org.company.id,
+                approver_employee_id=org.admin.id,
+                capabilities=(READ_CAP,),
+            )
+            req = resolve_employee_principal(s, employee_id=org.employee.id)
+            own = resolve_employee_principal(s, employee_id=org.manager.id)
+
+            b2_task = task_service.submit_task(
+                s,
+                requester=req,
+                idempotency_key="idem_0021_backfill_b2",
+                goal=goal(summary="Preexisting B2 Nextcloud task"),
+                owner=own,
+                executor=req,
+                execution_mode="governed_resource_access",
+                dispatch_mode="background",
+                resource_scope=scope(),
+                requested_capabilities=(READ_CAP,),
+                policy_set_id=pol.policy_set_id,
+            )
+            hub_task = task_service.submit_task(
+                s,
+                requester=req,
+                idempotency_key="idem_0021_backfill_hub",
+                goal=goal(summary="Preexisting Hub online task"),
+                owner=own,
+                executor=req,
+                execution_mode="governed_resource_access",
+                dispatch_mode="background",
+                resource_scope=scope(),
+                requested_capabilities=(READ_CAP,),
+                policy_set_id=pol.policy_set_id,
+            )
+            bg_task = task_service.submit_task(
+                s,
+                requester=req,
+                idempotency_key="idem_0021_backfill_bg",
+                goal=goal(summary="Preexisting background governed task"),
+                owner=own,
+                executor=req,
+                execution_mode="governed_resource_access",
+                dispatch_mode="background",
+                resource_scope=scope(),
+                requested_capabilities=(READ_CAP,),
+                policy_set_id=pol.policy_set_id,
+            )
+            b2_task.policy_set_id = "polset_nextcloud"
+            b2_task.result = {**dict(b2_task.result or {}), "boundary": "b2_pep"}
+            hub_task.sla = {**dict(hub_task.sla or {}), "decision_auth_source": "hub"}
+            hub_task.result = {
+                **dict(hub_task.result or {}),
+                "hub_authorization": {"source_kind": "hub_token", "token_id": 999},
+            }
+            b2_id, hub_id, bg_id = b2_task.task_id, hub_task.task_id, bg_task.task_id
+            emp_id = org.employee.id
+            s.commit()
+
+        # Downgrade to 0020 (all 3 rows currently have dispatch_mode='background'),
+        # then re-upgrade to 0021 so the real backfill SQL executes.
+        command.downgrade(config, "0020_dispatch_drivers_gates")
+        command.upgrade(config, "head")
+
+        with Session(engine) as s:
+            rows = {
+                row.task_id: row.dispatch_mode
+                for row in s.scalars(
+                    select(Task).where(Task.task_id.in_([b2_id, hub_id, bg_id]))
+                )
+            }
+            assert rows == {
+                b2_id: "online",
+                hub_id: "online",
+                bg_id: "background",
+            }
+            actor = resolve_employee_principal(s, employee_id=emp_id)
+            claimed = worker.claim_task(
+                s,
+                worker_id="backfill-bg-w1",
+                actor=actor,
+                execution_mode="governed_resource_access",
+            )
+            assert claimed is not None
+            assert claimed.task.task_id == bg_id
+            s.commit()
+    finally:
+        reset_task_state(engine)
+        command.upgrade(config, "head")

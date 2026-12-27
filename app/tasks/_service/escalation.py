@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.governance.errors import GovernanceError
@@ -20,7 +21,7 @@ from app.governance.principal import (
 from app.tasks import verification
 from app.tasks.contracts import resolve_task_contract
 from app.tasks.errors import OwnerError, TaskError
-from app.tasks.models import Task
+from app.tasks.models import Task, TaskLease
 from app.tasks.state_machine import is_terminal
 from app.tasks._service.context import (
     TaskEvidenceVerifier,
@@ -88,22 +89,6 @@ def escalate_task(
         operation="escalate_task",
     )
     if worker_id is not None or fencing_token is not None:
-        _assert_lease(
-            session,
-            task,
-            worker_id=worker_id,
-            fencing_token=fencing_token,
-            now=timestamp,
-        )
-    elif (
-        task.execution_mode == "managed_execution"
-        and actor.principal_type in {"service", "runtime"}
-        and not is_system_recovery_principal(actor, company_id=task.company_id)
-        and not _is_participant(actor, task)
-    ):
-        # A plain company ServiceIdentity may escalate a managed task only
-        # while it is bound to the task as executor/participant or holds the
-        # current lease/fencing token.
         _assert_execution_lease(
             session,
             task,
@@ -111,7 +96,43 @@ def escalate_task(
             worker_id=worker_id,
             fencing_token=fencing_token,
             now=timestamp,
+            require_lease=True,
         )
+    elif (
+        task.dispatch_mode == "online"
+        or task.execution_mode in {"managed_execution", "governed_resource_access"}
+    ) and not is_system_recovery_principal(actor, company_id=task.company_id):
+        if task.state in {"dispatched", "running", "cancel_requested"}:
+            _assert_execution_lease(
+                session,
+                task,
+                actor=actor,
+                worker_id=worker_id,
+                fencing_token=fencing_token,
+                now=timestamp,
+                require_lease=True,
+            )
+        elif task.state == "queued":
+            active_lease_id = session.scalar(
+                select(TaskLease.id)
+                .where(
+                    TaskLease.task_id == task.task_id,
+                    TaskLease.released_at.is_(None),
+                )
+                .limit(1)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if active_lease_id is not None:
+                _assert_execution_lease(
+                    session,
+                    task,
+                    actor=actor,
+                    worker_id=worker_id,
+                    fencing_token=fencing_token,
+                    now=timestamp,
+                    require_lease=True,
+                )
     if is_terminal(task.state) or task.state not in _ESCALATABLE_STATES:
         raise TaskError(
             "task_invalid_transition",
@@ -470,6 +491,8 @@ def evidence_unavailable(
     task_id: str,
     actor: GovernancePrincipal,
     evidence_refs: Sequence[str] = (),
+    worker_id: str | None = None,
+    fencing_token: int | None = None,
     expected_revision: int | None = None,
     now: datetime | None = None,
 ) -> Task:
@@ -477,7 +500,19 @@ def evidence_unavailable(
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(
-        session, actor, task, operation="evidence_unavailable"
+        session,
+        actor,
+        task,
+        allow_managed_service=True,
+        operation="evidence_unavailable",
+    )
+    _assert_execution_lease(
+        session,
+        task,
+        actor=actor,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        now=timestamp,
     )
     if task.state != "verifying":
         raise TaskError(

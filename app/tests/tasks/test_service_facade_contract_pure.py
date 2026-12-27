@@ -500,7 +500,16 @@ def test_facade_constants_unchanged() -> None:
         ),
         (
             "evidence_unavailable",
-            ("session", "task_id", "actor", "evidence_refs", "expected_revision", "now"),
+            (
+                "session",
+                "task_id",
+                "actor",
+                "evidence_refs",
+                "worker_id",
+                "fencing_token",
+                "expected_revision",
+                "now",
+            ),
         ),
         (
             "recheck_execution",

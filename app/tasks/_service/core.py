@@ -521,6 +521,22 @@ def _assert_lease(
             "a worker lease and fencing token are required",
             context={"task_id": task.task_id},
         )
+    if not isinstance(worker_id, str) or not worker_id.strip():
+        raise TaskError(
+            "task_lease_not_held",
+            "worker_id must be a non-empty string",
+            context={"task_id": task.task_id},
+        )
+    if (
+        isinstance(fencing_token, bool)
+        or not isinstance(fencing_token, int)
+        or fencing_token < 1
+    ):
+        raise TaskError(
+            "task_fencing_token_stale",
+            "fencing_token must be a positive integer",
+            context={"task_id": task.task_id},
+        )
     lease = session.scalar(
         select(TaskLease)
         .where(
@@ -530,6 +546,7 @@ def _assert_lease(
         .order_by(TaskLease.id.desc())
         .limit(1)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if lease is None:
         highest = session.scalar(
@@ -584,19 +601,22 @@ def _assert_execution_lease(
     now: datetime,
     allow_unleased_pre_exec: bool = False,
     require_managed_lease: bool = True,
+    require_lease: bool = False,
 ) -> TaskLease | None:
     """Enforce lease + fencing-token ownership across online and background writes.
 
     Rules (Phase 2 · P2-2):
-    * Whenever ``worker_id`` or ``fencing_token`` is supplied on any mode, the
-      current unexpired lease and exact token/worker match are mandatory.
+    * Whenever ``worker_id`` or ``fencing_token`` is supplied (or
+      ``require_lease=True``) on any mode, the current unexpired lease and exact
+      token/worker match are mandatory.
     * ``managed_execution`` requires a service/runtime actor and an active lease
       whenever ``require_managed_lease`` is true.
-    * ``dispatch_mode == 'online'`` always requires an active lease and current
-      fencing token, except pre-execution cancellation/timeout (``attempt == 0``
-      in ``queued``/``cancel_requested``) when no unreleased lease exists.
+    * ``dispatch_mode == 'online'`` and ``execution_mode == 'governed_resource_access'``
+      always require an active lease and current fencing token, except
+      pre-execution cancellation/timeout (``attempt == 0`` in
+      ``queued``/``cancel_requested``) when no unreleased lease exists.
     """
-    if worker_id is not None or fencing_token is not None:
+    if require_lease or worker_id is not None or fencing_token is not None:
         if require_managed_lease and task.execution_mode == "managed_execution":
             if actor.principal_type not in {"service", "runtime"}:
                 raise TaskError(
@@ -625,7 +645,10 @@ def _assert_execution_lease(
             fencing_token=fencing_token,
             now=now,
         )
-    if task.dispatch_mode == "online":
+    if (
+        task.dispatch_mode == "online"
+        or task.execution_mode == "governed_resource_access"
+    ):
         if (
             allow_unleased_pre_exec
             and task.attempt == 0
@@ -639,6 +662,7 @@ def _assert_execution_lease(
                 )
                 .limit(1)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if active_lease_id is None:
                 return None

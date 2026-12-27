@@ -778,6 +778,7 @@ async def execute_read_call(
             www_authenticate=exc.www_authenticate,
             timed_out=exc.code == "upstream_timeout",
             upstream_version=upstream_version,
+            now=now,
         )
     except NextcloudConfigError as exc:
         return _record_upstream_error(
@@ -791,6 +792,7 @@ async def execute_read_call(
             www_authenticate=None,
             timed_out=False,
             upstream_version=upstream_version,
+            now=now,
         )
     return _record_tool_outcome(
         factory,
@@ -800,6 +802,7 @@ async def execute_read_call(
         arguments=arguments,
         outcome=outcome,
         upstream_version=upstream_version,
+        now=now,
     )
 
 
@@ -848,6 +851,7 @@ def _record_upstream_error(
     www_authenticate: str | None,
     timed_out: bool,
     upstream_version: str | None,
+    now: datetime | None = None,
 ) -> ConnectorOutcome:
     """Record ``execution.timed_out`` / ``execution.failed`` and release the lease."""
     kind = "timed_out" if timed_out else "failed"
@@ -864,12 +868,14 @@ def _record_upstream_error(
             error_code=error_code,
             reason=error_code,
             boundary=B2_BOUNDARY,
+            now=now,
         )
         worker.release_lease(
             session,
             task_id=prepared.task_id,
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
+            now=now,
         )
         _record_audit(
             session,
@@ -921,6 +927,7 @@ def _record_tool_outcome(
     arguments: Mapping[str, Any],
     outcome: ToolCallOutcome,
     upstream_version: str | None,
+    now: datetime | None = None,
 ) -> ConnectorOutcome:
     """Record the upstream result: success completes; business errors fail."""
     evidence_ref = prepared.evidence_ref or _evidence_ref(prepared.call_id)
@@ -960,6 +967,7 @@ def _record_tool_outcome(
                 error_code=error_code,
                 reason=error_code,
                 boundary=B2_BOUNDARY,
+                now=now,
             )
         else:
             record_attempt_result(
@@ -972,6 +980,7 @@ def _record_tool_outcome(
                 result_ref=result_ref,
                 evidence_refs=(evidence_ref,),
                 boundary=B2_BOUNDARY,
+                now=now,
             )
             complete_task(
                 session,
@@ -991,12 +1000,14 @@ def _record_tool_outcome(
                         source="connector",
                     )
                 ],
+                now=now,
             )
         worker.release_lease(
             session,
             task_id=prepared.task_id,
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
+            now=now,
         )
         _record_audit(
             session,
@@ -2044,6 +2055,7 @@ def _record_plan_changed(
             task_id=prepared.task_id,
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
+            now=now,
         )
         task = session.scalar(
             select(Task).where(Task.task_id == prepared.task_id).with_for_update()
@@ -2349,6 +2361,7 @@ async def execute_write_call(
                 www_authenticate=exc.www_authenticate,
                 timed_out=exc.code == "upstream_timeout",
                 upstream_version=upstream_version,
+                now=timestamp,
             ),
             task_id=prepared.task_id,
             payload_hash=plan.payload_hash,
@@ -2367,6 +2380,7 @@ async def execute_write_call(
                 www_authenticate=None,
                 timed_out=False,
                 upstream_version=upstream_version,
+                now=timestamp,
             ),
             task_id=prepared.task_id,
             payload_hash=plan.payload_hash,
@@ -2393,6 +2407,7 @@ async def execute_write_call(
             arguments=plan.arguments,
             outcome=outcome,
             upstream_version=upstream_version,
+            now=timestamp,
         ),
         task_id=prepared.task_id,
         payload_hash=plan.payload_hash,

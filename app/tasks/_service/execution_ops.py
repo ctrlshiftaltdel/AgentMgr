@@ -106,6 +106,7 @@ def acquire_recovery_lease(
         .order_by(TaskLease.id.desc())
         .limit(1)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if current is not None:
         if _to_utc(current.lease_expires_at) > timestamp:  # type: ignore[operator]
@@ -183,9 +184,6 @@ def start_attempt(
             event="dispatch.accepted", target="dispatched",
             message="a terminal task cannot be dispatched",
         )
-    _assert_lease(
-        session, task, worker_id=worker_id, fencing_token=fencing_token, now=timestamp
-    )
     _assert_execution_lease(
         session,
         task,
@@ -193,6 +191,7 @@ def start_attempt(
         worker_id=worker_id,
         fencing_token=fencing_token,
         now=timestamp,
+        require_lease=True,
     )
     _assert_task_budget(session, task, _grant_record(session, task), now=timestamp)
     if expected_revision is not None and task.state_revision != expected_revision:
@@ -370,9 +369,6 @@ def mark_running(
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
     _require_execution_producer(session, actor, task, operation="mark_running")
-    _assert_lease(
-        session, task, worker_id=worker_id, fencing_token=fencing_token, now=timestamp
-    )
     _assert_execution_lease(
         session,
         task,
@@ -380,6 +376,7 @@ def mark_running(
         worker_id=worker_id,
         fencing_token=fencing_token,
         now=timestamp,
+        require_lease=True,
     )
     attempt = _current_attempt(session, task)
     ctx = replace(

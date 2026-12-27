@@ -46,6 +46,20 @@ def upgrade() -> None:
             nullable=False,
         ),
     )
+    # Deterministic backfill for pre-existing in-flight Nextcloud B2 and Hub
+    # online tasks so background worker polling immediately isolates them.
+    op.execute(
+        """
+        UPDATE public.tasks
+        SET dispatch_mode = 'online'
+        WHERE dispatch_mode = 'background'
+          AND execution_mode = 'governed_resource_access'
+          AND (
+              (policy_set_id = 'polset_nextcloud' AND result->>'boundary' = 'b2_pep')
+              OR (sla->>'decision_auth_source' = 'hub' AND result ? 'hub_authorization')
+          )
+        """
+    )
     op.create_check_constraint(
         op.f("ck_tasks_dispatch_mode_allowed"),
         "tasks",
@@ -67,7 +81,7 @@ def downgrade() -> None:
             DO $$
             BEGIN
                 IF EXISTS (
-                    SELECT 1 FROM tasks
+                    SELECT 1 FROM public.tasks
                     WHERE dispatch_mode <> 'background'
                 ) THEN
                     RAISE EXCEPTION
@@ -81,7 +95,7 @@ def downgrade() -> None:
         online_task_count = int(
             bind.execute(
                 sa.text(
-                    "SELECT count(*) FROM tasks WHERE dispatch_mode <> 'background'"
+                    "SELECT count(*) FROM public.tasks WHERE dispatch_mode <> 'background'"
                 )
             ).scalar_one()
         )
