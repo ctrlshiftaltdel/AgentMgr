@@ -311,6 +311,22 @@ def test_evaluate_current_attempt_no_side_effects_contract() -> None:
         attempt_row=_attempt(call_id=None),
         expected_call_id="call_001",
     ) == (False, SIDE_EFFECT_UNKNOWN, "call_id_mismatch")
+    # B2.2: multi-call attempt fails closed even when attempt.call_id is reconciled.
+    assert evaluate_current_attempt_no_side_effects(
+        task_attempt_number=1,
+        attempt_row=_attempt(call_id="call_001"),
+        recorded_call_ids=["call_001", "call_002"],
+    ) == (False, SIDE_EFFECT_UNKNOWN, "multi_call_unreconciled")
+    assert evaluate_current_attempt_no_side_effects(
+        task_attempt_number=1,
+        attempt_row=_attempt(call_id="call_001"),
+        recorded_call_ids=["call_other"],
+    ) == (False, SIDE_EFFECT_UNKNOWN, "call_id_mismatch")
+    assert evaluate_current_attempt_no_side_effects(
+        task_attempt_number=1,
+        attempt_row=_attempt(call_id="call_001"),
+        recorded_call_ids=["call_001"],
+    ) == (True, SIDE_EFFECT_NONE, None)
 
 
 def test_0022_migration_is_self_contained() -> None:
@@ -349,15 +365,34 @@ def test_0022_migration_is_self_contained() -> None:
     assert rev_val == "0022_attempt_side_effect_ev"
     assert len(rev_val) <= 32
     assert down_val == "0021_task_lease_fencing"
-    # M3: downgrade precheck must inspect all 8 added columns.
-    for col in (
-        "side_effect_conclusion",
-        "call_id",
-        "side_effect_evidence_refs",
-        "side_effect_evidence_source",
-        "side_effect_reconciled_by",
-        "side_effect_reconciled_at",
-        "side_effect_operation_key",
-        "side_effect_operation_fingerprint",
-    ):
-        assert col in source, f"missing {col} in 0022 downgrade guard"
+    # M3 / NEW-L1: downgrade() AST must inspect all 8 added columns in both
+    # offline (as_sql) and online SQL guard literals.
+    downgrade_fn = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "downgrade"
+    )
+    downgrade_guard_sqls = [
+        node.value
+        for node in ast.walk(downgrade_fn)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and "SELECT " in node.value.upper()
+        and "task_attempts" in node.value
+        and "side_effect_conclusion" in node.value
+    ]
+    assert len(downgrade_guard_sqls) >= 2, (
+        f"expected offline and online downgrade SQL guards, found {len(downgrade_guard_sqls)}"
+    )
+    for sql_literal in downgrade_guard_sqls:
+        for col in (
+            "side_effect_conclusion",
+            "call_id",
+            "side_effect_evidence_refs",
+            "side_effect_evidence_source",
+            "side_effect_reconciled_by",
+            "side_effect_reconciled_at",
+            "side_effect_operation_key",
+            "side_effect_operation_fingerprint",
+        ):
+            assert col in sql_literal, f"missing {col} in 0022 downgrade SQL guard"

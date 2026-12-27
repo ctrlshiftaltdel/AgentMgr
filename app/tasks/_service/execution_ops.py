@@ -359,10 +359,16 @@ def start_attempt(
         "side_effect_evidence_refs",
         "side_effect_evidence_source",
         "no_side_effects",
+        "no_side_effect_evidence",
+        "side_effects_reconciled",
         "reconcile_outcome",
         "external_success_evidence_refs",
     ):
         cleaned_result.pop(stale_key, None)
+    if isinstance(cleaned_result.get("attempt_call_ids"), dict):
+        cleaned_call_ids = dict(cleaned_result["attempt_call_ids"])
+        cleaned_call_ids.pop(str(next_attempt_number), None)
+        cleaned_result["attempt_call_ids"] = cleaned_call_ids
     task.result = cleaned_result
 
     def _restore() -> None:
@@ -559,6 +565,22 @@ def record_attempt_result(
             stop_confirmed=stop_confirmed,
             has_valid_evidence=bool(validated_se_refs),
         )
+        if se_conclusion == SIDE_EFFECT_NONE:
+            if attempt is None or attempt.attempt_number != task.attempt:
+                raise TaskError(
+                    "task_reconcile_evidence_missing",
+                    "NONE side-effect conclusion requires a matching current attempt",
+                    context={"expected_attempt": task.attempt},
+                )
+            if attempt.call_id is not None and call_id != attempt.call_id:
+                raise TaskError(
+                    "task_reconcile_evidence_missing",
+                    "NONE side-effect conclusion requires matching call_id",
+                    context={
+                        "expected_call_id": attempt.call_id,
+                        "provided_call_id": call_id,
+                    },
+                )
         if se_conclusion in {SIDE_EFFECT_NONE, SIDE_EFFECT_PRESENT}:
             se_refs = validated_se_refs
             se_source = derive_trusted_evidence_source(
@@ -572,7 +594,7 @@ def record_attempt_result(
     effective_reconciled = (
         projected_reconciled
         if outcome in {"failed", "timed_out", "stopped"}
-        else side_effects_reconciled
+        else (False if outcome == "lost" else side_effects_reconciled)
     )
 
     # Validate the target edge *before* any write.  The guard facts
@@ -668,6 +690,7 @@ def record_attempt_result(
                 "side_effect_evidence_refs",
                 "side_effect_evidence_source",
                 "no_side_effects",
+                "no_side_effect_evidence",
                 "reconcile_outcome",
                 "external_success_evidence_refs",
             ):

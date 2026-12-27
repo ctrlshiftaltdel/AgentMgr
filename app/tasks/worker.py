@@ -1112,13 +1112,20 @@ def recover_expired_leases(
                     _recovery_writer(session, task, actor=task_actor, now=timestamp)
                 )
                 try:
-                    task.result = {
+                    rolled_result = {
                         **dict(task.result or {}),
                         "no_side_effects": True,
                         "side_effect_evidence": [
                             "evidence:worker_lease_expired_no_accept"
                         ],
                     }
+                    if attempt is not None and isinstance(
+                        rolled_result.get("attempt_call_ids"), dict
+                    ):
+                        cleaned_calls = dict(rolled_result["attempt_call_ids"])
+                        cleaned_calls.pop(str(attempt.attempt_number), None)
+                        rolled_result["attempt_call_ids"] = cleaned_calls
+                    task.result = rolled_result
                     task.attempt = new_attempt
                     if attempt is not None:
                         attempt.state = "abandoned"
@@ -1412,21 +1419,32 @@ def escalate_overdue_tasks(
         Task.sla["response_by"].astext, DateTime(timezone=True)
     )
     earliest_deadline = func.least(Task.due_at, response_deadline)
-    rows = list(
+    # Global lock DAG: scan candidate task_ids unlocked first, then lock each
+    # row in BusinessOperation -> AuthorizationSource -> Task -> TaskLease order.
+    candidate_ids = list(
         session.scalars(
-            select(Task)
+            select(Task.task_id)
             .where(
                 Task.state.in_(("queued", "dispatched", "running")),
                 Task.company_id.is_not(None),
             )
             .order_by(earliest_deadline.asc().nulls_last(), Task.created_at)
             .limit(limit)
-            .with_for_update(skip_locked=True)
-            .execution_options(populate_existing=True)
         )
     )
     results: list[SlaEscalation] = []
-    for task in rows:
+    for candidate_task_id in candidate_ids:
+        try:
+            task, _locked_op = service._load_task_in_lock_order(  # noqa: SLF001
+                session, candidate_task_id, now=timestamp
+            )
+        except TaskNotFound:
+            continue
+        if (
+            task.state not in {"queued", "dispatched", "running"}
+            or task.company_id is None
+        ):
+            continue
         if actor is not None and (
             actor.company_id is None or actor.company_id != task.company_id
         ):

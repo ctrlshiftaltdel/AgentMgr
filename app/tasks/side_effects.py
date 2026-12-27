@@ -103,7 +103,6 @@ def derive_trusted_evidence_source(
     *,
     prefix: str = "reconciler",
     explicit_source: str | None = None,
-    allow_custom_source: bool = False,
 ) -> str:
     """Validate an explicit trusted source or derive one from the verified actor."""
     if explicit_source is not None:
@@ -114,10 +113,7 @@ def derive_trusted_evidence_source(
                 context={"field": "evidence_source"},
             )
         cleaned = explicit_source.strip()
-        if (
-            actor.principal_type not in {"service", "runtime"}
-            and not allow_custom_source
-        ):
+        if actor.principal_type not in {"service", "runtime"}:
             allowed = {
                 f"{prefix}:{actor.principal_id}",
                 f"human_reconciler:{actor.principal_id}",
@@ -224,6 +220,7 @@ def evaluate_current_attempt_no_side_effects(
     expected_operation_key: str | None = None,
     expected_operation_fingerprint: str | None = None,
     expected_call_id: str | None = None,
+    recorded_call_ids: Sequence[str] | None = None,
 ) -> tuple[bool, str, str | None]:
     """Derive ``(no_side_effects_proven, effective_conclusion, failure_reason)``.
 
@@ -293,6 +290,18 @@ def evaluate_current_attempt_no_side_effects(
     recorded_call_id = getattr(attempt_row, "call_id", None)
     if expected_call_id is not None and recorded_call_id != expected_call_id:
         return False, SIDE_EFFECT_UNKNOWN, "call_id_mismatch"
+    if recorded_call_ids is not None:
+        distinct_calls = {
+            cid.strip()
+            for cid in recorded_call_ids
+            if isinstance(cid, str) and cid.strip()
+        }
+        if len(distinct_calls) > 1:
+            return False, SIDE_EFFECT_UNKNOWN, "multi_call_unreconciled"
+        if len(distinct_calls) == 1:
+            only_call_id = next(iter(distinct_calls))
+            if recorded_call_id != only_call_id:
+                return False, SIDE_EFFECT_UNKNOWN, "call_id_mismatch"
 
     recorded_op_key = getattr(attempt_row, "side_effect_operation_key", None)
     recorded_op_fp = getattr(attempt_row, "side_effect_operation_fingerprint", None)

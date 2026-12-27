@@ -85,6 +85,7 @@ def test_not_found_requeues_only_with_a_fresh_decision_and_grant(
         actor=world.actors.executor,
         outcome="not_found",
         no_side_effect_evidence=True,
+        side_effect_conclusion="NONE",
         query_window_closed=True,
         evidence_refs=["evidence:not_found_0001"],
     )

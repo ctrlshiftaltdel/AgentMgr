@@ -29,7 +29,7 @@ from app.tasks import verification
 from app.tasks.auth_source import extract_task_auth_source, is_task_auth_source_live
 from app.tasks.contracts import resolve_task_contract
 from app.tasks.errors import TaskError, TaskStateConflict
-from app.tasks.models import Task, TaskDependency
+from app.tasks.models import Task, TaskConfirmation, TaskDependency
 from app.tasks.side_effects import (
     SIDE_EFFECT_NONE,
     SIDE_EFFECT_PRESENT,
@@ -45,6 +45,7 @@ from app.tasks._service.context import (
     TaskEvidenceVerifier,
     _base_context,
     _close_attempt_with_stop,
+    _confirmation_row,
     _goal_operation_binding,
     _has_consumed_confirmation,
     _has_open_attempt,
@@ -64,6 +65,7 @@ from app.tasks._service.core import (
     _is_privileged,
     _load_task,
     _load_task_in_lock_order,
+    _load_task_scope_in_lock_order,
     _preview_transition,
     _release_task_leases,
     _requeue_would_exceed_runtime,
@@ -82,10 +84,19 @@ _T70_DECISION_ESCALATION_CODES: frozenset[str] = frozenset(
         "policy_denied",
         "capability_not_granted",
         "confirmation_missing",
+        "confirmation_required",
+        "confirmation_not_satisfied",
         "approval_missing",
+        "approval_required",
+        "approval_not_satisfied",
         "task_confirmation_expired",
         "approval_expired",
+        "task_gate_unsatisfied",
     }
+)
+
+_RECOVERABLE_OP_STATUSES: frozenset[str] = frozenset(
+    {"open", "failed_no_side_effects", "in_flight"}
 )
 
 
@@ -183,7 +194,10 @@ def _fresh_retry_decision(
         raise TaskError(
             "task_retry_requires_fresh_authorization",
             "a retry must be authorised by a fresh allow decision",
-            context={"decision_type": decision.decision_type},
+            context={
+                "decision_type": decision.decision_type,
+                "reason_codes": list(decision.reason_codes or ()),
+            },
         )
     try:
         assert_no_managed_downgrade_for_decision(
@@ -264,7 +278,7 @@ def retry_task(
     """
     timestamp = now or _utcnow()
     _require_actor(actor)
-    task, _locked_operation = _load_task_in_lock_order(
+    task, _locked_operation, _locked_siblings = _load_task_scope_in_lock_order(
         session, task_id, now=timestamp
     )
     if task.state != "failed":
@@ -274,6 +288,15 @@ def retry_task(
             context={"state": task.state},
         )
     _require_task_authority(session, actor, task, operation="retry_task")
+    if (
+        action_safely_retryable is not None
+        and type(action_safely_retryable) is not bool
+    ):
+        raise TaskError(
+            "required_input_missing",
+            "action_safely_retryable must be a boolean or None",
+            context={"field": "action_safely_retryable"},
+        )
     retry_safe_override_by: str | None = None
     if action_safely_retryable is True and not task.retry_safe:
         if actor.principal_type != "person" or not (
@@ -430,11 +453,32 @@ def retry_task(
             _cleaned, live_fp = canonical_operation_fingerprint(
                 dict(task.payload or {})
             )
+            sibling_conflict = any(
+                sib.id != _locked_operation.id
+                and (
+                    sib.status
+                    in {
+                        "succeeded",
+                        "in_flight",
+                        "unknown",
+                        "superseded",
+                        "compensated",
+                    }
+                    or sib.active_writer_task_id not in {None, task.task_id}
+                    or (
+                        sib.status == "open"
+                        and sib.operation_fingerprint
+                        != _locked_operation.operation_fingerprint
+                    )
+                )
+                for sib in _locked_siblings
+            )
             op_conflict = (
-                _locked_operation.status == "succeeded"
+                _locked_operation.status not in _RECOVERABLE_OP_STATUSES
                 or _locked_operation.active_writer_task_id
                 not in {None, task.task_id}
                 or live_fp != _locked_operation.operation_fingerprint
+                or sibling_conflict
             )
             if op_conflict:
                 ctx = replace(
@@ -464,7 +508,14 @@ def retry_task(
             session, task, actor=actor, now=timestamp, capability=capability
         )
     except TaskError as exc:
-        if exc.reason_code in _T70_DECISION_ESCALATION_CODES:
+        reason_codes = set(exc.context.get("reason_codes") or ())
+        should_escalate = exc.reason_code in _T70_DECISION_ESCALATION_CODES or (
+            exc.reason_code == "task_retry_requires_fresh_authorization"
+            and not (
+                reason_codes & {"policy_version_invalid", "policy_unavailable"}
+            )
+        )
+        if should_escalate:
             ctx = replace(
                 base_ctx,
                 retry_exhausted=True,
@@ -590,13 +641,36 @@ def retry_task(
             ctx=ctx,
             expected_revision=expected_revision,
         )
-    except TaskError:
+    except TaskError as exc:
         _revoke_unbound_grant(
             session,
             grant,
             reason_code="task_terminal",
             now=timestamp,
         )
+        if (
+            not isinstance(exc, TaskStateConflict)
+            and exc.reason_code in _T70_DECISION_ESCALATION_CODES
+        ):
+            esc_ctx = replace(
+                base_ctx,
+                retry_exhausted=True,
+                escalation_justified=True,
+            )
+            _run_transition(
+                session,
+                task,
+                actor,
+                event="task.retry_exhausted",
+                target="needs_human",
+                ctx=esc_ctx,
+                expected_revision=expected_revision,
+                reason_code=exc.reason_code,
+                now=timestamp,
+            )
+            task.needs_human_origin = "failed"
+            session.flush()
+            return task
         raise
 
     previous_decision = (
@@ -799,6 +873,7 @@ def reconcile_task(
         )
 
     attempt = _current_attempt(session, task)
+    t73_source: str | None = None
     if outcome in {"failed", "stopped", "timed_out"}:
         if not stop_confirmed or not refs:
             raise TaskError(
@@ -858,25 +933,45 @@ def reconcile_task(
                 "T71 requires at least one valid evidence reference",
                 context={"outcome": outcome, "field": "evidence_refs"},
             )
-        if side_effect_conclusion is not None:
-            norm_t71 = normalize_side_effect_conclusion(side_effect_conclusion)
-            if norm_t71 != SIDE_EFFECT_NONE:
-                raise TaskError(
-                    "task_reconcile_evidence_missing",
-                    "T71 requires NONE side-effect conclusion",
-                    context={
-                        "outcome": outcome,
-                        "side_effect_conclusion": norm_t71,
-                    },
-                )
-            no_side_effect_evidence = True
-        if not no_side_effect_evidence:
+        if (
+            side_effect_conclusion is None
+            or normalize_side_effect_conclusion(side_effect_conclusion)
+            != SIDE_EFFECT_NONE
+        ):
             raise TaskError(
                 "task_reconcile_evidence_missing",
-                "not_found requires explicit no-side-effect evidence",
-                context={"outcome": outcome},
+                "T71 requires explicit side_effect_conclusion='NONE'",
+                context={
+                    "outcome": outcome,
+                    "side_effect_conclusion": side_effect_conclusion,
+                },
             )
-    elif outcome not in {"unresolved", "running", "completed"}:
+        no_side_effect_evidence = True
+    elif outcome == "completed":
+        if not refs:
+            raise TaskError(
+                "evidence_missing",
+                "T73 external completion requires at least one valid evidence reference",
+                context={"outcome": outcome, "field": "evidence_refs"},
+            )
+        if (
+            call_id is not None
+            and attempt is not None
+            and attempt.call_id is not None
+            and attempt.call_id != call_id
+        ):
+            raise TaskError(
+                "task_reconcile_evidence_missing",
+                "reconcile call_id does not match the current attempt",
+                context={
+                    "expected_call_id": attempt.call_id,
+                    "provided_call_id": call_id,
+                },
+            )
+        t73_source = derive_trusted_evidence_source(
+            actor, prefix="reconciler", explicit_source=evidence_source
+        )
+    elif outcome not in {"unresolved", "running"}:
         raise TaskError(
             "required_input_missing",
             f"unknown reconciliation outcome {outcome!r}",
@@ -1264,10 +1359,7 @@ def reconcile_task(
             side_effect_operation_fingerprint=effective_op_fp,
         )
     else:
-        if outcome == "completed" and attempt is not None and refs:
-            t73_source = derive_trusted_evidence_source(
-                actor, prefix="reconciler", explicit_source=evidence_source
-            )
+        if outcome == "completed" and attempt is not None:
             attempt.side_effect_conclusion = SIDE_EFFECT_PRESENT
             attempt.side_effect_evidence_refs = list(refs)
             attempt.side_effect_evidence_source = t73_source
@@ -1365,11 +1457,35 @@ def replace_task_after_consumed_confirmation(
     expected_op_key, expected_op_fp = _expected_operation_binding(
         old_task, locked_operation
     )
+    consumed_conf = _confirmation_row(session, old_task)
+    if consumed_conf is None or consumed_conf.consumed_at is None:
+        consumed_conf = session.scalar(
+            select(TaskConfirmation)
+            .where(
+                TaskConfirmation.task_id == old_task.task_id,
+                TaskConfirmation.consumed_at.is_not(None),
+            )
+            .order_by(
+                TaskConfirmation.consumed_at.desc(),
+                TaskConfirmation.id.desc(),
+            )
+            .limit(1)
+        )
+    expected_call_id = (
+        consumed_conf.consumed_by_call_id
+        if consumed_conf is not None and consumed_conf.consumed_by_call_id
+        else (current_attempt.call_id if current_attempt is not None else None)
+    )
+    recorded_call_ids = (
+        (old_task.result or {}).get("attempt_call_ids") or {}
+    ).get(str(old_task.attempt))
     no_se_proven, effective_conclusion, fail_reason = (
         evaluate_current_attempt_no_side_effects(
             task_attempt_number=old_task.attempt,
             attempt_row=current_attempt,
             result_doc=old_task.result,
+            expected_call_id=expected_call_id,
+            recorded_call_ids=recorded_call_ids,
             expected_operation_key=expected_op_key,
             expected_operation_fingerprint=expected_op_fp,
         )

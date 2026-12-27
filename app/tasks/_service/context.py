@@ -353,6 +353,9 @@ def _base_context(
         effective_conclusion = SIDE_EFFECT_NONE
         derived_reconciled = bool(result_doc.get("side_effects_reconciled", False))
     else:
+        recorded_call_ids = (result_doc.get("attempt_call_ids") or {}).get(
+            str(task.attempt)
+        )
         no_side_effects, effective_conclusion, _ = (
             evaluate_current_attempt_no_side_effects(
                 task_attempt_number=task.attempt,
@@ -361,6 +364,7 @@ def _base_context(
                 expected_operation_key=expected_op_key,
                 expected_operation_fingerprint=expected_op_fp,
                 expected_call_id=expected_call_id,
+                recorded_call_ids=recorded_call_ids,
             )
         )
         derived_reconciled = effective_conclusion in {

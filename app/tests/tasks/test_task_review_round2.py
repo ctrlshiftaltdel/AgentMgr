@@ -560,6 +560,7 @@ def test_t71_guard_failure_issues_no_grant(
             actor=world.actors.executor,
             outcome="not_found",
             no_side_effect_evidence=True,
+            side_effect_conclusion="NONE",
             query_window_closed=True,
             evidence_refs=["evidence:round2_t71_never"],
         )
