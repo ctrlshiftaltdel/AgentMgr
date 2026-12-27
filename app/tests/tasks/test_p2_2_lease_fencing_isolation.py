@@ -2526,7 +2526,7 @@ def test_r4_m1_recover_expired_leases_rejects_unauthorized_or_disabled_before_mu
     from dataclasses import replace as dc_replace
 
     from app.governance.principal import resolve_service_principal
-    from app.identity.models import AuditEvent
+    from app.audit.models import AuditEvent
     from app.tests.governance.helpers import make_service_identity
 
     # Expired queued online task + expired running online task.

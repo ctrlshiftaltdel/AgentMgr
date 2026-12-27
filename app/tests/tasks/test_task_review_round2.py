@@ -390,12 +390,14 @@ def test_retry_grant_inherits_a_runtime_cap_below_policy(
     assert task.max_runtime_seconds == 120
 
     # The dispatch budget check must not reject the retry grant (120 <= 120).
+    # P2-2: retry_task released Attempt 1's lease; claim a fresh lease for Attempt 2.
+    lease = claim(session, world, worker_id="worker-1")
     start_attempt(
         session,
         task_id=task.task_id,
         actor=world.actors.executor,
         worker_id="worker-1",
-        fencing_token=1,
+        fencing_token=lease.lease.fencing_token,
         execution_ref="exec_round2_runtime_0002",
     )
     session.flush()

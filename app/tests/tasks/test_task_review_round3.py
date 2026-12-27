@@ -202,15 +202,15 @@ def test_retry_within_the_cumulative_runtime_cap_still_queues(
     assert task.grant_status == "active"
     assert _active_grants(session, task.task_id) == 1
 
-    # The requeued task is genuinely dispatchable (the failed attempt's lease is
-    # still the current one).
-    lease = _open_lease(session, task)
+    # The requeued task is genuinely dispatchable via a fresh claim (P2-2:
+    # retry_task released the failed attempt's lease).
+    claimed = claim(session, world, worker_id="worker-r3-retry-ok")
     start_attempt(
         session,
         task_id=task.task_id,
         actor=world.actors.executor,
-        worker_id=lease.worker_id,
-        fencing_token=lease.fencing_token,
+        worker_id=claimed.lease.worker_id,
+        fencing_token=claimed.lease.fencing_token,
         execution_ref="exec_r3_runtime_ok_0001",
     )
     session.flush()
