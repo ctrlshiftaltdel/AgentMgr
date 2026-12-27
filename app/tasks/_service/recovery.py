@@ -28,7 +28,7 @@ from app.governance.principal import GovernancePrincipal, resolve_principal
 from app.tasks import verification
 from app.tasks.auth_source import extract_task_auth_source, is_task_auth_source_live
 from app.tasks.contracts import resolve_task_contract
-from app.tasks.errors import TaskError
+from app.tasks.errors import TaskError, TaskStateConflict
 from app.tasks.models import Task, TaskDependency
 from app.tasks.side_effects import (
     SIDE_EFFECT_NONE,
@@ -304,7 +304,8 @@ def retry_task(
             target="needs_human",
             ctx=ctx,
             expected_revision=expected_revision,
-            reason_code="task_confirmation_consumed_no_auto_retry",
+            reason_code="task_unsafe_retry_forbidden",
+            extra={"reason": "confirmation_consumed"},
             now=timestamp,
         )
         task.needs_human_origin = "failed"
@@ -374,13 +375,14 @@ def retry_task(
     )
     if not base_ctx.no_side_effects:
         current_attempt = _current_attempt(session, task)
+        is_present = (
+            current_attempt is not None
+            and current_attempt.attempt_number == task.attempt
+            and current_attempt.side_effect_conclusion == SIDE_EFFECT_PRESENT
+        )
         reason_code = (
-            "task_side_effects_present"
-            if (
-                current_attempt is not None
-                and current_attempt.attempt_number == task.attempt
-                and current_attempt.side_effect_conclusion == SIDE_EFFECT_PRESENT
-            )
+            "task_unsafe_retry_forbidden"
+            if is_present
             else "task_reconcile_evidence_missing"
         )
         ctx = replace(
@@ -1179,14 +1181,10 @@ def replace_task_after_consumed_confirmation(
             context={"task_id": old_task.task_id, "state": old_task.state},
         )
     if expected_revision is not None and old_task.state_revision != expected_revision:
-        raise TaskError(
-            "task_state_conflict",
-            "expected_revision does not match current task revision",
-            context={
-                "task_id": old_task.task_id,
-                "expected": expected_revision,
-                "actual": old_task.state_revision,
-            },
+        raise TaskStateConflict(
+            old_task.task_id,
+            expected=expected_revision,
+            actual=old_task.state_revision,
         )
 
     current_attempt = _current_attempt(session, old_task)
@@ -1205,7 +1203,7 @@ def replace_task_after_consumed_confirmation(
     if not no_se_proven:
         raise TaskError(
             (
-                "task_side_effects_present"
+                "task_unsafe_retry_forbidden"
                 if effective_conclusion == SIDE_EFFECT_PRESENT
                 else "task_reconcile_evidence_missing"
             ),
@@ -1253,7 +1251,8 @@ def replace_task_after_consumed_confirmation(
             target="needs_human",
             ctx=esc_ctx,
             expected_revision=expected_revision,
-            reason_code="task_confirmation_consumed_replaced",
+            reason_code="task_unsafe_retry_forbidden",
+            extra={"reason": "confirmation_consumed_replaced"},
             now=timestamp,
         )
         old_task.needs_human_origin = "failed"
@@ -1273,7 +1272,8 @@ def replace_task_after_consumed_confirmation(
         event="human.stop_confirmed",
         target="cancelled",
         ctx=close_ctx,
-        reason_code="task_confirmation_consumed_replaced",
+        reason_code="task_unsafe_retry_forbidden",
+        extra={"reason": "confirmation_consumed_replaced"},
         now=timestamp,
     )
     _release_task_leases(session, old_task.task_id, now=timestamp)
@@ -1564,9 +1564,9 @@ def takeover_task(
             )
         if task.attempt >= 1 and _has_consumed_confirmation(session, task):
             raise TaskError(
-                "task_confirmation_consumed_no_auto_retry",
+                "task_unsafe_retry_forbidden",
                 "redispatch is forbidden after a single-use confirmation was consumed; use replacement flow",
-                context={"task_id": task.task_id},
+                context={"task_id": task.task_id, "reason": "confirmation_consumed"},
             )
         current_attempt = _current_attempt(session, task)
         if (
@@ -1576,7 +1576,7 @@ def takeover_task(
             and current_attempt.side_effect_conclusion == SIDE_EFFECT_PRESENT
         ):
             raise TaskError(
-                "task_side_effects_present",
+                "task_unsafe_retry_forbidden",
                 "redispatch is forbidden when side effects are PRESENT",
                 context={
                     "attempt": task.attempt,

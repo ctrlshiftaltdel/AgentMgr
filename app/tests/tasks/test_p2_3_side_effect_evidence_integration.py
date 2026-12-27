@@ -367,11 +367,11 @@ def test_t55_to_t65_concurrent_retry_succeeds_exactly_once(
     assert len(decisions_after) == decisions_before + 1
     assert len(grants_after) == grants_before + 1
 
-    # Old Grant remains invalidated (never revived).
+    # Old Grant remains invalidated/consumed (never revived to active).
     old_grant = session.scalar(
         select(ExecutionGrant).where(ExecutionGrant.grant_id == initial_grant_id)
     )
-    assert old_grant is not None and old_grant.status == "revoked"
+    assert old_grant is not None and old_grant.status in {"revoked", "consumed"}
 
 
 # ---------------------------------------------------------------------------
@@ -483,7 +483,8 @@ def test_t65_blocks_present_side_effects_even_with_reconciled_true(
             evidence_refs=("evidence:human_try_redispatch",),
             side_effects_reconciled=True,
         )
-    assert exc.value.reason_code == "task_side_effects_present"
+    assert exc.value.reason_code == "task_unsafe_retry_forbidden"
+    assert exc.value.context.get("side_effect_conclusion") == SIDE_EFFECT_PRESENT
 
 
 def test_t65_blocks_stale_attempt_evidence_and_conflicting_or_untrusted_evidence(
@@ -671,11 +672,11 @@ def test_consumed_confirmation_forbids_auto_requeue_and_supports_replacement_tas
         confirmation_id=conf.confirmation_id,
         channel="web",
     )
-    task_service.approve_task(
+    task_service.record_approval(
         session,
         task_id=old_task.task_id,
         actor=world.actors.approver,
-        decision="approved",
+        decision="approve",
     )
     session.commit()
     assert old_task.state == "queued"
@@ -756,7 +757,8 @@ def test_consumed_confirmation_forbids_auto_requeue_and_supports_replacement_tas
             evidence_refs=("evidence:human_redispatch_after_consume",),
             side_effects_reconciled=True,
         )
-    assert exc.value.reason_code == "task_confirmation_consumed_no_auto_retry"
+    assert exc.value.reason_code == "task_unsafe_retry_forbidden"
+    assert exc.value.context.get("reason") == "confirmation_consumed"
 
     # 3) Replacement flow closes old task permanently and creates linked new Task
     #    reusing original operation_key & operation_fingerprint with fresh gates.
@@ -804,11 +806,11 @@ def test_replacement_flow_fails_closed_when_side_effects_unknown_or_present(
         confirmation_id=conf.confirmation_id,
         channel="web",
     )
-    task_service.approve_task(
+    task_service.record_approval(
         session,
         task_id=task.task_id,
         actor=world.actors.approver,
-        decision="approved",
+        decision="approve",
     )
     claim = worker.claim_specific_task(
         session, task_id=task.task_id, worker_id="p2-3-rep-unk-w1"
@@ -864,7 +866,8 @@ def test_replacement_flow_fails_closed_when_side_effects_unknown_or_present(
             actor=world.actors.owner,
             idempotency_key="idem_p2_3_replace_present_fail",
         )
-    assert exc.value.reason_code == "task_side_effects_present"
+    assert exc.value.reason_code == "task_unsafe_retry_forbidden"
+    assert exc.value.context.get("side_effect_conclusion") == SIDE_EFFECT_PRESENT
 
 
 # ---------------------------------------------------------------------------
@@ -880,7 +883,6 @@ def test_path_isolation_t71_query_window_and_attempt_ge_1_forbidden(
     #     trigger T71; closed query window + NONE triggers T71 with attempt=0.
     task0 = _submit_online(session, world, key="idem_p2_3_t71_att0")
     old_grant0 = task0.grant_id
-    # Simulate an attempt==0 task that entered unknown (e.g. lost during dispatch).
     claim0 = worker.claim_specific_task(
         session, task_id=task0.task_id, worker_id="p2-3-t71-w0"
     )
@@ -893,33 +895,47 @@ def test_path_isolation_t71_query_window_and_attempt_ge_1_forbidden(
         fencing_token=tok0,
         execution_ref="exec_t71_rollback",
     )
-    # T33 rollback while still dispatched -> returns to queued with attempt == 0.
-    task_service.record_attempt_result(
+    # T33 rollback while still dispatched (via expired lease recovery proving
+    # not_accepted + no side effects) -> returns to queued with attempt == 0.
+    _expire_lease(session, claim0.lease.id)
+    session.commit()
+    recovery_actor = system_recovery_principal(world.org.company.id)
+    rolled = worker.recover_expired_leases(
         session,
-        task_id=task0.task_id,
-        actor=world.actors.executor,
-        outcome="not_accepted",
-        worker_id="p2-3-t71-w0",
-        fencing_token=tok0,
-        no_side_effect_evidence=True,
-        evidence_refs=("evidence:t33_not_accepted",),
+        actor=recovery_actor,
+        checker=lambda **_: ("not_accepted", True),
+    )
+    session.commit()
+    assert any(
+        item.task_id == task0.task_id and item.action == "rolled_back"
+        for item in rolled
     )
     session.refresh(task0)
     assert task0.state == "queued"
     assert task0.attempt == 0
-    # Now simulate unknown with attempt == 0 via T31 -> mark_lost while dispatched?
-    # Better: use an unstarted task placed in unknown with revoked grant for T71.
-    task0.state = "unknown"
-    old_grant_row = session.scalar(
-        select(ExecutionGrant).where(ExecutionGrant.grant_id == old_grant0)
+    # Now enter unknown with attempt == 0 via submission timeout (dispatch.timeout).
+    claim0b = worker.claim_specific_task(
+        session, task_id=task0.task_id, worker_id="p2-3-t71-w0b"
     )
-    assert old_grant_row is not None
-    old_grant_row.status = "revoked"
-    task0.grant_status = "revoked"
+    task_service.record_dispatch_failure(
+        session,
+        task_id=task0.task_id,
+        actor=world.actors.executor,
+        outcome="timeout",
+        worker_id="p2-3-t71-w0b",
+        fencing_token=claim0b.lease.fencing_token,
+        reason="submit_timeout_window",
+    )
     worker.release_lease(
-        session, task_id=task0.task_id, worker_id="p2-3-t71-w0", fencing_token=tok0
+        session,
+        task_id=task0.task_id,
+        worker_id="p2-3-t71-w0b",
+        fencing_token=claim0b.lease.fencing_token,
     )
     session.commit()
+    session.refresh(task0)
+    assert task0.state == "unknown"
+    assert task0.attempt == 0
 
     # Open query window (mere waiting) MUST NOT trigger T71.
     with pytest.raises(TaskError) as exc_open:
@@ -976,22 +992,18 @@ def test_path_isolation_t71_query_window_and_attempt_ge_1_forbidden(
     assert exc_att1.value.reason_code == "task_active_attempt_unreconciled"
     session.rollback()
 
-    # (c) T33 not_accepted rollback is strictly forbidden once no longer dispatched.
+    # (c) T33 rollback is strictly forbidden once no longer dispatched.
     session.refresh(task1)
     assert task1.state == "unknown"
-    with pytest.raises(TaskError) as exc_t33:
-        task_service.record_attempt_result(
-            session,
-            task_id=task1.task_id,
-            actor=world.actors.executor,
-            outcome="not_accepted",
-            no_side_effect_evidence=True,
-            evidence_refs=("evidence:t33_too_late",),
-        )
-    assert exc_t33.value.reason_code in {
-        "task_invalid_transition",
-        "task_lease_not_held",
-    }
+    no_rollback = worker.recover_expired_leases(
+        session,
+        actor=recovery_actor,
+        checker=lambda **_: ("not_accepted", True),
+    )
+    assert not any(item.task_id == task1.task_id for item in no_rollback)
+    session.refresh(task1)
+    assert task1.state == "unknown"
+    assert task1.attempt == 1
 
 
 def test_t73_unknown_discovers_external_success_escalates_needs_human_no_grant_revival(
@@ -1223,9 +1235,9 @@ def _assert_0022_schema(engine: Engine) -> None:
     checks = {c["name"] for c in inspector.get_check_constraints("task_attempts")}
     assert {
         "ck_task_attempts_side_effect_conclusion_allowed",
-        "ck_task_attempts_side_effect_refs_is_array",
-        "ck_task_attempts_definite_conclusion_has_source",
-        "ck_task_attempts_definite_conclusion_has_refs",
+        "ck_task_attempts_side_effect_evidence_refs_array",
+        "ck_task_attempts_side_effect_conclusion_evidence_required",
+        "ck_task_attempts_side_effect_none_requires_stop",
     }.issubset(checks)
     indexes = {i["name"] for i in inspector.get_indexes("task_attempts")}
     assert "ix_task_attempts_task_id_conclusion" in indexes

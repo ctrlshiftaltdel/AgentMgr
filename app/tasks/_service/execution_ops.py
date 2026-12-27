@@ -626,11 +626,7 @@ def record_attempt_result(
             "evidence_refs": list(refs),
             "stop_confirmed": stop_confirmed,
             "stop_evidence_refs": list(refs) if stop_confirmed else [],
-            "no_side_effects": projected_no_se if outcome in {"failed", "timed_out", "stopped"} else False,
             "side_effects_reconciled": effective_reconciled,
-            "side_effect_conclusion": se_conclusion if outcome in {"failed", "timed_out", "stopped"} else SIDE_EFFECT_UNKNOWN,
-            "side_effect_evidence_refs": list(se_refs),
-            "side_effect_evidence_source": se_source,
             "error_code": error_code,
             "verification": {
                 "result": "pending",
@@ -639,6 +635,15 @@ def record_attempt_result(
                 "evidence_refs": [],
             },
         }
+        if outcome in {"failed", "timed_out", "stopped"}:
+            result_update.update(
+                {
+                    "no_side_effects": projected_no_se,
+                    "side_effect_conclusion": se_conclusion,
+                    "side_effect_evidence_refs": list(se_refs),
+                    "side_effect_evidence_source": se_source,
+                }
+            )
         task.result = result_update
         task.stop_confirmed = bool(stop_confirmed)
         if grant_reason is not None:
