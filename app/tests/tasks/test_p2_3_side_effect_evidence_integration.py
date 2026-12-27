@@ -1023,6 +1023,21 @@ def test_t73_unknown_discovers_external_success_escalates_needs_human_no_grant_r
         execution_ref="exec_t73_1",
     )
 
+    # Attempt has no recorded call_id -> supplying a fabricated call_id MUST be rejected.
+    with pytest.raises(TaskError) as unbound_call_exc:
+        _reconcile_with_recovery_lease(
+            session,
+            world,
+            task,
+            outcome="completed",
+            evidence_refs=("evidence:external_provider_success_0001",),
+            call_id="call_fabricated_t73",
+        )
+    assert unbound_call_exc.value.reason_code == "task_reconcile_evidence_missing"
+    session.rollback()
+
+    # Omitting call_id preserves unmatched external success for human review
+    # without attributing PRESENT to the unverified attempt row.
     _reconcile_with_recovery_lease(
         session,
         world,
@@ -1040,6 +1055,13 @@ def test_t73_unknown_discovers_external_success_escalates_needs_human_no_grant_r
     ]
     assert (task.result or {}).get("side_effect_conclusion") == SIDE_EFFECT_PRESENT
     assert (task.result or {}).get("no_side_effects") is False
+    att = session.scalar(
+        select(TaskAttempt).where(
+            TaskAttempt.task_id == task.task_id, TaskAttempt.attempt_number == 1
+        )
+    )
+    assert att is not None and att.call_id is None
+    assert att.side_effect_conclusion == SIDE_EFFECT_UNKNOWN
     # Old grant MUST remain revoked (never revived).
     old_grant = session.scalar(
         select(ExecutionGrant).where(ExecutionGrant.grant_id == old_grant_id)
@@ -2034,7 +2056,7 @@ def test_r2_h4_op_conflict_and_m4_pdp_gate_failure_escalate_to_t70(
 
 
 def test_r3_t61_call_id_guard_no_orphan_grant_and_t73_abandoned_attempt_guard(
-    session: Session, world: TaskWorld
+    session: Session, world: TaskWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # NEW-R3-H1: T61 redispatch on an attempt with a recorded call_id rejects
     # omitted/mismatched call_id with zero orphan grants, and succeeds with matching call_id.
@@ -2077,6 +2099,20 @@ def test_r3_t61_call_id_guard_no_orphan_grant_and_t73_abandoned_attempt_guard(
     session.commit()
     assert t_t61.state == "needs_human"
 
+    from app.tasks._service import recovery as recovery_mod
+
+    fresh_decision_calls = 0
+    real_fresh_retry_decision = recovery_mod._fresh_retry_decision
+
+    def _counting_fresh_retry_decision(*args, **kwargs):
+        nonlocal fresh_decision_calls
+        fresh_decision_calls += 1
+        return real_fresh_retry_decision(*args, **kwargs)
+
+    monkeypatch.setattr(
+        recovery_mod, "_fresh_retry_decision", _counting_fresh_retry_decision
+    )
+
     grants_before = len(
         list(
             session.scalars(
@@ -2097,6 +2133,19 @@ def test_r3_t61_call_id_guard_no_orphan_grant_and_t73_abandoned_attempt_guard(
             side_effect_conclusion=SIDE_EFFECT_NONE,
         )
     assert omit_call_exc.value.reason_code == "task_reconcile_evidence_missing"
+    assert fresh_decision_calls == 0
+    assert (
+        len(
+            list(
+                session.scalars(
+                    select(ExecutionGrant).where(
+                        ExecutionGrant.task_id == t_t61.task_id
+                    )
+                )
+            )
+        )
+        == grants_before
+    )
     session.rollback()
 
     # Wrong call_id -> refused BEFORE issuing a fresh grant.
@@ -2111,14 +2160,20 @@ def test_r3_t61_call_id_guard_no_orphan_grant_and_t73_abandoned_attempt_guard(
             call_id="call_r3_t61_wrong",
         )
     assert wrong_call_exc.value.reason_code == "task_reconcile_evidence_missing"
-    session.rollback()
-
-    grants_after_refusal = list(
-        session.scalars(
-            select(ExecutionGrant).where(ExecutionGrant.task_id == t_t61.task_id)
+    assert fresh_decision_calls == 0
+    assert (
+        len(
+            list(
+                session.scalars(
+                    select(ExecutionGrant).where(
+                        ExecutionGrant.task_id == t_t61.task_id
+                    )
+                )
+            )
         )
+        == grants_before
     )
-    assert len(grants_after_refusal) == grants_before
+    session.rollback()
 
     # Matching call_id -> succeeds cleanly.
     redispatched = task_service.takeover_task(
@@ -2131,6 +2186,7 @@ def test_r3_t61_call_id_guard_no_orphan_grant_and_t73_abandoned_attempt_guard(
         call_id="call_r3_t61_1",
     )
     session.commit()
+    assert fresh_decision_calls == 1
     assert redispatched.state == "queued"
 
     # B4: T73 at attempt == 0 after a T33 rollback MUST NOT mutate the historical
@@ -2299,6 +2355,29 @@ def test_r3_h3_escalate_overdue_tasks_and_retry_task_shared_auth_source_no_deadl
         due_at=now + timedelta(minutes=5),
         now=now,
     )
+    # Task B_overdue: second SLA-eligible queued task on op_b + shared_auth_source
+    # so escalate_overdue_tasks locks BOTH op_a and op_b alongside shared_auth_source
+    # in the same batch while retry_task concurrently targets task_b on op_b.
+    task_b_overdue = task_service.submit_task(
+        session,
+        requester=world.actors.requester,
+        idempotency_key="idem_p2_3_r3_h3_task_b_overdue",
+        goal=goal(summary="R3 H3 overdue B readback"),
+        owner=world.actors.owner,
+        executor=world.actors.executor,
+        priority="high",
+        execution_mode="governed_resource_access",
+        dispatch_mode="online",
+        resource_scope=scope(),
+        requested_capabilities=(READ_CAPABILITY,),
+        policy_set_id=world.policy.policy_set_id,
+        auth_source=shared_auth_source,
+        business_operation_id=op_b.id,
+        business_content=content_b,
+        call_role="verify_readback",
+        due_at=now + timedelta(minutes=5),
+        now=now,
+    )
     # Task B: failed task with NONE proof on op_b + shared_auth_source ready for T65.
     task_b = task_service.submit_task(
         session,
@@ -2381,14 +2460,23 @@ def test_r3_h3_escalate_overdue_tasks_and_retry_task_shared_auth_source_no_deadl
     t_ret.start()
     t_esc.join(timeout=15)
     t_ret.join(timeout=15)
+    assert not t_esc.is_alive(), "escalate_overdue_tasks thread hung"
+    assert not t_ret.is_alive(), "retry_task thread hung"
 
     assert not errors, f"unexpected lock-order errors: {errors!r}"
     assert not any(isinstance(e, OperationalError) for e in errors)
 
     session.expire_all()
     task_a_after = session.scalar(select(Task).where(Task.task_id == task_a.task_id))
+    task_b_overdue_after = session.scalar(
+        select(Task).where(Task.task_id == task_b_overdue.task_id)
+    )
     task_b_after = session.scalar(select(Task).where(Task.task_id == task_b.task_id))
     assert task_a_after is not None and task_a_after.state in {
+        "timed_out",
+        "needs_human",
+    }
+    assert task_b_overdue_after is not None and task_b_overdue_after.state in {
         "timed_out",
         "needs_human",
     }

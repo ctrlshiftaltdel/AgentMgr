@@ -875,6 +875,7 @@ def reconcile_task(
     attempt = _current_attempt(session, task)
     t73_source: str | None = None
     t73_active_attempt = None
+    t73_attribute_attempt = False
     if outcome in {"failed", "stopped", "timed_out"}:
         if not stop_confirmed or not refs:
             raise TaskError(
@@ -980,15 +981,23 @@ def reconcile_task(
                     "T73 external completion requires a matching active attempt row",
                     context={"expected_attempt": task.attempt},
                 )
-            if (
-                t73_active_attempt.call_id is not None
-                and call_id != t73_active_attempt.call_id
-            ):
+            if t73_active_attempt.call_id is not None:
+                if not call_id or call_id != t73_active_attempt.call_id:
+                    raise TaskError(
+                        "task_reconcile_evidence_missing",
+                        "reconcile call_id does not match the current attempt",
+                        context={
+                            "expected_call_id": t73_active_attempt.call_id,
+                            "provided_call_id": call_id,
+                        },
+                    )
+                t73_attribute_attempt = True
+            elif call_id is not None:
                 raise TaskError(
                     "task_reconcile_evidence_missing",
-                    "reconcile call_id does not match the current attempt",
+                    "cannot attribute T73 call_id to an attempt with no recorded call_id",
                     context={
-                        "expected_call_id": t73_active_attempt.call_id,
+                        "expected_call_id": None,
                         "provided_call_id": call_id,
                     },
                 )
@@ -1385,7 +1394,7 @@ def reconcile_task(
     else:
         if (
             outcome == "completed"
-            and task.attempt >= 1
+            and t73_attribute_attempt
             and t73_active_attempt is not None
         ):
             t73_active_attempt.side_effect_conclusion = SIDE_EFFECT_PRESENT
