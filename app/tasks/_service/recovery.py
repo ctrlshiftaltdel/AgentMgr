@@ -50,6 +50,7 @@ from app.tasks._service.core import (
     _is_privileged,
     _load_task,
     _preview_transition,
+    _release_task_leases,
     _requeue_would_exceed_runtime,
     _require_actor,
     _require_human,
@@ -460,6 +461,7 @@ def retry_task(
             now=timestamp,
         )
         raise
+    _release_task_leases(session, task.task_id, now=timestamp)
     return task
 
 def reconcile_task(
@@ -1055,6 +1057,7 @@ def takeover_task(
                 now=timestamp,
             )
             raise
+        _release_task_leases(session, task.task_id, now=timestamp)
         task.result = {
             **dict(task.result or {}),
             "outcome": "none",
@@ -1097,6 +1100,7 @@ def takeover_task(
             target="denied", ctx=ctx, expected_revision=expected_revision,
             now=timestamp,
         )
+        _release_task_leases(session, task.task_id, now=timestamp)
     elif action == "stop_confirmed":
         refs = _validate_evidence_refs(refs)
         task.stop_confirmed = True
@@ -1119,6 +1123,7 @@ def takeover_task(
             session, task, actor, event="human.stop_confirmed", target="cancelled",
             ctx=ctx, expected_revision=expected_revision, now=timestamp,
         )
+        _release_task_leases(session, task.task_id, now=timestamp)
         _close_attempt(
             _current_attempt(session, task), state="cancelled", now=timestamp,
             stop_confirmed=True, evidence_refs=refs,
@@ -1155,6 +1160,7 @@ def takeover_task(
             ctx=ctx, expected_revision=expected_revision,
             reason_code="evidence_missing", now=timestamp,
         )
+        _release_task_leases(session, task.task_id, now=timestamp)
     else:
         raise TaskError(
             "required_input_missing",

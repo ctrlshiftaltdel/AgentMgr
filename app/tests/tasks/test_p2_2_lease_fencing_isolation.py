@@ -2349,3 +2349,263 @@ def test_r3_m2_escalate_task_rejected_call_preserves_live_queued_lease(
         select(ExecutionGrant).where(ExecutionGrant.grant_id == task.grant_id)
     )
     assert grant is not None and grant.status == "active"
+
+
+# ---------------------------------------------------------------------------
+# 9. Round-4 adversarial review regression tests
+#    (H-1 prior-attempt lease released on T61 redispatch / T65 retry_task,
+#     M-1 unauthorized / disabled human rejected before mutating leases or
+#     minting recovery fencing tokens in recover_expired_leases,
+#     L-1 disabled service/runtime principal rejected before elevation)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_h1_takeover_redispatch_releases_attempt1_lease_and_blocks_old_token(
+    session: Session, world: TaskWorld
+) -> None:
+    task = _submit_online_task(session, world, key="idem_p2_2_r4_h1_redispatch")
+    claim1 = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="r4-h1-disp-w1"
+    )
+    tok1 = claim1.lease.fencing_token
+    assert tok1 == 1
+    task_service.start_attempt(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="r4-h1-disp-w1",
+        fencing_token=tok1,
+        execution_ref="exec_r4_h1_disp_1",
+    )
+    task_service.mark_running(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="r4-h1-disp-w1",
+        fencing_token=tok1,
+        evidence_ref="evidence:r4_h1_disp_start",
+    )
+    # T40 escalate while lease 1 is still live and unreleased.
+    task_service.escalate_task(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        reason_code="execution_failed",
+        worker_id="r4-h1-disp-w1",
+        fencing_token=tok1,
+    )
+    session.commit()
+    assert task.state == "needs_human"
+
+    # T61 redispatch must release Attempt 1's live lease in the same transaction.
+    task_service.takeover_task(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.owner,
+        action="redispatch",
+        evidence_refs=("evidence:r4_h1_stop_1",),
+        side_effects_reconciled=True,
+    )
+    session.commit()
+    session.refresh(task)
+    session.refresh(claim1.lease)
+    assert task.state == "queued"
+    assert claim1.lease.released_at is not None
+
+    # Attempt 1's worker cannot hijack Attempt 2 with stale fencing_token=1.
+    with pytest.raises(TaskError) as exc:
+        task_service.start_attempt(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.executor,
+            worker_id="r4-h1-disp-w1",
+            fencing_token=tok1,
+            execution_ref="exec_r4_h1_hijack",
+        )
+    assert exc.value.reason_code in {"task_lease_not_held", "task_fencing_token_stale"}
+
+    with pytest.raises(TaskError) as exc:
+        worker.renew_lease(
+            session,
+            task_id=task.task_id,
+            worker_id="r4-h1-disp-w1",
+            fencing_token=tok1,
+        )
+    assert exc.value.reason_code in {"task_lease_not_held", "task_fencing_token_stale"}
+
+    # Fresh Worker 2 immediately claims Attempt 2 with strictly higher fencing_token=2.
+    claim2 = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="r4-h1-disp-w2"
+    )
+    assert claim2.lease.fencing_token == 2
+    task_service.start_attempt(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="r4-h1-disp-w2",
+        fencing_token=2,
+        execution_ref="exec_r4_h1_disp_2",
+    )
+    session.commit()
+    session.refresh(task)
+    assert task.state == "dispatched"
+    assert task.attempt == 2
+
+
+def test_r4_h1_retry_task_releases_attempt1_lease_and_blocks_old_token(
+    session: Session, world: TaskWorld
+) -> None:
+    task = _submit_online_task(session, world, key="idem_p2_2_r4_h1_retry")
+    claim1 = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="r4-h1-retry-w1"
+    )
+    tok1 = claim1.lease.fencing_token
+    assert tok1 == 1
+    task_service.start_attempt(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="r4-h1-retry-w1",
+        fencing_token=tok1,
+        execution_ref="exec_r4_h1_retry_1",
+    )
+    task_service.mark_running(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="r4-h1-retry-w1",
+        fencing_token=tok1,
+        evidence_ref="evidence:r4_h1_retry_start",
+    )
+    # Fail Attempt 1 without calling release_lease -> lease 1 remains unreleased.
+    task_service.record_attempt_result(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        outcome="failed",
+        worker_id="r4-h1-retry-w1",
+        fencing_token=tok1,
+        evidence_refs=("evidence:r4_h1_retry_fail_1",),
+        stop_confirmed=True,
+        side_effects_reconciled=True,
+    )
+    session.commit()
+    assert task.state == "failed"
+
+    # T65 retry_task must release Attempt 1's lease when requeueing.
+    task_service.retry_task(
+        session, task_id=task.task_id, actor=world.actors.owner
+    )
+    session.commit()
+    session.refresh(task)
+    session.refresh(claim1.lease)
+    assert task.state == "queued"
+    assert claim1.lease.released_at is not None
+
+    with pytest.raises(TaskError) as exc:
+        task_service.start_attempt(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.executor,
+            worker_id="r4-h1-retry-w1",
+            fencing_token=tok1,
+            execution_ref="exec_r4_h1_retry_hijack",
+        )
+    assert exc.value.reason_code in {"task_lease_not_held", "task_fencing_token_stale"}
+
+    claim2 = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="r4-h1-retry-w2"
+    )
+    assert claim2.lease.fencing_token == 2
+    session.commit()
+
+
+def test_r4_m1_recover_expired_leases_rejects_unauthorized_or_disabled_before_mutating_lease(
+    session: Session, world: TaskWorld
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from app.governance.principal import resolve_service_principal
+    from app.identity.models import AuditEvent
+    from app.tests.governance.helpers import make_service_identity
+
+    # Expired queued online task + expired running online task.
+    t_q = _submit_online_task(session, world, key="idem_p2_2_r4_m1_q")
+    c_q = worker.claim_specific_task(
+        session, task_id=t_q.task_id, worker_id="r4-m1-q-w1"
+    )
+    _expire_lease(session, c_q.lease.id)
+
+    t_run = _submit_online_task(session, world, key="idem_p2_2_r4_m1_run")
+    c_run = worker.claim_specific_task(
+        session, task_id=t_run.task_id, worker_id="r4-m1-run-w1"
+    )
+    task_service.start_attempt(
+        session,
+        task_id=t_run.task_id,
+        actor=world.actors.executor,
+        worker_id="r4-m1-run-w1",
+        fencing_token=c_run.lease.fencing_token,
+        execution_ref="exec_r4_m1_run",
+    )
+    task_service.mark_running(
+        session,
+        task_id=t_run.task_id,
+        actor=world.actors.executor,
+        worker_id="r4-m1-run-w1",
+        fencing_token=c_run.lease.fencing_token,
+        evidence_ref="evidence:r4_m1_run_start",
+    )
+    _expire_lease(session, c_run.lease.id)
+
+    svc_id = make_service_identity(session, owner=world.org.admin)
+    svc_actor = resolve_service_principal(session, svc_id.id)
+    session.commit()
+
+    # 1) Same-company unauthorized human (outsider) -> zero lease mutations, zero token bumps.
+    res_outsider = worker.recover_expired_leases(session, actor=world.actors.outsider)
+    session.commit()
+    assert res_outsider == []
+
+    # 2) Disabled human owner -> zero lease mutations, zero token bumps.
+    disabled_owner = dc_replace(world.actors.owner, is_active=False)
+    res_disabled_human = worker.recover_expired_leases(session, actor=disabled_owner)
+    session.commit()
+    assert res_disabled_human == []
+
+    # 3) Disabled service principal (L-1) -> zero lease mutations, zero token bumps.
+    disabled_svc = dc_replace(svc_actor, is_active=False)
+    res_disabled_svc = worker.recover_expired_leases(session, actor=disabled_svc)
+    session.commit()
+    assert res_disabled_svc == []
+
+    for task, orig_lease, expected_state in (
+        (t_q, c_q.lease, "queued"),
+        (t_run, c_run.lease, "running"),
+    ):
+        session.refresh(task)
+        session.refresh(orig_lease)
+        assert task.state == expected_state
+        assert orig_lease.released_at is None
+        all_leases = list(
+            session.scalars(
+                select(TaskLease).where(TaskLease.task_id == task.task_id)
+            )
+        )
+        assert [row.fencing_token for row in all_leases] == [1]
+
+    denied_audits = list(
+        session.scalars(
+            select(AuditEvent).where(
+                AuditEvent.action == "task.company_scope.denied"
+            )
+        )
+    )
+    assert len(denied_audits) >= 2
+
+    # 4) Active authorized owner recovers both tasks cleanly.
+    recovered = worker.recover_expired_leases(session, actor=world.actors.owner)
+    session.commit()
+    by_id = {item.task_id: item for item in recovered}
+    assert by_id[t_q.task_id].action == "released_queued"
+    assert by_id[t_run.task_id].action == "entered_unknown"

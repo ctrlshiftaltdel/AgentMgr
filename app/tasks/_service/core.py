@@ -695,6 +695,36 @@ def _assert_managed_lease(
         now=now,
     )
 
+def _release_task_leases(
+    session: Session,
+    task_id: str,
+    *,
+    now: datetime,
+) -> None:
+    """Release all unreleased TaskLease rows for ``task_id`` under Task -> TaskLease lock order.
+
+    Callers must already hold ``FOR UPDATE`` on the ``Task`` row and have
+    validated/completed the transition before releasing prior-attempt leases.
+    """
+    unreleased = list(
+        session.scalars(
+            select(TaskLease)
+            .where(
+                TaskLease.task_id == task_id,
+                TaskLease.released_at.is_(None),
+            )
+            .order_by(TaskLease.id.desc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    )
+    if not unreleased:
+        return
+    now_utc = _to_utc(now)
+    for lease in unreleased:
+        lease.released_at = max(now_utc, _to_utc(lease.acquired_at))  # type: ignore[type-var]
+    session.flush()
+
 def _current_attempt(session: Session, task: Task) -> TaskAttempt | None:
     return session.scalar(
         select(TaskAttempt)

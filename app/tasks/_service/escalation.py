@@ -50,6 +50,7 @@ from app.tasks._service.core import (
     _owner_status,
     _preview_transition,
     _record_completeness,
+    _release_task_leases,
     _requeue_would_exceed_runtime,
     _require_actor,
     _require_execution_producer,
@@ -934,5 +935,6 @@ def resolve_owner_escalation(
             now=timestamp,
         )
         raise
+    _release_task_leases(session, task.task_id, now=timestamp)
     session.flush()
     return task

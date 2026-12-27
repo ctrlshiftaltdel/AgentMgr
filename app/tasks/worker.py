@@ -386,7 +386,7 @@ def claim_task(
                 if actor is not None:
                     escalation_actor = (
                         _service_principal(task)
-                        if actor.principal_type in {"service", "runtime"}
+                        if actor.is_active and actor.principal_type in {"service", "runtime"}
                         else actor
                     )
                     service.escalate_task(
@@ -414,7 +414,7 @@ def claim_task(
             if actor is not None:
                 escalation_actor = (
                     _service_principal(task)
-                    if actor.principal_type in {"service", "runtime"}
+                    if actor.is_active and actor.principal_type in {"service", "runtime"}
                     else actor
                 )
                 service.escalate_task(
@@ -939,6 +939,18 @@ def recover_expired_leases(
                 },
             )
             continue
+        if actor is not None and not actor.is_active:
+            _audit(
+                session,
+                actor=actor,
+                action="task.company_scope.denied",
+                task=task,
+                details={
+                    "operation": "recover_expired_leases",
+                    "reason_code": "principal_disabled",
+                },
+            )
+            continue
         if (
             actor is not None
             and actor.principal_type in {"service", "runtime"}
@@ -955,6 +967,25 @@ def recover_expired_leases(
                 details={
                     "operation": "recover_expired_leases",
                     "reason_code": "service_identity_unbound_or_revoked",
+                },
+            )
+            continue
+        if (
+            actor is not None
+            and actor.principal_type not in {"service", "runtime"}
+            and not (
+                service._is_privileged(actor, task)  # noqa: SLF001 - same domain
+                or service._is_participant(actor, task)  # noqa: SLF001 - same domain
+            )
+        ):
+            _audit(
+                session,
+                actor=actor,
+                action="task.company_scope.denied",
+                task=task,
+                details={
+                    "operation": "recover_expired_leases",
+                    "reason_code": "task_unauthorized_actor",
                 },
             )
             continue
@@ -1209,15 +1240,10 @@ def _recovery_writer(
     the expired one.  The old worker's token is therefore stale immediately.
     """
     resolved = actor if actor is not None else _service_principal(task)
-    if (
+    if resolved.is_active and (
         resolved.principal_type in {"service", "runtime"}
-        or (
-            resolved.is_active
-            and (
-                service._is_privileged(resolved, task)  # noqa: SLF001 - same domain
-                or service._is_participant(resolved, task)  # noqa: SLF001 - same domain
-            )
-        )
+        or service._is_privileged(resolved, task)  # noqa: SLF001 - same domain
+        or service._is_participant(resolved, task)  # noqa: SLF001 - same domain
     ):
         resolved = _service_principal(task)
     if (
@@ -1344,15 +1370,10 @@ def escalate_overdue_tasks(
             resolved_actor = (
                 actor if actor is not None else _service_principal(task)
             )
-            if (
+            if resolved_actor.is_active and (
                 resolved_actor.principal_type in {"service", "runtime"}
-                or (
-                    resolved_actor.is_active
-                    and (
-                        service._is_privileged(resolved_actor, task)  # noqa: SLF001 - same domain
-                        or service._is_participant(resolved_actor, task)  # noqa: SLF001 - same domain
-                    )
-                )
+                or service._is_privileged(resolved_actor, task)  # noqa: SLF001 - same domain
+                or service._is_participant(resolved_actor, task)  # noqa: SLF001 - same domain
             ):
                 escalation_actor = _service_principal(task)
             else:
@@ -1446,6 +1467,7 @@ def escalate_overdue_tasks(
             elif task.state == "dispatched":
                 if due_passed and dispatched_no_side_effect_evidence:
                     recovery_lease = None
+                    t34_failed = False
                     try:
                         if (
                             task.execution_mode in {"managed_execution", "governed_resource_access"}
@@ -1481,9 +1503,12 @@ def escalate_overdue_tasks(
                             now=timestamp,
                         )
                     except TaskError:
+                        t34_failed = True
+                    finally:
                         _release_recovery_lease(
                             session, recovery_lease, now=timestamp
                         )
+                    if t34_failed:
                         # A still-live managed lease means the submission window
                         # cannot be declared closed; escalate instead of
                         # silently doing nothing.
@@ -1503,7 +1528,6 @@ def escalate_overdue_tasks(
                             )
                         )
                         continue
-                    _release_recovery_lease(session, recovery_lease, now=timestamp)
                     results.append(
                         SlaEscalation(
                             task_id=task.task_id,
