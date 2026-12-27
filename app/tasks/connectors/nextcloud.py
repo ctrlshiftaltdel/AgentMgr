@@ -647,6 +647,7 @@ def prepare_read_call(
         "tool_name": tool_name,
         "capability": capability,
     }
+    session.flush()
     worker_id = "b2pep-" + uuid.uuid4().hex[:12]
     claim = worker.claim_specific_task(
         session,
@@ -2361,7 +2362,7 @@ async def execute_write_call(
                 www_authenticate=exc.www_authenticate,
                 timed_out=exc.code == "upstream_timeout",
                 upstream_version=upstream_version,
-                now=timestamp,
+                now=now,
             ),
             task_id=prepared.task_id,
             payload_hash=plan.payload_hash,
@@ -2380,7 +2381,7 @@ async def execute_write_call(
                 www_authenticate=None,
                 timed_out=False,
                 upstream_version=upstream_version,
-                now=timestamp,
+                now=now,
             ),
             task_id=prepared.task_id,
             payload_hash=plan.payload_hash,
@@ -2395,7 +2396,7 @@ async def execute_write_call(
             outcome=outcome,
             upstream_version=upstream_version,
             base_url=base_url,
-            now=timestamp,
+            now=now or datetime.now(UTC),
         )
     return WriteCallOutcome(
         kind="terminal",
@@ -2407,7 +2408,7 @@ async def execute_write_call(
             arguments=plan.arguments,
             outcome=outcome,
             upstream_version=upstream_version,
-            now=timestamp,
+            now=now,
         ),
         task_id=prepared.task_id,
         payload_hash=plan.payload_hash,

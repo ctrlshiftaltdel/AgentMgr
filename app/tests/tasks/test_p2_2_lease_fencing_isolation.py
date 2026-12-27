@@ -1624,3 +1624,490 @@ def test_0021_backfills_preexisting_online_b2_and_hub_rows(
     finally:
         reset_task_state(engine)
         command.upgrade(config, "head")
+
+
+# ---------------------------------------------------------------------------
+# 7. Round-2 adversarial review regression tests
+#    (H-1 unrelated ServiceIdentity escalate_task, H-2 post-network clock
+#     resampling in execute_write_call, H-3 non-Hub populate_existing,
+#     H-4 expired-lease poison pill & halt_tasks_for_revoked_token queued lease,
+#     M-1 escalate_overdue_tasks on requeued/leased online queued tasks,
+#     L-1 exact expiry boundary in release_lease, L-2 whitespace worker_id)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_h1_unrelated_service_identity_cannot_escalate_unleased_managed_task(
+    session: Session, world: TaskWorld
+) -> None:
+    from app.governance.principal import resolve_service_principal
+    from app.tests.governance.helpers import make_service_identity
+    from app.tests.tasks.helpers import submit_managed
+
+    task = submit_managed(session, world, key="idem_p2_2_r2_h1_unleased")
+    session.commit()
+    assert task.state == "queued"
+
+    unrelated_identity = make_service_identity(session, owner=world.org.admin)
+    unrelated = resolve_service_principal(session, unrelated_identity.id)
+
+    with pytest.raises(TaskError) as exc:
+        task_service.escalate_task(
+            session,
+            task_id=task.task_id,
+            actor=unrelated,
+            reason_code="scope_escape",
+        )
+    assert exc.value.reason_code == "task_unauthorized_actor"
+    assert exc.value.context.get("reason") == "service_boundary_mismatch"
+    session.refresh(task)
+    assert task.state == "queued"
+    grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == task.grant_id)
+    )
+    assert grant is not None and grant.status == "active"
+
+
+def test_r2_h2_execute_write_call_resamples_post_network_clock(
+    engine: Engine,
+    session: Session,
+    world: TaskWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+
+    from app.governance.nextcloud_policy import publish_initial_policy
+    from app.identity.models import EmployeeChannelBinding
+    from app.integrations.nextcloud import ToolCallOutcome
+    from app.tasks.connectors.nextcloud import B2ConnectorConfig, execute_write_call
+    from app.tests.catalog_helpers import publish_catalog_capabilities
+
+    monkeypatch.setenv("AJAIMGR_IDENTITY_HASH_SALT", "synthetic-r2-h2-salt-0001")
+    admin = resolve_employee_principal(session, employee_id=world.org.admin.id)
+    publish_initial_policy(session, admin, version="1.0.0")
+    publish_catalog_capabilities(
+        session,
+        company_id=world.org.company.id,
+        approver_employee_id=world.org.admin.id,
+        capabilities=("nextcloud.files.create@1.4.0",),
+    )
+    session.add(
+        EmployeeChannelBinding(
+            employee_id=world.org.employee.id,
+            channel_type="nextcloud",
+            external_user_id="synthetic-r2-h2-uid",
+            verified_at=datetime.now(UTC),
+            status="active",
+        )
+    )
+    session.commit()
+
+    requester = resolve_employee_principal(session, employee_id=world.org.employee.id)
+    config = B2ConnectorConfig()
+    args = {"path": "/synthetic-r2-h2-dir", "confirm": True}
+
+    async def _never_called() -> ToolCallOutcome:
+        raise AssertionError("forward must not run while awaiting confirmation")
+
+    gate_outcome = asyncio.run(
+        execute_write_call(
+            actor=requester,
+            capability="nextcloud.files.create@1.4.0",
+            tool_name="files_mkdir",
+            arguments=args,
+            config=config,
+            forward=_never_called,
+            session_factory=lambda: Session(engine),
+        )
+    )
+    assert gate_outcome.kind == "gate"
+    assert gate_outcome.gate is not None
+    assert gate_outcome.gate.confirmation_id is not None
+
+    with Session(engine) as s_confirm:
+        actor_c = resolve_employee_principal(
+            s_confirm, employee_id=world.org.employee.id
+        )
+        task_service.confirm_task(
+            s_confirm,
+            task_id=gate_outcome.task_id,
+            actor=actor_c,
+            confirmation_id=gate_outcome.gate.confirmation_id,
+            channel="web",
+        )
+        s_confirm.commit()
+
+    async def _slow_forward() -> ToolCallOutcome:
+        with Session(engine) as s_exp:
+            lease = s_exp.scalar(
+                select(TaskLease)
+                .where(
+                    TaskLease.task_id == gate_outcome.task_id,
+                    TaskLease.released_at.is_(None),
+                )
+                .order_by(TaskLease.id.desc())
+                .limit(1)
+            )
+            assert lease is not None
+            # Set expiry strictly AFTER pre-network acquired_at so reusing a
+            # stale pre-network timestamp would mistakenly pass, while
+            # re-sampling datetime.now(UTC) after sleep detects expiry.
+            lease.lease_expires_at = lease.acquired_at + timedelta(milliseconds=10)
+            s_exp.commit()
+        await asyncio.sleep(0.03)
+        return ToolCallOutcome(
+            is_error=False,
+            content=({"type": "text", "text": "synthetic ok"},),
+            structured_content=None,
+        )
+
+    with pytest.raises(TaskError) as exc:
+        asyncio.run(
+            execute_write_call(
+                actor=requester,
+                capability="nextcloud.files.create@1.4.0",
+                tool_name="files_mkdir",
+                arguments=args,
+                config=config,
+                forward=_slow_forward,
+                session_factory=lambda: Session(engine),
+                now=None,
+            )
+        )
+    assert exc.value.reason_code == "task_lease_expired"
+
+
+def test_r2_h3_claim_specific_task_refreshes_stale_non_hub_session(
+    engine: Engine, session: Session, world: TaskWorld
+) -> None:
+    task = _submit_online_task(
+        session, world, key="idem_p2_2_r2_h3_non_hub", auth_source=None
+    )
+    session.commit()
+
+    with (
+        Session(engine, expire_on_commit=False) as s1,
+        Session(engine, expire_on_commit=False) as s2,
+    ):
+        cached = s1.scalar(select(Task).where(Task.task_id == task.task_id))
+        assert cached is not None and cached.state == "queued"
+        s1.commit()
+
+        # s2 completes and releases the lease so no active lease remains.
+        claim2 = worker.claim_specific_task(
+            s2, task_id=task.task_id, worker_id="r2-h3-w2"
+        )
+        tok2 = claim2.lease.fencing_token
+        exec2 = resolve_employee_principal(s2, employee_id=world.org.employee.id)
+        own2 = resolve_employee_principal(s2, employee_id=world.org.manager.id)
+        task_service.start_attempt(
+            s2,
+            task_id=task.task_id,
+            actor=exec2,
+            worker_id="r2-h3-w2",
+            fencing_token=tok2,
+            execution_ref="exec_r2_h3_done",
+        )
+        task_service.mark_running(
+            s2,
+            task_id=task.task_id,
+            actor=exec2,
+            worker_id="r2-h3-w2",
+            fencing_token=tok2,
+            evidence_ref="evidence:r2_h3_start",
+        )
+        task_service.record_attempt_result(
+            s2,
+            task_id=task.task_id,
+            actor=exec2,
+            outcome="completed",
+            worker_id="r2-h3-w2",
+            fencing_token=tok2,
+            result_ref="result_r2_h3_done",
+            evidence_refs=(EVIDENCE_REF,),
+        )
+        task_service.complete_task(
+            s2,
+            task_id=task.task_id,
+            actor=own2,
+            result_ref="result_r2_h3_done",
+            evidence_refs=(EVIDENCE_REF,),
+            evidence=_passing_evidence(),
+            worker_id="r2-h3-w2",
+            fencing_token=tok2,
+        )
+        worker.release_lease(
+            s2, task_id=task.task_id, worker_id="r2-h3-w2", fencing_token=tok2
+        )
+        s2.commit()
+
+        # s1 still has cached state="queued"; populate_existing=True must refresh it.
+        with pytest.raises(TaskError) as exc:
+            worker.claim_specific_task(
+                s1, task_id=task.task_id, worker_id="r2-h3-stale-w1"
+            )
+        assert exc.value.reason_code == "task_invalid_transition"
+        s1.rollback()
+
+
+def test_r2_h4_claim_task_escalates_expired_lease_poison_pills_and_claims_healthy_task(
+    session: Session, world: TaskWorld
+) -> None:
+    from app.governance.principal import resolve_service_principal
+    from app.tests.governance.helpers import make_service_identity
+
+    dispatcher_id = make_service_identity(session, owner=world.org.admin)
+    dispatcher = resolve_service_principal(session, dispatcher_id.id)
+
+    issued = issue_token(
+        session,
+        principal=Principal(
+            employee_id=world.org.admin.id, company_id=world.org.company.id
+        ),
+        employee_id=world.org.employee.id,
+        scopes=("hub.read",),
+        ttl=3600,
+    )
+    auth_source = {
+        "source_kind": "hub_token",
+        "company_id": issued.company_id,
+        "employee_id": issued.employee_id,
+        "token_id": issued.token_id,
+        "audience": issued.audience,
+        "scopes": list(issued.scopes),
+        "expires_at": issued.expires_at,
+    }
+    task_revoked = submit_read(
+        session,
+        world,
+        key="idem_p2_2_r2_h4_revoked",
+        execution_mode="governed_resource_access",
+        priority="high",
+        goal=goal(summary="Poison pill revoked auth"),
+        auth_source=auth_source,
+    )
+    claim_rev = worker.claim_task(
+        session, worker_id="old-w-rev", actor=dispatcher
+    )
+    assert claim_rev is not None and claim_rev.task.task_id == task_revoked.task_id
+    _expire_lease(session, claim_rev.lease.id)
+    revoke_token(
+        session,
+        principal=Principal(
+            employee_id=world.org.admin.id, company_id=world.org.company.id
+        ),
+        token_id=issued.token_id,
+        reason="revoked_before_reclaim",
+    )
+
+    # Task B: queued with exhausted runtime budget and an expired unreleased lease.
+    task_budget = submit_read(
+        session,
+        world,
+        key="idem_p2_2_r2_h4_budget",
+        execution_mode="governed_resource_access",
+        priority="high",
+        goal=goal(summary="Poison pill budget exhausted"),
+    )
+    task_budget.max_runtime_seconds = 10
+    now = utcnow()
+    session.add(
+        TaskAttempt(
+            task_id=task_budget.task_id,
+            attempt_number=1,
+            idempotency_key="idem_r2_h4_att_1",
+            state="failed",
+            started_at=now - timedelta(seconds=120),
+            ended_at=now - timedelta(seconds=60),
+        )
+    )
+    expired_budget_lease = TaskLease(
+        task_id=task_budget.task_id,
+        worker_id="old-w-budget",
+        fencing_token=1,
+        acquired_at=now - timedelta(hours=2),
+        lease_expires_at=now - timedelta(hours=1),
+    )
+    session.add(expired_budget_lease)
+
+    # Task C: healthy lower-priority background task.
+    task_healthy = submit_read(
+        session,
+        world,
+        key="idem_p2_2_r2_h4_healthy",
+        execution_mode="governed_resource_access",
+        priority="low",
+        goal=goal(summary="Healthy background task"),
+    )
+    session.commit()
+
+    claimed = worker.claim_task(
+        session, worker_id="bg-healthy-w1", actor=dispatcher
+    )
+    session.commit()
+    assert claimed is not None
+    assert claimed.task.task_id == task_healthy.task_id
+    session.refresh(task_revoked)
+    session.refresh(task_budget)
+    session.refresh(claim_rev.lease)
+    session.refresh(expired_budget_lease)
+    assert task_revoked.state == "needs_human"
+    assert task_budget.state == "needs_human"
+    assert claim_rev.lease.released_at is not None
+    assert expired_budget_lease.released_at is not None
+
+
+def test_r2_h4_halt_revoked_token_halts_leased_queued_online_task(
+    session: Session, world: TaskWorld
+) -> None:
+    from app.tasks.auth_source import halt_tasks_for_revoked_token
+
+    issued = issue_token(
+        session,
+        principal=Principal(
+            employee_id=world.org.admin.id, company_id=world.org.company.id
+        ),
+        employee_id=world.org.employee.id,
+        scopes=("hub.read",),
+        ttl=3600,
+    )
+    auth_source = {
+        "source_kind": "hub_token",
+        "company_id": issued.company_id,
+        "employee_id": issued.employee_id,
+        "token_id": issued.token_id,
+        "audience": issued.audience,
+        "scopes": list(issued.scopes),
+        "expires_at": issued.expires_at,
+    }
+    task = _submit_online_task(
+        session,
+        world,
+        key="idem_p2_2_r2_h4_halt_queued",
+        auth_source=auth_source,
+    )
+    claim = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="online-queued-w1"
+    )
+    tok = claim.lease.fencing_token
+    session.commit()
+
+    revoke_token(
+        session,
+        principal=Principal(
+            employee_id=world.org.admin.id, company_id=world.org.company.id
+        ),
+        token_id=issued.token_id,
+        reason="manual_revoke",
+    )
+    admin_actor = resolve_employee_principal(session, employee_id=world.org.admin.id)
+    halted = halt_tasks_for_revoked_token(
+        session, token_id=issued.token_id, actor=admin_actor
+    )
+    session.commit()
+
+    assert task.task_id in halted
+    session.refresh(task)
+    session.refresh(claim.lease)
+    assert task.state == "needs_human"
+    assert claim.lease.released_at is not None
+
+    # Old worker's subsequent start_attempt fails closed.
+    with pytest.raises(TaskError):
+        task_service.start_attempt(
+            session,
+            task_id=task.task_id,
+            actor=world.actors.executor,
+            worker_id="online-queued-w1",
+            fencing_token=tok,
+            execution_ref="exec_after_halt",
+        )
+
+
+def test_r2_m1_escalate_overdue_tasks_handles_requeued_and_leased_online_tasks(
+    session: Session, world: TaskWorld
+) -> None:
+    from app.governance.principal import resolve_service_principal
+    from app.tests.governance.helpers import make_service_identity
+
+    dispatcher_id = make_service_identity(session, owner=world.org.admin)
+    dispatcher = resolve_service_principal(session, dispatcher_id.id)
+    past = utcnow() - timedelta(minutes=10)
+
+    # (a) Overdue queued online task with attempt >= 1 (requeued).
+    requeued = _submit_online_task(
+        session, world, key="idem_p2_2_r2_m1_requeued"
+    )
+    requeued.attempt = 1
+    requeued.due_at = past
+
+    # (b) Overdue queued online task with attempt == 0 holding an active lease.
+    leased_queued = _submit_online_task(
+        session, world, key="idem_p2_2_r2_m1_leased"
+    )
+    leased_queued.due_at = past
+    worker.claim_specific_task(
+        session, task_id=leased_queued.task_id, worker_id="online-overdue-w1"
+    )
+    session.commit()
+
+    escalations = worker.escalate_overdue_tasks(
+        session, actor=dispatcher, now=utcnow()
+    )
+    session.commit()
+
+    by_id = {item.task_id: item for item in escalations}
+    assert requeued.task_id in by_id
+    assert leased_queued.task_id in by_id
+    session.refresh(requeued)
+    session.refresh(leased_queued)
+    assert requeued.state == "needs_human"
+    assert leased_queued.state == "needs_human"
+
+
+def test_r2_l1_l2_release_lease_exact_expiry_boundary_and_whitespace_worker_id(
+    session: Session, world: TaskWorld
+) -> None:
+    task = _submit_online_task(session, world, key="idem_p2_2_r2_l1_l2")
+    session.commit()
+
+    # L-2: whitespace-only worker_id rejected across all worker entry points.
+    with pytest.raises(TaskError) as exc:
+        worker.claim_task(session, worker_id="   ", actor=world.actors.executor)
+    assert exc.value.reason_code == "required_input_missing"
+
+    with pytest.raises(TaskError) as exc:
+        worker.claim_specific_task(
+            session, task_id=task.task_id, worker_id=" \t\n "
+        )
+    assert exc.value.reason_code == "required_input_missing"
+
+    with pytest.raises(TaskError) as exc:
+        worker.renew_lease(
+            session, task_id=task.task_id, worker_id="   ", fencing_token=1
+        )
+    assert exc.value.reason_code == "required_input_missing"
+
+    with pytest.raises(TaskError) as exc:
+        worker.release_lease(
+            session, task_id=task.task_id, worker_id="   ", fencing_token=1
+        )
+    assert exc.value.reason_code == "required_input_missing"
+
+    # L-1: lease released at exact expiry boundary (released_at == lease_expires_at)
+    # is NOT treated as a clean idempotent release.
+    claim = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="w-boundary-1"
+    )
+    claim.lease.released_at = claim.lease.lease_expires_at
+    session.commit()
+
+    with pytest.raises(TaskError) as exc:
+        worker.release_lease(
+            session,
+            task_id=task.task_id,
+            worker_id="w-boundary-1",
+            fencing_token=claim.lease.fencing_token,
+        )
+    assert exc.value.reason_code == "task_lease_not_held"
+

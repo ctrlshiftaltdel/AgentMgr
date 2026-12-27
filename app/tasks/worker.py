@@ -186,7 +186,7 @@ def claim_task(
     only ever leases work it can execute.  ``None`` keeps the unfiltered scan
     used by the generic worker pool.
     """
-    if not worker_id:
+    if not isinstance(worker_id, str) or not worker_id.strip():
         raise TaskError(
             "required_input_missing",
             "worker_id is required",
@@ -384,10 +384,15 @@ def claim_task(
             except TaskError as exc:
                 auth_reason = str(exc.context.get("reason") or exc.reason_code)
                 if actor is not None:
+                    escalation_actor = (
+                        _service_principal(task)
+                        if actor.principal_type in {"service", "runtime"}
+                        else actor
+                    )
                     service.escalate_task(
                         session,
                         task_id=task.task_id,
-                        actor=actor,
+                        actor=escalation_actor,
                         reason_code="identity_unverified",
                         now=timestamp,
                     )
@@ -407,10 +412,15 @@ def claim_task(
             # that already spent it can never be dispatched, so claiming it
             # would only burn leases forever; hand it to a human instead.
             if actor is not None:
+                escalation_actor = (
+                    _service_principal(task)
+                    if actor.principal_type in {"service", "runtime"}
+                    else actor
+                )
                 service.escalate_task(
                     session,
                     task_id=task.task_id,
-                    actor=actor,
+                    actor=escalation_actor,
                     reason_code="budget_exceeded",
                     now=timestamp,
                 )
@@ -510,7 +520,7 @@ def claim_specific_task(
     * the accountable owner's live account status and the task's
       ``execution_mode`` are re-checked (no escalation / mode upgrade).
     """
-    if not worker_id:
+    if not isinstance(worker_id, str) or not worker_id.strip():
         raise TaskError(
             "required_input_missing",
             "worker_id is required",
@@ -522,12 +532,12 @@ def claim_specific_task(
         if peeked_auth is not None
         else None
     )
-    task_stmt = select(Task).where(Task.task_id == task_id).with_for_update()
-    if peeked_auth is not None:
-        # Refresh only Hub-bound tasks; non-Hub callers (e.g. B2) may hold
-        # unflushed metadata on task.result such as governed_bypass_possible.
-        task_stmt = task_stmt.execution_options(populate_existing=True)
-    task = session.scalar(task_stmt)
+    task = session.scalar(
+        select(Task)
+        .where(Task.task_id == task_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     timestamp = now or _utcnow()
     if task is None:
         raise TaskNotFound(task_id)
@@ -651,7 +661,7 @@ def claim_specific_task(
 def _validate_lease_holder_args(
     *, task_id: str, worker_id: str, fencing_token: int
 ) -> None:
-    if not worker_id:
+    if not isinstance(worker_id, str) or not worker_id.strip():
         raise TaskError(
             "required_input_missing",
             "worker_id is required",
@@ -814,7 +824,7 @@ def release_lease(
             latest.fencing_token == fencing_token
             and latest.worker_id == worker_id
             and latest.released_at is not None
-            and _to_utc(latest.released_at) <= _to_utc(latest.lease_expires_at)
+            and _to_utc(latest.released_at) < _to_utc(latest.lease_expires_at)
         ):
             return
         raise TaskError(
@@ -1322,20 +1332,32 @@ def escalate_overdue_tasks(
             resolved_actor = (
                 actor if actor is not None else _service_principal(task)
             )
+            escalation_actor = (
+                _service_principal(task)
+                if resolved_actor.principal_type in {"service", "runtime"}
+                else resolved_actor
+            )
             if task.state == "queued":
                 if due_passed:
-                    if task.execution_mode == "managed_execution":
-                        # I3: a managed submission fact may only be written by
-                        # the execution producer holding the current lease; a
-                        # queued task has no lease and
-                        # ``acquire_recovery_lease`` deliberately refuses
-                        # ``queued`` rows.  Do not swallow the deadline: hand
-                        # the task to a human through the lease-free T26 edge
-                        # instead of leaving it silently queued.
+                    if (
+                        task.execution_mode == "managed_execution"
+                        or (
+                            (
+                                task.execution_mode == "governed_resource_access"
+                                or task.dispatch_mode == "online"
+                            )
+                            and task.attempt >= 1
+                        )
+                    ):
+                        # I3 / P2-2: a managed submission fact or requeued
+                        # online/governed task cannot write T27 without a
+                        # producer lease, and ``acquire_recovery_lease``
+                        # deliberately refuses ``queued`` rows.  Do not swallow
+                        # the deadline: hand the task to a human through T26.
                         service.escalate_task(
                             session,
                             task_id=task.task_id,
-                            actor=resolved_actor,
+                            actor=escalation_actor,
                             reason_code="task_deadline_exceeded",
                             evidence_refs=["evidence:sla_deadline_exceeded"],
                             now=timestamp,
@@ -1349,21 +1371,37 @@ def escalate_overdue_tasks(
                             )
                         )
                     else:
-                        service.record_dispatch_failure(
-                            session,
-                            task_id=task.task_id,
-                            actor=resolved_actor,
-                            outcome="deadline_exceeded",
-                            evidence_refs=["evidence:sla_deadline_exceeded"],
-                            reason="task_deadline_exceeded",
-                            now=timestamp,
-                        )
+                        try:
+                            service.record_dispatch_failure(
+                                session,
+                                task_id=task.task_id,
+                                actor=resolved_actor,
+                                outcome="deadline_exceeded",
+                                evidence_refs=["evidence:sla_deadline_exceeded"],
+                                reason="task_deadline_exceeded",
+                                now=timestamp,
+                            )
+                        except TaskError as exc:
+                            if exc.reason_code not in {
+                                "task_lease_not_held",
+                                "task_lease_expired",
+                                "task_fencing_token_stale",
+                            }:
+                                raise
+                            service.escalate_task(
+                                session,
+                                task_id=task.task_id,
+                                actor=escalation_actor,
+                                reason_code="task_deadline_exceeded",
+                                evidence_refs=["evidence:sla_deadline_exceeded"],
+                                now=timestamp,
+                            )
                         results.append(
                             SlaEscalation(
                                 task_id=task.task_id,
                                 # Honest label: T27 closes a never-dispatched task as
-                                # ``timed_out``; a requeued (attempt >= 1) task has no
-                                # attempt=0 edge and escalates to ``needs_human``.
+                                # ``timed_out``; a requeued (attempt >= 1) or leased
+                                # task escalates to ``needs_human``.
                                 action=task.state,
                                 state=task.state,
                                 reason_code="task_deadline_exceeded",
@@ -1373,7 +1411,7 @@ def escalate_overdue_tasks(
                     service.escalate_task(
                         session,
                         task_id=task.task_id,
-                        actor=resolved_actor,
+                        actor=escalation_actor,
                         reason_code="response_deadline_exceeded",
                         now=timestamp,
                     )
@@ -1432,7 +1470,7 @@ def escalate_overdue_tasks(
                         service.escalate_task(
                             session,
                             task_id=task.task_id,
-                            actor=resolved_actor,
+                            actor=escalation_actor,
                             reason_code="dispatch_acceptance_unreconciled",
                             now=timestamp,
                         )
@@ -1458,7 +1496,7 @@ def escalate_overdue_tasks(
                     service.escalate_task(
                         session,
                         task_id=task.task_id,
-                        actor=resolved_actor,
+                        actor=escalation_actor,
                         reason_code="dispatch_acceptance_unreconciled",
                         now=timestamp,
                     )
@@ -1474,7 +1512,7 @@ def escalate_overdue_tasks(
                 service.escalate_task(
                     session,
                     task_id=task.task_id,
-                    actor=resolved_actor,
+                    actor=escalation_actor,
                     reason_code="execution_deadline_exceeded",
                     now=timestamp,
                 )

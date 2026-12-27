@@ -57,6 +57,7 @@ from app.tasks._service.core import (
     _revoke_unbound_grant,
     _rfc3339,
     _run_transition,
+    _to_utc,
     _utcnow,
 )
 from app.tasks._service.evaluation import _apply_decision
@@ -85,7 +86,7 @@ def escalate_task(
         session,
         actor,
         task,
-        allow_managed_service=True,
+        allow_managed_service=(worker_id is not None or fencing_token is not None),
         operation="escalate_task",
     )
     if worker_id is not None or fencing_token is not None:
@@ -113,17 +114,23 @@ def escalate_task(
                 require_lease=True,
             )
         elif task.state == "queued":
-            active_lease_id = session.scalar(
-                select(TaskLease.id)
-                .where(
-                    TaskLease.task_id == task.task_id,
-                    TaskLease.released_at.is_(None),
+            unreleased_leases = list(
+                session.scalars(
+                    select(TaskLease)
+                    .where(
+                        TaskLease.task_id == task.task_id,
+                        TaskLease.released_at.is_(None),
+                    )
+                    .order_by(TaskLease.id.desc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
-                .limit(1)
-                .with_for_update()
-                .execution_options(populate_existing=True)
             )
-            if active_lease_id is not None:
+            now_utc = _to_utc(timestamp)
+            if any(
+                _to_utc(lease.lease_expires_at) > now_utc  # type: ignore[operator]
+                for lease in unreleased_leases
+            ):
                 _assert_execution_lease(
                     session,
                     task,
@@ -133,6 +140,10 @@ def escalate_task(
                     now=timestamp,
                     require_lease=True,
                 )
+            for expired_lease in unreleased_leases:
+                expired_lease.released_at = timestamp
+            if unreleased_leases:
+                session.flush()
     if is_terminal(task.state) or task.state not in _ESCALATABLE_STATES:
         raise TaskError(
             "task_invalid_transition",
@@ -402,7 +413,10 @@ def dispatch_deadline_exceeded(
       that holds the *current* lease and fencing token (or a privileged
       recovery writer that acquired a fresh one) may declare the submission
       window closed without acceptance -- a stale worker is refused;
-    * **Advisory/Governed** execution is client/PEP-driven and has no worker
+    * **Governed Resource Access / Online** execution shares ``TaskLease`` and
+      monotonic ``fencing_token`` enforcement via ``_assert_execution_lease``
+      and additionally requires explicit ``no_side_effects_evidence``;
+    * **Advisory** background execution is client-driven without a worker
       lease, so the bound execution producer (or service/runtime) must supply
       explicit ``no_side_effects_evidence``.
     """
