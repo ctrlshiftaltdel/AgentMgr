@@ -2607,5 +2607,5 @@ def test_r4_m1_recover_expired_leases_rejects_unauthorized_or_disabled_before_mu
     recovered = worker.recover_expired_leases(session, actor=world.actors.owner)
     session.commit()
     by_id = {item.task_id: item for item in recovered}
-    assert by_id[t_q.task_id].action == "released_queued"
+    assert by_id[t_q.task_id].action == "released"
     assert by_id[t_run.task_id].action == "entered_unknown"
