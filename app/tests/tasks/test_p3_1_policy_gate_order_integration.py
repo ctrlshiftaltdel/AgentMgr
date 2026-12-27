@@ -131,6 +131,7 @@ def _advance_v2_task_to_queued(
         session,
         world,
         key=key,
+        goal=goal(summary=f"P3-1 gated task {key}"),
         policy_set_id=v2_policy.policy_set_id,
         policy_version=v2_policy.version,
         execution_mode="governed_resource_access",
@@ -183,6 +184,7 @@ def test_policy_v1_and_v2_coexistence_rollback_and_fail_closed(
         session,
         world,
         key="idem_p3_1_v1_order",
+        goal=goal(summary="P3-1 v1 confirm-then-approve task"),
         policy_set_id=world.policy.policy_set_id,
         policy_version=world.policy.version,
         now=ts,
@@ -218,6 +220,7 @@ def test_policy_v1_and_v2_coexistence_rollback_and_fail_closed(
         session,
         world,
         key="idem_p3_1_v2_order",
+        goal=goal(summary="P3-1 v2 approve-then-confirm task"),
         policy_set_id=v2_pol.policy_set_id,
         policy_version=v2_pol.version,
         now=ts + timedelta(seconds=3),
@@ -258,6 +261,7 @@ def test_policy_v1_and_v2_coexistence_rollback_and_fail_closed(
         session,
         world,
         key="idem_p3_1_after_rollback",
+        goal=goal(summary="P3-1 post-rollback v1 task"),
         policy_set_id=world.policy.policy_set_id,
         now=ts + timedelta(seconds=6),
     )
@@ -321,7 +325,7 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
         now=ts,
         evidence_verifier=verifier,
     )
-    assert decision.decision == "deny"
+    assert decision.decision_type == "deny"
     assert "confirmation_missing" in decision.reason_codes
 
     # Grant layer defense-in-depth: even if a decision exists, issue_grant MUST
@@ -350,7 +354,7 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
         now=ts,
         evidence_verifier=verifier,
     )
-    assert allowed_decision.decision == "allow"
+    assert allowed_decision.decision_type == "allow"
 
     # Mutate stored decision's confirmation_ref back to pre-approval timestamp
     # to test issue_grant defense-in-depth.
@@ -420,6 +424,7 @@ def test_approval_revocation_blocks_awaiting_confirmation_and_queued(
         session,
         world,
         key="idem_p3_1_revoke_in_wait_conf",
+        goal=goal(summary="P3-1 revoke in awaiting_confirmation"),
         policy_set_id=v2_pol.policy_set_id,
         policy_version=v2_pol.version,
         now=ts,
@@ -438,6 +443,7 @@ def test_approval_revocation_blocks_awaiting_confirmation_and_queued(
         session,
         task_id=t_wait.task_id,
         actor=world.actors.approver,
+        reason_code="approval_revoked",
         now=ts + timedelta(seconds=2),
     )
     session.flush()
@@ -475,6 +481,7 @@ def test_approval_revocation_blocks_awaiting_confirmation_and_queued(
         session,
         task_id=t_q.task_id,
         actor=world.actors.approver,
+        reason_code="approval_revoked",
         now=ts + timedelta(seconds=14),
     )
     session.flush()
@@ -506,6 +513,7 @@ def test_natural_expiration_resign_vs_t16_active_rejection_and_concurrent_resign
         session,
         world,
         key="idem_p3_1_v1_exp_t16",
+        goal=goal(summary="P3-1 v1 natural expiration T16"),
         policy_set_id=world.policy.policy_set_id,
         policy_version=world.policy.version,
         now=ts,
@@ -529,6 +537,7 @@ def test_natural_expiration_resign_vs_t16_active_rejection_and_concurrent_resign
         session,
         world,
         key="idem_p3_1_v2_active_reject",
+        goal=goal(summary="P3-1 v2 active rejection T16"),
         policy_set_id=v2_pol.policy_set_id,
         policy_version=v2_pol.version,
         now=ts,
@@ -562,6 +571,7 @@ def test_natural_expiration_resign_vs_t16_active_rejection_and_concurrent_resign
         session,
         world,
         key="idem_p3_1_v2_natural_exp_resign",
+        goal=goal(summary="P3-1 v2 natural expiration safe re-sign"),
         policy_set_id=v2_pol.policy_set_id,
         policy_version=v2_pol.version,
         due_at=due_at,
@@ -706,6 +716,7 @@ def test_natural_expiration_resign_vs_t16_active_rejection_and_concurrent_resign
         session,
         world,
         key="idem_p3_1_v2_appr_expired",
+        goal=goal(summary="P3-1 v2 expired approval blocks re-sign"),
         policy_set_id=v2_pol.policy_set_id,
         policy_version=v2_pol.version,
         now=ts,
@@ -772,7 +783,7 @@ def test_queued_confirmation_expiration_t74_race_with_claim_and_committed_intent
         )
     assert claim_exp_exc.value.reason_code in {
         "task_confirmation_expired",
-        "task_lease_held_by_other",
+        "task_lease_active",
     }
     session.rollback()
 
@@ -1229,73 +1240,76 @@ def test_0023_upgrade_downgrade_upgrade_round_trip_and_role_separation(
             )
             s.commit()
 
+            seeded_task_id = task.task_id
+            seeded_actor_id = req.principal_id
+
             # Reject unknown event_type via CHECK constraint.
             with pytest.raises(IntegrityError):
                 s.add(
                     TaskEvent(
                         event_id="evt_p3_1_invalid_01",
-                        task_id=task.task_id,
+                        task_id=seeded_task_id,
                         sequence=999,
                         event_type="confirmation.unknown_bogus",
                         from_state="queued",
                         to_state="awaiting_confirmation",
-                        actor_principal_id=req.principal_id,
+                        actor_principal_id=seeded_actor_id,
                         payload={},
                     )
                 )
                 s.flush()
             s.rollback()
 
-            # Verify DDL vs runtime role separation (non-owner runtime role can
-            # INSERT confirmation.reissue_required but cannot ALTER task_events).
-            with engine.begin() as conn:
-                conn.execute(
-                    text(
-                        f"DO $$ BEGIN "
-                        f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{runtime_role}') THEN "
-                        f"CREATE ROLE {runtime_role} NOLOGIN; "
-                        f"END IF; END $$;"
-                    )
+        # Verify DDL vs runtime role separation (non-owner runtime role can
+        # INSERT confirmation.reissue_required but cannot ALTER task_events).
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    f"DO $$ BEGIN "
+                    f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{runtime_role}') THEN "
+                    f"CREATE ROLE {runtime_role} NOLOGIN; "
+                    f"END IF; END $$;"
                 )
-                conn.execute(
-                    text(
-                        f"GRANT USAGE ON SCHEMA public TO {runtime_role}; "
-                        f"GRANT SELECT, INSERT ON public.task_events TO {runtime_role}; "
-                        f"GRANT SELECT ON public.tasks TO {runtime_role}; "
-                        f"GRANT USAGE, SELECT ON SEQUENCE public.task_events_id_seq TO {runtime_role};"
-                    )
+            )
+            conn.execute(
+                text(
+                    f"GRANT USAGE ON SCHEMA public TO {runtime_role}; "
+                    f"GRANT SELECT, INSERT ON public.task_events TO {runtime_role}; "
+                    f"GRANT SELECT ON public.tasks TO {runtime_role}; "
+                    f"GRANT USAGE, SELECT ON SEQUENCE public.task_events_id_seq TO {runtime_role};"
                 )
+            )
 
-            with engine.begin() as conn:
-                conn.execute(text(f"SET LOCAL ROLE {runtime_role}"))
-                # Runtime role CANNOT run DDL on task_events.
-                with pytest.raises(ProgrammingError):
-                    conn.execute(text("SAVEPOINT sp_ddl"))
-                    try:
-                        conn.execute(
-                            text(
-                                "ALTER TABLE public.task_events "
-                                "DROP CONSTRAINT ck_task_events_event_type_allowed"
-                            )
+        with engine.begin() as conn:
+            conn.execute(text(f"SET LOCAL ROLE {runtime_role}"))
+            # Runtime role CANNOT run DDL on task_events.
+            with pytest.raises(ProgrammingError):
+                conn.execute(text("SAVEPOINT sp_ddl"))
+                try:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE public.task_events "
+                            "DROP CONSTRAINT ck_task_events_event_type_allowed"
                         )
-                    except ProgrammingError:
-                        conn.execute(text("ROLLBACK TO SAVEPOINT sp_ddl"))
-                        raise
-                # Runtime role CAN insert a valid confirmation.reissue_required row.
-                conn.execute(
-                    text(
-                        "INSERT INTO public.task_events "
-                        "(event_id, task_id, sequence, event_type, from_state, to_state, "
-                        "actor_principal_id, payload, created_at) "
-                        "VALUES (:eid, :tid, 998, 'confirmation.reissue_required', "
-                        "'queued', 'awaiting_confirmation', :actor, '{}'::jsonb, NOW())"
-                    ),
-                    {
-                        "eid": "evt_p3_1_reissue_role_ok",
-                        "tid": task.task_id,
-                        "actor": req.principal_id,
-                    },
-                )
+                    )
+                except ProgrammingError:
+                    conn.execute(text("ROLLBACK TO SAVEPOINT sp_ddl"))
+                    raise
+            # Runtime role CAN insert a valid confirmation.reissue_required row.
+            conn.execute(
+                text(
+                    "INSERT INTO public.task_events "
+                    "(event_id, task_id, sequence, event_type, from_state, to_state, "
+                    "actor_principal_id, payload, created_at) "
+                    "VALUES (:eid, :tid, 998, 'confirmation.reissue_required', "
+                    "'queued', 'awaiting_confirmation', :actor, '{}'::jsonb, NOW())"
+                ),
+                {
+                    "eid": "evt_p3_1_reissue_role_ok",
+                    "tid": seeded_task_id,
+                    "actor": seeded_actor_id,
+                },
+            )
 
         # Pre-adoption downgrade guard MUST refuse downgrade once a
         # confirmation.reissue_required row exists.
