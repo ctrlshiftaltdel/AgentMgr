@@ -46,11 +46,12 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
+from app.dispatch.catalog.models import DispatchService, DispatchServiceCompany
 from app.governance.principal import (
     resolve_employee_principal,
     system_recovery_principal,
 )
-from app.plans.service import create_business_operation, create_plan
+from app.plans.service import register_or_resolve_business_operation
 from app.tasks import service as task_service
 from app.tasks import worker
 from app.tasks.errors import TaskError
@@ -624,24 +625,28 @@ def test_consumed_confirmation_forbids_auto_requeue_and_supports_replacement_tas
 ) -> None:
     # Create a BusinessOperation so the replacement Task proves reuse of
     # original operation_key & operation_fingerprint + fresh gate execution.
-    plan = create_plan(
-        session,
-        company_id=world.org.company.id,
-        owner_principal_id=world.actors.owner.principal_id,
-        requester_principal_id=world.actors.requester.principal_id,
-        title="P2-3 Consumed Confirmation Plan",
-        now=utcnow(),
+    service_id = session.scalar(
+        select(DispatchService.id)
+        .join(
+            DispatchServiceCompany,
+            DispatchServiceCompany.service_id == DispatchService.id,
+        )
+        .where(DispatchServiceCompany.company_id == world.org.company.id)
+        .limit(1)
     )
+    assert service_id is not None
     business_content = {"invoice_id": "INV-P2-3-001", "amount": "120.00"}
-    op = create_business_operation(
+    op_res = register_or_resolve_business_operation(
         session,
         company_id=world.org.company.id,
-        plan_id=plan.id,
-        operation_key="op_p2_3_consumed_conf_001",
-        business_type="expense_submit",
-        canonical_content=business_content,
+        service_id=service_id,
+        business_domain="expense",
+        action="submit",
+        business_content=business_content,
+        explicit_operation_key="op_p2_3_consumed_conf_001",
         now=utcnow(),
     )
+    op = op_res.operation
     session.flush()
 
     old_task = submit_gated(
