@@ -3363,7 +3363,9 @@ def test_r6_m2_claim_task_locks_all_auth_sources_before_any_task_across_pages(
     world: TaskWorld,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from sqlalchemy import event
+    from sqlalchemy import event, text
+
+    monkeypatch.setattr(worker, "CLAIM_SCAN_LIMIT", 1)
 
     tok1 = issue_token(
         session,
@@ -3383,29 +3385,34 @@ def test_r6_m2_claim_task_locks_all_auth_sources_before_any_task_across_pages(
         scopes=("hub.read",),
         ttl=3600,
     )
+    tasks: list[Task] = []
     for idx, issued in enumerate((tok1, tok2), start=1):
-        submit_read(
-            session,
-            world,
-            key=f"idem_p2_2_r6_m2_page_{idx}",
-            execution_mode="governed_resource_access",
-            priority="normal",
-            goal=goal(summary=f"Background auth source task {idx}"),
-            auth_source={
-                "source_kind": "hub_token",
-                "company_id": issued.company_id,
-                "employee_id": issued.employee_id,
-                "token_id": issued.token_id,
-                "audience": issued.audience,
-                "scopes": list(issued.scopes),
-                "expires_at": issued.expires_at,
-            },
+        tasks.append(
+            submit_read(
+                session,
+                world,
+                key=f"idem_p2_2_r6_m2_page_{idx}",
+                execution_mode="governed_resource_access",
+                priority="normal",
+                goal=goal(summary=f"Background auth source task {idx}"),
+                auth_source={
+                    "source_kind": "hub_token",
+                    "company_id": issued.company_id,
+                    "employee_id": issued.employee_id,
+                    "token_id": issued.token_id,
+                    "audience": issued.audience,
+                    "scopes": list(issued.scopes),
+                    "expires_at": issued.expires_at,
+                },
+            )
         )
     session.commit()
 
     lock_events: list[str] = []
 
-    def _on_sql(_conn, _cursor, statement, _params, _ctx, _many) -> None:
+    def _on_sql(conn, _cursor, statement, _params, _ctx, _many) -> None:
+        if conn is not session.connection():
+            return
         upper = " ".join(statement.upper().split())
         if "FOR UPDATE" not in upper:
             return
@@ -3416,20 +3423,32 @@ def test_r6_m2_claim_task_locks_all_auth_sources_before_any_task_across_pages(
         elif "FROM TASK_LEASES" in upper:
             lock_events.append("task_lease")
 
-    event.listen(engine, "before_cursor_execute", _on_sql)
-    try:
-        claimed = worker.claim_task(
-            session,
-            worker_id="r6-m2-w1",
-            actor=world.actors.executor,
-            execution_mode="governed_resource_access",
-        )
-        session.commit()
-    finally:
-        event.remove(engine, "before_cursor_execute", _on_sql)
+    # Lock page 1's auth source (tok1) on a separate connection so page 1 is
+    # busy and claim_task must advance to page 2 while preserving strict
+    # AuthorizationSource -> Task -> TaskLease lock ordering.
+    with engine.connect() as locker_conn:
+        with locker_conn.begin():
+            locker_conn.execute(
+                text(
+                    "SELECT id FROM hub_tokens WHERE token_id = :tid FOR UPDATE"
+                ),
+                {"tid": tok1.token_id},
+            )
+            event.listen(engine, "before_cursor_execute", _on_sql)
+            try:
+                claimed = worker.claim_task(
+                    session,
+                    worker_id="r6-m2-w1",
+                    actor=world.actors.executor,
+                    execution_mode="governed_resource_access",
+                )
+                session.commit()
+            finally:
+                event.remove(engine, "before_cursor_execute", _on_sql)
 
     assert claimed is not None
-    # Strict 2-phase DAG: every auth_source lock occurs before any task lock.
+    assert claimed.task.task_id == tasks[1].task_id
+    # Strict 2-phase DAG across pages: every auth_source lock occurs before any task lock.
     assert lock_events.count("auth_source") >= 2
     assert "task" in lock_events
     last_auth_idx = max(
@@ -3439,6 +3458,64 @@ def test_r6_m2_claim_task_locks_all_auth_sources_before_any_task_across_pages(
     assert last_auth_idx < first_task_idx, (
         f"lock order violation: {lock_events!r}"
     )
+
+
+def test_r7_m1_claim_task_skips_inadmissible_leased_and_blocked_first_page(
+    session: Session,
+    world: TaskWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker, "CLAIM_SCAN_LIMIT", 1)
+
+    t_leased = submit_read(
+        session,
+        world,
+        key="idem_p2_2_r7_m1_leased",
+        execution_mode="advisory",
+        priority="normal",
+        goal=goal(summary="Page 1 actively leased task"),
+    )
+    t_blocked = submit_read(
+        session,
+        world,
+        key="idem_p2_2_r7_m1_blocked",
+        execution_mode="advisory",
+        priority="normal",
+        goal=goal(summary="Page 2 blocked task"),
+    )
+    t_eligible = submit_read(
+        session,
+        world,
+        key="idem_p2_2_r7_m1_eligible",
+        execution_mode="advisory",
+        priority="normal",
+        goal=goal(summary="Page 3 eligible task"),
+    )
+    task_service.add_dependency(
+        session,
+        task_id=t_blocked.task_id,
+        depends_on_task_id=t_leased.task_id,
+        actor=world.actors.owner,
+        type="blocks",
+    )
+    c1 = worker.claim_task(
+        session,
+        worker_id="r7-m1-holder",
+        actor=world.actors.executor,
+        execution_mode="advisory",
+    )
+    assert c1 is not None and c1.task.task_id == t_leased.task_id
+    session.commit()
+
+    c2 = worker.claim_task(
+        session,
+        worker_id="r7-m1-next",
+        actor=world.actors.executor,
+        execution_mode="advisory",
+    )
+    session.commit()
+    assert c2 is not None
+    assert c2.task.task_id == t_eligible.task_id
 
 
 def test_r6_m3_expired_cancel_requested_online_task_recovers_into_unknown_under_higher_token(

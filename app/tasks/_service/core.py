@@ -619,10 +619,14 @@ def _assert_execution_lease(
       pre-execution cancellation/timeout (``attempt == 0`` in
       ``queued``/``cancel_requested``) when no unreleased lease exists.
     * Legacy background ``advisory`` callers omitting ``worker_id`` and
-      ``fencing_token`` are only tolerated while no lease exists or a single
-      generation-1 lease is still live and unexpired; once a lease expires, is
-      released, or is superseded by a higher fencing token, omission fails
-      closed.
+      ``fencing_token`` are only tolerated while no lease exists, while a
+      single generation-1 lease is still live and unexpired, or when the latest
+      lease was cleanly released before expiry
+      (``released_at < lease_expires_at``) and the task is in ``queued``
+      (requeued) or ``verifying`` (independent verifier, including
+      ``managed_execution`` when ``require_managed_lease=False``).  Once a
+      lease expires, is released in an active execution state, or is superseded
+      by a higher fencing token (``fencing_token > 1``), omission fails closed.
     """
     if require_lease or worker_id is not None or fencing_token is not None:
         if require_managed_lease and task.execution_mode == "managed_execution":

@@ -20,8 +20,8 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
-from sqlalchemy import DateTime, and_, cast, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import DateTime, and_, cast, exists, func, or_, select
+from sqlalchemy.orm import Session, aliased
 
 from app.audit.service import record_event
 from app.db.models.organization import Employee
@@ -35,7 +35,13 @@ from app.governance.principal import (
 from app.tasks import priority as scheduling
 from app.tasks import service
 from app.tasks.errors import TaskError, TaskNotFound, TaskStateConflict
-from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskAttempt, TaskLease
+from app.tasks.models import (
+    TASK_TERMINAL_STATES,
+    Task,
+    TaskAttempt,
+    TaskDependency,
+    TaskLease,
+)
 from app.tasks.service import DEFAULT_LEASE_SECONDS
 from app.workflow.service import enqueue_event
 
@@ -255,6 +261,28 @@ def claim_task(
     # strict lock DAG without starvation.
     target_count = max(1, CLAIM_SCAN_LIMIT)
     max_rounds = max(64, target_count)
+    scan_timestamp = _to_utc(now) if now is not None else _utcnow()
+    blocker_task = aliased(Task)
+    has_live_lease = exists(
+        select(1).where(
+            TaskLease.task_id == Task.task_id,
+            TaskLease.released_at.is_(None),
+            TaskLease.lease_expires_at > scan_timestamp,
+        )
+    )
+    has_unsatisfied_blocker = exists(
+        select(1)
+        .select_from(TaskDependency)
+        .join(
+            blocker_task,
+            blocker_task.task_id == TaskDependency.depends_on_task_id,
+        )
+        .where(
+            TaskDependency.task_id == Task.task_id,
+            TaskDependency.type == "blocks",
+            blocker_task.state != "succeeded",
+        )
+    )
     cursor: tuple[datetime, int] | None = None
     seen_peeked_ids: set[int] = set()
     peeked_sources: dict[int, dict[str, Any] | None] = {}
@@ -264,7 +292,9 @@ def claim_task(
     for _round in range(max_rounds):
         with session.no_autoflush:
             peek_stmt = select(Task.id, Task.created_at, Task.result).where(
-                *candidate_query._where_criteria
+                *candidate_query._where_criteria,
+                ~has_live_lease,
+                ~has_unsatisfied_blocker,
             )
             if cursor is not None:
                 cursor_created_at, cursor_id = cursor
