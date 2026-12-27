@@ -43,8 +43,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 
-from app.governance.errors import GrantError
-from app.governance.grants import consume_grant, issue_grant
+from app.governance.errors import GovernanceError
+from app.governance.grants import _consume_grant, issue_grant
 from app.governance.models import (
     ExecutionGrant,
     GovernanceDecisionRecord,
@@ -360,40 +360,46 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
         )
     )
     assert rec is not None
-    with pytest.raises(GrantError) as issue_exc:
+    with pytest.raises(GovernanceError) as issue_exc:
         issue_grant(
             session,
             decision_id=rec.decision_id,
             principal=world.actors.executor,
+            tool_contract_version="1.0.0",
             confirmation_ref=old_conf,
             approval_ref=later_appr,
             now=ts,
-            evidence_verifier=verifier,
         )
     assert issue_exc.value.reason_code == "confirmation_missing"
 
-    # Issue a valid grant with fresh_conf, then verify consume_grant also blocks old_conf.
+    # Issue a valid grant with fresh_conf, then tamper its confirmation_ref
+    # back to pre-approval timestamp to verify _consume_grant defense-in-depth.
     grant = issue_grant(
         session,
         decision_id=rec.decision_id,
         principal=world.actors.executor,
+        tool_contract_version="1.0.0",
         confirmation_ref=fresh_conf,
         approval_ref=later_appr,
         now=ts,
-        evidence_verifier=verifier,
     )
-    with pytest.raises(GrantError) as consume_exc:
-        consume_grant(
+    grant.confirmation_ref = dict(old_conf)
+    session.flush()
+    with pytest.raises(GovernanceError) as consume_exc:
+        _consume_grant(
             session,
             grant_id=grant.grant_id,
             principal=world.actors.executor,
+            task_id=grant.task_id,
+            task_revision=grant.task_revision,
+            task_idempotency_key=grant.task_idempotency_key,
             capability=GATED_CAPABILITY,
             call_id="call_p3_1_anti_conf_1",
+            resource_scope=scope(),
+            tool_contract_version="1.0.0",
             payload_hash=p_hash,
-            confirmation_ref=old_conf,
-            approval_ref=later_appr,
-            now=ts,
             evidence_verifier=verifier,
+            now=ts,
         )
     assert consume_exc.value.reason_code == "confirmation_missing"
 
