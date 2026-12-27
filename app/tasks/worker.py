@@ -1212,7 +1212,7 @@ def _recovery_writer(
     if (
         resolved.principal_type in {"service", "runtime"}
         or (
-            resolved.status == "active"
+            resolved.is_active
             and (
                 service._is_privileged(resolved, task)  # noqa: SLF001 - same domain
                 or service._is_participant(resolved, task)  # noqa: SLF001 - same domain
@@ -1347,7 +1347,7 @@ def escalate_overdue_tasks(
             if (
                 resolved_actor.principal_type in {"service", "runtime"}
                 or (
-                    resolved_actor.status == "active"
+                    resolved_actor.is_active
                     and (
                         service._is_privileged(resolved_actor, task)  # noqa: SLF001 - same domain
                         or service._is_participant(resolved_actor, task)  # noqa: SLF001 - same domain
