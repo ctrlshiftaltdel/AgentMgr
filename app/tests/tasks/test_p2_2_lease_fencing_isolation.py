@@ -2568,13 +2568,13 @@ def test_r4_m1_recover_expired_leases_rejects_unauthorized_or_disabled_before_mu
     assert res_outsider == []
 
     # 2) Disabled human owner -> zero lease mutations, zero token bumps.
-    disabled_owner = dc_replace(world.actors.owner, is_active=False)
+    disabled_owner = dc_replace(world.actors.owner, account_status="disabled")
     res_disabled_human = worker.recover_expired_leases(session, actor=disabled_owner)
     session.commit()
     assert res_disabled_human == []
 
     # 3) Disabled service principal (L-1) -> zero lease mutations, zero token bumps.
-    disabled_svc = dc_replace(svc_actor, is_active=False)
+    disabled_svc = dc_replace(svc_actor, account_status="disabled")
     res_disabled_svc = worker.recover_expired_leases(session, actor=disabled_svc)
     session.commit()
     assert res_disabled_svc == []
