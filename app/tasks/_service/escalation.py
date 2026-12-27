@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.governance.errors import GovernanceError
@@ -20,7 +21,7 @@ from app.governance.principal import (
 from app.tasks import verification
 from app.tasks.contracts import resolve_task_contract
 from app.tasks.errors import OwnerError, TaskError
-from app.tasks.models import Task
+from app.tasks.models import Task, TaskLease
 from app.tasks.state_machine import is_terminal
 from app.tasks._service.context import (
     TaskEvidenceVerifier,
@@ -38,7 +39,8 @@ from app.tasks._service.core import (
     _ESCALATABLE_STATES,
     _EVIDENCE_NEVER_STARTED,
     _apply_budget_clamp,
-    _assert_managed_lease,
+    _assert_execution_lease,
+    _assert_lease,
     _close_attempt,
     _current_attempt,
     _is_participant,
@@ -48,6 +50,7 @@ from app.tasks._service.core import (
     _owner_status,
     _preview_transition,
     _record_completeness,
+    _release_task_leases,
     _requeue_would_exceed_runtime,
     _require_actor,
     _require_execution_producer,
@@ -55,6 +58,7 @@ from app.tasks._service.core import (
     _revoke_unbound_grant,
     _rfc3339,
     _run_transition,
+    _to_utc,
     _utcnow,
 )
 from app.tasks._service.evaluation import _apply_decision
@@ -77,32 +81,75 @@ def escalate_task(
     The origin is recorded exactly as the source state so T59 can later require
     a running/dispatched/cancel_requested origin and T60 a verifying origin.
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(
         session,
         actor,
         task,
-        allow_managed_service=True,
+        allow_managed_service=(worker_id is not None or fencing_token is not None),
         operation="escalate_task",
     )
-    if (
-        task.execution_mode == "managed_execution"
-        and actor.principal_type in {"service", "runtime"}
-        and not is_system_recovery_principal(actor, company_id=task.company_id)
-        and not _is_participant(actor, task)
-    ):
-        # A plain company ServiceIdentity may escalate a managed task only
-        # while it is bound to the task as executor/participant or holds the
-        # current lease/fencing token.
-        _assert_managed_lease(
+    leases_to_release: list[TaskLease] = []
+    if worker_id is not None or fencing_token is not None:
+        _assert_execution_lease(
             session,
             task,
             actor=actor,
             worker_id=worker_id,
             fencing_token=fencing_token,
-            now=timestamp,
+            now=now,
+            require_lease=True,
         )
+    elif (
+        task.dispatch_mode == "online"
+        or task.execution_mode in {"managed_execution", "governed_resource_access"}
+    ):
+        is_recovery = is_system_recovery_principal(
+            actor, company_id=task.company_id
+        )
+        if not is_recovery and task.state in {
+            "dispatched",
+            "running",
+            "cancel_requested",
+        }:
+            _assert_execution_lease(
+                session,
+                task,
+                actor=actor,
+                worker_id=worker_id,
+                fencing_token=fencing_token,
+                now=now,
+                require_lease=True,
+            )
+        elif task.state == "queued":
+            unreleased_leases = list(
+                session.scalars(
+                    select(TaskLease)
+                    .where(
+                        TaskLease.task_id == task.task_id,
+                        TaskLease.released_at.is_(None),
+                    )
+                    .order_by(TaskLease.id.desc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            )
+            now_utc = _to_utc(now) if now is not None else _utcnow()
+            if not is_recovery and any(
+                _to_utc(lease.lease_expires_at) > now_utc  # type: ignore[operator]
+                for lease in unreleased_leases
+            ):
+                _assert_execution_lease(
+                    session,
+                    task,
+                    actor=actor,
+                    worker_id=worker_id,
+                    fencing_token=fencing_token,
+                    now=now,
+                    require_lease=True,
+                )
+            leases_to_release = unreleased_leases
+    timestamp = now or _utcnow()
     if is_terminal(task.state) or task.state not in _ESCALATABLE_STATES:
         raise TaskError(
             "task_invalid_transition",
@@ -119,6 +166,25 @@ def escalate_task(
     if refs:
         verification.validate_result_refs(None, refs, require_result=False)
     previous = task.state
+    ctx = replace(
+        _base_context(session, task, actor, now=timestamp),
+        escalation_justified=True,
+    )
+    # Validate revision and transition guards before releasing any queued
+    # worker leases or invalidating the grant so a rejected call never mutates
+    # live lease or authority state.
+    _preview_transition(
+        task,
+        event="human.escalation_required",
+        target="needs_human",
+        ctx=ctx,
+        expected_revision=expected_revision,
+    )
+    if leases_to_release:
+        now_utc = _to_utc(timestamp)
+        for stale_lease in leases_to_release:
+            stale_lease.released_at = max(now_utc, _to_utc(stale_lease.acquired_at))  # type: ignore[type-var]
+        session.flush()
     # T40/T35/T52 retain the possibility of T59: the grant must stay usable
     # (active/consumed) for the same attempt.  Pre-execution escalation has no
     # such recovery path, so its grant is invalidated.
@@ -126,10 +192,6 @@ def escalate_task(
         _invalidate_grant(
             session, task, actor, reason_code=reason_code, now=timestamp
         )
-    ctx = replace(
-        _base_context(session, task, actor, now=timestamp),
-        escalation_justified=True,
-    )
     _run_transition(
         session,
         task,
@@ -372,11 +434,13 @@ def dispatch_deadline_exceeded(
       that holds the *current* lease and fencing token (or a privileged
       recovery writer that acquired a fresh one) may declare the submission
       window closed without acceptance -- a stale worker is refused;
-    * **Advisory/Governed** execution is client/PEP-driven and has no worker
+    * **Governed Resource Access / Online** execution shares ``TaskLease`` and
+      monotonic ``fencing_token`` enforcement via ``_assert_execution_lease``
+      and additionally requires explicit ``no_side_effects_evidence``;
+    * **Advisory** background execution is client-driven without a worker
       lease, so the bound execution producer (or service/runtime) must supply
       explicit ``no_side_effects_evidence``.
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(
         session,
@@ -395,19 +459,16 @@ def dispatch_deadline_exceeded(
             "dispatch deadline expiry requires the dispatched state",
             context={"state": task.state},
         )
-    if task.execution_mode == "managed_execution":
-        # The current lease/fencing token *is* the no-side-effect authority for
-        # a managed submission: it proves this producer owned the accepted
-        # submission and observed the window close without acceptance.
-        _assert_managed_lease(
-            session,
-            task,
-            actor=actor,
-            worker_id=worker_id,
-            fencing_token=fencing_token,
-            now=timestamp,
-        )
-    elif no_side_effects_evidence is not True:
+    _assert_execution_lease(
+        session,
+        task,
+        actor=actor,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        now=now,
+    )
+    timestamp = now or _utcnow()
+    if task.execution_mode != "managed_execution" and no_side_effects_evidence is not True:
         raise TaskError(
             "task_reconcile_evidence_missing",
             "a dispatch deadline needs verified no-side-effect evidence",
@@ -465,15 +526,29 @@ def evidence_unavailable(
     task_id: str,
     actor: GovernancePrincipal,
     evidence_refs: Sequence[str] = (),
+    worker_id: str | None = None,
+    fencing_token: int | None = None,
     expected_revision: int | None = None,
     now: datetime | None = None,
 ) -> Task:
     """T46: the evidence source is unavailable while verifying -> unknown."""
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(
-        session, actor, task, operation="evidence_unavailable"
+        session,
+        actor,
+        task,
+        allow_managed_service=(worker_id is not None or fencing_token is not None),
+        operation="evidence_unavailable",
     )
+    _assert_execution_lease(
+        session,
+        task,
+        actor=actor,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        now=now,
+    )
+    timestamp = now or _utcnow()
     if task.state != "verifying":
         raise TaskError(
             "task_invalid_transition",
@@ -860,5 +935,6 @@ def resolve_owner_escalation(
             now=timestamp,
         )
         raise
+    _release_task_leases(session, task.task_id, now=timestamp)
     session.flush()
     return task

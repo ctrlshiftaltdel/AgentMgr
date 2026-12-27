@@ -251,6 +251,8 @@ class PreparedReadCall:
     #: Gate references that authorised this call (audit metadata only).
     confirmation_id: str | None = None
     approval_id: str | None = None
+    #: Task ``state_revision`` committed after prepare/dispatch.
+    state_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -568,7 +570,6 @@ def prepare_read_call(
     The task budget is taken explicitly from the matched published
     ``polset_nextcloud`` rule (never from a client-supplied value).
     """
-    timestamp = now or datetime.now(UTC)
     policy = _active_policy(session, company_id=actor.company_id)
     rule = _matched_rule(policy, capability, config)
     max_calls = int(rule.max_calls)
@@ -618,6 +619,7 @@ def prepare_read_call(
         summary=goal["summary"],
         priority="normal",
         execution_mode=B2_EXECUTION_MODE,
+        dispatch_mode="online",
         resource_scope=scope,
         requested_capabilities=(capability,),
         policy_set_id=NEXTCLOUD_POLICY_SET_ID,
@@ -629,7 +631,7 @@ def prepare_read_call(
         max_runtime_seconds=max_runtime_seconds,
         client_task_ref=call_id,
         correlation_id="corr_" + uuid.uuid4().hex[:24],
-        now=timestamp,
+        now=now,
     )
     if task.state != "queued":
         raise ConnectorRejected(_open_gate_code(task, session))
@@ -646,35 +648,38 @@ def prepare_read_call(
         "tool_name": tool_name,
         "capability": capability,
     }
+    session.flush()
     worker_id = "b2pep-" + uuid.uuid4().hex[:12]
     claim = worker.claim_specific_task(
         session,
         task_id=task.task_id,
         worker_id=worker_id,
         execution_mode=B2_EXECUTION_MODE,
-        now=timestamp,
+        now=now,
     )
     fencing_token = int(claim.lease.fencing_token)
     execution_ref = "exec_" + call_id[len("call_") :]
-    start_attempt(
+    task = start_attempt(
         session,
         task_id=task.task_id,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
         execution_ref=execution_ref,
+        expected_revision=task.state_revision,
         boundary=B2_BOUNDARY,
-        now=timestamp,
+        now=now,
     )
-    mark_running(
+    task = mark_running(
         session,
         task_id=task.task_id,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
         evidence_ref=_start_evidence_ref(call_id),
+        expected_revision=task.state_revision,
         boundary=B2_BOUNDARY,
-        now=timestamp,
+        now=now,
     )
     recheck = recheck_execution(
         session,
@@ -683,7 +688,10 @@ def prepare_read_call(
         capability=capability,
         call_id=call_id,
         payload_hash_value=task.payload_hash,
-        now=timestamp,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        expected_revision=task.state_revision,
+        now=now,
     )
     return PreparedReadCall(
         task_id=task.task_id,
@@ -697,6 +705,7 @@ def prepare_read_call(
         tool_name=tool_name,
         policy_set_id=str(task.policy_set_id or NEXTCLOUD_POLICY_SET_ID),
         policy_version=recheck.policy_version or task.policy_version,
+        state_revision=task.state_revision,
     )
 
 
@@ -775,6 +784,7 @@ async def execute_read_call(
             www_authenticate=exc.www_authenticate,
             timed_out=exc.code == "upstream_timeout",
             upstream_version=upstream_version,
+            now=now,
         )
     except NextcloudConfigError as exc:
         return _record_upstream_error(
@@ -788,6 +798,7 @@ async def execute_read_call(
             www_authenticate=None,
             timed_out=False,
             upstream_version=upstream_version,
+            now=now,
         )
     return _record_tool_outcome(
         factory,
@@ -797,6 +808,7 @@ async def execute_read_call(
         arguments=arguments,
         outcome=outcome,
         upstream_version=upstream_version,
+        now=now,
     )
 
 
@@ -845,11 +857,12 @@ def _record_upstream_error(
     www_authenticate: str | None,
     timed_out: bool,
     upstream_version: str | None,
+    now: datetime | None = None,
 ) -> ConnectorOutcome:
     """Record ``execution.timed_out`` / ``execution.failed`` and release the lease."""
     kind = "timed_out" if timed_out else "failed"
     with factory() as session:
-        record_attempt_result(
+        updated = record_attempt_result(
             session,
             task_id=prepared.task_id,
             actor=actor,
@@ -860,13 +873,17 @@ def _record_upstream_error(
             stop_confirmed=True,
             error_code=error_code,
             reason=error_code,
+            expected_revision=prepared.state_revision,
             boundary=B2_BOUNDARY,
+            now=now,
         )
         worker.release_lease(
             session,
             task_id=prepared.task_id,
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
+            expected_revision=updated.state_revision,
+            now=now,
         )
         _record_audit(
             session,
@@ -918,6 +935,7 @@ def _record_tool_outcome(
     arguments: Mapping[str, Any],
     outcome: ToolCallOutcome,
     upstream_version: str | None,
+    now: datetime | None = None,
 ) -> ConnectorOutcome:
     """Record the upstream result: success completes; business errors fail."""
     evidence_ref = prepared.evidence_ref or _evidence_ref(prepared.call_id)
@@ -945,7 +963,7 @@ def _record_tool_outcome(
             kind = "tool_error"
     with factory() as session:
         if is_tool_error:
-            record_attempt_result(
+            updated = record_attempt_result(
                 session,
                 task_id=prepared.task_id,
                 actor=actor,
@@ -956,10 +974,12 @@ def _record_tool_outcome(
                 stop_confirmed=True,
                 error_code=error_code,
                 reason=error_code,
+                expected_revision=prepared.state_revision,
                 boundary=B2_BOUNDARY,
+                now=now,
             )
         else:
-            record_attempt_result(
+            updated = record_attempt_result(
                 session,
                 task_id=prepared.task_id,
                 actor=actor,
@@ -968,14 +988,19 @@ def _record_tool_outcome(
                 fencing_token=prepared.fencing_token,
                 result_ref=result_ref,
                 evidence_refs=(evidence_ref,),
+                expected_revision=prepared.state_revision,
                 boundary=B2_BOUNDARY,
+                now=now,
             )
-            complete_task(
+            updated = complete_task(
                 session,
                 task_id=prepared.task_id,
                 actor=actor,
                 result_ref=result_ref,
                 evidence_refs=(evidence_ref,),
+                worker_id=prepared.worker_id,
+                fencing_token=prepared.fencing_token,
+                expected_revision=updated.state_revision,
                 evidence=[
                     EvidenceRecord(
                         criterion_id=prepared.criterion_id,
@@ -986,12 +1011,15 @@ def _record_tool_outcome(
                         source="connector",
                     )
                 ],
+                now=now,
             )
         worker.release_lease(
             session,
             task_id=prepared.task_id,
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
+            expected_revision=updated.state_revision,
+            now=now,
         )
         _record_audit(
             session,
@@ -1381,6 +1409,7 @@ def open_write_task(
                     priority="normal",
                     sla=sla,
                     execution_mode=B2_EXECUTION_MODE,
+                    dispatch_mode="online",
                     resource_scope=effective.resource_scope,
                     requested_capabilities=(effective.capability,),
                     policy_set_id=NEXTCLOUD_POLICY_SET_ID,
@@ -1823,7 +1852,7 @@ def _dispatch_queued_write(
     actor: GovernancePrincipal,
     plan: WriteCallPlan,
     call_id: str,
-    now: datetime,
+    now: datetime | None = None,
 ) -> PreparedReadCall:
     """Claim, dispatch and PEP-recheck one queued write task (same transaction)."""
     worker_id = "b2pep-" + uuid.uuid4().hex[:12]
@@ -1836,23 +1865,25 @@ def _dispatch_queued_write(
     )
     fencing_token = int(claim.lease.fencing_token)
     execution_ref = "exec_" + call_id[len("call_") :]
-    start_attempt(
+    task = start_attempt(
         session,
         task_id=task.task_id,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
         execution_ref=execution_ref,
+        expected_revision=task.state_revision,
         boundary=B2_BOUNDARY,
         now=now,
     )
-    mark_running(
+    task = mark_running(
         session,
         task_id=task.task_id,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
         evidence_ref=_start_evidence_ref(call_id),
+        expected_revision=task.state_revision,
         boundary=B2_BOUNDARY,
         now=now,
     )
@@ -1867,6 +1898,9 @@ def _dispatch_queued_write(
         call_id=call_id,
         payload_hash_value=plan.payload_hash,
         channel="web",
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        expected_revision=task.state_revision,
         now=now,
     )
     confirmation_ref = task.confirmation_ref if isinstance(task.confirmation_ref, Mapping) else {}
@@ -1894,6 +1928,7 @@ def _dispatch_queued_write(
         approval_id=(
             str(approval_ref["approval_id"]) if approval_ref.get("approval_id") else None
         ),
+        state_revision=task.state_revision,
     )
 
 
@@ -2012,12 +2047,12 @@ def _record_plan_changed(
     outcome: ToolCallOutcome,
     upstream_version: str | None,
     base_url: str | None,
-    now: datetime,
+    now: datetime | None = None,
 ) -> WriteCallOutcome:
     """Record a stale-plan answer: fail the attempt, open the fresh plan's task."""
     new_plan_state = _new_plan_state(outcome)
     with factory() as session:
-        record_attempt_result(
+        updated = record_attempt_result(
             session,
             task_id=prepared.task_id,
             actor=actor,
@@ -2028,6 +2063,7 @@ def _record_plan_changed(
             stop_confirmed=True,
             error_code=PLAN_CHANGED_CODE,
             reason=PLAN_CHANGED_CODE,
+            expected_revision=prepared.state_revision,
             boundary=B2_BOUNDARY,
             now=now,
         )
@@ -2036,6 +2072,8 @@ def _record_plan_changed(
             task_id=prepared.task_id,
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
+            expected_revision=updated.state_revision,
+            now=now,
         )
         task = session.scalar(
             select(Task).where(Task.task_id == prepared.task_id).with_for_update()
@@ -2080,7 +2118,7 @@ def _record_plan_changed(
                 new_plan_state=new_plan_state,
                 config=config,
                 base_url=base_url,
-                now=now,
+                now=now or datetime.now(UTC),
             )
             if reopened is not None:
                 session.commit()
@@ -2256,7 +2294,7 @@ async def execute_write_call(
                     actor=actor,
                     plan=effective,
                     call_id=call_id,
-                    now=timestamp,
+                    now=now,
                 )
                 _enqueue_gate_decided(
                     session,
@@ -2341,6 +2379,7 @@ async def execute_write_call(
                 www_authenticate=exc.www_authenticate,
                 timed_out=exc.code == "upstream_timeout",
                 upstream_version=upstream_version,
+                now=now,
             ),
             task_id=prepared.task_id,
             payload_hash=plan.payload_hash,
@@ -2359,6 +2398,7 @@ async def execute_write_call(
                 www_authenticate=None,
                 timed_out=False,
                 upstream_version=upstream_version,
+                now=now,
             ),
             task_id=prepared.task_id,
             payload_hash=plan.payload_hash,
@@ -2373,7 +2413,7 @@ async def execute_write_call(
             outcome=outcome,
             upstream_version=upstream_version,
             base_url=base_url,
-            now=timestamp,
+            now=now,
         )
     return WriteCallOutcome(
         kind="terminal",
@@ -2385,6 +2425,7 @@ async def execute_write_call(
             arguments=plan.arguments,
             outcome=outcome,
             upstream_version=upstream_version,
+            now=now,
         ),
         task_id=prepared.task_id,
         payload_hash=plan.payload_hash,

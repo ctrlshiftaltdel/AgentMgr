@@ -904,6 +904,7 @@ def submit_hub_request(
                 summary=effective_summary,
                 sla={"confirmation_channel": "web", "decision_auth_source": "hub"},
                 execution_mode="governed_resource_access",
+                dispatch_mode="online",
                 resource_scope=resource_scope,
                 requested_capabilities=(capability_id,),
                 payload=clean_payload,
@@ -1310,7 +1311,6 @@ def execute_hub_task(
     task_preview = _load_company_task(
         session, actor=actor, task_id=task_id, require_mutate=True
     )
-    current_time = _utcnow(now)
 
     link = _require_hub_origin_task(session, task_preview)
 
@@ -1330,7 +1330,7 @@ def execute_hub_task(
         tool_contract_id=cap_id,
         tool_contract_version=cap_version,
         registry=effective_registry,
-        now=current_time,
+        now=now,
     )
     if svc_row.driver_kind != "internal_in_process":
         raise ApiError(
@@ -1360,7 +1360,7 @@ def execute_hub_task(
         task = load_task_with_locked_auth_source(
             session,
             task_id=task_preview.task_id,
-            now=current_time,
+            now=now,
         )
     except (TaskError, GovernanceError) as exc:
         raise _translate_task_error(exc) from exc
@@ -1430,6 +1430,7 @@ def execute_hub_task(
     call_id = f"call_hub_{uuid4().hex[:16]}"
     capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
     is_writer = link.call_role in SIDE_EFFECT_CALL_ROLES
+    current_revision = task.state_revision
 
     try:
         claim = task_worker.claim_specific_task(
@@ -1437,7 +1438,7 @@ def execute_hub_task(
             task_id=task.task_id,
             worker_id=worker_id,
             execution_mode="governed_resource_access",
-            now=current_time,
+            now=now,
         )
         lease_worker_id = claim.lease.worker_id
         lease_fencing_token = claim.lease.fencing_token
@@ -1448,9 +1449,10 @@ def execute_hub_task(
             worker_id=lease_worker_id,
             fencing_token=lease_fencing_token,
             execution_ref=execution_ref,
-            expected_revision=expected_revision,
-            now=current_time,
+            expected_revision=current_revision,
+            now=now,
         )
+        current_revision = task.state_revision
         with scoped_connector_registry(registry):
             recheck_execution(
                 session,
@@ -1466,7 +1468,8 @@ def execute_hub_task(
                 channel="web" if task.confirmation_ref else None,
                 worker_id=lease_worker_id,
                 fencing_token=lease_fencing_token,
-                now=current_time,
+                expected_revision=current_revision,
+                now=now,
             )
         task = mark_running(
             session,
@@ -1475,8 +1478,10 @@ def execute_hub_task(
             worker_id=lease_worker_id,
             fencing_token=lease_fencing_token,
             evidence_ref=running_evidence_ref,
-            now=current_time,
+            expected_revision=current_revision,
+            now=now,
         )
+        current_revision = task.state_revision
     except (TaskError, GovernanceError) as exc:
         raise _translate_task_error(exc) from exc
 
@@ -1533,71 +1538,78 @@ def execute_hub_task(
             "live_acceptance_eligible": False,
         }
         session.flush()
-        if must_hold_writer:
-            updated_task = record_attempt_result(
-                session,
-                task_id=task.task_id,
-                actor=actor.governance,
-                outcome="lost",
-                worker_id=lease_worker_id,
-                fencing_token=lease_fencing_token,
-                evidence_refs=err_evidence_refs,
-                stop_confirmed=False,
-                side_effects_reconciled=False,
-                error_code=err_code,
-                reason=err_msg,
-                now=current_time,
-            )
-            task_worker.release_lease(
-                session,
-                task_id=updated_task.task_id,
-                worker_id=lease_worker_id,
-                fencing_token=lease_fencing_token,
-                now=current_time,
-            )
-            if is_writer:
-                release_operation_writer(
+        try:
+            if must_hold_writer:
+                updated_task = record_attempt_result(
                     session,
-                    company_id=updated_task.company_id,
-                    operation_id=locked_op.id,
-                    task_id=updated_task.task_id,
-                    outcome_status="unknown",
-                    now=current_time,
+                    task_id=task.task_id,
+                    actor=actor.governance,
+                    outcome="lost",
+                    worker_id=lease_worker_id,
+                    fencing_token=lease_fencing_token,
+                    evidence_refs=err_evidence_refs,
+                    stop_confirmed=False,
+                    side_effects_reconciled=False,
+                    error_code=err_code,
+                    reason=err_msg,
+                    expected_revision=current_revision,
+                    now=now,
                 )
-        else:
-            updated_task = record_attempt_result(
-                session,
-                task_id=task.task_id,
-                actor=actor.governance,
-                outcome="failed",
-                worker_id=lease_worker_id,
-                fencing_token=lease_fencing_token,
-                evidence_refs=err_evidence_refs,
-                stop_confirmed=True,
-                side_effects_reconciled=True,
-                error_code=err_code,
-                reason=err_msg,
-                now=current_time,
-            )
-            task_worker.release_lease(
-                session,
-                task_id=updated_task.task_id,
-                worker_id=lease_worker_id,
-                fencing_token=lease_fencing_token,
-                now=current_time,
-            )
-            if is_writer:
-                release_operation_writer(
+                task_worker.release_lease(
                     session,
-                    company_id=updated_task.company_id,
-                    operation_id=locked_op.id,
                     task_id=updated_task.task_id,
-                    outcome_status="failed_no_side_effects",
-                    now=current_time,
+                    worker_id=lease_worker_id,
+                    fencing_token=lease_fencing_token,
+                    expected_revision=updated_task.state_revision,
+                    now=now,
                 )
+                if is_writer:
+                    release_operation_writer(
+                        session,
+                        company_id=updated_task.company_id,
+                        operation_id=locked_op.id,
+                        task_id=updated_task.task_id,
+                        outcome_status="unknown",
+                        now=_utcnow(now),
+                    )
+            else:
+                updated_task = record_attempt_result(
+                    session,
+                    task_id=task.task_id,
+                    actor=actor.governance,
+                    outcome="failed",
+                    worker_id=lease_worker_id,
+                    fencing_token=lease_fencing_token,
+                    evidence_refs=err_evidence_refs,
+                    stop_confirmed=True,
+                    side_effects_reconciled=True,
+                    error_code=err_code,
+                    reason=err_msg,
+                    expected_revision=current_revision,
+                    now=now,
+                )
+                task_worker.release_lease(
+                    session,
+                    task_id=updated_task.task_id,
+                    worker_id=lease_worker_id,
+                    fencing_token=lease_fencing_token,
+                    expected_revision=updated_task.state_revision,
+                    now=now,
+                )
+                if is_writer:
+                    release_operation_writer(
+                        session,
+                        company_id=updated_task.company_id,
+                        operation_id=locked_op.id,
+                        task_id=updated_task.task_id,
+                        outcome_status="failed_no_side_effects",
+                        now=_utcnow(now),
+                    )
+        except (TaskError, GovernanceError) as exc:
+            raise _translate_task_error(exc) from exc
         _sync_linked_requests(session, updated_task)
         return get_hub_task_result(
-            session, actor=actor, task_id=updated_task.task_id, now=current_time
+            session, actor=actor, task_id=updated_task.task_id, now=now
         )
 
     normalized_exec_evidence: list[str] = []
@@ -1743,8 +1755,10 @@ def execute_hub_task(
             evidence_refs=all_evidence,
             stop_confirmed=True,
             side_effects_reconciled=True,
-            now=current_time,
+            expected_revision=current_revision,
+            now=now,
         )
+        current_revision = task.state_revision
         # L-4: Persist sanitized adapter output while task is still in
         # ``verifying`` (before terminal ``succeeded`` transition).
         merged_result = dict(task.result or {})
@@ -1768,6 +1782,9 @@ def execute_hub_task(
             actor=actor.governance,
             result_ref=exec_result.result_ref,
             evidence_refs=all_evidence,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
+            expected_revision=current_revision,
             evidence=(
                 EvidenceRecord(
                     criterion_id=HUB_IN_PROCESS_CRITERION_ID,
@@ -1778,18 +1795,20 @@ def execute_hub_task(
                     source="verifier",
                 ),
             ),
-            now=current_time,
+            now=now,
+        )
+        current_revision = task.state_revision
+        task_worker.release_lease(
+            session,
+            task_id=task.task_id,
+            worker_id=lease_worker_id,
+            fencing_token=lease_fencing_token,
+            expected_revision=current_revision,
+            now=now,
         )
     except (TaskError, GovernanceError) as exc:
         raise _translate_task_error(exc) from exc
 
-    task_worker.release_lease(
-        session,
-        task_id=task.task_id,
-        worker_id=lease_worker_id,
-        fencing_token=lease_fencing_token,
-        now=current_time,
-    )
     if is_writer:
         release_operation_writer(
             session,
@@ -1797,9 +1816,9 @@ def execute_hub_task(
             operation_id=locked_op.id,
             task_id=task.task_id,
             outcome_status="succeeded",
-            now=current_time,
+            now=_utcnow(now),
         )
     _sync_linked_requests(session, task)
     return get_hub_task_result(
-        session, actor=actor, task_id=task.task_id, now=current_time
+        session, actor=actor, task_id=task.task_id, now=now
     )

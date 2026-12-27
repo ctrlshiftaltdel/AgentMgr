@@ -917,6 +917,32 @@ def _halt_tasks_for_source(
             continue
 
         if task.state in _ESCALATABLE_STATES:
+            if task.state == "queued":
+                from app.tasks.models import TaskLease
+
+                # AuthorizationSource -> Task locks are already held; release
+                # any unreleased pre-attempt TaskLease (Task -> TaskLease) so
+                # revocation deterministically halts the queued task and blocks
+                # any in-flight claim -> start_attempt race.
+                queued_leases = list(
+                    session.scalars(
+                        select(TaskLease)
+                        .where(
+                            TaskLease.task_id == task.task_id,
+                            TaskLease.released_at.is_(None),
+                        )
+                        .order_by(TaskLease.id.desc())
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                now_utc = _aware(now)
+                for queued_lease in queued_leases:
+                    queued_lease.released_at = max(
+                        now_utc, _aware(queued_lease.acquired_at)
+                    )
+                if queued_leases:
+                    session.flush()
             escalate_task(
                 session,
                 task_id=task.task_id,

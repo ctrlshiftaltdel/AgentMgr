@@ -285,10 +285,14 @@ def test_third_of_three_attempts_can_dispatch(session: Session, world: TaskWorld
             stop_confirmed=True,
             side_effects_reconciled=True,
             error_code="runtime_error",
+            worker_id="worker-c3",
+            fencing_token=lease.lease.fencing_token,
         )
         session.flush()
         if attempt < 3:
             retry_task(session, task_id=task.task_id, actor=world.actors.owner)
+            session.flush()
+            lease = claim(session, world, worker_id="worker-c3")
             session.flush()
     session.commit()
     assert task.attempt == 3
@@ -423,13 +427,16 @@ def test_redispatch_closes_attempt_then_dispatches(session: Session, world: Task
     assert task.attempt == 1
     assert task.retry_budget_remaining == 2
 
-    # The same lease is still valid and the next attempt can open.
+    # P2-2: redispatch released Attempt 1's lease; a fresh claim opens Attempt 2
+    # with a strictly higher fencing token.
+    lease2 = claim(session, world, worker_id="worker-c5")
+    assert lease2.lease.fencing_token > lease.lease.fencing_token
     start_attempt(
         session,
         task_id=task.task_id,
         actor=world.actors.executor,
         worker_id="worker-c5",
-        fencing_token=lease.lease.fencing_token,
+        fencing_token=lease2.lease.fencing_token,
         execution_ref="exec_c5_0002",
     )
     session.commit()

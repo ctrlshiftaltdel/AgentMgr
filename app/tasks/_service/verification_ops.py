@@ -20,7 +20,7 @@ from app.governance.tool_contract import tool_contract_hash_matches
 from app.tasks import verification
 from app.tasks.auth_source import load_task_with_locked_auth_source
 from app.tasks.contracts import resolve_task_contract
-from app.tasks.errors import TaskError, VerificationError
+from app.tasks.errors import TaskError, TaskStateConflict, VerificationError
 from app.tasks.models import TASK_TERMINAL_STATES, Task
 from app.tasks.state_machine import is_terminal
 from app.tasks.verification import EvidenceRecord
@@ -32,7 +32,7 @@ from app.tasks._service.context import (
     _invalidate_grant,
 )
 from app.tasks._service.core import (
-    _assert_managed_lease,
+    _assert_execution_lease,
     _assert_task_budget,
     _close_attempt,
     _current_attempt,
@@ -58,6 +58,8 @@ def complete_task(
     evidence: Iterable[EvidenceRecord | Mapping[str, Any]],
     allow_partial: bool = False,
     owner_accepted_partial: bool = False,
+    worker_id: str | None = None,
+    fencing_token: int | None = None,
     expected_revision: int | None = None,
     now: datetime | None = None,
 ) -> Task:
@@ -68,10 +70,19 @@ def complete_task(
     ``succeeded`` only after all criteria pass.  ``partial_success`` needs an
     explicitly policy-allowed subset **and** owner acceptance.
     """
-    timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(session, actor, task, operation="complete_task")
+    _assert_execution_lease(
+        session,
+        task,
+        actor=actor,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        now=now,
+        require_managed_lease=False,
+    )
+    timestamp = now or _utcnow()
     if task.state != "verifying":
         raise TaskError(
             "task_invalid_transition",
@@ -249,7 +260,6 @@ def fail_task(
     ``dispatched``/``running`` stop evidence is required.  From ``needs_human``
     a human declaration requires ``attempt >= 1`` (F39).
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(
         session,
@@ -258,14 +268,16 @@ def fail_task(
         allow_managed_service=True,
         operation="fail_task",
     )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
+        allow_unleased_pre_exec=(task.state == "queued"),
     )
+    timestamp = now or _utcnow()
     if is_terminal(task.state):
         _reject_terminal(
             session, task, actor,
@@ -293,7 +305,7 @@ def fail_task(
             evidence_refs=evidence_refs,
             reason=reason or error_code,
             expected_revision=expected_revision,
-            now=timestamp,
+            now=now,
         )
     refs = tuple(evidence_refs)
     if refs:
@@ -391,6 +403,7 @@ def recheck_execution(
     confirmation_id: str | None = None,
     worker_id: str | None = None,
     fencing_token: int | None = None,
+    expected_revision: int | None = None,
     now: datetime | None = None,
 ) -> EnforcementResult:
     """Re-check the live task, grant, RBAC and gates immediately before a call.
@@ -403,7 +416,6 @@ def recheck_execution(
     task = load_task_with_locked_auth_source(
         session, task_id=task_id, now=now
     )
-    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
@@ -411,6 +423,10 @@ def recheck_execution(
         allow_managed_service=True,
         operation="recheck_execution",
     )
+    if expected_revision is not None and task.state_revision != expected_revision:
+        raise TaskStateConflict(
+            task.task_id, expected=expected_revision, actual=task.state_revision
+        )
     if task.state in TASK_TERMINAL_STATES or task.state == "unknown":
         raise TaskError(
             "grant_revoked",
@@ -451,17 +467,18 @@ def recheck_execution(
         task.state in {"running", "verifying"} and task.attempt >= 1
     ):
         raise TaskError("grant_consumed", context={"grant_id": grant.grant_id})
-    _assert_task_budget(session, task, grant, now=timestamp)
-    # Managed Execution is inside the runtime adapter: a stale worker must not
-    # reach the PEP/tool call at all.  Advisory/Governed remain client-driven.
-    _assert_managed_lease(
+    # Enforce lease + fencing token before PEP consumption (covers managed,
+    # online, and any caller supplying worker_id/fencing_token).
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
     )
+    timestamp = now or _utcnow()
+    _assert_task_budget(session, task, grant, now=timestamp)
 
     try:
         assert_no_managed_downgrade_for_decision(

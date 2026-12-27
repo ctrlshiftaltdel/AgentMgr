@@ -67,6 +67,7 @@ from app.db.base import Base
 from app.db.models.organization import TimestampMixin
 
 __all__ = [
+    "TASK_DISPATCH_MODES",
     "TASK_STATES",
     "TASK_TERMINAL_STATES",
     "Task",
@@ -76,6 +77,9 @@ __all__ = [
     "TaskEvent",
     "TaskLease",
 ]
+
+#: Closed dispatch-mode vocabulary separating background polling from online claims.
+TASK_DISPATCH_MODES: tuple[str, ...] = ("background", "online")
 
 #: The frozen 18-state vocabulary (``task-envelope.status.state``).
 TASK_STATES: tuple[str, ...] = (
@@ -295,6 +299,9 @@ class Task(TimestampMixin, Base):
     execution_mode: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("'undetermined'")
     )
+    dispatch_mode: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'background'")
+    )
     resource_scope: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
@@ -510,6 +517,10 @@ class Task(TimestampMixin, Base):
             name="execution_mode_allowed",
         ),
         CheckConstraint(
+            "dispatch_mode IN ('background', 'online')",
+            name="dispatch_mode_allowed",
+        ),
+        CheckConstraint(
             "executor_principal_type IN ('person', 'agent_instance', 'service')",
             name="executor_principal_type_allowed",
         ),
@@ -629,6 +640,13 @@ class Task(TimestampMixin, Base):
             name="policy_content_hash_format",
         ),
         Index("ix_tasks_state_priority_due", "state", "priority", "due_at"),
+        Index(
+            "ix_tasks_dispatch_mode_state_priority_due",
+            "dispatch_mode",
+            "state",
+            "priority",
+            "due_at",
+        ),
         Index("ix_tasks_company_id", "company_id"),
         Index(
             "ix_tasks_company_state_priority_due",

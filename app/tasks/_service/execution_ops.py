@@ -33,8 +33,8 @@ from app.tasks._service.context import (
 from app.tasks._service.core import (
     DEFAULT_LEASE_SECONDS,
     _EVIDENCE_NEVER_STARTED,
+    _assert_execution_lease,
     _assert_lease,
-    _assert_managed_lease,
     _assert_task_budget,
     _audit,
     _boundary_fields,
@@ -75,7 +75,6 @@ def acquire_recovery_lease(
     :func:`app.tasks.worker.claim_task` (fair ordering, owner refresh), never
     through a recovery lease.
     """
-    timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(
@@ -106,7 +105,9 @@ def acquire_recovery_lease(
         .order_by(TaskLease.id.desc())
         .limit(1)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     if current is not None:
         if _to_utc(current.lease_expires_at) > timestamp:  # type: ignore[operator]
             raise TaskError(
@@ -117,7 +118,7 @@ def acquire_recovery_lease(
                     "worker_id": current.worker_id,
                 },
             )
-        current.released_at = timestamp
+        current.released_at = max(timestamp, _to_utc(current.acquired_at))  # type: ignore[type-var]
         session.flush()
     highest = session.scalar(
         select(func.max(TaskLease.fencing_token)).where(
@@ -175,7 +176,6 @@ def start_attempt(
     task = load_task_with_locked_auth_source(
         session, task_id=task_id, now=now
     )
-    timestamp = now or _utcnow()
     _require_execution_producer(session, actor, task, operation="start_attempt")
     if is_terminal(task.state):
         _reject_terminal(
@@ -183,17 +183,16 @@ def start_attempt(
             event="dispatch.accepted", target="dispatched",
             message="a terminal task cannot be dispatched",
         )
-    _assert_lease(
-        session, task, worker_id=worker_id, fencing_token=fencing_token, now=timestamp
-    )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
+        require_lease=True,
     )
+    timestamp = now or _utcnow()
     _assert_task_budget(session, task, _grant_record(session, task), now=timestamp)
     if expected_revision is not None and task.state_revision != expected_revision:
         raise TaskStateConflict(
@@ -366,21 +365,25 @@ def mark_running(
     ``boundary`` is an optional pass-through into the task event payload and
     audit details (ADR-011 §3.4 item 3/4); omitting it keeps the previous shape.
     """
-    timestamp = now or _utcnow()
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
     _require_execution_producer(session, actor, task, operation="mark_running")
-    _assert_lease(
-        session, task, worker_id=worker_id, fencing_token=fencing_token, now=timestamp
-    )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
+        require_lease=True,
     )
+    timestamp = now or _utcnow()
+    if task.state == "cancel_requested" and expected_revision is None:
+        raise TaskStateConflict(
+            task.task_id,
+            expected=max(0, task.state_revision - 1),
+            actual=task.state_revision,
+        )
     attempt = _current_attempt(session, task)
     ctx = replace(
         _base_context(session, task, actor, now=timestamp),
@@ -432,18 +435,18 @@ def record_attempt_result(
     ``boundary`` is an optional pass-through into the task event payload and
     audit details (ADR-011 §3.4 item 3/4); omitting it keeps the previous shape.
     """
-    timestamp = now or _utcnow()
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
     _require_execution_producer(session, actor, task, operation="record_attempt_result")
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
     )
+    timestamp = now or _utcnow()
     if is_terminal(task.state):
         _reject_terminal(
             session, task, actor,
@@ -614,19 +617,20 @@ def record_dispatch_failure(
     ``needs_human`` (T26) instead of rewriting the task or revoking its grant
     without a way forward; ``unsupported`` is T69 in both cases.
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
     _require_execution_producer(
         session, actor, task, operation="record_dispatch_failure"
     )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
+        allow_unleased_pre_exec=True,
     )
+    timestamp = now or _utcnow()
     if task.state != "queued":
         raise TaskError(
             "task_invalid_transition",
@@ -859,7 +863,6 @@ def confirm_stop(
     ``stop_confirmed``/``side_effects_reconciled``, revoking a grant or closing
     an attempt.
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(
         session,
@@ -868,14 +871,16 @@ def confirm_stop(
         allow_managed_service=True,
         operation="confirm_stop",
     )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
+        allow_unleased_pre_exec=True,
     )
+    timestamp = now or _utcnow()
     if task.state == "cancelled":
         return task
     if is_terminal(task.state):

@@ -42,7 +42,7 @@ from app.tasks._service.context import (
 from app.tasks._service.core import (
     _BudgetClamp,
     _apply_budget_clamp,
-    _assert_managed_lease,
+    _assert_execution_lease,
     _clamp_budget,
     _close_attempt,
     _current_attempt,
@@ -50,6 +50,7 @@ from app.tasks._service.core import (
     _is_privileged,
     _load_task,
     _preview_transition,
+    _release_task_leases,
     _requeue_would_exceed_runtime,
     _require_actor,
     _require_human,
@@ -460,6 +461,7 @@ def retry_task(
             now=timestamp,
         )
         raise
+    _release_task_leases(session, task.task_id, now=timestamp)
     return task
 
 def reconcile_task(
@@ -486,7 +488,6 @@ def reconcile_task(
     * ``unresolved`` (T57) / ``running`` (T72) / ``completed`` (T73) go to
       ``needs_human`` -- a revoked grant never resumes running/verifying.
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(
         session,
@@ -495,14 +496,15 @@ def reconcile_task(
         allow_managed_service=True,
         operation="reconcile_task",
     )
-    _assert_managed_lease(
+    _assert_execution_lease(
         session,
         task,
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
     )
+    timestamp = now or _utcnow()
     if task.state != "unknown":
         raise TaskError(
             "task_invalid_transition",
@@ -1055,6 +1057,7 @@ def takeover_task(
                 now=timestamp,
             )
             raise
+        _release_task_leases(session, task.task_id, now=timestamp)
         task.result = {
             **dict(task.result or {}),
             "outcome": "none",
@@ -1097,6 +1100,7 @@ def takeover_task(
             target="denied", ctx=ctx, expected_revision=expected_revision,
             now=timestamp,
         )
+        _release_task_leases(session, task.task_id, now=timestamp)
     elif action == "stop_confirmed":
         refs = _validate_evidence_refs(refs)
         task.stop_confirmed = True
@@ -1119,6 +1123,7 @@ def takeover_task(
             session, task, actor, event="human.stop_confirmed", target="cancelled",
             ctx=ctx, expected_revision=expected_revision, now=timestamp,
         )
+        _release_task_leases(session, task.task_id, now=timestamp)
         _close_attempt(
             _current_attempt(session, task), state="cancelled", now=timestamp,
             stop_confirmed=True, evidence_refs=refs,
@@ -1155,6 +1160,7 @@ def takeover_task(
             ctx=ctx, expected_revision=expected_revision,
             reason_code="evidence_missing", now=timestamp,
         )
+        _release_task_leases(session, task.task_id, now=timestamp)
     else:
         raise TaskError(
             "required_input_missing",
