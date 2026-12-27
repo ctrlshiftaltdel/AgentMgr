@@ -874,6 +874,7 @@ def reconcile_task(
 
     attempt = _current_attempt(session, task)
     t73_source: str | None = None
+    t73_active_attempt = None
     if outcome in {"failed", "stopped", "timed_out"}:
         if not stop_confirmed or not refs:
             raise TaskError(
@@ -954,20 +955,43 @@ def reconcile_task(
                 "T73 external completion requires at least one valid evidence reference",
                 context={"outcome": outcome, "field": "evidence_refs"},
             )
-        if (
-            call_id is not None
-            and attempt is not None
-            and attempt.call_id is not None
-            and attempt.call_id != call_id
-        ):
+        if attempt_number is not None and attempt_number != task.attempt:
             raise TaskError(
                 "task_reconcile_evidence_missing",
-                "reconcile call_id does not match the current attempt",
+                "reconcile attempt_number does not match the current attempt",
                 context={
-                    "expected_call_id": attempt.call_id,
-                    "provided_call_id": call_id,
+                    "expected_attempt": task.attempt,
+                    "provided_attempt": attempt_number,
                 },
             )
+        t73_active_attempt = (
+            attempt
+            if (
+                attempt is not None
+                and attempt.attempt_number == task.attempt
+                and attempt.state != "abandoned"
+            )
+            else None
+        )
+        if task.attempt >= 1:
+            if t73_active_attempt is None:
+                raise TaskError(
+                    "task_reconcile_evidence_missing",
+                    "T73 external completion requires a matching active attempt row",
+                    context={"expected_attempt": task.attempt},
+                )
+            if (
+                t73_active_attempt.call_id is not None
+                and call_id != t73_active_attempt.call_id
+            ):
+                raise TaskError(
+                    "task_reconcile_evidence_missing",
+                    "reconcile call_id does not match the current attempt",
+                    context={
+                        "expected_call_id": t73_active_attempt.call_id,
+                        "provided_call_id": call_id,
+                    },
+                )
         t73_source = derive_trusted_evidence_source(
             actor, prefix="reconciler", explicit_source=evidence_source
         )
@@ -1359,16 +1383,22 @@ def reconcile_task(
             side_effect_operation_fingerprint=effective_op_fp,
         )
     else:
-        if outcome == "completed" and attempt is not None:
-            attempt.side_effect_conclusion = SIDE_EFFECT_PRESENT
-            attempt.side_effect_evidence_refs = list(refs)
-            attempt.side_effect_evidence_source = t73_source
-            attempt.side_effect_reconciled_by = actor.principal_id
-            attempt.side_effect_reconciled_at = timestamp
+        if (
+            outcome == "completed"
+            and task.attempt >= 1
+            and t73_active_attempt is not None
+        ):
+            t73_active_attempt.side_effect_conclusion = SIDE_EFFECT_PRESENT
+            t73_active_attempt.side_effect_evidence_refs = list(refs)
+            t73_active_attempt.side_effect_evidence_source = t73_source
+            t73_active_attempt.side_effect_reconciled_by = actor.principal_id
+            t73_active_attempt.side_effect_reconciled_at = timestamp
             if effective_op_key is not None:
-                attempt.side_effect_operation_key = effective_op_key
+                t73_active_attempt.side_effect_operation_key = effective_op_key
             if effective_op_fp is not None:
-                attempt.side_effect_operation_fingerprint = effective_op_fp
+                t73_active_attempt.side_effect_operation_fingerprint = (
+                    effective_op_fp
+                )
         _run_transition(
             session,
             task,
@@ -1457,8 +1487,22 @@ def replace_task_after_consumed_confirmation(
     expected_op_key, expected_op_fp = _expected_operation_binding(
         old_task, locked_operation
     )
-    consumed_conf = _confirmation_row(session, old_task)
-    if consumed_conf is None or consumed_conf.consumed_at is None:
+    conf_ref = (
+        old_task.confirmation_ref
+        if isinstance(old_task.confirmation_ref, Mapping)
+        else {}
+    )
+    conf_id = conf_ref.get("confirmation_id")
+    consumed_conf = (
+        _confirmation_row(session, conf_id)
+        if isinstance(conf_id, str) and conf_id
+        else None
+    )
+    if (
+        consumed_conf is None
+        or consumed_conf.task_id != old_task.task_id
+        or consumed_conf.consumed_at is None
+    ):
         consumed_conf = session.scalar(
             select(TaskConfirmation)
             .where(
@@ -1471,11 +1515,13 @@ def replace_task_after_consumed_confirmation(
             )
             .limit(1)
         )
-    expected_call_id = (
-        consumed_conf.consumed_by_call_id
-        if consumed_conf is not None and consumed_conf.consumed_by_call_id
-        else (current_attempt.call_id if current_attempt is not None else None)
-    )
+    if consumed_conf is None or not consumed_conf.consumed_by_call_id:
+        raise TaskError(
+            "task_reconcile_evidence_missing",
+            "consumed confirmation has no recorded consumed_by_call_id for replacement verification",
+            context={"task_id": old_task.task_id},
+        )
+    expected_call_id = consumed_conf.consumed_by_call_id
     recorded_call_ids = (
         (old_task.result or {}).get("attempt_call_ids") or {}
     ).get(str(old_task.attempt))
@@ -1708,6 +1754,7 @@ def takeover_task(
     evidence_refs: Sequence[str] = (),
     side_effects_reconciled: bool = False,
     side_effect_conclusion: str | None = None,
+    call_id: str | None = None,
     capability: str | None = None,
     expected_revision: int | None = None,
     now: datetime | None = None,
@@ -1918,6 +1965,53 @@ def takeover_task(
                 "the open attempt must be stopped with reconciled side effects",
                 context={"attempt": task.attempt},
             )
+        recorded_call_ids = (
+            (result_map.get("attempt_call_ids") or {}).get(str(task.attempt))
+            if isinstance(result_map.get("attempt_call_ids"), Mapping)
+            else None
+        )
+        distinct_calls = {
+            c.strip()
+            for c in (recorded_call_ids or ())
+            if isinstance(c, str) and c.strip()
+        }
+        if task.attempt >= 1 and len(distinct_calls) > 1:
+            raise TaskError(
+                "task_reconcile_evidence_missing",
+                "redispatch cannot prove NONE across multiple calls in the same attempt",
+                context={
+                    "attempt": task.attempt,
+                    "call_count": len(distinct_calls),
+                },
+            )
+        effective_call_id: str | None = call_id
+        if (
+            current_attempt is not None
+            and current_attempt.attempt_number == task.attempt
+            and current_attempt.call_id is not None
+        ):
+            if call_id is not None and call_id != current_attempt.call_id:
+                raise TaskError(
+                    "task_reconcile_evidence_missing",
+                    "redispatch call_id does not match the recorded attempt call_id",
+                    context={
+                        "expected_call_id": current_attempt.call_id,
+                        "provided_call_id": call_id,
+                    },
+                )
+            if base.no_side_effects:
+                effective_call_id = current_attempt.call_id
+            elif explicit_none:
+                if call_id != current_attempt.call_id:
+                    raise TaskError(
+                        "task_reconcile_evidence_missing",
+                        "NONE side-effect conclusion requires matching call_id",
+                        context={
+                            "expected_call_id": current_attempt.call_id,
+                            "provided_call_id": call_id,
+                        },
+                    )
+                effective_call_id = call_id
         _decision, grant, rule, clamp = _fresh_retry_decision(
             session, task, actor=actor, now=timestamp, capability=capability
         )
@@ -1985,6 +2079,41 @@ def takeover_task(
                 ctx=preview,
                 expected_revision=expected_revision,
             )
+            if refs:
+                human_source = derive_trusted_evidence_source(
+                    actor, prefix="human_reconciler"
+                )
+                _close_attempt(
+                    _current_attempt(session, task),
+                    state="cancelled",
+                    now=timestamp,
+                    stop_confirmed=True,
+                    evidence_refs=refs,
+                    call_id=effective_call_id,
+                    side_effect_conclusion=(
+                        SIDE_EFFECT_NONE if reconciled else SIDE_EFFECT_UNKNOWN
+                    ),
+                    side_effect_evidence_refs=(refs if reconciled else ()),
+                    side_effect_evidence_source=(human_source if reconciled else None),
+                    side_effect_reconciled_by=(
+                        actor.principal_id if reconciled else None
+                    ),
+                    side_effect_reconciled_at=(timestamp if reconciled else None),
+                )
+            task.result = {
+                **dict(task.result or {}),
+                "stop_confirmed": bool(refs) or task.attempt == 0,
+                "stop_evidence_refs": list(refs) if refs else [],
+                "no_side_effects": bool(task.attempt == 0 or reconciled),
+                "side_effects_reconciled": bool(reconciled),
+                "side_effect_conclusion": (
+                    SIDE_EFFECT_NONE
+                    if (task.attempt == 0 or reconciled)
+                    else SIDE_EFFECT_UNKNOWN
+                ),
+            }
+            task.stop_confirmed = bool(refs) or task.attempt == 0
+            session.flush()
         except TaskError:
             _revoke_unbound_grant(
                 session,
@@ -1993,40 +2122,6 @@ def takeover_task(
                 now=timestamp,
             )
             raise
-        if refs:
-            human_source = derive_trusted_evidence_source(
-                actor, prefix="human_reconciler"
-            )
-            _close_attempt(
-                _current_attempt(session, task),
-                state="cancelled",
-                now=timestamp,
-                stop_confirmed=True,
-                evidence_refs=refs,
-                side_effect_conclusion=(
-                    SIDE_EFFECT_NONE if reconciled else SIDE_EFFECT_UNKNOWN
-                ),
-                side_effect_evidence_refs=(refs if reconciled else ()),
-                side_effect_evidence_source=(human_source if reconciled else None),
-                side_effect_reconciled_by=(
-                    actor.principal_id if reconciled else None
-                ),
-                side_effect_reconciled_at=(timestamp if reconciled else None),
-            )
-        task.result = {
-            **dict(task.result or {}),
-            "stop_confirmed": bool(refs) or task.attempt == 0,
-            "stop_evidence_refs": list(refs) if refs else [],
-            "no_side_effects": bool(task.attempt == 0 or reconciled),
-            "side_effects_reconciled": bool(reconciled),
-            "side_effect_conclusion": (
-                SIDE_EFFECT_NONE
-                if (task.attempt == 0 or reconciled)
-                else SIDE_EFFECT_UNKNOWN
-            ),
-        }
-        task.stop_confirmed = bool(refs) or task.attempt == 0
-        session.flush()
         _invalidate_grant(
             session, task, actor, reason_code="task_terminal", now=timestamp
         )

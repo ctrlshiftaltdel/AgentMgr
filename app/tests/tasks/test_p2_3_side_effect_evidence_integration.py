@@ -1103,6 +1103,14 @@ def test_e2e_duplicate_online_request_background_scan_and_lost_executor_late_wri
         fencing_token=1,
         evidence_ref="evidence:e2e_start_1",
     )
+    class _FakeExternalAdapter:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def send(self, call_id: str) -> None:
+            self.calls.append(call_id)
+
+    adapter = _FakeExternalAdapter()
     recorded_sends: list[str] = []
     real_recheck = task_service.recheck_execution
 
@@ -1123,6 +1131,7 @@ def test_e2e_duplicate_online_request_background_scan_and_lost_executor_late_wri
             worker_id=worker_id,
             fencing_token=fencing_token,
         )
+        adapter.send(call_id)
 
     _dispatch_external_call(
         call_id="call_e2e_1", worker_id="online-exec-1", fencing_token=1
@@ -1161,6 +1170,7 @@ def test_e2e_duplicate_online_request_background_scan_and_lost_executor_late_wri
             fencing_token=1,
         )
     assert recorded_sends == ["call_e2e_1"]
+    assert adapter.calls == ["call_e2e_1"]
 
     # Reconciler acquires recovery lease (token 3).
     rec_lease = task_service.acquire_recovery_lease(
@@ -1196,6 +1206,7 @@ def test_e2e_duplicate_online_request_background_scan_and_lost_executor_late_wri
     session.refresh(rec_lease)
     assert rec_lease.released_at is None
     assert recorded_sends == ["call_e2e_1"]
+    assert adapter.calls == ["call_e2e_1"]
 
     # Recovery lease holder (token 3) writes T55 NONE and releases cleanly.
     task_service.reconcile_task(
@@ -1745,6 +1756,29 @@ def test_r2_t33_consumed_confirmation_blocked_and_multi_call_and_t73_and_input_v
     session.commit()
     worker.recover_expired_leases(session, actor=recovery_actor)
     session.commit()
+    att_multi = session.scalar(
+        select(TaskAttempt).where(
+            TaskAttempt.task_id == t_multi.task_id,
+            TaskAttempt.attempt_number == 1,
+        )
+    )
+    assert att_multi is not None and att_multi.call_id == "call_r2_b22_1"
+    with pytest.raises(TaskError) as wrong_multi_call_exc:
+        _reconcile_with_recovery_lease(
+            session,
+            world,
+            t_multi,
+            outcome="failed",
+            evidence_refs=("evidence:r2_b22_stop",),
+            stop_confirmed=True,
+            side_effect_conclusion=SIDE_EFFECT_NONE,
+            side_effect_evidence_refs=("evidence:r2_b22_none",),
+            call_id="call_r2_b22_2",
+            attempt_number=1,
+        )
+    assert wrong_multi_call_exc.value.reason_code == "task_reconcile_evidence_missing"
+    session.rollback()
+
     _reconcile_with_recovery_lease(
         session,
         world,
@@ -1754,10 +1788,14 @@ def test_r2_t33_consumed_confirmation_blocked_and_multi_call_and_t73_and_input_v
         stop_confirmed=True,
         side_effect_conclusion=SIDE_EFFECT_NONE,
         side_effect_evidence_refs=("evidence:r2_b22_none",),
-        call_id="call_r2_b22_2",
+        call_id="call_r2_b22_1",
         attempt_number=1,
     )
     session.commit()
+    assert set(((t_multi.result or {}).get("attempt_call_ids") or {}).get("1") or ()) == {
+        "call_r2_b22_1",
+        "call_r2_b22_2",
+    }
 
     # NEW-H1: non-bool action_safely_retryable rejected with required_input_missing.
     with pytest.raises(TaskError) as non_bool_exc:
@@ -1770,12 +1808,33 @@ def test_r2_t33_consumed_confirmation_blocked_and_multi_call_and_t73_and_input_v
     assert non_bool_exc.value.reason_code == "required_input_missing"
 
     # Multi-call attempt MUST escalate via T70 rather than auto-requeue.
+    multi_grants_before = len(
+        list(
+            session.scalars(
+                select(ExecutionGrant).where(
+                    ExecutionGrant.task_id == t_multi.task_id
+                )
+            )
+        )
+    )
+    multi_budget_before = t_multi.retry_budget_remaining
     multi_retried = task_service.retry_task(
         session, task_id=t_multi.task_id, actor=world.actors.owner
     )
     session.commit()
+    multi_grants_after = len(
+        list(
+            session.scalars(
+                select(ExecutionGrant).where(
+                    ExecutionGrant.task_id == t_multi.task_id
+                )
+            )
+        )
+    )
     assert multi_retried.state == "needs_human"
     assert (multi_retried.result or {}).get("requeue_count", 0) == 0
+    assert multi_grants_after == multi_grants_before
+    assert multi_retried.retry_budget_remaining == multi_budget_before
 
     # B4: T73 rejects empty evidence_refs and persists PRESENT onto attempt.
     t_t73 = _submit_online(session, world, key="idem_p2_3_r2_b4_t73")
@@ -1967,3 +2026,370 @@ def test_r2_h4_op_conflict_and_m4_pdp_gate_failure_escalate_to_t70(
     session.commit()
     assert m4_res.state == "needs_human"
     assert m4_res.needs_human_origin == "failed"
+
+
+# ---------------------------------------------------------------------------
+# 9. Round-3 adversarial review regression tests (NEW-R3-H1, B4, H3)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_t61_call_id_guard_no_orphan_grant_and_t73_abandoned_attempt_guard(
+    session: Session, world: TaskWorld
+) -> None:
+    # NEW-R3-H1: T61 redispatch on an attempt with a recorded call_id rejects
+    # omitted/mismatched call_id with zero orphan grants, and succeeds with matching call_id.
+    t_t61 = _submit_online(session, world, key="idem_p2_3_r3_t61_call_id")
+    session.commit()
+    c_t61 = worker.claim_specific_task(
+        session, task_id=t_t61.task_id, worker_id="r3-t61-w1"
+    )
+    task_service.start_attempt(
+        session,
+        task_id=t_t61.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-t61-w1",
+        fencing_token=c_t61.lease.fencing_token,
+        execution_ref="exec_r3_t61_1",
+    )
+    task_service.mark_running(
+        session,
+        task_id=t_t61.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-t61-w1",
+        fencing_token=c_t61.lease.fencing_token,
+        evidence_ref="evidence:r3_t61_start",
+    )
+    task_service.recheck_execution(
+        session,
+        task_id=t_t61.task_id,
+        actor=world.actors.executor,
+        capability=READ_CAPABILITY,
+        call_id="call_r3_t61_1",
+        worker_id="r3-t61-w1",
+        fencing_token=c_t61.lease.fencing_token,
+    )
+    task_service.escalate_task(
+        session,
+        task_id=t_t61.task_id,
+        actor=world.actors.owner,
+        reason_code="execution_deadline_exceeded",
+    )
+    session.commit()
+    assert t_t61.state == "needs_human"
+
+    grants_before = len(
+        list(
+            session.scalars(
+                select(ExecutionGrant).where(
+                    ExecutionGrant.task_id == t_t61.task_id
+                )
+            )
+        )
+    )
+    # Omitted call_id -> refused BEFORE issuing a fresh grant.
+    with pytest.raises(TaskError) as omit_call_exc:
+        task_service.takeover_task(
+            session,
+            task_id=t_t61.task_id,
+            actor=world.actors.owner,
+            action="redispatch",
+            evidence_refs=("evidence:r3_t61_stop_none",),
+            side_effect_conclusion=SIDE_EFFECT_NONE,
+        )
+    assert omit_call_exc.value.reason_code == "task_reconcile_evidence_missing"
+    session.rollback()
+
+    # Wrong call_id -> refused BEFORE issuing a fresh grant.
+    with pytest.raises(TaskError) as wrong_call_exc:
+        task_service.takeover_task(
+            session,
+            task_id=t_t61.task_id,
+            actor=world.actors.owner,
+            action="redispatch",
+            evidence_refs=("evidence:r3_t61_stop_none",),
+            side_effect_conclusion=SIDE_EFFECT_NONE,
+            call_id="call_r3_t61_wrong",
+        )
+    assert wrong_call_exc.value.reason_code == "task_reconcile_evidence_missing"
+    session.rollback()
+
+    grants_after_refusal = list(
+        session.scalars(
+            select(ExecutionGrant).where(ExecutionGrant.task_id == t_t61.task_id)
+        )
+    )
+    assert len(grants_after_refusal) == grants_before
+
+    # Matching call_id -> succeeds cleanly.
+    redispatched = task_service.takeover_task(
+        session,
+        task_id=t_t61.task_id,
+        actor=world.actors.owner,
+        action="redispatch",
+        evidence_refs=("evidence:r3_t61_stop_none",),
+        side_effect_conclusion=SIDE_EFFECT_NONE,
+        call_id="call_r3_t61_1",
+    )
+    session.commit()
+    assert redispatched.state == "queued"
+
+    # B4: T73 at attempt == 0 after a T33 rollback MUST NOT mutate the historical
+    # abandoned TaskAttempt row and rejects mismatched attempt_number.
+    t_ab = _submit_online(session, world, key="idem_p2_3_r3_b4_abandoned")
+    session.commit()
+    c_ab = worker.claim_specific_task(
+        session, task_id=t_ab.task_id, worker_id="r3-b4-ab-w1"
+    )
+    task_service.start_attempt(
+        session,
+        task_id=t_ab.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-b4-ab-w1",
+        fencing_token=c_ab.lease.fencing_token,
+        execution_ref="exec_r3_b4_ab_1",
+    )
+    _expire_lease(session, c_ab.lease.id)
+    session.commit()
+    recovery_actor = system_recovery_principal(world.org.company.id)
+    worker.recover_expired_leases(
+        session,
+        actor=recovery_actor,
+        checker=lambda **_: ("not_accepted", True),
+    )
+    session.commit()
+    session.refresh(t_ab)
+    assert t_ab.state == "queued" and t_ab.attempt == 0
+
+    c_ab2 = worker.claim_specific_task(
+        session, task_id=t_ab.task_id, worker_id="r3-b4-ab-w2"
+    )
+    task_service.record_dispatch_failure(
+        session,
+        task_id=t_ab.task_id,
+        actor=world.actors.executor,
+        outcome="timeout",
+        worker_id="r3-b4-ab-w2",
+        fencing_token=c_ab2.lease.fencing_token,
+        reason="submit_timeout_after_rollback",
+    )
+    worker.release_lease(
+        session,
+        task_id=t_ab.task_id,
+        worker_id="r3-b4-ab-w2",
+        fencing_token=c_ab2.lease.fencing_token,
+    )
+    session.commit()
+
+    # Mismatched attempt_number rejected on T73.
+    with pytest.raises(TaskError) as bad_att_t73:
+        _reconcile_with_recovery_lease(
+            session,
+            world,
+            t_ab,
+            outcome="completed",
+            evidence_refs=("evidence:r3_b4_ab_ext_ok",),
+            attempt_number=1,
+        )
+    assert bad_att_t73.value.reason_code == "task_reconcile_evidence_missing"
+    session.rollback()
+
+    _reconcile_with_recovery_lease(
+        session,
+        world,
+        t_ab,
+        outcome="completed",
+        evidence_refs=("evidence:r3_b4_ab_ext_ok",),
+        attempt_number=0,
+    )
+    session.commit()
+    session.refresh(t_ab)
+    assert t_ab.state == "needs_human"
+    assert (t_ab.result or {}).get("side_effect_conclusion") == SIDE_EFFECT_PRESENT
+    abandoned_att = session.scalar(
+        select(TaskAttempt).where(
+            TaskAttempt.task_id == t_ab.task_id, TaskAttempt.attempt_number == 1
+        )
+    )
+    assert abandoned_att is not None
+    assert abandoned_att.state == "abandoned"
+    assert abandoned_att.side_effect_conclusion == SIDE_EFFECT_UNKNOWN
+
+
+def test_r3_h3_escalate_overdue_tasks_and_retry_task_shared_auth_source_no_deadlock(
+    engine: Engine, session: Session, world: TaskWorld
+) -> None:
+    # H3: Two distinct BusinessOperations sharing a HubToken auth source;
+    # escalate_overdue_tasks and retry_task run concurrently without deadlocking.
+    from app.identity.authorization import Principal
+    from app.identity.hub_tokens import issue_token
+
+    service_id = session.scalar(
+        select(DispatchService.id)
+        .join(
+            DispatchServiceCompany,
+            DispatchServiceCompany.service_id == DispatchService.id,
+        )
+        .where(DispatchServiceCompany.company_id == world.org.company.id)
+        .limit(1)
+    )
+    assert service_id is not None
+    now = utcnow()
+    issued = issue_token(
+        session,
+        principal=Principal(
+            employee_id=world.org.admin.id, company_id=world.org.company.id
+        ),
+        employee_id=world.org.employee.id,
+        scopes=("hub.read", "hub.write"),
+        ttl=3600,
+    )
+    session.flush()
+    shared_auth_source = {
+        "source_kind": "hub_token",
+        "company_id": issued.company_id,
+        "employee_id": issued.employee_id,
+        "token_id": issued.token_id,
+        "audience": issued.audience,
+        "scopes": list(issued.scopes),
+        "expires_at": issued.expires_at,
+    }
+
+    content_a = {"invoice_id": "INV-R3-H3-A", "amount": "10.00"}
+    content_b = {"invoice_id": "INV-R3-H3-B", "amount": "20.00"}
+    op_a = register_or_resolve_business_operation(
+        session,
+        company_id=world.org.company.id,
+        service_id=service_id,
+        business_domain="expense",
+        action="read",
+        business_content=content_a,
+        explicit_operation_key="op_p2_3_r3_h3_a",
+        now=now,
+    ).operation
+    op_b = register_or_resolve_business_operation(
+        session,
+        company_id=world.org.company.id,
+        service_id=service_id,
+        business_domain="expense",
+        action="read",
+        business_content=content_b,
+        explicit_operation_key="op_p2_3_r3_h3_b",
+        now=now,
+    ).operation
+    session.flush()
+
+    # Task A: overdue queued task on op_a + shared_auth_source.
+    task_a = task_service.submit_task(
+        session,
+        requester=world.actors.requester,
+        idempotency_key="idem_p2_3_r3_h3_task_a",
+        goal=goal(summary="R3 H3 overdue A"),
+        owner=world.actors.owner,
+        executor=world.actors.executor,
+        priority="high",
+        execution_mode="governed_resource_access",
+        dispatch_mode="online",
+        resource_scope=scope(),
+        requested_capabilities=(READ_CAPABILITY,),
+        policy_set_id=world.policy.policy_set_id,
+        auth_source=shared_auth_source,
+        business_operation_id=op_a.id,
+        business_content=content_a,
+        call_role="primary_write",
+        due_at=now + timedelta(minutes=5),
+        now=now,
+    )
+    # Task B: failed task with NONE proof on op_b + shared_auth_source ready for T65.
+    task_b = task_service.submit_task(
+        session,
+        requester=world.actors.requester,
+        idempotency_key="idem_p2_3_r3_h3_task_b",
+        goal=goal(summary="R3 H3 retry B"),
+        owner=world.actors.owner,
+        executor=world.actors.executor,
+        priority="high",
+        execution_mode="governed_resource_access",
+        dispatch_mode="online",
+        resource_scope=scope(),
+        requested_capabilities=(READ_CAPABILITY,),
+        policy_set_id=world.policy.policy_set_id,
+        auth_source=shared_auth_source,
+        business_operation_id=op_b.id,
+        business_content=content_b,
+        call_role="primary_write",
+        max_attempts=3,
+        retry_budget=2,
+        retry_safe=True,
+        now=now,
+    )
+    session.commit()
+    _drive_online_to_unknown(
+        session,
+        world,
+        task_b,
+        worker_id="r3-h3-b-w1",
+        execution_ref="exec_r3_h3_b_1",
+        call_id="call_r3_h3_b_1",
+    )
+    _reconcile_with_recovery_lease(
+        session,
+        world,
+        task_b,
+        outcome="failed",
+        evidence_refs=("evidence:r3_h3_b_stop",),
+        stop_confirmed=True,
+        side_effect_conclusion=SIDE_EFFECT_NONE,
+        side_effect_evidence_refs=("evidence:r3_h3_b_none",),
+        call_id="call_r3_h3_b_1",
+        attempt_number=1,
+        operation_key=op_b.operation_key,
+        operation_fingerprint=op_b.operation_fingerprint,
+    )
+    session.commit()
+
+    later = now + timedelta(minutes=10)
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def _run_escalate() -> None:
+        try:
+            barrier.wait(timeout=5)
+            with Session(engine) as s:
+                rec_actor = system_recovery_principal(world.org.company.id)
+                worker.escalate_overdue_tasks(s, actor=rec_actor, now=later)
+                s.commit()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _run_retry() -> None:
+        try:
+            barrier.wait(timeout=5)
+            with Session(engine) as s:
+                owner = resolve_employee_principal(
+                    s, employee_id=world.org.manager.id
+                )
+                task_service.retry_task(
+                    s, task_id=task_b.task_id, actor=owner, now=later
+                )
+                s.commit()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t_esc = threading.Thread(target=_run_escalate)
+    t_ret = threading.Thread(target=_run_retry)
+    t_esc.start()
+    t_ret.start()
+    t_esc.join(timeout=15)
+    t_ret.join(timeout=15)
+
+    assert not errors, f"unexpected lock-order errors: {errors!r}"
+    assert not any(isinstance(e, OperationalError) for e in errors)
+
+    session.expire_all()
+    task_a_after = session.scalar(select(Task).where(Task.task_id == task_a.task_id))
+    task_b_after = session.scalar(select(Task).where(Task.task_id == task_b.task_id))
+    assert task_a_after is not None and task_a_after.state in {
+        "timed_out",
+        "needs_human",
+    }
+    assert task_b_after is not None and task_b_after.state == "queued"
