@@ -89,6 +89,7 @@ def escalate_task(
         allow_managed_service=(worker_id is not None or fencing_token is not None),
         operation="escalate_task",
     )
+    leases_to_release: list[TaskLease] = []
     if worker_id is not None or fencing_token is not None:
         _assert_execution_lease(
             session,
@@ -147,10 +148,7 @@ def escalate_task(
                     now=timestamp,
                     require_lease=True,
                 )
-            for stale_lease in unreleased_leases:
-                stale_lease.released_at = timestamp
-            if unreleased_leases:
-                session.flush()
+            leases_to_release = unreleased_leases
     if is_terminal(task.state) or task.state not in _ESCALATABLE_STATES:
         raise TaskError(
             "task_invalid_transition",
@@ -167,6 +165,25 @@ def escalate_task(
     if refs:
         verification.validate_result_refs(None, refs, require_result=False)
     previous = task.state
+    ctx = replace(
+        _base_context(session, task, actor, now=timestamp),
+        escalation_justified=True,
+    )
+    # Validate revision and transition guards before releasing any queued
+    # worker leases or invalidating the grant so a rejected call never mutates
+    # live lease or authority state.
+    _preview_transition(
+        task,
+        event="human.escalation_required",
+        target="needs_human",
+        ctx=ctx,
+        expected_revision=expected_revision,
+    )
+    if leases_to_release:
+        now_utc = _to_utc(timestamp)
+        for stale_lease in leases_to_release:
+            stale_lease.released_at = max(now_utc, _to_utc(stale_lease.acquired_at))  # type: ignore[type-var]
+        session.flush()
     # T40/T35/T52 retain the possibility of T59: the grant must stay usable
     # (active/consumed) for the same attempt.  Pre-execution escalation has no
     # such recovery path, so its grant is invalidated.
@@ -174,10 +191,6 @@ def escalate_task(
         _invalidate_grant(
             session, task, actor, reason_code=reason_code, now=timestamp
         )
-    ctx = replace(
-        _base_context(session, task, actor, now=timestamp),
-        escalation_justified=True,
-    )
     _run_transition(
         session,
         task,

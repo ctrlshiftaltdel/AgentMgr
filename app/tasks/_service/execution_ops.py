@@ -75,7 +75,7 @@ def acquire_recovery_lease(
     :func:`app.tasks.worker.claim_task` (fair ordering, owner refresh), never
     through a recovery lease.
     """
-    timestamp = now or _utcnow()
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(
@@ -118,7 +118,7 @@ def acquire_recovery_lease(
                     "worker_id": current.worker_id,
                 },
             )
-        current.released_at = timestamp
+        current.released_at = max(timestamp, _to_utc(current.acquired_at))  # type: ignore[type-var]
         session.flush()
     highest = session.scalar(
         select(func.max(TaskLease.fencing_token)).where(

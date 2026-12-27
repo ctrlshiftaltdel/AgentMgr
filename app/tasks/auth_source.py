@@ -936,8 +936,11 @@ def _halt_tasks_for_source(
                         .execution_options(populate_existing=True)
                     )
                 )
+                now_utc = _aware(now)
                 for queued_lease in queued_leases:
-                    queued_lease.released_at = now
+                    queued_lease.released_at = max(
+                        now_utc, _aware(queued_lease.acquired_at)
+                    )
                 if queued_leases:
                     session.flush()
             escalate_task(

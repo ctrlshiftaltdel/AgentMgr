@@ -583,7 +583,8 @@ def _assert_lease(
             "no active lease is held by this worker",
             context={"task_id": task.task_id, "worker_id": worker_id},
         )
-    if _to_utc(lease.lease_expires_at) <= now:  # type: ignore[operator]
+    now_utc = _to_utc(now)
+    if _to_utc(lease.lease_expires_at) <= now_utc:  # type: ignore[operator]
         raise TaskError(
             "task_lease_expired",
             "the lease has expired; recover it before writing execution state",

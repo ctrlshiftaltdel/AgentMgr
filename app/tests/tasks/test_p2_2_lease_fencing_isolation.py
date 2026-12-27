@@ -2111,3 +2111,241 @@ def test_r2_l1_l2_release_lease_exact_expiry_boundary_and_whitespace_worker_id(
             fencing_token=claim.lease.fencing_token,
         )
     assert exc.value.reason_code == "task_lease_not_held"
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-3 adversarial review regression tests
+#    (H-1 ServiceIdentity recover_expired_leases on online/governed tasks &
+#     finally release, M-1 escalate_overdue_tasks dispatched T34 + authorized
+#     human callers, M-2 escalate_task validate-before-mutate on live queued
+#     lease)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_h1_service_identity_recovers_expired_online_tasks_and_releases_recovery_lease(
+    session: Session, world: TaskWorld
+) -> None:
+    from app.governance.principal import resolve_service_principal
+    from app.tests.governance.helpers import make_service_identity
+
+    svc_id = make_service_identity(session, owner=world.org.admin)
+    svc_actor = resolve_service_principal(session, svc_id.id)
+
+    # 1) dispatched -> unknown (lost)
+    t_disp = _submit_online_task(session, world, key="idem_p2_2_r3_h1_disp")
+    c_disp = worker.claim_specific_task(
+        session, task_id=t_disp.task_id, worker_id="r3-h1-disp"
+    )
+    task_service.start_attempt(
+        session,
+        task_id=t_disp.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-h1-disp",
+        fencing_token=c_disp.lease.fencing_token,
+        execution_ref="exec_r3_h1_disp",
+    )
+    _expire_lease(session, c_disp.lease.id)
+
+    # 2) running -> unknown (lost)
+    t_run = _submit_online_task(session, world, key="idem_p2_2_r3_h1_run")
+    c_run = worker.claim_specific_task(
+        session, task_id=t_run.task_id, worker_id="r3-h1-run"
+    )
+    task_service.start_attempt(
+        session,
+        task_id=t_run.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-h1-run",
+        fencing_token=c_run.lease.fencing_token,
+        execution_ref="exec_r3_h1_run",
+    )
+    task_service.mark_running(
+        session,
+        task_id=t_run.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-h1-run",
+        fencing_token=c_run.lease.fencing_token,
+        evidence_ref="evidence:r3_h1_run_start",
+    )
+    _expire_lease(session, c_run.lease.id)
+
+    # 3) verifying -> unknown (evidence_unavailable)
+    t_ver = _submit_online_task(session, world, key="idem_p2_2_r3_h1_ver")
+    c_ver = worker.claim_specific_task(
+        session, task_id=t_ver.task_id, worker_id="r3-h1-ver"
+    )
+    task_service.start_attempt(
+        session,
+        task_id=t_ver.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-h1-ver",
+        fencing_token=c_ver.lease.fencing_token,
+        execution_ref="exec_r3_h1_ver",
+    )
+    task_service.mark_running(
+        session,
+        task_id=t_ver.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-h1-ver",
+        fencing_token=c_ver.lease.fencing_token,
+        evidence_ref="evidence:r3_h1_ver_start",
+    )
+    task_service.record_attempt_result(
+        session,
+        task_id=t_ver.task_id,
+        actor=world.actors.executor,
+        outcome="completed",
+        worker_id="r3-h1-ver",
+        fencing_token=c_ver.lease.fencing_token,
+        result_ref="result_r3_h1_ver",
+        evidence_refs=(EVIDENCE_REF,),
+    )
+    _expire_lease(session, c_ver.lease.id)
+    session.commit()
+
+    recovered = worker.recover_expired_leases(session, actor=svc_actor)
+    session.commit()
+    by_id = {item.task_id: item for item in recovered}
+    assert set(by_id) >= {t_disp.task_id, t_run.task_id, t_ver.task_id}
+    assert by_id[t_disp.task_id].action == "entered_unknown"
+    assert by_id[t_run.task_id].action == "entered_unknown"
+    assert by_id[t_ver.task_id].action == "verifying_unknown"
+
+    # Every task transitioned to unknown and zero unreleased recovery leases remain.
+    for t in (t_disp, t_run, t_ver):
+        session.refresh(t)
+        assert t.state == "unknown"
+        unreleased = list(
+            session.scalars(
+                select(TaskLease).where(
+                    TaskLease.task_id == t.task_id,
+                    TaskLease.released_at.is_(None),
+                )
+            )
+        )
+        assert unreleased == []
+
+
+def test_r3_m1_escalate_overdue_dispatched_t34_service_identity_and_authorized_human(
+    session: Session, world: TaskWorld
+) -> None:
+    from app.governance.principal import resolve_service_principal
+    from app.tests.governance.helpers import make_service_identity
+
+    svc_id = make_service_identity(session, owner=world.org.admin)
+    svc_actor = resolve_service_principal(session, svc_id.id)
+    past = utcnow() - timedelta(minutes=10)
+
+    # (a) ServiceIdentity T34 on overdue dispatched online task with expired lease.
+    t_disp = _submit_online_task(session, world, key="idem_p2_2_r3_m1_t34")
+    c_disp = worker.claim_specific_task(
+        session, task_id=t_disp.task_id, worker_id="r3-m1-disp"
+    )
+    task_service.start_attempt(
+        session,
+        task_id=t_disp.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-m1-disp",
+        fencing_token=c_disp.lease.fencing_token,
+        execution_ref="exec_r3_m1_t34",
+    )
+    t_disp.due_at = past
+    _expire_lease(session, c_disp.lease.id)
+    session.commit()
+
+    esc_svc = worker.escalate_overdue_tasks(
+        session,
+        actor=svc_actor,
+        dispatched_no_side_effect_evidence=True,
+        now=utcnow(),
+    )
+    session.commit()
+    svc_by_id = {item.task_id: item for item in esc_svc}
+    assert t_disp.task_id in svc_by_id
+    assert svc_by_id[t_disp.task_id].reason_code == "dispatch_deadline_exceeded"
+    session.refresh(t_disp)
+    assert t_disp.state == "timed_out"
+
+    # (b) Authorized human caller (company admin / owner) escalates overdue
+    #     running and live-leased queued online tasks instead of dropping them.
+    t_run = _submit_online_task(session, world, key="idem_p2_2_r3_m1_human_run")
+    c_run = worker.claim_specific_task(
+        session, task_id=t_run.task_id, worker_id="r3-m1-run"
+    )
+    task_service.start_attempt(
+        session,
+        task_id=t_run.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-m1-run",
+        fencing_token=c_run.lease.fencing_token,
+        execution_ref="exec_r3_m1_run",
+    )
+    task_service.mark_running(
+        session,
+        task_id=t_run.task_id,
+        actor=world.actors.executor,
+        worker_id="r3-m1-run",
+        fencing_token=c_run.lease.fencing_token,
+        evidence_ref="evidence:r3_m1_run_start",
+    )
+    t_run.due_at = past
+
+    t_leased_q = _submit_online_task(session, world, key="idem_p2_2_r3_m1_human_q")
+    worker.claim_specific_task(
+        session, task_id=t_leased_q.task_id, worker_id="r3-m1-q"
+    )
+    t_leased_q.due_at = past
+    session.commit()
+
+    esc_human = worker.escalate_overdue_tasks(
+        session, actor=world.actors.owner, now=utcnow()
+    )
+    session.commit()
+    human_by_id = {item.task_id: item for item in esc_human}
+    assert t_run.task_id in human_by_id
+    assert t_leased_q.task_id in human_by_id
+    session.refresh(t_run)
+    session.refresh(t_leased_q)
+    assert t_run.state == "needs_human"
+    assert t_leased_q.state == "needs_human"
+
+
+def test_r3_m2_escalate_task_rejected_call_preserves_live_queued_lease(
+    session: Session, world: TaskWorld
+) -> None:
+    task = _submit_online_task(session, world, key="idem_p2_2_r3_m2_preserve")
+    claim = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="r3-m2-live-w1"
+    )
+    session.commit()
+
+    recovery_actor = system_recovery_principal(world.org.company.id)
+
+    # Stale expected_revision must fail closed without releasing the live lease.
+    with pytest.raises(TaskStateConflict):
+        task_service.escalate_task(
+            session,
+            task_id=task.task_id,
+            actor=recovery_actor,
+            reason_code="sla_timeout",
+            expected_revision=task.state_revision + 10,
+        )
+
+    # Empty reason_code must also fail closed without releasing the live lease.
+    with pytest.raises(TaskError) as exc:
+        task_service.escalate_task(
+            session,
+            task_id=task.task_id,
+            actor=recovery_actor,
+            reason_code="",
+        )
+    assert exc.value.reason_code == "required_input_missing"
+
+    session.refresh(claim.lease)
+    session.refresh(task)
+    assert task.state == "queued"
+    assert claim.lease.released_at is None
+    grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == task.grant_id)
+    )
+    assert grant is not None and grant.status == "active"

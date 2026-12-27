@@ -323,7 +323,7 @@ def claim_task(
         return None
     # Sample clock AFTER acquiring source + task locks so tokens that expire
     # while waiting on a row lock fail closed.
-    timestamp = now or _utcnow()
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     leased = set(
         session.scalars(
             select(TaskLease.task_id).where(
@@ -446,7 +446,7 @@ def claim_task(
     if current is not None:
         if _to_utc(current.lease_expires_at) > timestamp:
             return None
-        current.released_at = timestamp
+        current.released_at = max(timestamp, _to_utc(current.acquired_at))
         session.flush()
 
     highest = session.scalar(
@@ -538,7 +538,7 @@ def claim_specific_task(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    timestamp = now or _utcnow()
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     if task is None:
         raise TaskNotFound(task_id)
     current_auth = service.extract_task_auth_source(task.result)
@@ -615,7 +615,7 @@ def claim_specific_task(
     if current is not None:
         # Expired, unreleased lease on a still-queued task: release it so the
         # fresh, higher fencing token is unambiguous.
-        current.released_at = timestamp
+        current.released_at = max(timestamp, _to_utc(current.acquired_at))
         session.flush()
     highest = session.scalar(
         select(func.max(TaskLease.fencing_token)).where(
@@ -693,7 +693,7 @@ def renew_lease(
     _validate_lease_holder_args(
         task_id=task_id, worker_id=worker_id, fencing_token=fencing_token
     )
-    timestamp = now or _utcnow()
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     # Always lock Task before TaskLease (global lock DAG: Task -> TaskLease).
     task = session.scalar(
         select(Task)
@@ -777,7 +777,7 @@ def release_lease(
     _validate_lease_holder_args(
         task_id=task_id, worker_id=worker_id, fencing_token=fencing_token
     )
-    timestamp = now or _utcnow()
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     # Always lock Task before TaskLease (global lock DAG: Task -> TaskLease).
     task = session.scalar(
         select(Task)
@@ -844,7 +844,7 @@ def release_lease(
             "an expired lease cannot be released directly; recover it first",
             context={"task_id": task_id},
         )
-    lease.released_at = timestamp
+    lease.released_at = max(timestamp, _to_utc(lease.acquired_at))
     session.flush()
 
 
@@ -880,7 +880,7 @@ def recover_expired_leases(
     a cached, no-network checker; otherwise the adapter call blocks external
     writers for its duration.
     """
-    timestamp = now or _utcnow()
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     # I1: take the same lock order as ``claim_task`` / ``acquire_recovery_lease``
     # -- task first, then lease.  The candidate list is read without a lock and
     # every row is re-checked under the task lock, so a worker claiming or a
@@ -976,7 +976,7 @@ def recover_expired_leases(
             # Another pass/claim handled it after the unlocked read; never
             # recover a lease we do not still hold exclusively.
             continue
-        lease.released_at = timestamp
+        lease.released_at = max(timestamp, _to_utc(lease.acquired_at))
         session.flush()
         attempt = session.scalar(
             select(TaskAttempt)
@@ -1079,19 +1079,21 @@ def recover_expired_leases(
             recovery_actor, recovery_worker, recovery_token, recovery_lease = (
                 _recovery_writer(session, task, actor=task_actor, now=timestamp)
             )
-            service.fail_task(
-                session,
-                task_id=task.task_id,
-                actor=recovery_actor,
-                reason="lease_expired_failed",
-                evidence_refs=["evidence:worker_lease_expired_failed"],
-                stop_confirmed=True,
-                error_code="execution_failed",
-                worker_id=recovery_worker,
-                fencing_token=recovery_token,
-                now=timestamp,
-            )
-            _release_recovery_lease(session, recovery_lease, now=timestamp)
+            try:
+                service.fail_task(
+                    session,
+                    task_id=task.task_id,
+                    actor=recovery_actor,
+                    reason="lease_expired_failed",
+                    evidence_refs=["evidence:worker_lease_expired_failed"],
+                    stop_confirmed=True,
+                    error_code="execution_failed",
+                    worker_id=recovery_worker,
+                    fencing_token=recovery_token,
+                    now=timestamp,
+                )
+            finally:
+                _release_recovery_lease(session, recovery_lease, now=timestamp)
             results.append(
                 LeaseRecovery(
                     task_id=task.task_id,
@@ -1106,17 +1108,19 @@ def recover_expired_leases(
             recovery_actor, recovery_worker, recovery_token, recovery_lease = (
                 _recovery_writer(session, task, actor=task_actor, now=timestamp)
             )
-            service.record_attempt_result(
-                session,
-                task_id=task.task_id,
-                actor=recovery_actor,
-                outcome="lost",
-                evidence_refs=["evidence:worker_lease_expired_lost"],
-                worker_id=recovery_worker,
-                fencing_token=recovery_token,
-                now=timestamp,
-            )
-            _release_recovery_lease(session, recovery_lease, now=timestamp)
+            try:
+                service.record_attempt_result(
+                    session,
+                    task_id=task.task_id,
+                    actor=recovery_actor,
+                    outcome="lost",
+                    evidence_refs=["evidence:worker_lease_expired_lost"],
+                    worker_id=recovery_worker,
+                    fencing_token=recovery_token,
+                    now=timestamp,
+                )
+            finally:
+                _release_recovery_lease(session, recovery_lease, now=timestamp)
             _audit(
                 session,
                 actor=task_actor,
@@ -1140,16 +1144,18 @@ def recover_expired_leases(
             recovery_actor, recovery_worker, recovery_token, recovery_lease = (
                 _recovery_writer(session, task, actor=task_actor, now=timestamp)
             )
-            service.evidence_unavailable(
-                session,
-                task_id=task.task_id,
-                actor=recovery_actor,
-                evidence_refs=["evidence:worker_lease_expired_evidence_unavailable"],
-                worker_id=recovery_worker,
-                fencing_token=recovery_token,
-                now=timestamp,
-            )
-            _release_recovery_lease(session, recovery_lease, now=timestamp)
+            try:
+                service.evidence_unavailable(
+                    session,
+                    task_id=task.task_id,
+                    actor=recovery_actor,
+                    evidence_refs=["evidence:worker_lease_expired_evidence_unavailable"],
+                    worker_id=recovery_worker,
+                    fencing_token=recovery_token,
+                    now=timestamp,
+                )
+            finally:
+                _release_recovery_lease(session, recovery_lease, now=timestamp)
             _audit(
                 session,
                 actor=task_actor,
@@ -1204,15 +1210,21 @@ def _recovery_writer(
     """
     resolved = actor if actor is not None else _service_principal(task)
     if (
+        resolved.principal_type in {"service", "runtime"}
+        or (
+            resolved.status == "active"
+            and (
+                service._is_privileged(resolved, task)  # noqa: SLF001 - same domain
+                or service._is_participant(resolved, task)  # noqa: SLF001 - same domain
+            )
+        )
+    ):
+        resolved = _service_principal(task)
+    if (
         task.execution_mode not in {"managed_execution", "governed_resource_access"}
         and task.dispatch_mode != "online"
     ):
         return resolved, None, None, None
-    if (
-        task.execution_mode == "managed_execution"
-        and resolved.principal_type not in {"service", "runtime"}
-    ):
-        resolved = _service_principal(task)
     highest = session.scalar(
         select(func.max(TaskLease.fencing_token)).where(
             TaskLease.task_id == task.task_id
@@ -1234,7 +1246,7 @@ def _release_recovery_lease(
     session: Session, lease: TaskLease | None, *, now: datetime
 ) -> None:
     if lease is not None and lease.released_at is None:
-        lease.released_at = now
+        lease.released_at = max(_to_utc(now), _to_utc(lease.acquired_at))
         session.flush()
 
 
@@ -1257,7 +1269,7 @@ def escalate_overdue_tasks(
       evidence; otherwise T35 ``needs_human`` (never claim a stop).
     * ``running`` past deadline -> T40 ``needs_human`` (stop not confirmed).
     """
-    timestamp = now or _utcnow()
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     # A response_by-only row (no due_at) must not be starved behind every row
     # that has a due date.  Order by the *earliest* of the two deadlines;
     # PostgreSQL ``LEAST`` ignores NULLs, so a row with only one deadline still
@@ -1332,11 +1344,19 @@ def escalate_overdue_tasks(
             resolved_actor = (
                 actor if actor is not None else _service_principal(task)
             )
-            escalation_actor = (
-                _service_principal(task)
-                if resolved_actor.principal_type in {"service", "runtime"}
-                else resolved_actor
-            )
+            if (
+                resolved_actor.principal_type in {"service", "runtime"}
+                or (
+                    resolved_actor.status == "active"
+                    and (
+                        service._is_privileged(resolved_actor, task)  # noqa: SLF001 - same domain
+                        or service._is_participant(resolved_actor, task)  # noqa: SLF001 - same domain
+                    )
+                )
+            ):
+                escalation_actor = _service_principal(task)
+            else:
+                escalation_actor = resolved_actor
             if task.state == "queued":
                 if due_passed:
                     if (
@@ -1439,13 +1459,13 @@ def escalate_overdue_tasks(
                             recovery_lease = service.acquire_recovery_lease(
                                 session,
                                 task_id=task.task_id,
-                                actor=resolved_actor,
+                                actor=escalation_actor,
                                 now=timestamp,
                             )
                         service.dispatch_deadline_exceeded(
                             session,
                             task_id=task.task_id,
-                            actor=resolved_actor,
+                            actor=escalation_actor,
                             evidence_refs=["evidence:dispatch_deadline_exceeded"],
                             no_side_effects_evidence=True,
                             worker_id=(
