@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.governance.errors import GovernanceError, PolicyError
 from app.governance.grants import revoke_grant
 from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
+from app.governance.pdp import _parse_rfc3339
 from app.governance.policies import (
     DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
     content_hash,
@@ -155,7 +156,10 @@ def _task_dual_gate_order(session: Session, task: Task) -> str:
             context={"task_id": task.task_id},
         )
     try:
-        policy_doc = parse_policy_document(policy_row.document)
+        policy_doc = parse_policy_document(
+            policy_row.document,
+            allow_order_override=(policy_row.supersedes_id is not None),
+        )
     except PolicyError as exc:
         raise TaskError(
             exc.reason_code,
@@ -347,7 +351,7 @@ def _base_context(
     confirmation_valid = False
     confirmation_satisfied = False
     confirmation_unexpired = False
-    confirmation_unconsumed = False
+    confirmation_unconsumed = not _has_consumed_confirmation(session, task)
     confirmation_payload_matches = False
     confirmation_channel_matches = True
     if confirmation_row is not None:
@@ -402,6 +406,42 @@ def _base_context(
         and approval_payload_matches
         and not approval_revoked
     )
+    if (
+        confirmation_valid
+        and confirmation_required
+        and approval_required
+        and confirmation_row is not None
+        and task.company_id is not None
+        and task.policy_set_id
+        and task.policy_version
+    ):
+        policy_row = get_active(
+            session,
+            task.policy_set_id,
+            task.policy_version,
+            company_id=task.company_id,
+        )
+        if policy_row is not None:
+            try:
+                policy_doc = parse_policy_document(
+                    policy_row.document,
+                    allow_order_override=(policy_row.supersedes_id is not None),
+                )
+            except PolicyError:
+                policy_doc = None
+            if (
+                policy_doc is not None
+                and policy_doc.dual_gate_order
+                == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
+            ):
+                appr_decided = _parse_rfc3339(approval.get("decided_at"))
+                conf_sat = _to_utc(confirmation_row.satisfied_at)
+                if (
+                    appr_decided is None
+                    or conf_sat is None
+                    or conf_sat < appr_decided
+                ):
+                    confirmation_valid = False
 
     decision_task_bound = False
     decision_fresh = False
@@ -993,16 +1033,29 @@ class TaskEvidenceVerifier:
             task.owner_principal_id,
         }:
             return False
+        ref_satisfied_at = _parse_rfc3339(ref.get("satisfied_at"))
+        ref_expires_at = _parse_rfc3339(ref.get("expires_at"))
+        row_satisfied_at = _to_utc(row.satisfied_at)
+        row_expires_at = _to_utc(row.expires_at)
+        if (
+            ref_satisfied_at is None
+            or ref_expires_at is None
+            or row_satisfied_at is None
+            or row_expires_at is None
+        ):
+            return False
         return (
             row.status == "satisfied"
             and row.consumed_at is None
             and row.consumed_by_call_id is None
-            and _to_utc(row.expires_at) > now  # type: ignore[operator]
+            and row_expires_at > now
+            and ref_expires_at == row_expires_at
+            and ref_satisfied_at == row_satisfied_at
+            and ref.get("confirmed_by_principal_id") == confirmer
             and row.payload_hash == ref.get("payload_hash")
             and row.payload_hash == payload_hash
             and row.issued_at is not None
-            and row.satisfied_at is not None
-            and (_to_utc(row.satisfied_at) or now) <= now  # type: ignore[operator]
+            and row_satisfied_at <= now
         )
 
     def verify_approval(
@@ -1035,10 +1088,20 @@ class TaskEvidenceVerifier:
             return None
         if stored.get("payload_hash") != payload_hash:
             return None
-        expires = datetime.fromisoformat(
-            str(stored.get("expires_at", "")).replace("Z", "+00:00")
-        )
-        if _to_utc(expires) <= now:  # type: ignore[operator]
+        stored_decided_at = _parse_rfc3339(stored.get("decided_at"))
+        ref_decided_at = _parse_rfc3339(ref.get("decided_at"))
+        stored_expires_at = _parse_rfc3339(stored.get("expires_at"))
+        ref_expires_at = _parse_rfc3339(ref.get("expires_at"))
+        if (
+            stored_decided_at is None
+            or ref_decided_at is None
+            or stored_expires_at is None
+            or ref_expires_at is None
+        ):
+            return None
+        if ref_decided_at != stored_decided_at or ref_expires_at != stored_expires_at:
+            return None
+        if stored_expires_at <= now:
             return None
         approver = str(stored.get("approver_principal_id"))
         if approver == requester_principal_id:

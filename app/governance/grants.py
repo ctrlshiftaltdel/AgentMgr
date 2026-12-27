@@ -51,10 +51,9 @@ from app.governance.policies import (
     CAPABILITY_PATTERN,
     DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
     EXECUTION_MODES,
+    content_hash,
     get_active,
-    get_version,
     parse_policy_document,
-    resolve_dual_gate_order,
     scope_is_subset,
     validate_resource_scope,
 )
@@ -711,7 +710,10 @@ def issue_grant(
         and record.policy_content_hash != policy_row.content_hash
     ):
         raise GovernanceError("policy_version_invalid")
-    policy_doc = parse_policy_document(policy_row.document)
+    policy_doc = parse_policy_document(
+        policy_row.document,
+        allow_order_override=(policy_row.supersedes_id is not None),
+    )
     if (
         policy_doc.dual_gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
         and confirmation_ref is not None
@@ -1310,20 +1312,12 @@ def _consume_grant(
                 context={"call_id": call_id, "gate": "approval"},
             )
     if grant.confirmation_ref is not None and grant.approval_ref is not None:
-        policy_row = get_version(
-            session,
-            grant.policy_set_id,
-            grant.policy_version,
-            company_id=grant.company_id,
-        )
-        explicit_order = (
-            (policy_row.document or {}).get("dual_gate_order")
-            if policy_row is not None
-            else None
-        )
         try:
-            gate_order = resolve_dual_gate_order(
-                grant.policy_version, explicit_order=explicit_order
+            policy_row = get_active(
+                session,
+                grant.policy_set_id,
+                grant.policy_version,
+                company_id=grant.company_id,
             )
         except GovernanceError as exc:
             _deny_grant(
@@ -1333,7 +1327,36 @@ def _consume_grant(
                 actor_id=actor_id,
                 context={"call_id": call_id, **exc.context},
             )
-        if gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
+        if (
+            policy_row is None
+            or policy_row.company_id != grant.company_id
+            or content_hash(policy_row.document) != policy_row.content_hash
+            or (
+                grant.policy_content_hash is not None
+                and grant.policy_content_hash != policy_row.content_hash
+            )
+        ):
+            _deny_grant(
+                session,
+                grant=grant,
+                reason_code="policy_version_invalid",
+                actor_id=actor_id,
+                context={"call_id": call_id, "reason": "policy_not_active"},
+            )
+        try:
+            policy_doc = parse_policy_document(
+                policy_row.document,
+                allow_order_override=(policy_row.supersedes_id is not None),
+            )
+        except GovernanceError as exc:
+            _deny_grant(
+                session,
+                grant=grant,
+                reason_code=exc.reason_code,
+                actor_id=actor_id,
+                context={"call_id": call_id, **exc.context},
+            )
+        if policy_doc.dual_gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
             conf_satisfied_at = _parse_rfc3339(
                 grant.confirmation_ref.get("satisfied_at")
             )

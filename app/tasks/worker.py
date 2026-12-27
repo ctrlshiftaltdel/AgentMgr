@@ -25,6 +25,8 @@ from sqlalchemy.orm import Session, aliased
 
 from app.audit.service import record_event
 from app.db.models.organization import Employee
+from app.governance.pdp import _parse_rfc3339
+from app.governance.policies import DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
 from app.governance.principal import (
     GovernancePrincipal,
     audit_actor_id,
@@ -39,6 +41,7 @@ from app.tasks.models import (
     TASK_TERMINAL_STATES,
     Task,
     TaskAttempt,
+    TaskConfirmation,
     TaskDependency,
     TaskLease,
 )
@@ -249,7 +252,11 @@ def claim_task(
             Task.decision_type.is_(None),
             Task.decision_type != "managed_execution_required",
             Task.execution_mode == "managed_execution",
-        )
+        ),
+        or_(
+            Task.grant_status.is_(None),
+            Task.grant_status == "active",
+        ),
     )
     # Strict 2-phase lock DAG (AuthorizationSource -> Task -> TaskLease):
     # Phase 1 peeks candidate Task rows unlocked (no row locks taken).
@@ -283,6 +290,17 @@ def claim_task(
             blocker_task.state != "succeeded",
         )
     )
+    has_valid_bound_confirmation = exists(
+        select(1).where(
+            TaskConfirmation.confirmation_id
+            == Task.confirmation_ref["confirmation_id"].astext,
+            TaskConfirmation.task_id == Task.task_id,
+            TaskConfirmation.status == "satisfied",
+            TaskConfirmation.consumed_at.is_(None),
+            TaskConfirmation.consumed_by_call_id.is_(None),
+            TaskConfirmation.expires_at > scan_timestamp,
+        )
+    )
     cursor: tuple[datetime, int] | None = None
     seen_peeked_ids: set[int] = set()
     peeked_sources: dict[int, dict[str, Any] | None] = {}
@@ -295,6 +313,11 @@ def claim_task(
                 *candidate_query._where_criteria,
                 ~has_live_lease,
                 ~has_unsatisfied_blocker,
+                or_(
+                    Task.confirmation_ref.is_(None),
+                    Task.confirmation_ref["confirmation_id"].astext.is_(None),
+                    has_valid_bound_confirmation,
+                ),
             )
             if cursor is not None:
                 cursor_created_at, cursor_id = cursor
@@ -477,9 +500,35 @@ def claim_task(
             if (
                 conf_row is None
                 or conf_row.status != "satisfied"
+                or conf_row.consumed_at is not None
+                or conf_row.consumed_by_call_id is not None
                 or _to_utc(conf_row.expires_at) <= timestamp
             ):
                 continue
+            if isinstance(task.approval_ref, dict) and task.approval_ref.get(
+                "decided_at"
+            ):
+                try:
+                    gate_order = service._task_dual_gate_order(  # noqa: SLF001
+                        session, task
+                    )
+                except TaskError:
+                    gate_order = None
+                if gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
+                    appr_decided = _parse_rfc3339(
+                        task.approval_ref.get("decided_at")
+                    )
+                    conf_sat = (
+                        _to_utc(conf_row.satisfied_at)
+                        if conf_row.satisfied_at is not None
+                        else None
+                    )
+                    if (
+                        appr_decided is None
+                        or conf_sat is None
+                        or conf_sat < appr_decided
+                    ):
+                        continue
         admissible.append(task)
     if not admissible:
         session.flush()
@@ -685,6 +734,8 @@ def claim_specific_task(
         if (
             conf_row is None
             or conf_row.status != "satisfied"
+            or conf_row.consumed_at is not None
+            or conf_row.consumed_by_call_id is not None
             or _to_utc(conf_row.expires_at) <= timestamp
         ):
             raise TaskError(
@@ -692,6 +743,34 @@ def claim_specific_task(
                 "cannot claim a task whose confirmation has expired",
                 context={"task_id": task.task_id},
             )
+        if isinstance(task.approval_ref, dict) and task.approval_ref.get(
+            "decided_at"
+        ):
+            try:
+                gate_order = service._task_dual_gate_order(  # noqa: SLF001
+                    session, task
+                )
+            except TaskError:
+                gate_order = None
+            if gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
+                appr_decided = _parse_rfc3339(
+                    task.approval_ref.get("decided_at")
+                )
+                conf_sat = (
+                    _to_utc(conf_row.satisfied_at)
+                    if conf_row.satisfied_at is not None
+                    else None
+                )
+                if (
+                    appr_decided is None
+                    or conf_sat is None
+                    or conf_sat < appr_decided
+                ):
+                    raise TaskError(
+                        "confirmation_missing",
+                        "pre-approval confirmation cannot authorize approve_then_confirm claim",
+                        context={"task_id": task.task_id},
+                    )
     task.owner_account_status = status
     if current is not None:
         # Expired, unreleased lease on a still-queued task: release it so the

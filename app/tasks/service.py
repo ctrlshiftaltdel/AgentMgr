@@ -87,6 +87,7 @@ from app.tasks._service.context import (
     _decision_record,
     _grant_record,
     _confirmation_row,
+    _task_dual_gate_order,
     _has_consumed_confirmation,
     _has_open_attempt,
     _confirmation_document,

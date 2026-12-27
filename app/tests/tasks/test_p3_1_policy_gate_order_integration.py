@@ -34,6 +34,7 @@ Covers:
 from __future__ import annotations
 
 import threading
+import uuid
 from datetime import timedelta
 
 import pytest
@@ -43,17 +44,18 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 
-from app.governance.errors import GovernanceError
+from app.governance.errors import GovernanceError, PolicyError
 from app.governance.grants import _consume_grant, issue_grant
 from app.governance.models import (
     ExecutionGrant,
     GovernanceDecisionRecord,
     GovernancePolicyVersion,
 )
-from app.governance.pdp import EvaluationRequest, evaluate
+from app.governance.pdp import EvaluationRequest, decision_document_hash, evaluate
 from app.governance.policies import (
     DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
     DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE,
+    create_draft,
     parse_policy_document,
     rollback,
 )
@@ -250,6 +252,14 @@ def test_policy_v1_and_v2_coexistence_rollback_and_fail_closed(
     # (c) Rollback to v1.0.0 restores confirm-then-approve on new tasks;
     #     retired v2.0.0 fails closed for reissue_confirmation.
     admin = admin_principal(session, world.org)
+    # Fresh non-rollback draft MUST NOT contradict its semver major (B1).
+    bad_draft_doc = dict(v2_pol.row.document)
+    bad_draft_doc["version"] = "2.1.0"
+    bad_draft_doc["dual_gate_order"] = DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
+    with pytest.raises(PolicyError) as bad_draft_exc:
+        create_draft(session, bad_draft_doc, principal=admin)
+    assert bad_draft_exc.value.reason_code == "policy_version_invalid"
+
     rolled = rollback(
         session,
         policy_set_id=world.policy.policy_set_id,
@@ -258,7 +268,9 @@ def test_policy_v1_and_v2_coexistence_rollback_and_fail_closed(
     )
     assert rolled.version == "2.0.1"
     assert (
-        parse_policy_document(rolled.document).dual_gate_order
+        parse_policy_document(
+            rolled.document, allow_order_override=True
+        ).dual_gate_order
         == DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
     )
     session.flush()
@@ -373,14 +385,23 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
     )
     assert allowed_decision.decision_type == "allow"
 
-    # Mutate stored decision's confirmation_ref back to pre-approval timestamp
-    # to test issue_grant defense-in-depth.
+    # Build a hash-consistent persisted decision carrying pre-approval
+    # confirmation_ref + later approval_ref to exercise issue_grant's ordering
+    # check directly without tripping the override check (L1).
     rec = session.scalar(
         select(GovernanceDecisionRecord).where(
             GovernanceDecisionRecord.decision_id == allowed_decision.decision_id
         )
     )
     assert rec is not None
+    orig_doc = dict(rec.document)
+    orig_hash = rec.decision_hash
+    tampered_doc = dict(orig_doc)
+    tampered_doc["confirmation_ref"] = dict(old_conf)
+    tampered_doc["approval_ref"] = dict(later_appr)
+    rec.document = tampered_doc
+    rec.decision_hash = decision_document_hash(tampered_doc)
+    session.flush()
     with pytest.raises(GovernanceError) as issue_exc:
         issue_grant(
             session,
@@ -389,15 +410,16 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
             tool_contract_id=tc.tool_contract_id,
             tool_contract_version=tc.tool_contract_version,
             tool_contract_hash=tc.tool_contract_hash,
-            confirmation_ref=old_conf,
-            approval_ref=later_appr,
             now=ts,
         )
     assert issue_exc.value.reason_code == "confirmation_missing"
+    assert issue_exc.value.context.get("reason") == "confirmation_precedes_approval"
 
-    # Issue a valid grant inheriting the decision's normalized refs, then tamper
-    # its confirmation_ref back to pre-approval timestamp to verify
-    # _consume_grant defense-in-depth.
+    # Restore the valid decision, issue a valid grant, then tamper its
+    # confirmation_ref back to pre-approval timestamp to verify _consume_grant.
+    rec.document = orig_doc
+    rec.decision_hash = orig_hash
+    session.flush()
     grant = issue_grant(
         session,
         decision_id=rec.decision_id,
@@ -428,6 +450,7 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
             now=ts,
         )
     assert consume_exc.value.reason_code == "confirmation_missing"
+    assert consume_exc.value.context.get("reason") == "confirmation_precedes_approval"
 
 
 # ---------------------------------------------------------------------------
@@ -1194,6 +1217,413 @@ def test_t65_retry_requeued_attempt_ge_1_confirmation_expiration_resigns_cleanly
 
 
 # ---------------------------------------------------------------------------
+# 5b. Hardening regressions (H1-H5, M1-M2, M4)
+# ---------------------------------------------------------------------------
+
+
+def test_subsecond_ordering_enforced_in_pdp_and_grants(
+    session: Session, world: TaskWorld
+) -> None:
+    """H1: Same-second sub-second ordering (100ms < 900ms) is preserved & enforced."""
+    from app.tests.governance.helpers import FakeEvidenceVerifier
+
+    base = utcnow().replace(microsecond=0)
+    v2_pol = _publish_v2_policy(session, world)
+    p_hash = "sha256:" + "b" * 64
+    tc = resolve_tool_contract(
+        session, company_id=world.org.company.id, capability=GATED_CAPABILITY
+    )
+    verifier = FakeEvidenceVerifier()
+
+    early_conf = confirmation_ref(
+        principal_id=world.actors.requester.principal_id, payload_hash=p_hash
+    )
+    early_conf["satisfied_at"] = (
+        (base - timedelta(seconds=10) + timedelta(milliseconds=100))
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    late_appr = approval_ref(
+        approver_principal_id=world.actors.approver.principal_id, payload_hash=p_hash
+    )
+    late_appr["decided_at"] = (
+        (base - timedelta(seconds=10) + timedelta(milliseconds=900))
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+    denied = evaluate(
+        session,
+        EvaluationRequest(
+            principal=world.actors.executor,
+            capability=GATED_CAPABILITY,
+            task_id="task_p3_1_subsec_01",
+            task_revision=1,
+            task_idempotency_key="idem_p3_1_subsec_01",
+            resource_scope=scope(),
+            priority="normal",
+            execution_mode="advisory",
+            tool_contract_id=tc.tool_contract_id,
+            tool_contract_version=tc.tool_contract_version,
+            tool_contract_hash=tc.tool_contract_hash,
+            confirmation_ref=early_conf,
+            approval_ref=late_appr,
+            payload_hash=p_hash,
+            policy_set_id=v2_pol.policy_set_id,
+            policy_version=v2_pol.version,
+        ),
+        now=base,
+        evidence_verifier=verifier,
+    )
+    assert denied.decision_type == "deny"
+    assert "confirmation_missing" in denied.reason_codes
+
+    # Valid sub-second order (950ms > 900ms) succeeds.
+    ok_conf = dict(early_conf)
+    ok_conf["satisfied_at"] = (
+        (base - timedelta(seconds=10) + timedelta(milliseconds=950))
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    allowed = evaluate(
+        session,
+        EvaluationRequest(
+            principal=world.actors.executor,
+            capability=GATED_CAPABILITY,
+            task_id="task_p3_1_subsec_02",
+            task_revision=1,
+            task_idempotency_key="idem_p3_1_subsec_02",
+            resource_scope=scope(),
+            priority="normal",
+            execution_mode="advisory",
+            tool_contract_id=tc.tool_contract_id,
+            tool_contract_version=tc.tool_contract_version,
+            tool_contract_hash=tc.tool_contract_hash,
+            confirmation_ref=ok_conf,
+            approval_ref=late_appr,
+            payload_hash=p_hash,
+            policy_set_id=v2_pol.policy_set_id,
+            policy_version=v2_pol.version,
+        ),
+        now=base,
+        evidence_verifier=verifier,
+    )
+    assert allowed.decision_type == "allow"
+
+    grant = issue_grant(
+        session,
+        decision_id=allowed.decision_id,
+        principal=world.actors.executor,
+        tool_contract_id=tc.tool_contract_id,
+        tool_contract_version=tc.tool_contract_version,
+        tool_contract_hash=tc.tool_contract_hash,
+        now=base,
+    )
+    # Tamper confirmation_ref back to same-second earlier microsecond -> rejected.
+    grant.confirmation_ref = dict(early_conf)
+    session.flush()
+    with pytest.raises(GovernanceError) as subsec_consume_exc:
+        _consume_grant(
+            session,
+            grant_id=grant.grant_id,
+            principal=world.actors.executor,
+            task_id=grant.task_id,
+            task_revision=grant.task_revision,
+            task_idempotency_key=grant.task_idempotency_key,
+            capability=GATED_CAPABILITY,
+            call_id="call_p3_1_subsec_1",
+            resource_scope=scope(),
+            tool_contract_id=tc.tool_contract_id,
+            tool_contract_version=tc.tool_contract_version,
+            tool_contract_hash=tc.tool_contract_hash,
+            payload_hash=p_hash,
+            evidence_verifier=verifier,
+            now=base,
+        )
+    assert subsec_consume_exc.value.reason_code == "confirmation_missing"
+    assert (
+        subsec_consume_exc.value.context.get("reason")
+        == "confirmation_precedes_approval"
+    )
+
+
+def test_evidence_verifier_and_worker_reject_tampered_or_pre_approval_confirmation(
+    session: Session, world: TaskWorld
+) -> None:
+    """H2: Real TaskEvidenceVerifier rejects timestamp tampering; worker/context
+    reject pre-approval confirmations under approve_then_confirm."""
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+    t_q, conf = _advance_v2_task_to_queued(
+        session, world, v2_pol, key="idem_p3_1_h2_verifier", now=ts
+    )
+    verifier = task_service.TaskEvidenceVerifier(session, task_id=t_q.task_id)
+    live_conf = dict(t_q.confirmation_ref or {})
+    live_appr = dict(t_q.approval_ref or {})
+
+    assert verifier.verify_confirmation(
+        live_conf,
+        principal_id=world.actors.executor.principal_id,
+        payload_hash=t_q.payload_hash,
+        now=ts + timedelta(seconds=5),
+    )
+    tampered_conf = dict(live_conf)
+    tampered_conf["satisfied_at"] = (
+        (ts + timedelta(seconds=4)).isoformat().replace("+00:00", "Z")
+    )
+    assert not verifier.verify_confirmation(
+        tampered_conf,
+        principal_id=world.actors.executor.principal_id,
+        payload_hash=t_q.payload_hash,
+        now=ts + timedelta(seconds=5),
+    )
+
+    tampered_appr = dict(live_appr)
+    tampered_appr["decided_at"] = (
+        (ts - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    )
+    assert (
+        verifier.verify_approval(
+            tampered_appr,
+            requester_principal_id=t_q.requester_principal_id,
+            owner_principal_ids=frozenset({t_q.owner_principal_id}),
+            payload_hash=t_q.payload_hash,
+            now=ts + timedelta(seconds=5),
+        )
+        is None
+    )
+
+    # Move persisted confirmation.satisfied_at earlier than approval.decided_at ->
+    # _base_context.confirmation_valid becomes False and claim_specific_task fails closed.
+    conf.satisfied_at = ts - timedelta(seconds=30)
+    session.flush()
+    ctx = task_service._base_context(
+        session, t_q, world.actors.executor, now=ts + timedelta(seconds=5)
+    )
+    assert ctx.confirmation_valid is False
+    with pytest.raises(TaskError) as claim_exc:
+        worker.claim_specific_task(
+            session,
+            task_id=t_q.task_id,
+            worker_id="p3-1-h2-w1",
+            now=ts + timedelta(seconds=5),
+        )
+    assert claim_exc.value.reason_code == "confirmation_missing"
+
+
+def test_consume_grant_fails_closed_when_policy_retired(
+    session: Session, world: TaskWorld
+) -> None:
+    """H3: _consume_grant must fail closed when the grant's policy version is retired."""
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+    t_q, _ = _advance_v2_task_to_queued(
+        session, world, v2_pol, key="idem_p3_1_h3_retired_consume", now=ts
+    )
+    grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == t_q.grant_id)
+    )
+    assert grant is not None
+    tc = resolve_tool_contract(
+        session, company_id=world.org.company.id, capability=GATED_CAPABILITY
+    )
+    # Publish a newer version on the same policy_set_id -> retires v2.0.0.
+    _publish_v2_policy(
+        session,
+        world,
+        policy_set_id=v2_pol.policy_set_id,
+        version="2.1.0",
+    )
+    verifier = task_service.TaskEvidenceVerifier(session, task_id=t_q.task_id)
+    with pytest.raises(GovernanceError) as exc:
+        _consume_grant(
+            session,
+            grant_id=grant.grant_id,
+            principal=world.actors.executor,
+            task_id=grant.task_id,
+            task_revision=grant.task_revision,
+            task_idempotency_key=grant.task_idempotency_key,
+            capability=GATED_CAPABILITY,
+            call_id="call_p3_1_h3_retired",
+            resource_scope=scope(),
+            tool_contract_id=tc.tool_contract_id,
+            tool_contract_version=tc.tool_contract_version,
+            tool_contract_hash=tc.tool_contract_hash,
+            payload_hash=t_q.payload_hash,
+            evidence_verifier=verifier,
+            now=ts + timedelta(seconds=5),
+        )
+    assert exc.value.reason_code == "policy_version_invalid"
+
+
+def test_expired_reject_does_not_deny_and_gate_ops_fail_closed_on_retired_policy(
+    session: Session, world: TaskWorld
+) -> None:
+    """H4, H5, M1, M4 regressions in gate operations."""
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+
+    # H5: reject_confirmation with an expired/superseded confirmation_id fails
+    # closed without denying a task that already has a fresh pending confirmation.
+    t_h5 = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_h5_stale_reject",
+        goal=goal(summary="P3-1 H5 stale reject"),
+        policy_set_id=v2_pol.policy_set_id,
+        policy_version=v2_pol.version,
+        now=ts,
+    )
+    task_service.record_approval(
+        session,
+        task_id=t_h5.task_id,
+        actor=world.actors.approver,
+        decision="approve",
+        ttl_seconds=3600,
+        now=ts + timedelta(seconds=1),
+    )
+    old_c = pending_confirmation(session, t_h5)
+    old_c.expires_at = ts + timedelta(seconds=30)
+    session.flush()
+    fresh_c = task_service.reissue_confirmation(
+        session,
+        task_id=t_h5.task_id,
+        actor=world.actors.requester,
+        ttl_seconds=300,
+        now=ts + timedelta(seconds=60),
+    )
+    session.flush()
+    with pytest.raises(ConfirmationError) as stale_rej_exc:
+        task_service.reject_confirmation(
+            session,
+            task_id=t_h5.task_id,
+            actor=world.actors.requester,
+            confirmation_id=old_c.confirmation_id,
+            now=ts + timedelta(seconds=65),
+        )
+    assert stale_rej_exc.value.reason_code == "task_confirmation_expired"
+    session.refresh(t_h5)
+    session.refresh(fresh_c)
+    assert t_h5.state == "awaiting_confirmation"
+    assert fresh_c.status == "pending"
+
+    # H4: queued task with missing/non-expired confirmation refuses reissue.
+    t_h4, _ = _advance_v2_task_to_queued(
+        session, world, v2_pol, key="idem_p3_1_h4_guard", now=ts
+    )
+    t_h4.confirmation_ref = None
+    session.flush()
+    with pytest.raises(ConfirmationError) as h4_exc:
+        task_service.reissue_confirmation(
+            session,
+            task_id=t_h4.task_id,
+            actor=world.actors.requester,
+            now=ts + timedelta(hours=1),
+        )
+    assert h4_exc.value.reason_code == "confirmation_missing"
+
+    # M4: reissue_confirmation rejects approval_ref missing workflow_instance_id.
+    t_m4, _ = _advance_v2_task_to_queued(
+        session, world, v2_pol, key="idem_p3_1_m4_appr", now=ts, confirmation_ttl=30
+    )
+    bad_appr = dict(t_m4.approval_ref or {})
+    bad_appr["workflow_instance_id"] = None
+    t_m4.approval_ref = bad_appr
+    session.flush()
+    with pytest.raises(ConfirmationError) as m4_exc:
+        task_service.reissue_confirmation(
+            session,
+            task_id=t_m4.task_id,
+            actor=world.actors.requester,
+            now=ts + timedelta(seconds=60),
+        )
+    assert m4_exc.value.reason_code == "approval_missing"
+
+    # M1: confirm_task and record_approval fail closed when policy is retired.
+    t_m1_c = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_m1_confirm_retired",
+        goal=goal(summary="P3-1 M1 confirm retired policy"),
+        policy_set_id=v2_pol.policy_set_id,
+        policy_version=v2_pol.version,
+        now=ts,
+    )
+    task_service.record_approval(
+        session,
+        task_id=t_m1_c.task_id,
+        actor=world.actors.approver,
+        decision="approve",
+        now=ts + timedelta(seconds=1),
+    )
+    m1_conf = pending_confirmation(session, t_m1_c)
+    t_m1_a = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_m1_approve_retired",
+        goal=goal(summary="P3-1 M1 approve retired policy"),
+        policy_set_id=v2_pol.policy_set_id,
+        policy_version=v2_pol.version,
+        now=ts,
+    )
+    _publish_v2_policy(
+        session, world, policy_set_id=v2_pol.policy_set_id, version="2.2.0"
+    )
+    with pytest.raises(TaskError) as m1_c_exc:
+        task_service.confirm_task(
+            session,
+            task_id=t_m1_c.task_id,
+            actor=world.actors.requester,
+            confirmation_id=m1_conf.confirmation_id,
+            channel="web",
+            now=ts + timedelta(seconds=2),
+        )
+    assert m1_c_exc.value.reason_code == "policy_version_invalid"
+    with pytest.raises(TaskError) as m1_a_exc:
+        task_service.record_approval(
+            session,
+            task_id=t_m1_a.task_id,
+            actor=world.actors.approver,
+            decision="approve",
+            now=ts + timedelta(seconds=2),
+        )
+    assert m1_a_exc.value.reason_code == "policy_version_invalid"
+
+
+def test_claim_task_skips_expired_confirmation_without_starvation(
+    session: Session, world: TaskWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2: Expired-confirmation queued tasks are filtered before CLAIM_SCAN_LIMIT."""
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+    t_expired, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_m2_expired_head",
+        now=ts,
+        confirmation_ttl=30,
+    )
+    t_fresh, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_m2_fresh_tail",
+        now=ts + timedelta(seconds=5),
+        confirmation_ttl=600,
+    )
+    monkeypatch.setattr(worker, "CLAIM_SCAN_LIMIT", 1)
+    claimed = worker.claim_task(
+        session,
+        worker_id="p3-1-m2-w1",
+        now=ts + timedelta(seconds=60),
+    )
+    assert claimed is not None
+    assert claimed.task.task_id == t_fresh.task_id
+    assert claimed.task.task_id != t_expired.task_id
+
+
+# ---------------------------------------------------------------------------
 # 6. Alembic 0023 upgrade / downgrade / upgrade & DDL vs runtime role separation
 # ---------------------------------------------------------------------------
 
@@ -1202,7 +1632,8 @@ def test_0023_upgrade_downgrade_upgrade_round_trip_and_role_separation(
     engine: Engine,
 ) -> None:
     config = alembic_config()
-    runtime_role = "p3_1_runtime_nonddl_role"
+    runtime_role = f"p3_1_rt_{uuid.uuid4().hex[:12]}"
+    role_created = False
     try:
         reset_task_state(engine)
 
@@ -1294,14 +1725,8 @@ def test_0023_upgrade_downgrade_upgrade_round_trip_and_role_separation(
         # Verify DDL vs runtime role separation (non-owner runtime role can
         # INSERT confirmation.reissue_required but cannot ALTER task_events).
         with engine.begin() as conn:
-            conn.execute(
-                text(
-                    f"DO $$ BEGIN "
-                    f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{runtime_role}') THEN "
-                    f"CREATE ROLE {runtime_role} NOLOGIN; "
-                    f"END IF; END $$;"
-                )
-            )
+            conn.execute(text(f"CREATE ROLE {runtime_role} NOLOGIN"))
+            role_created = True
             conn.execute(
                 text(
                     f"GRANT USAGE ON SCHEMA public TO {runtime_role}; "
@@ -1351,15 +1776,16 @@ def test_0023_upgrade_downgrade_upgrade_round_trip_and_role_separation(
     finally:
         reset_task_state(engine)
         command.upgrade(config, "head")
-        with engine.begin() as conn:
-            conn.execute(
-                text(
-                    f"DO $$ BEGIN "
-                    f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{runtime_role}') THEN "
-                    f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {runtime_role}; "
-                    f"REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {runtime_role}; "
-                    f"REVOKE USAGE ON SCHEMA public FROM {runtime_role}; "
-                    f"DROP ROLE {runtime_role}; "
-                    f"END IF; END $$;"
+        if role_created:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        f"DO $$ BEGIN "
+                        f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{runtime_role}') THEN "
+                        f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {runtime_role}; "
+                        f"REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {runtime_role}; "
+                        f"REVOKE USAGE ON SCHEMA public FROM {runtime_role}; "
+                        f"DROP ROLE {runtime_role}; "
+                        f"END IF; END $$;"
+                    )
                 )
-            )

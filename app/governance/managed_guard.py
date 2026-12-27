@@ -149,7 +149,10 @@ def check_no_managed_downgrade(
                 "capability": capability,
             },
         )
-    policy = parse_policy_document(policy_row.document)
+    policy = parse_policy_document(
+        policy_row.document,
+        allow_order_override=(policy_row.supersedes_id is not None),
+    )
     rule = policy.rule_for(capability)
     rule_requires_managed = bool(
         rule is not None and rule.requires_managed_execution

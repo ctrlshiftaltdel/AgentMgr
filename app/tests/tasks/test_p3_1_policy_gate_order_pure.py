@@ -111,28 +111,50 @@ def test_parse_policy_document_sets_dual_gate_order_and_rejects_invalid_values()
     doc_v2 = parse_policy_document(_minimal_policy_doc(version="2.0.0"))
     assert doc_v2.dual_gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
 
-    # Explicit override allowed when valid
-    doc_v1_override = parse_policy_document(
-        _minimal_policy_doc(
-            version="1.5.0",
-            dual_gate_order=DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
-        )
+    # Matching explicit dual_gate_order is allowed by default.
+    assert (
+        parse_policy_document(
+            _minimal_policy_doc(
+                version="1.5.0",
+                dual_gate_order=DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE,
+            )
+        ).dual_gate_order
+        == DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
     )
-    assert doc_v1_override.dual_gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
-
-    doc_v2_override = parse_policy_document(
-        _minimal_policy_doc(
-            version="2.0.0",
-            dual_gate_order=DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE,
-        )
+    assert (
+        parse_policy_document(
+            _minimal_policy_doc(
+                version="2.0.0",
+                dual_gate_order=DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
+            )
+        ).dual_gate_order
+        == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
     )
-    assert doc_v2_override.dual_gate_order == DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
 
-    # Invalid dual_gate_order fails closed
+    # Contradictory dual_gate_order fails closed by default (B1); only explicit
+    # rollback / internal persisted-rollback paths pass allow_order_override=True.
+    for ver, order in (
+        ("1.5.0", DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM),
+        ("2.0.0", DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE),
+    ):
+        with pytest.raises(PolicyError) as contradict_exc:
+            parse_policy_document(
+                _minimal_policy_doc(version=ver, dual_gate_order=order)
+            )
+        assert contradict_exc.value.reason_code == "policy_version_invalid"
+
+        overridden = parse_policy_document(
+            _minimal_policy_doc(version=ver, dual_gate_order=order),
+            allow_order_override=True,
+        )
+        assert overridden.dual_gate_order == order
+
+    # Invalid dual_gate_order fails closed even with allow_order_override=True.
     for bad in ("invalid_order", "", 123, ["approve_then_confirm"]):
         with pytest.raises(PolicyError) as exc:
             parse_policy_document(
-                _minimal_policy_doc(version="2.0.0", dual_gate_order=bad)
+                _minimal_policy_doc(version="2.0.0", dual_gate_order=bad),
+                allow_order_override=True,
             )
         assert exc.value.reason_code == "policy_version_invalid"
 
@@ -142,6 +164,23 @@ def test_parse_policy_document_sets_dual_gate_order_and_rejects_invalid_values()
             DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
         }
     )
+
+
+def test_rfc3339_preserves_subsecond_precision_for_same_second_ordering() -> None:
+    from datetime import datetime, timezone
+
+    from app.governance.pdp import _rfc3339 as pdp_rfc3339
+    from app.tasks._service.core import _rfc3339 as core_rfc3339
+
+    whole = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
+    early = datetime(2026, 12, 27, 10, 0, 0, 100000, tzinfo=timezone.utc)
+    late = datetime(2026, 12, 27, 10, 0, 0, 900000, tzinfo=timezone.utc)
+
+    for fn in (pdp_rfc3339, core_rfc3339):
+        assert fn(whole) == "2026-12-27T10:00:00Z"
+        assert fn(early) == "2026-12-27T10:00:00.100000Z"
+        assert fn(late) == "2026-12-27T10:00:00.900000Z"
+        assert fn(early) < fn(late)
 
 
 # ---------------------------------------------------------------------------

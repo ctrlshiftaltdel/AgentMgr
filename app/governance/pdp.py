@@ -183,11 +183,9 @@ def _utcnow() -> datetime:
 
 
 def _rfc3339(value: datetime) -> str:
-    return (
-        value.astimezone(UTC)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
+    utc_value = value.astimezone(UTC)
+    spec = "microseconds" if utc_value.microsecond else "seconds"
+    return utc_value.isoformat(timespec=spec).replace("+00:00", "Z")
 
 
 def _parse_rfc3339(value: Any) -> datetime | None:
@@ -1612,7 +1610,10 @@ def evaluate(
         reason = "policy_version_invalid" if request.policy_version else "policy_unavailable"
         return deny([reason])
     try:
-        policy = parse_policy_document(policy_row.document)
+        policy = parse_policy_document(
+            policy_row.document,
+            allow_order_override=(policy_row.supersedes_id is not None),
+        )
     except GovernanceError as exc:
         return deny([exc.reason_code], policy_row=policy_row)
     if content_hash(policy_row.document) != policy_row.content_hash:

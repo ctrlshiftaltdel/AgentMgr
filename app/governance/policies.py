@@ -620,33 +620,50 @@ def resolve_dual_gate_order(
     version: str | None,
     *,
     explicit_order: str | None = None,
+    allow_order_override: bool = False,
 ) -> str:
     """Resolve the dual-gate order from policy version (fail closed).
 
-    * ``v1.x`` (major == 1) defaults to ``confirm_then_approve``;
-    * ``v2.x+`` (major >= 2) defaults to ``approve_then_confirm``;
+    * ``v1.x`` (major == 1) enforces ``confirm_then_approve``;
+    * ``v2.x+`` (major >= 2) enforces ``approve_then_confirm``;
     * missing, non-semver, or ``0.x`` versions fail closed with
       ``policy_version_invalid``;
-    * an explicit ``dual_gate_order`` field (e.g. stamped during rollback)
-      must belong to :data:`DUAL_GATE_ORDERS`.
+    * an explicit ``dual_gate_order`` that contradicts the major version is
+      rejected unless ``allow_order_override=True`` (reserved strictly for
+      verified rollback versions).
     """
     if not isinstance(version, str) or not _SEMVER_PATTERN.fullmatch(version):
         raise PolicyError("policy_version_invalid", context={"field": "version"})
     major = int(version.split(".", 1)[0])
     if major < 1:
         raise PolicyError("policy_version_invalid", context={"field": "version"})
+    version_default = (
+        DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
+        if major == 1
+        else DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
+    )
     if explicit_order is not None:
         if not isinstance(explicit_order, str) or explicit_order not in DUAL_GATE_ORDERS:
             raise PolicyError(
                 "policy_version_invalid", context={"field": "dual_gate_order"}
             )
+        if not allow_order_override and explicit_order != version_default:
+            raise PolicyError(
+                "policy_version_invalid",
+                context={
+                    "field": "dual_gate_order",
+                    "reason": "dual_gate_order_version_mismatch",
+                },
+            )
         return explicit_order
-    if major == 1:
-        return DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
-    return DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
+    return version_default
 
 
-def parse_policy_document(document: Mapping[str, Any]) -> PolicyDocument:
+def parse_policy_document(
+    document: Mapping[str, Any],
+    *,
+    allow_order_override: bool = False,
+) -> PolicyDocument:
     """Validate a raw policy document and return an immutable view.
 
     Unknown top-level or rule keys are rejected: silently ignoring a field an
@@ -679,7 +696,9 @@ def parse_policy_document(document: Mapping[str, Any]) -> PolicyDocument:
     if not isinstance(version, str) or not _SEMVER_PATTERN.fullmatch(version):
         raise PolicyError("policy_version_invalid", context={"field": "version"})
     dual_gate_order = resolve_dual_gate_order(
-        version, explicit_order=document.get("dual_gate_order")
+        version,
+        explicit_order=document.get("dual_gate_order"),
+        allow_order_override=allow_order_override,
     )
 
     # Fail closed: a document that says anything other than deny-by-default is
@@ -909,22 +928,14 @@ def _audit(
     )
 
 
-def create_draft(
+def _create_draft_internal(
     session: Session,
     document: Mapping[str, Any],
     *,
     principal: GovernancePrincipal,
     supersedes_id: int | None = None,
+    allow_order_override: bool = False,
 ) -> GovernancePolicyVersion:
-    """Validate ``document`` and persist a new ``draft`` policy version.
-
-    A draft is a management operation: the caller must be a resolved principal
-    holding the existing ``identity/manage/company`` permission.
-
-    ``created_by_employee_id`` and the audit actor are derived from the
-    resolved principal, never from a caller-supplied id: a request body cannot
-    attribute a policy change to somebody else.
-    """
     require_management_permission(principal)
     company_id = principal.company_id
     if company_id is None:
@@ -933,7 +944,9 @@ def create_draft(
             context={"field": "company_id", "reason": "company_scope_missing"},
         )
     actor_id = audit_actor_id(principal)
-    parsed = parse_policy_document(document)
+    parsed = parse_policy_document(
+        document, allow_order_override=allow_order_override
+    )
     existing = session.scalar(
         select(GovernancePolicyVersion.id).where(
             GovernancePolicyVersion.company_id == company_id,
@@ -974,6 +987,62 @@ def create_draft(
         row=row,
     )
     return row
+
+
+def create_draft(
+    session: Session,
+    document: Mapping[str, Any],
+    *,
+    principal: GovernancePrincipal,
+    supersedes_id: int | None = None,
+) -> GovernancePolicyVersion:
+    """Validate ``document`` and persist a new ``draft`` policy version.
+
+    A draft is a management operation: the caller must be a resolved principal
+    holding the existing ``identity/manage/company`` permission.
+
+    ``created_by_employee_id`` and the audit actor are derived from the
+    resolved principal, never from a caller-supplied id: a request body cannot
+    attribute a policy change to somebody else.
+    """
+    return _create_draft_internal(
+        session,
+        document,
+        principal=principal,
+        supersedes_id=supersedes_id,
+        allow_order_override=False,
+    )
+
+
+def _has_prior_non_draft_with_gate_order(
+    session: Session,
+    *,
+    company_id: int,
+    policy_set_id: str,
+    exclude_id: int,
+    expected_order: str,
+) -> bool:
+    prior_rows = list(
+        session.scalars(
+            select(GovernancePolicyVersion).where(
+                GovernancePolicyVersion.company_id == company_id,
+                GovernancePolicyVersion.policy_set_id == policy_set_id,
+                GovernancePolicyVersion.id != exclude_id,
+                GovernancePolicyVersion.status.in_(("published", "retired")),
+            )
+        )
+    )
+    for prior in prior_rows:
+        try:
+            doc = parse_policy_document(
+                prior.document,
+                allow_order_override=(prior.supersedes_id is not None),
+            )
+        except PolicyError:
+            continue
+        if doc.dual_gate_order == expected_order:
+            return True
+    return False
 
 
 def publish(
@@ -1025,7 +1094,24 @@ def publish(
             "policy_version_invalid",
             context={"policy_set_id": row.policy_set_id, "version": row.version},
         )
-    parse_policy_document(row.document)
+    explicit_order = (row.document or {}).get("dual_gate_order")
+    allow_rollback_order = False
+    if (
+        explicit_order is not None
+        and row.supersedes_id is not None
+        and isinstance(explicit_order, str)
+        and explicit_order in DUAL_GATE_ORDERS
+    ):
+        allow_rollback_order = _has_prior_non_draft_with_gate_order(
+            session,
+            company_id=row.company_id,
+            policy_set_id=row.policy_set_id,
+            exclude_id=row.id,
+            expected_order=explicit_order,
+        )
+    parse_policy_document(
+        row.document, allow_order_override=allow_rollback_order
+    )
 
     session.execute(
         update(GovernancePolicyVersion)
@@ -1228,21 +1314,23 @@ def rollback(
         )
 
     document = dict(target.document)
-    if "dual_gate_order" not in document:
-        # Preserve the target policy's gate order even when rollback allocates
-        # a new semver under a higher major version (e.g. 2.0.0 -> 1.0.0 as 2.0.1).
-        document["dual_gate_order"] = parse_policy_document(
-            target.document
-        ).dual_gate_order
+    target_order = parse_policy_document(
+        target.document,
+        allow_order_override=(target.supersedes_id is not None),
+    ).dual_gate_order
+    # Preserve the target policy's gate order even when rollback allocates
+    # a new semver under a higher major version (e.g. 2.0.0 -> 1.0.0 as 2.0.1).
+    document["dual_gate_order"] = target_order
     document["version"] = version
     if document.get("policy_set_id") != policy_set_id:
         raise PolicyError("policy_version_invalid", context={"field": "policy_set_id"})
 
-    draft = create_draft(
+    draft = _create_draft_internal(
         session,
         document=document,
         principal=principal,
         supersedes_id=(current.id if current is not None else target.id),
+        allow_order_override=True,
     )
     published = publish(
         session,
