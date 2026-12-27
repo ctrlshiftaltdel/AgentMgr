@@ -395,8 +395,9 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
         )
     assert issue_exc.value.reason_code == "confirmation_missing"
 
-    # Issue a valid grant with fresh_conf, then tamper its confirmation_ref
-    # back to pre-approval timestamp to verify _consume_grant defense-in-depth.
+    # Issue a valid grant inheriting the decision's normalized refs, then tamper
+    # its confirmation_ref back to pre-approval timestamp to verify
+    # _consume_grant defense-in-depth.
     grant = issue_grant(
         session,
         decision_id=rec.decision_id,
@@ -404,8 +405,6 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
         tool_contract_id=tc.tool_contract_id,
         tool_contract_version=tc.tool_contract_version,
         tool_contract_hash=tc.tool_contract_hash,
-        confirmation_ref=fresh_conf,
-        approval_ref=later_appr,
         now=ts,
     )
     grant.confirmation_ref = dict(old_conf)
