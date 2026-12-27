@@ -247,20 +247,21 @@ def claim_task(
     )
     # Strict 2-phase lock DAG (AuthorizationSource -> Task -> TaskLease):
     # Phase 1 peeks candidate Task rows unlocked (no row locks taken).
-    # Phase 2 locks ALL unique AuthorizationSource rows in deterministic sorted
-    # order FIRST, then locks eligible Task rows in one FOR UPDATE SKIP LOCKED
-    # batch ordered by Task.id.
+    # Phase 2 locks newly-discovered AuthorizationSource rows non-blockingly
+    # FIRST, then locks eligible Task rows in one FOR UPDATE SKIP LOCKED batch
+    # ordered by Task.id.  If an entire page yields zero locked Task rows
+    # (e.g. CLAIM_SCAN_LIMIT=1 with a locked first row or busy auth source),
+    # zero Task locks are held so advancing to the next page preserves the
+    # strict lock DAG without starvation.
     target_count = max(1, CLAIM_SCAN_LIMIT)
     max_rounds = max(64, target_count)
     cursor: tuple[datetime, int] | None = None
-    peeked_ids: list[int] = []
     seen_peeked_ids: set[int] = set()
     peeked_sources: dict[int, dict[str, Any] | None] = {}
-    unique_sources: dict[tuple[str, int], dict[str, Any]] = {}
+    locked_sources: dict[tuple[str, int], Any] = {}
+    busy_sources: set[tuple[str, int]] = set()
+    candidates: list[Task] = []
     for _round in range(max_rounds):
-        remaining = target_count - len(peeked_ids)
-        if remaining <= 0:
-            break
         with session.no_autoflush:
             peek_stmt = select(Task.id, Task.created_at, Task.result).where(
                 *candidate_query._where_criteria
@@ -279,53 +280,56 @@ def claim_task(
             peeked_rows = list(
                 session.execute(
                     peek_stmt.order_by(Task.created_at, Task.id)
-                    .limit(remaining)
+                    .limit(target_count)
                     .execution_options(populate_existing=True)
                 ).all()
             )
         if not peeked_rows:
             break
         cursor = (peeked_rows[-1][1], peeked_rows[-1][0])
+        page_ids: list[int] = []
+        new_sources: dict[tuple[str, int], dict[str, Any]] = {}
         for row_id, _created_at, row_result in peeked_rows:
             if row_id in seen_peeked_ids:
                 continue
             seen_peeked_ids.add(row_id)
-            peeked_ids.append(row_id)
+            page_ids.append(row_id)
             src = service.extract_task_auth_source(row_result)
             peeked_sources[row_id] = src
             key = service.auth_source_identity(src)
-            if src is not None and key is not None and key not in unique_sources:
-                unique_sources[key] = src
-        if len(peeked_rows) < remaining:
-            break
-    if not peeked_ids:
-        return None
-    locked_sources: dict[tuple[str, int], Any] = {}
-    busy_sources: set[tuple[str, int]] = set()
-    for key in sorted(unique_sources):
-        attempt = service.try_lock_auth_source_row(session, unique_sources[key])
-        if attempt.status == "busy":
-            busy_sources.add(key)
-        else:
-            locked_sources[key] = attempt.row
-    eligible_ids = [
-        row_id
-        for row_id in peeked_ids
-        if (
-            (src_key := service.auth_source_identity(peeked_sources.get(row_id))) is None
-            or src_key not in busy_sources
-        )
-    ]
-    candidates: list[Task] = []
-    if eligible_ids:
-        candidates = list(
-            session.scalars(
-                candidate_query.where(Task.id.in_(eligible_ids))
-                .order_by(Task.id)
-                .with_for_update(skip_locked=True)
-                .execution_options(populate_existing=True)
+            if (
+                src is not None
+                and key is not None
+                and key not in locked_sources
+                and key not in busy_sources
+                and key not in new_sources
+            ):
+                new_sources[key] = src
+        for key in sorted(new_sources):
+            attempt = service.try_lock_auth_source_row(session, new_sources[key])
+            if attempt.status == "busy":
+                busy_sources.add(key)
+            else:
+                locked_sources[key] = attempt.row
+        eligible_ids = [
+            row_id
+            for row_id in page_ids
+            if (
+                (src_key := service.auth_source_identity(peeked_sources.get(row_id))) is None
+                or src_key not in busy_sources
             )
-        )
+        ]
+        if eligible_ids:
+            candidates = list(
+                session.scalars(
+                    candidate_query.where(Task.id.in_(eligible_ids))
+                    .order_by(Task.id)
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+            )
+        if candidates or len(peeked_rows) < target_count:
+            break
     if not candidates:
         return None
     # Sample clock AFTER acquiring source + task locks so tokens that expire
@@ -1238,10 +1242,15 @@ def recover_expired_leases(
             )
             continue
 
-        if task.state == "cancel_requested":
-            # Expired lease during cancel_requested: stop was never confirmed,
-            # so fail closed into ``unknown`` (T51) under a higher-generation
-            # recovery lease instead of leaving the task stranded.
+        if (
+            task.state == "cancel_requested"
+            and task.execution_mode != "managed_execution"
+        ):
+            # Expired lease during cancel_requested on non-managed tasks
+            # (which have no RuntimeDispatcher cancel-reconciliation loop):
+            # stop was never confirmed, so fail closed into ``unknown`` (T51)
+            # under a higher-generation recovery lease instead of leaving the
+            # task stranded.
             recovery_actor, recovery_worker, recovery_token, recovery_lease = (
                 _recovery_writer(session, task, actor=task_actor, now=timestamp)
             )

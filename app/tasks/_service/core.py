@@ -693,6 +693,11 @@ def _assert_execution_lease(
         return None
     now_utc = _to_utc(now) if now is not None else _utcnow()
     if latest_lease.released_at is not None:
+        if (
+            _to_utc(latest_lease.released_at) < _to_utc(latest_lease.lease_expires_at)  # type: ignore[operator]
+            and task.state in {"queued", "verifying"}
+        ):
+            return None
         if latest_lease.fencing_token > 1:
             raise TaskError(
                 "task_fencing_token_stale",
@@ -715,7 +720,7 @@ def _assert_execution_lease(
         )
     if latest_lease.fencing_token > 1:
         raise TaskError(
-            "task_lease_not_held",
+            "task_fencing_token_stale",
             "a worker lease and fencing token are required after lease recovery or supersession",
             context={
                 "task_id": task.task_id,
