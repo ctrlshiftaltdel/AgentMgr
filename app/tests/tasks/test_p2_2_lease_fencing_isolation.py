@@ -3206,7 +3206,34 @@ def test_r6_h3_background_advisory_omitted_lease_fails_closed_when_expired_or_su
             actor=world.actors.executor,
             execution_ref="exec_r6_h3_omitted_superseded",
         )
-    assert exc.value.reason_code == "task_fencing_token_stale"
+    assert exc.value.reason_code == "task_lease_not_held"
+
+    task_service.start_attempt(
+        session,
+        task_id=bg_task2.task_id,
+        actor=world.actors.executor,
+        worker_id="r6-h3-sup-w2",
+        fencing_token=2,
+        execution_ref="exec_r6_h3_token2",
+    )
+    task_service.mark_running(
+        session,
+        task_id=bg_task2.task_id,
+        actor=world.actors.executor,
+        worker_id="r6-h3-sup-w2",
+        fencing_token=2,
+    )
+    session.commit()
+    with pytest.raises(TaskError) as exc2:
+        task_service.record_attempt_result(
+            session,
+            task_id=bg_task2.task_id,
+            actor=world.actors.executor,
+            outcome="completed",
+            result_ref="res_r6_h3_omitted_superseded",
+            evidence_refs=(EVIDENCE_REF,),
+        )
+    assert exc2.value.reason_code == "task_fencing_token_stale"
 
 
 def test_r6_h4_t33_not_accepted_recovery_mints_higher_fencing_token_and_rejects_stale_worker(
