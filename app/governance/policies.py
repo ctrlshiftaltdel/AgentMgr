@@ -46,6 +46,9 @@ __all__ = [
     "CAPABILITY_PATTERN",
     "DEFAULT_DECISION_TTL_SECONDS",
     "DEFAULT_POLICY_SET_ID",
+    "DUAL_GATE_ORDERS",
+    "DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM",
+    "DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE",
     "POLICY_SCOPE_TYPES",
     "PolicyDocument",
     "PolicyRule",
@@ -59,6 +62,7 @@ __all__ = [
     "parse_policy_document",
     "policy_supports_confirmation_policy",
     "publish",
+    "resolve_dual_gate_order",
     "rollback",
     "rule_satisfies_confirmation_policy",
     "scope_is_subset",
@@ -68,6 +72,18 @@ __all__ = [
 
 DEFAULT_POLICY_SET_ID = "polset_default"
 DEFAULT_DECISION_TTL_SECONDS = 900
+
+#: Dual-gate evaluation orders driven by policy version (Phase 3 / P3-1).
+#: Legacy v1.x policies default to ``confirm_then_approve``; v2.x+ policies
+#: default to ``approve_then_confirm``.
+DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE = "confirm_then_approve"
+DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM = "approve_then_confirm"
+DUAL_GATE_ORDERS: frozenset[str] = frozenset(
+    {
+        DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE,
+        DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
+    }
+)
 
 #: Capability identifiers are always ``name@x.y.z`` (frozen contract).
 CAPABILITY_PATTERN = re.compile(
@@ -297,6 +313,7 @@ class PolicyDocument:
     hard_denies: tuple[PolicyRule, ...] = ()
     rules: tuple[PolicyRule, ...] = ()
     decision_ttl_seconds: int = DEFAULT_DECISION_TTL_SECONDS
+    dual_gate_order: str = DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
     raw: Mapping[str, Any] = field(default_factory=dict)
 
     def hard_deny_for(self, capability: str) -> PolicyRule | None:
@@ -599,6 +616,36 @@ def _parse_rule(raw: Mapping[str, Any], *, default_effect: str = "allow") -> Pol
     )
 
 
+def resolve_dual_gate_order(
+    version: str | None,
+    *,
+    explicit_order: str | None = None,
+) -> str:
+    """Resolve the dual-gate order from policy version (fail closed).
+
+    * ``v1.x`` (major == 1) defaults to ``confirm_then_approve``;
+    * ``v2.x+`` (major >= 2) defaults to ``approve_then_confirm``;
+    * missing, non-semver, or ``0.x`` versions fail closed with
+      ``policy_version_invalid``;
+    * an explicit ``dual_gate_order`` field (e.g. stamped during rollback)
+      must belong to :data:`DUAL_GATE_ORDERS`.
+    """
+    if not isinstance(version, str) or not _SEMVER_PATTERN.fullmatch(version):
+        raise PolicyError("policy_version_invalid", context={"field": "version"})
+    major = int(version.split(".", 1)[0])
+    if major < 1:
+        raise PolicyError("policy_version_invalid", context={"field": "version"})
+    if explicit_order is not None:
+        if not isinstance(explicit_order, str) or explicit_order not in DUAL_GATE_ORDERS:
+            raise PolicyError(
+                "policy_version_invalid", context={"field": "dual_gate_order"}
+            )
+        return explicit_order
+    if major == 1:
+        return DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
+    return DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
+
+
 def parse_policy_document(document: Mapping[str, Any]) -> PolicyDocument:
     """Validate a raw policy document and return an immutable view.
 
@@ -614,6 +661,7 @@ def parse_policy_document(document: Mapping[str, Any]) -> PolicyDocument:
         "hard_denies",
         "rules",
         "decision_ttl_seconds",
+        "dual_gate_order",
         "description",
     }
     unknown = set(document) - allowed_keys
@@ -630,6 +678,9 @@ def parse_policy_document(document: Mapping[str, Any]) -> PolicyDocument:
         raise PolicyError("policy_version_invalid", context={"field": "policy_set_id"})
     if not isinstance(version, str) or not _SEMVER_PATTERN.fullmatch(version):
         raise PolicyError("policy_version_invalid", context={"field": "version"})
+    dual_gate_order = resolve_dual_gate_order(
+        version, explicit_order=document.get("dual_gate_order")
+    )
 
     # Fail closed: a document that says anything other than deny-by-default is
     # not a valid AgentMgr policy.
@@ -678,6 +729,7 @@ def parse_policy_document(document: Mapping[str, Any]) -> PolicyDocument:
         hard_denies=tuple(hard_denies),
         rules=tuple(rules),
         decision_ttl_seconds=decision_ttl_seconds,
+        dual_gate_order=dual_gate_order,
         raw=dict(document),
     )
 
@@ -1176,6 +1228,12 @@ def rollback(
         )
 
     document = dict(target.document)
+    if "dual_gate_order" not in document:
+        # Preserve the target policy's gate order even when rollback allocates
+        # a new semver under a higher major version (e.g. 2.0.0 -> 1.0.0 as 2.0.1).
+        document["dual_gate_order"] = parse_policy_document(
+            target.document
+        ).dual_gate_order
     document["version"] = version
     if document.get("policy_set_id") != policy_set_id:
         raise PolicyError("policy_version_invalid", context={"field": "policy_set_id"})

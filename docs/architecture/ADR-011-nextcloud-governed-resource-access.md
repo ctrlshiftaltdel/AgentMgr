@@ -10,6 +10,7 @@
 - 证据标记约定：**【代码】**＝已由代码证实（`file:line`，基线 594038d）；**【上游】**＝已由上游文档证实（注明版本与出处）；**【部分】**＝部分证实；**【待 #108】**＝需真实环境验证，本期只冻结设计不声称事实；**【实测】**＝已由 #108 真实环境只读实测证实（出处标注 W3-38 报告章节，形如「W3-38 §3.10」）
 - 修订记录：2026-12-19（Issue #122）——依据 #108 实测（PR #121，合并提交 `e0bbd43`；报告 `docs/research/W3-38-nextcloud-mcp-spike.md`）修订：§1 上游事实、§3.1（回验端点、拒绝形态、uid 形态、来源地址归因）、§3.2（逐请求重读授权、上游默认授权表）、§3.3（能力映射三件套、操作词汇两层来源、版本来源、`grantAnyOf` 规则建议）、§3.4/§3.5（预览/`confirm`/`plan_state` 语义升级为实测）、§3.7（受信页面认证实测事实）、§3.9（Origin/Host 实测、checkout 例外参数）、§3.10（刷新令牌、响应体量预算）、§3.11（残余风险）、§5（TH-31…TH-36 已合入威胁模型）、§8、§10（第 7 项关闭；新增第 8/9 项）。同日第二轮修订——依据 #123 补测（PR #125，合并提交 `804c2aa`；报告补测节，引用形如「W3-38 补测.2」）：§1 第 5 条（Bearer 已验证）、§3.1（回验路径按凭据类型分流、`verified_signed_token` 语义）、§3.2（凭据撤销即时生效）、§3.7（方案 B 端到端走通与连接记录代价）、§3.9（新增第 7 条转发响应头）、§3.10（默认签发刷新令牌、缓存与撤销关系、转发响应头）、§3.11（直连绕路凭据收窄）、§8、§10（第 8 项关闭；新增第 10、11 项）。ADR 状态仍为 Proposed
 - 修订记录：2026-12-19（Issue #126）——所有者确认回填（结论以 Epic #106「所有者确认（2026-12-19）」评论为准）：状态 Proposed → Accepted；§3.1 第 2/4 条（统一回验路径、`verified_signed_token` 语义）、§3.3 第 5 条（`grantAnyOf` 能力命名）、§3.7（受信页面认证顺序 B → A → C 与方案 B 连接记录代价定稿）、§3.9 第 6 条与 §3.11 第 2/6 条（checkout 治理例外接受、试点凭据发放策略）、§4（门禁默认表照表发布）、§10（标题改为「所有者已确认的决定」，11 项逐项写入结论与出处；第 5 项无需决定，第 7/8 项分别由 #108 实测与 #123 补测关闭）。技术冻结点内容不变
+- 修订记录：2026-12-27（Phase 3 · P3-1）——同步修订 §3.5 第 2 条与 §6.3：双门禁求值顺序升级为**策略版本驱动**（存量 `v1.x` 维持「先确认后审批」，新策略版本 `v2.x+` 启用「先审批后确认」；缺版本或策略失效一律 fail closed，禁止把审批前确认当作新版审批后最终确认）；同步说明新策略下自然过期安全重签与主动拒绝（T16）分离，以及状态机升至 `v1.1.0`（新增受控 `T74: queued → awaiting_confirmation`）
 
 ## 1. 背景
 
@@ -121,7 +122,11 @@ B2 是 ADR-001 §2.3 的独立信任边界：**不复用** B1 的内部令牌适
 **决策**：
 
 1. **上游预览 / `confirm` / `plan_state` 的语义**【实测，W3-38 §3.3、§3.8；原「上游文档说明」升级为实测】：非 `read` 工具不带 `confirm` 的调用是预览（无副作用——实测恰好一次 `files_mkdir` 预览，只读核对确认零副作用）；带 `confirm` 才执行；**预览信封恒带 `requiresConfirmation: true`**；`confirm` **永不 `required`**；`plan_state` 是**不透明字符串**（README v1.4.0 说明其本质是对预览缓存身份的 HMAC；值形态本身部分验证），仅 **27 个工具**的入参要求回传；确认调用时状态已变化则上游返回新 plan（§3.4 第 2 条）。**AgentMgr 的门禁永远加在确认调用上**；预览调用只需 PDP allow（按 `*.preview` 能力，读类规则）。禁止在门禁未满足时转发任何带 `confirm` 的调用。
-2. **与 AgentMgr 确认/审批的组合规则**：门禁来源只有已发布的 `polset_nextcloud` 策略文档（数据，`required_confirmation` / `required_approval`，`app/governance/policies.py:271-272`）；上游 `confirm` 属性只是**目录生成的输入信号**（决定一个工具是否拆出 `*.preview` 能力），不是运行时门禁依据（TH-35：上游版本漂移可能改变 confirm 语义）。PDP 的组合求值顺序固定（先确认后审批，`app/governance/pdp.py:1589-1693`）；`delete`/`share`/`link`/`send` 类按 §4 可同时要求确认与审批（两个字段同时为 true，PDP 顺序求值，缺一进 `needs_confirmation`/`needs_approval`）。
+2. **与 AgentMgr 确认/审批的组合规则（策略版本驱动，P3-1 修订）**：门禁来源只有已发布的 `polset_nextcloud` 策略文档（数据，`required_confirmation` / `required_approval`，`app/governance/policies.py`）；上游 `confirm` 属性只是**目录生成的输入信号**（决定一个工具是否拆出 `*.preview` 能力），不是运行时门禁依据（TH-35：上游版本漂移可能改变 confirm 语义）。双门禁组合求值顺序改为**由策略版本驱动**（`dual_gate_order`）：
+   - 存量策略版本（`v1.x`，缺省 `confirm_then_approve`）维持「先确认后审批」（`evaluated → awaiting_confirmation → evaluated → awaiting_approval → evaluated → queued`）；
+   - 新策略版本（`v2.x+`，默认 `approve_then_confirm`）启用「先审批后确认」（`evaluated → awaiting_approval → evaluated → awaiting_confirmation → evaluated → queued`），使审批先裁决边界、再由受影响用户对最终 payload 做最终确认；策略回滚时显式继承目标版本的有效门禁顺序，不因版本号递增而静默切换；
+   - **Fail-closed 与防混淆**：任务缺少有效策略版本或策略已撤销/不可解析时一律拒绝（`policy_version_invalid`）；在 `approve_then_confirm` 模式下，PDP 与 Grant 签发/消费双层均拒绝把早于审批决定时间（`confirmation.satisfied_at < approval.decided_at`）的旧确认当作新版审批后最终确认；
+   - **自然过期重签 vs 主动拒绝**：新策略下确认自然过期允许安全重签（`reissue_confirmation`，不误触发 T16 `deny`、不延长审批 TTL、不重置预算/截止时间、并发重签至多 1 条有效确认、重签后须重跑 PDP 签发新 Grant；若任务已入 `queued` 则经状态机 `v1.1.0` 受控 `T74` 同事务置 `task.grant_status='revoked'`、失效旧租约与旧确认并复核审批有效）；用户主动拒绝仍走 T16（`confirmation.rejected → denied`）；已消费、已派发或发送状态不明的确认禁止回退重签（转对账）。`delete`/`share`/`link`/`send` 类按 §4 可同时要求确认与审批。
 3. **payload 哈希覆盖**：RFC 8785 JCS 规范化 SHA-256（`app/governance/policies.py:209-255`）。确认/审批绑定的 payload 哈希覆盖**完整上游调用参数对象**：工具名、全部参数（含目标资源引用）、`confirm` 标志与 `plan_state` 回传值，再叠加任务 `execution_payload`（goal、resource_scope、requested_capabilities、execution_mode，`app/tasks/service.py:1838-1848`）。确认创建后参数或 `plan_state` 任何变化 → `payload_hash_mismatch` 拒绝并 `confirmation.rejected`（`app/tasks/service.py:6255-6265,6327-6352`）；一次性消费防重放（`app/governance/grants.py:967`；`app/tasks/service.py:6424-6432`）。
 4. 确认人资格：requester 或 accountable owner（`_confirmer_authorized`，`app/tasks/service.py:6180-6184`）；审批人独立且必须等于目录解析出的配置审批人（`app/tasks/service.py:6532-6549`）。默认审批人解析沿用现有目录规则（请求人经理 → 同公司管理/财务/行政），解析不到 fail closed。`TaskEvidenceVerifier` 保证只有本任务的、未消费的、未过期的、由合格确认人满足的确认才能通过 PEP（`app/tasks/service.py:6685-6780`）。
 
@@ -277,7 +282,7 @@ TH-31…TH-36 已按本 ADR 冻结点合入 [threat-model.md](../security/threat
 - B1 面（8 个 `governance.*` 工具、内部令牌适配器）不动；B2 是独立挂载与独立认证。
 - `employee_channel_bindings` 新增 `channel_type="nextcloud"` 取值：列本身是自由字符串（`app/identity/models.py:135`），后台绑定页的 `channel_type` 输入也是自由文本框（`app/api/templates/bindings.html:13`），**绑定 `nextcloud` 无需改任何代码**——这是运营步骤（管理员在绑定页录入并核验），操作说明落 #110 的 `docs/integrations/resources/nextcloud.md`。
 - 策略存储无需结构变更：`policy_set_id` 本就是参数（`app/governance/policies.py:67,991-1017`；`app/governance/pdp.py:91` 的 `polset_` 模式容纳 `polset_nextcloud`）；缺种子/CLI 的现状由 #111 以服务层发布流程补齐。
-- 状态机、契约 Schema、Grant/PDP/PEP 均零改动；`recheck_execution` 从「无生产调用方」变为 B2 执行器的规范入口。
+- Phase 1/2 基线阶段状态机与契约零改动，`recheck_execution` 成为 B2 执行器的规范入口；Phase 3（P3-1）按策略版本驱动双门禁顺序与安全重签需求，将任务状态机升级至 `v1.1.0`（新增受控 `T74: queued → awaiting_confirmation`、`confirmation.reissue_required` 事件及对应 `CHECK` 约束迁移），并在 PDP/Grant/任务服务层落地门禁顺序与防混淆校验。
 
 ## 7. 备选方案与被拒理由
 

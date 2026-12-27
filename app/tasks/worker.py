@@ -466,6 +466,20 @@ def claim_task(
                     now=timestamp,
                 )
             continue
+        if task.grant_status is not None and task.grant_status != "active":
+            continue
+        if isinstance(task.confirmation_ref, dict) and task.confirmation_ref.get(
+            "confirmation_id"
+        ):
+            conf_row = service._confirmation_row(  # noqa: SLF001 - same domain
+                session, task.confirmation_ref.get("confirmation_id")
+            )
+            if (
+                conf_row is None
+                or conf_row.status != "satisfied"
+                or _to_utc(conf_row.expires_at) <= timestamp
+            ):
+                continue
         admissible.append(task)
     if not admissible:
         session.flush()
@@ -656,6 +670,28 @@ def claim_specific_task(
             "the accountable owner is not active",
             context={"task_id": task.task_id, "owner_account_status": status},
         )
+    if task.grant_status is not None and task.grant_status != "active":
+        raise TaskError(
+            "grant_revoked",
+            "cannot claim a task whose grant is not active",
+            context={"task_id": task.task_id, "grant_status": task.grant_status},
+        )
+    if isinstance(task.confirmation_ref, dict) and task.confirmation_ref.get(
+        "confirmation_id"
+    ):
+        conf_row = service._confirmation_row(  # noqa: SLF001 - same domain
+            session, task.confirmation_ref.get("confirmation_id")
+        )
+        if (
+            conf_row is None
+            or conf_row.status != "satisfied"
+            or _to_utc(conf_row.expires_at) <= timestamp
+        ):
+            raise TaskError(
+                "task_confirmation_expired",
+                "cannot claim a task whose confirmation has expired",
+                context={"task_id": task.task_id},
+            )
     task.owner_account_status = status
     if current is not None:
         # Expired, unreleased lease on a still-queued task: release it so the

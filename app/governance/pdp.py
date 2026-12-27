@@ -51,6 +51,7 @@ from app.governance.models import (
 from app.governance.policies import (
     CAPABILITY_PATTERN,
     DEFAULT_POLICY_SET_ID,
+    DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
     EXECUTION_MODES,
     MAX_SAFE_INTEGER,
     RISK_LEVELS,
@@ -1789,11 +1790,15 @@ def evaluate(
                 ),
             )
 
-    # 10. Confirmation and approval gates.
+    # 10. Confirmation and approval gates (ordered by policy dual_gate_order).
     owed_reasons: list[str] = []
     confirmation_ref: dict[str, Any] | None = None
     approval_ref: dict[str, Any] | None = None
-    if rule.required_confirmation:
+
+    def _eval_confirmation_gate() -> GovernanceDecision | None:
+        nonlocal confirmation_ref
+        if not rule.required_confirmation:
+            return None
         if request.confirmation_ref is None:
             return _non_authorizing(
                 session,
@@ -1843,7 +1848,12 @@ def evaluate(
                 required_approval=rule.required_approval,
             )
         owed_reasons.append("confirmation_satisfied")
-    if rule.required_approval:
+        return None
+
+    def _eval_approval_gate() -> GovernanceDecision | None:
+        nonlocal approval_ref
+        if not rule.required_approval:
+            return None
         if request.approval_ref is None:
             return _non_authorizing(
                 session,
@@ -1894,6 +1904,35 @@ def evaluate(
                 required_approval=True,
             )
         owed_reasons.append("approval_satisfied")
+        return None
+
+    if policy.dual_gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
+        gate_order = (_eval_approval_gate, _eval_confirmation_gate)
+    else:
+        gate_order = (_eval_confirmation_gate, _eval_approval_gate)
+    for gate_check in gate_order:
+        gate_result = gate_check()
+        if gate_result is not None:
+            return gate_result
+
+    # Anti-confusion guard (P3-1): under approve_then_confirm, a legacy or
+    # pre-approval confirmation (satisfied_at < approval.decided_at) MUST NEVER
+    # be accepted as a post-approval final confirmation.
+    if (
+        policy.dual_gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
+        and rule.required_approval
+        and rule.required_confirmation
+        and confirmation_ref is not None
+        and approval_ref is not None
+    ):
+        conf_satisfied_at = _parse_rfc3339(confirmation_ref.get("satisfied_at"))
+        appr_decided_at = _parse_rfc3339(approval_ref.get("decided_at"))
+        if (
+            conf_satisfied_at is None
+            or appr_decided_at is None
+            or conf_satisfied_at < appr_decided_at
+        ):
+            return deny(["confirmation_missing"], policy_row=policy_row, scope=scope)
 
     # 11. Pre-evaluation is never authorizing.
     if request.pre_evaluation:

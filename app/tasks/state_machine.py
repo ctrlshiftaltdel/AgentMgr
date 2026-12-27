@@ -1,10 +1,11 @@
-"""Pure, explicit task state machine (frozen v1.0.0).
+"""Pure, explicit task state machine (frozen v1.1.0).
 
 The table in :data:`TRANSITIONS` is the *only* place a legal edge is declared;
 the service layer may not invent one.  It mirrors
 ``docs/architecture/task-state-machine.md`` §6 exactly:
 
-* 72 effective transitions T00-T73 (T53/T54 are withdrawn and absent);
+* 73 effective transitions T00-T74 (T53/T54 are withdrawn and absent; T74 added
+  in v1.1.0 for guarded ``queued -> awaiting_confirmation`` re-signing);
 * every transition names its frozen event and its guard set;
 * terminal states have no outgoing edge; ``failed`` leaves only via T65/T70;
 * ``unknown`` never returns directly to ``running``/``verifying`` (F37/F38);
@@ -27,8 +28,11 @@ from typing import Final
 from app.tasks.errors import TaskError, TaskForbiddenTransition, TaskInvalidTransition
 from app.tasks.models import TASK_STATES, TASK_TERMINAL_STATES
 
+STATE_MACHINE_VERSION: Final[str] = "1.1.0"
+
 __all__ = [
     "FORBIDDEN_RULES",
+    "STATE_MACHINE_VERSION",
     "TRANSITIONS",
     "TRANSITION_BY_ID",
     "AllowedTransition",
@@ -206,6 +210,12 @@ class TransitionContext:
     dispatch_outcome_unknown: bool = False
     authorization_revoked: bool = False
 
+    # queued -> awaiting_confirmation re-sign guards (v1.1.0 / T74)
+    no_committed_call_intent: bool = False
+    no_in_flight_call: bool = False
+    not_cancelled: bool = True
+    grant_revoked: bool = False
+
     @classmethod
     def permissive(cls) -> TransitionContext:
         """A context that satisfies every guard (table test only).
@@ -298,6 +308,10 @@ class TransitionContext:
             deadline_passed=True,
             dispatch_outcome_unknown=True,
             authorization_revoked=True,
+            no_committed_call_intent=True,
+            no_in_flight_call=True,
+            not_cancelled=True,
+            grant_revoked=True,
         )
 
 
@@ -658,6 +672,41 @@ GUARDS: dict[str, Guard] = {
     "never_dispatched": _guard(
         "never_dispatched", "task_attempt_missing", lambda c: c.attempt == 0
     ),
+    "no_open_attempt": _guard(
+        "no_open_attempt",
+        "task_active_attempt_unreconciled",
+        lambda c: not c.attempt_open,
+    ),
+    "no_committed_call_intent": _guard(
+        "no_committed_call_intent",
+        "task_reconcile_evidence_missing",
+        lambda c: c.no_committed_call_intent,
+    ),
+    "confirmation_unconsumed": _guard(
+        "confirmation_unconsumed",
+        "replay_detected",
+        lambda c: c.confirmation_unconsumed,
+    ),
+    "no_in_flight_call": _guard(
+        "no_in_flight_call",
+        "task_active_attempt_unreconciled",
+        lambda c: c.no_in_flight_call,
+    ),
+    "not_cancelled": _guard(
+        "not_cancelled",
+        "task_invalid_transition",
+        lambda c: c.not_cancelled,
+    ),
+    "grant_revoked_for_reconfirm": _guard(
+        "grant_revoked_for_reconfirm",
+        "grant_revoked",
+        lambda c: c.grant_revoked,
+    ),
+    "approval_valid_if_required": _guard(
+        "approval_valid_if_required",
+        "approval_missing",
+        lambda c: (not c.approval_required) or c.approval_valid,
+    ),
 }
 
 
@@ -795,6 +844,13 @@ TRANSITIONS: tuple[AllowedTransition, ...] = (
     _t("T69", "queued", "needs_human", "dispatch.unsupported",
        ("escalation_justified",),
        "runtime/connector does not support the mode"),
+    _t("T74", "queued", "awaiting_confirmation", "confirmation.reissue_required",
+       ("actor_verified", "actor_active", "actor_authorized",
+        "no_open_attempt", "no_committed_call_intent",
+        "confirmation_unconsumed", "no_in_flight_call", "not_cancelled",
+        "grant_revoked_for_reconfirm", "approval_valid_if_required",
+        "owner_resolved", "owner_active", "record_complete"),
+       "confirmation expired while queued; revoke grant/lease and reissue final confirmation"),
     # 6.8 from dispatched
     _t("T29", "dispatched", "running", "execution.started",
        ("execution_handle_bound", "grant_usable_during_execution",

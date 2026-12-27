@@ -1,4 +1,4 @@
-"""Pure state-machine tests: 72 allowed edges and F01-F41 refusals.
+"""Pure state-machine tests: 73 allowed edges (v1.1.0) and F01-F41 refusals.
 
 These tests touch no database.  Every allowed transition is exercised with a
 context that supplies its verified facts; every forbidden family is asserted to
@@ -15,6 +15,7 @@ from app.tasks.errors import TaskError, TaskForbiddenTransition, TaskInvalidTran
 from app.tasks.models import TASK_STATES, TASK_TERMINAL_STATES
 from app.tasks.state_machine import (
     FORBIDDEN_RULES,
+    STATE_MACHINE_VERSION,
     TRANSITIONS,
     TransitionContext,
     check_transition,
@@ -66,17 +67,29 @@ def satisfying_context(transition) -> TransitionContext:
             decision_revision=2,
             decision_supersedes="gdec_previous",
         )
+    if transition.id == "T74":
+        overrides.update(
+            attempt_open=False,
+            no_committed_call_intent=True,
+            confirmation_unconsumed=True,
+            no_in_flight_call=True,
+            not_cancelled=True,
+            grant_revoked=True,
+            approval_valid=True,
+        )
     return replace(TransitionContext.permissive(), **overrides)
 
 
 def test_transition_table_is_complete_and_frozen() -> None:
-    assert len(TRANSITIONS) == 72
-    assert len({item.id for item in TRANSITIONS}) == 72
+    assert STATE_MACHINE_VERSION == "1.1.0"
+    assert len(TRANSITIONS) == 73
+    assert len({item.id for item in TRANSITIONS}) == 73
     ids = {item.id for item in TRANSITIONS}
     assert "T53" not in ids and "T54" not in ids
+    assert "T74" in ids
     assert ids == {
         f"T{number:02d}"
-        for number in range(74)
+        for number in range(75)
         if number not in {53, 54}
     }
 
@@ -114,6 +127,7 @@ def test_transition_table_is_complete_and_frozen() -> None:
         "clarification.provided",
         "confirmation.recorded",
         "confirmation.rejected",
+        "confirmation.reissue_required",
         "approval.recorded",
         "approval.rejected",
         "worker.lease_expired",

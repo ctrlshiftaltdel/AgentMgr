@@ -12,8 +12,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.governance.pdp import DEFAULT_POLICY_SET_ID, EvaluationRequest, evaluate
-from app.governance.policies import payload_hash
+from app.governance.policies import (
+    DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
+    get_active,
+    parse_policy_document,
+    payload_hash,
+)
 from app.governance.principal import GovernancePrincipal, resolve_principal
+from app.tasks.auth_source import is_task_auth_source_live
 from app.tasks.contracts import resolve_task_contract
 from app.tasks.errors import ConfirmationError, OwnerError, TaskError, TaskStateConflict
 from app.tasks.models import Task, TaskConfirmation
@@ -27,7 +33,14 @@ from app.tasks._service.context import (
     _approver_is_independent,
     _base_context,
     _confirmation_document,
+    _confirmation_row,
     _decision_record,
+    _has_committed_call_intent_for_pending_dispatch,
+    _has_consumed_confirmation,
+    _has_open_attempt,
+    _invalidate_grant,
+    _live_approval_ref,
+    _task_dual_gate_order,
 )
 from app.tasks._service.core import (
     APPROVAL_MAX_TTL_SECONDS,
@@ -39,8 +52,11 @@ from app.tasks._service.core import (
     _deny_company_scope,
     _is_privileged,
     _load_task,
+    _load_task_scope_in_lock_order,
     _new_id,
+    _preview_transition,
     _reject_terminal,
+    _release_task_leases,
     _require_actor,
     _require_human,
     _require_task_authority,
@@ -356,6 +372,19 @@ def confirm_task(
             now=timestamp,
         )
     except ConfirmationError as exc:
+        if exc.reason_code == "task_confirmation_expired":
+            # Under v2.x+ (approve_then_confirm), natural confirmation
+            # expiration does NOT deny via T16: keep the task in
+            # awaiting_confirmation so the caller can safely reissue a fresh
+            # confirmation without extending approval TTL or resetting budget.
+            try:
+                gate_order = _task_dual_gate_order(session, task)
+            except TaskError:
+                gate_order = None
+            if gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
+                task.confirmation_ref = _confirmation_document(row)
+                session.flush()
+                raise
         if exc.reason_code in {
             "payload_hash_mismatch",
             "task_confirmation_expired",
@@ -776,3 +805,463 @@ def record_approval(
         ),
     )
     return task
+
+
+def reject_confirmation(
+    session: Session,
+    *,
+    task_id: str,
+    actor: GovernancePrincipal,
+    confirmation_id: str,
+    reason: str | None = None,
+    expected_revision: int | None = None,
+    now: datetime | None = None,
+) -> Task:
+    """Actively reject a pending confirmation and deny the task (T16).
+
+    Unlike natural confirmation expiration under ``approve_then_confirm``
+    (which preserves ``awaiting_confirmation`` for safe re-sign), an explicit
+    user rejection always takes T16 (``confirmation.rejected -> denied``).
+    """
+    timestamp = now or _utcnow()
+    _require_actor(actor)
+    task = _load_task(session, task_id, for_update=True)
+    if (
+        task.company_id is None
+        or actor.company_id is None
+        or actor.company_id != task.company_id
+    ):
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation="reject_confirmation",
+            reason=(
+                "company_scope_missing"
+                if task.company_id is None
+                else "company_scope_mismatch"
+            ),
+            message="confirmation actor must belong to the task company",
+        )
+    if expected_revision is not None and task.state_revision != expected_revision:
+        raise TaskStateConflict(
+            task.task_id,
+            expected=expected_revision,
+            actual=task.state_revision,
+        )
+    if task.state != "awaiting_confirmation":
+        raise TaskError(
+            "task_invalid_transition",
+            "confirmation rejection is only allowed in awaiting_confirmation",
+            context={"state": task.state},
+        )
+    if not _confirmer_authorized(actor, task):
+        raise ConfirmationError(
+            "task_confirmation_actor_invalid",
+            "only the requester or accountable owner may reject confirmation",
+            context={"actor": actor.principal_id},
+        )
+    row = _confirmation_for_task(session, task, confirmation_id)
+    if row.status == "consumed":
+        raise ConfirmationError(
+            "replay_detected",
+            "a consumed confirmation cannot be rejected",
+            context={"confirmation_id": confirmation_id},
+        )
+    if row.status == "satisfied":
+        raise TaskError(
+            "task_invalid_transition",
+            "a satisfied confirmation cannot be rejected",
+            context={"confirmation_id": confirmation_id},
+        )
+    row.status = "rejected"
+    task.confirmation_ref = _confirmation_document(row)
+    session.flush()
+    ctx = replace(
+        _base_context(session, task, actor, now=timestamp),
+        confirmation_invalid=True,
+    )
+    _run_transition(
+        session,
+        task,
+        actor,
+        event="confirmation.rejected",
+        target="denied",
+        ctx=ctx,
+        expected_revision=expected_revision,
+        reason_code=reason or "confirmation_missing",
+        now=timestamp,
+    )
+    task.stop_confirmed = True
+    task.result = {
+        **dict(task.result or {}),
+        "outcome": "none",
+        "stop_confirmed": True,
+        "stop_evidence_refs": [_EVIDENCE_NEVER_STARTED],
+    }
+    session.flush()
+    _audit(
+        session,
+        actor=actor,
+        action="task.confirmation.rejected",
+        task=task,
+        details={
+            "confirmation_id": row.confirmation_id,
+            "reason": reason or "confirmation_missing",
+        },
+    )
+    return task
+
+
+def reissue_confirmation(
+    session: Session,
+    *,
+    task_id: str,
+    actor: GovernancePrincipal,
+    purpose: str = "high_impact_action",
+    ttl_seconds: int = CONFIRMATION_TTL_SECONDS,
+    channel_binding: Mapping[str, Any] | None = None,
+    expected_revision: int | None = None,
+    now: datetime | None = None,
+) -> TaskConfirmation:
+    """Safely reissue a confirmation after natural expiration (Phase 3 / P3-1).
+
+    Allowed only under ``approve_then_confirm`` (v2.x+) policies when:
+    * the task is in ``awaiting_confirmation`` or ``queued`` (never dispatched,
+      running, verifying, unknown, cancel_requested, or terminal);
+    * no open attempt, no committed/in-flight call intent, and no consumed
+      confirmation exist (compatible with T65 retry-requeued ``attempt >= 1``);
+    * the task deadline has not passed (never resets deadline or budget);
+    * live approval (when required) is still valid without extending its TTL.
+
+    From ``queued``, locks in global DAG order
+    (``BusinessOperation -> AuthorizationSource -> Task -> TaskLease``) and in
+    the same transaction revokes the bound Grant (``task.grant_status =
+    'revoked'``), releases all unreleased ``TaskLease`` rows, expires old
+    confirmations, mints at most one fresh ``pending`` confirmation, and
+    executes ``T74 (queued -> awaiting_confirmation)``.
+    """
+    timestamp = now or _utcnow()
+    _require_actor(actor)
+    if ttl_seconds < 1 or ttl_seconds > CONFIRMATION_MAX_TTL_SECONDS:
+        raise TaskError(
+            "required_input_missing",
+            "ttl_seconds is outside the allowed confirmation TTL",
+            context={"field": "ttl_seconds", "max": CONFIRMATION_MAX_TTL_SECONDS},
+        )
+
+    task, _locked_op, _siblings = _load_task_scope_in_lock_order(
+        session, task_id, now=timestamp
+    )
+    if task.company_id is None:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation="reissue_confirmation",
+            reason="company_scope_missing",
+            message="isolated task cannot reissue a confirmation",
+        )
+    if actor.company_id is None or actor.company_id != task.company_id:
+        _deny_company_scope(
+            session,
+            actor,
+            task,
+            operation="reissue_confirmation",
+            reason="company_scope_mismatch",
+            message="actor belongs to another company",
+        )
+    _require_confirmation_issuer(actor, task)
+    if expected_revision is not None and task.state_revision != expected_revision:
+        raise TaskStateConflict(
+            task.task_id,
+            expected=expected_revision,
+            actual=task.state_revision,
+        )
+    if task.due_at is not None and _to_utc(task.due_at) <= timestamp:  # type: ignore[operator]
+        raise TaskError(
+            "task_deadline_exceeded",
+            "task deadline has passed; confirmation cannot be reissued",
+            context={"task_id": task.task_id},
+        )
+    if task.state in {"dispatched", "running", "verifying", "unknown"}:
+        raise TaskError(
+            "task_active_attempt_unreconciled",
+            "dispatched or unknown task must go through reconciliation, not confirmation re-sign",
+            context={"task_id": task.task_id, "state": task.state},
+        )
+    if is_terminal(task.state) or task.state not in {
+        "awaiting_confirmation",
+        "queued",
+    }:
+        raise TaskError(
+            "task_invalid_transition",
+            f"confirmation re-sign is not allowed from state {task.state!r}",
+            context={"task_id": task.task_id, "state": task.state},
+        )
+
+    gate_order = _task_dual_gate_order(session, task)
+    if gate_order != DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
+        raise TaskError(
+            "policy_version_invalid",
+            "confirmation re-sign is only enabled for approve_then_confirm policy versions",
+            context={
+                "task_id": task.task_id,
+                "policy_version": task.policy_version,
+                "dual_gate_order": gate_order,
+            },
+        )
+
+    auth_live, auth_reason = is_task_auth_source_live(session, task, now=timestamp)
+    if not auth_live:
+        raise TaskError(
+            "identity_unverified",
+            "task authorization source is no longer valid",
+            context={"task_id": task.task_id, "reason": auth_reason or "revoked"},
+        )
+
+    if _has_consumed_confirmation(session, task):
+        raise ConfirmationError(
+            "replay_detected",
+            "consumed confirmation cannot be re-signed; reconcile instead",
+            context={"task_id": task.task_id},
+        )
+    if _has_open_attempt(session, task):
+        raise TaskError(
+            "task_active_attempt_unreconciled",
+            "open execution attempt must be reconciled before any confirmation change",
+            context={"task_id": task.task_id},
+        )
+    if _has_committed_call_intent_for_pending_dispatch(session, task):
+        raise TaskError(
+            "task_reconcile_evidence_missing",
+            "committed or in-flight call intent detected; reconcile instead",
+            context={"task_id": task.task_id},
+        )
+
+    # Re-verify approval validity WITHOUT extending approval TTL.
+    record = _decision_record(session, task)
+    constraints = dict(record.constraints) if record is not None else {}
+    approval_required = bool(constraints.get("required_approval"))
+    if not approval_required and task.policy_set_id and task.policy_version:
+        policy_row = get_active(
+            session,
+            task.policy_set_id,
+            task.policy_version,
+            company_id=task.company_id,
+        )
+        if policy_row is not None:
+            policy_doc = parse_policy_document(policy_row.document)
+            cap = (task.requested_capabilities or [""])[0]
+            rule = policy_doc.rule_for(cap)
+            if rule is not None and rule.required_approval:
+                approval_required = True
+    if approval_required:
+        live_approval = _live_approval_ref(task, now=timestamp)
+        if live_approval is None:
+            raise ConfirmationError(
+                "approval_missing",
+                "approval is missing, expired, or revoked; confirmation cannot be reissued",
+                context={"task_id": task.task_id},
+            )
+        if task.workflow_instance_id is not None:
+            wf = session.scalar(
+                select(WorkflowInstance)
+                .where(WorkflowInstance.id == task.workflow_instance_id)
+                .execution_options(populate_existing=True)
+            )
+            if wf is None or wf.status != "approved":
+                raise ConfirmationError(
+                    "approval_missing",
+                    "workflow approval instance is no longer approved",
+                    context={"task_id": task.task_id},
+                )
+        approver_id = live_approval.get("approver_principal_id")
+        if isinstance(approver_id, str) and approver_id.startswith("prin_"):
+            approver_principal = resolve_principal(
+                session, approver_id, principal_type="person"
+            )
+            cap = (
+                (task.requested_capabilities or [None])[0]
+                if task.requested_capabilities
+                else None
+            )
+            if not _approver_is_independent(
+                approver_principal, task
+            ) or not _approver_has_live_business_authority(
+                session,
+                approver_principal,
+                company_id=task.company_id,
+                capability=cap,
+            ):
+                raise ConfirmationError(
+                    "approval_missing",
+                    "approver no longer holds independent live approval authority",
+                    context={"task_id": task.task_id, "approver": approver_id},
+                )
+
+    if (task.sla or {}).get("confirmation_channel") == "web":
+        derived = web_channel_binding_for_task(session, task)
+        if derived is None:
+            raise ConfirmationError(
+                "task_confirmation_channel_mismatch",
+                "a web-channel task requires a web-bound confirmation",
+                context={"task_id": task.task_id},
+            )
+        if channel_binding is not None and dict(channel_binding) != derived:
+            raise ConfirmationError(
+                "task_confirmation_channel_mismatch",
+                "an explicit web binding must match the task's derived binding",
+                context={"task_id": task.task_id},
+            )
+        channel_binding = derived
+
+    existing_rows = list(
+        session.scalars(
+            select(TaskConfirmation)
+            .where(TaskConfirmation.task_id == task.task_id)
+            .order_by(TaskConfirmation.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    )
+
+    if task.state == "awaiting_confirmation":
+        active_pending: TaskConfirmation | None = None
+        for row in existing_rows:
+            if row.status in {"pending", "satisfied"}:
+                if _to_utc(row.expires_at) <= timestamp:  # type: ignore[operator]
+                    row.status = "expired"
+                elif (
+                    row.status == "pending"
+                    and row.payload_hash == task.payload_hash
+                    and active_pending is None
+                ):
+                    active_pending = row
+                else:
+                    # Expire any extra/stale rows so at most 1 valid confirmation exists.
+                    row.status = "expired"
+        session.flush()
+        if active_pending is not None:
+            return active_pending
+        new_row = TaskConfirmation(
+            confirmation_id=_new_id("conf_"),
+            task_id=task.task_id,
+            payload_hash=str(task.payload_hash),
+            purpose=purpose,
+            status="pending",
+            issued_at=timestamp,
+            expires_at=timestamp + timedelta(seconds=max(1, ttl_seconds)),
+            single_use=True,
+            channel_binding=(
+                dict(channel_binding) if channel_binding is not None else None
+            ),
+        )
+        session.add(new_row)
+        task.confirmation_ref = None
+        session.flush()
+        _audit(
+            session,
+            actor=actor,
+            action="task.confirmation.reissued",
+            task=task,
+            details={
+                "confirmation_id": new_row.confirmation_id,
+                "from_state": "awaiting_confirmation",
+                "payload_hash": new_row.payload_hash,
+            },
+        )
+        return new_row
+
+    # task.state == "queued": require that the current confirmation has expired
+    # (or is no longer live), then preview T74, revoke grant, release leases,
+    # expire old confirmations, mint 1 fresh confirmation, and execute T74.
+    bound_conf_id = (task.confirmation_ref or {}).get("confirmation_id")
+    bound_row = _confirmation_row(session, bound_conf_id)
+    if (
+        bound_row is not None
+        and bound_row.status == "satisfied"
+        and _to_utc(bound_row.expires_at) > timestamp  # type: ignore[operator]
+    ):
+        raise ConfirmationError(
+            "task_invalid_transition",
+            "queued task confirmation is still valid; re-sign requires expiration",
+            context={
+                "task_id": task.task_id,
+                "confirmation_id": bound_row.confirmation_id,
+            },
+        )
+
+    preview_ctx = replace(
+        _base_context(session, task, actor, now=timestamp),
+        confirmation_unconsumed=True,
+        grant_revoked=True,
+    )
+    _preview_transition(
+        task,
+        event="confirmation.reissue_required",
+        target="awaiting_confirmation",
+        ctx=preview_ctx,
+        expected_revision=expected_revision,
+    )
+
+    revoked_grant_id = task.grant_id
+    _invalidate_grant(
+        session, task, actor, reason_code="manual_revoke", now=timestamp
+    )
+    task.grant_status = "revoked"
+    _release_task_leases(session, task.task_id, now=timestamp)
+
+    for row in existing_rows:
+        if row.status in {"pending", "satisfied"}:
+            row.status = "expired"
+    task.confirmation_ref = None
+    new_row = TaskConfirmation(
+        confirmation_id=_new_id("conf_"),
+        task_id=task.task_id,
+        payload_hash=str(task.payload_hash),
+        purpose=purpose,
+        status="pending",
+        issued_at=timestamp,
+        expires_at=timestamp + timedelta(seconds=max(1, ttl_seconds)),
+        single_use=True,
+        channel_binding=(
+            dict(channel_binding) if channel_binding is not None else None
+        ),
+    )
+    session.add(new_row)
+    session.flush()
+
+    ctx = replace(
+        _base_context(session, task, actor, now=timestamp),
+        confirmation_unconsumed=True,
+        grant_revoked=True,
+    )
+    _run_transition(
+        session,
+        task,
+        actor,
+        event="confirmation.reissue_required",
+        target="awaiting_confirmation",
+        ctx=ctx,
+        expected_revision=expected_revision,
+        reason_code="task_confirmation_expired",
+        extra={
+            "new_confirmation_id": new_row.confirmation_id,
+            "revoked_grant_id": revoked_grant_id,
+        },
+        now=timestamp,
+    )
+    _audit(
+        session,
+        actor=actor,
+        action="task.confirmation.reissued",
+        task=task,
+        details={
+            "confirmation_id": new_row.confirmation_id,
+            "from_state": "queued",
+            "revoked_grant_id": revoked_grant_id,
+            "payload_hash": new_row.payload_hash,
+        },
+    )
+    return new_row

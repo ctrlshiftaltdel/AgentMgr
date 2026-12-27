@@ -1,0 +1,1314 @@
+"""Phase 3 · P3-1 integration & concurrency tests: policy-driven dual-gate order,
+state machine v1.1.0 (T74), and safe confirmation re-sign.
+
+Covers:
+1. Policy-version-driven dual-gate order:
+   - Legacy v1.x keeps confirm-then-approve;
+   - New v2.x enables approve-then-confirm;
+   - Coexistence & rollback preserve target policy's dual_gate_order;
+   - Missing/retired policy fails closed;
+   - Anti-confusion blocks pre-approval confirmation (satisfied_at < decided_at)
+     in both PDP and Grant issuance/consumption.
+2. Approval revocation blocks both awaiting_confirmation and queued tasks
+   (expires open confirmations, revokes Grant, releases leases).
+3. Natural confirmation expiration re-sign vs T16 active rejection:
+   - v2.x natural expiration keeps awaiting_confirmation (no wrong T16 deny);
+   - v1.x natural expiration still denies via T16;
+   - Active user rejection (reject_confirmation) takes T16 under v2.x;
+   - Re-sign does NOT extend approval TTL, does NOT reset budget/deadline;
+   - Concurrent re-sign yields at most 1 active pending confirmation;
+   - Old confirmation link/ID rejected; re-sign re-runs PDP for fresh Grant.
+4. Queued-state confirmation expiration re-sign (T74) racing with claim:
+   - Worker claim skips/rejects expired confirmation;
+   - T74 sets task.grant_status='revoked', revokes old Grant, invalidates old
+     TaskLease, blocks old worker, mints at most 1 pending confirmation;
+   - Committed call intent / dispatched / consumed confirmation refused for
+     re-sign (reconcile only).
+5. T65 retry-requeued (attempt >= 1) confirmation expiration can safely re-sign
+   via T74 and re-enter queued with a fresh PDP decision and Grant.
+6. Alembic 0023_p3_1_reconfirm_event upgrade / downgrade / upgrade round-trip,
+   CHECK constraint verification, pre-adoption downgrade guard, and DDL vs
+   runtime role separation.
+"""
+
+from __future__ import annotations
+
+import threading
+from datetime import timedelta
+
+import pytest
+from alembic import command
+from sqlalchemy import select, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
+from sqlalchemy.orm import Session
+
+from app.governance.errors import GrantError
+from app.governance.grants import consume_grant, issue_grant
+from app.governance.models import (
+    ExecutionGrant,
+    GovernanceDecisionRecord,
+    GovernancePolicyVersion,
+)
+from app.governance.pdp import EvaluationRequest, evaluate
+from app.governance.policies import (
+    DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
+    DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE,
+    rollback,
+)
+from app.governance.principal import (
+    resolve_employee_principal,
+    system_recovery_principal,
+)
+from app.tasks import service as task_service
+from app.tasks import worker
+from app.tasks.errors import ConfirmationError, TaskError
+from app.tasks.models import Task, TaskConfirmation, TaskEvent, TaskLease
+from app.tasks.side_effects import SIDE_EFFECT_NONE
+from app.tests.governance.helpers import (
+    PolicyContext,
+    admin_principal,
+    alembic_config,
+    approval_ref,
+    confirmation_ref,
+    publish_policy,
+    scope,
+    unique_policy_set,
+)
+from app.tests.tasks.conftest import TaskWorld, reset_task_state
+from app.tests.tasks.helpers import (
+    GATED_CAPABILITY,
+    goal,
+    pending_confirmation,
+    submit_gated,
+    utcnow,
+)
+
+
+def _publish_v2_policy(
+    session: Session,
+    world: TaskWorld,
+    *,
+    policy_set_id: str | None = None,
+    version: str = "2.0.0",
+) -> PolicyContext:
+    pol = publish_policy(
+        session,
+        world.org,
+        policy_set_id=policy_set_id or unique_policy_set("polset_p3_1_v2"),
+        version=version,
+    )
+    session.flush()
+    return pol
+
+
+def _expire_lease(session: Session, lease_id: int) -> None:
+    lease = session.get(TaskLease, lease_id)
+    assert lease is not None
+    now = utcnow()
+    lease.acquired_at = now - timedelta(hours=2)
+    lease.lease_expires_at = now - timedelta(hours=1)
+    session.flush()
+
+
+def _advance_v2_task_to_queued(
+    session: Session,
+    world: TaskWorld,
+    v2_policy: PolicyContext,
+    *,
+    key: str,
+    now=None,
+    due_at=None,
+    approval_ttl: int = 3600,
+    confirmation_ttl: int = 120,
+    max_attempts: int = 3,
+    retry_budget: int = 2,
+    retry_safe: bool = True,
+    dispatch_mode: str = "online",
+) -> tuple[Task, TaskConfirmation]:
+    ts = now or utcnow()
+    task = submit_gated(
+        session,
+        world,
+        key=key,
+        policy_set_id=v2_policy.policy_set_id,
+        policy_version=v2_policy.version,
+        execution_mode="governed_resource_access",
+        dispatch_mode=dispatch_mode,
+        due_at=due_at,
+        max_attempts=max_attempts,
+        retry_budget=retry_budget,
+        retry_safe=retry_safe,
+        now=ts,
+    )
+    assert task.state == "awaiting_approval"
+
+    task_service.record_approval(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.approver,
+        decision="approve",
+        ttl_seconds=approval_ttl,
+        now=ts + timedelta(seconds=1),
+    )
+    assert task.state == "awaiting_confirmation"
+    conf = pending_confirmation(session, task)
+    conf.expires_at = ts + timedelta(seconds=1 + confirmation_ttl)
+    session.flush()
+
+    task_service.confirm_task(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.requester,
+        confirmation_id=conf.confirmation_id,
+        channel="web",
+        now=ts + timedelta(seconds=2),
+    )
+    session.flush()
+    assert task.state == "queued"
+    return task, conf
+
+
+# ---------------------------------------------------------------------------
+# 1. New/old policy coexistence, rollback, fail-closed & anti-confusion
+# ---------------------------------------------------------------------------
+
+
+def test_policy_v1_and_v2_coexistence_rollback_and_fail_closed(
+    session: Session, world: TaskWorld
+) -> None:
+    ts = utcnow()
+    # (a) Legacy v1.0.0 keeps confirm-then-approve.
+    t_v1 = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_v1_order",
+        policy_set_id=world.policy.policy_set_id,
+        policy_version=world.policy.version,
+        now=ts,
+    )
+    assert t_v1.state == "awaiting_confirmation"
+    conf_v1 = pending_confirmation(session, t_v1)
+    task_service.confirm_task(
+        session,
+        task_id=t_v1.task_id,
+        actor=world.actors.requester,
+        confirmation_id=conf_v1.confirmation_id,
+        channel="web",
+        now=ts + timedelta(seconds=1),
+    )
+    assert t_v1.state == "awaiting_approval"
+    task_service.record_approval(
+        session,
+        task_id=t_v1.task_id,
+        actor=world.actors.approver,
+        decision="approve",
+        now=ts + timedelta(seconds=2),
+    )
+    assert t_v1.state == "queued"
+
+    # (b) New v2.0.0 on the SAME policy_set_id enables approve-then-confirm.
+    v2_pol = _publish_v2_policy(
+        session,
+        world,
+        policy_set_id=world.policy.policy_set_id,
+        version="2.0.0",
+    )
+    t_v2 = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_v2_order",
+        policy_set_id=v2_pol.policy_set_id,
+        policy_version=v2_pol.version,
+        now=ts + timedelta(seconds=3),
+    )
+    assert t_v2.state == "awaiting_approval"
+    task_service.record_approval(
+        session,
+        task_id=t_v2.task_id,
+        actor=world.actors.approver,
+        decision="approve",
+        now=ts + timedelta(seconds=4),
+    )
+    assert t_v2.state == "awaiting_confirmation"
+    conf_v2 = pending_confirmation(session, t_v2)
+    task_service.confirm_task(
+        session,
+        task_id=t_v2.task_id,
+        actor=world.actors.requester,
+        confirmation_id=conf_v2.confirmation_id,
+        channel="web",
+        now=ts + timedelta(seconds=5),
+    )
+    assert t_v2.state == "queued"
+
+    # (c) Rollback to v1.0.0 restores confirm-then-approve on new tasks;
+    #     retired v2.0.0 fails closed for reissue_confirmation.
+    admin = admin_principal(session, world.org)
+    rolled = rollback(
+        session,
+        policy_set_id=world.policy.policy_set_id,
+        target_version="1.0.0",
+        principal=admin,
+    )
+    assert rolled.version == "1.0.0"
+    session.flush()
+
+    t_after_rb = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_after_rollback",
+        policy_set_id=world.policy.policy_set_id,
+        now=ts + timedelta(seconds=6),
+    )
+    assert t_after_rb.state == "awaiting_confirmation"
+
+    # Retired v2.0.0 fails closed on reissue_confirmation.
+    with pytest.raises(TaskError) as retired_exc:
+        task_service.reissue_confirmation(
+            session,
+            task_id=t_v2.task_id,
+            actor=world.actors.requester,
+            now=ts + timedelta(hours=1),
+        )
+    assert retired_exc.value.reason_code == "policy_version_invalid"
+
+
+def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
+    session: Session, world: TaskWorld
+) -> None:
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+    p_hash = "sha256:" + "a" * 64
+
+    # Construct a legacy-style confirmation satisfied BEFORE approval.decided_at.
+    old_conf = confirmation_ref(
+        principal_id=world.actors.requester.principal_id,
+        payload_hash=p_hash,
+    )
+    old_conf["satisfied_at"] = (ts - timedelta(minutes=5)).isoformat().replace(
+        "+00:00", "Z"
+    )
+    later_appr = approval_ref(
+        approver_principal_id=world.actors.approver.principal_id,
+        payload_hash=p_hash,
+    )
+    later_appr["decided_at"] = (ts - timedelta(minutes=1)).isoformat().replace(
+        "+00:00", "Z"
+    )
+
+    from app.tests.governance.helpers import FakeEvidenceVerifier
+
+    verifier = FakeEvidenceVerifier()
+    # PDP MUST refuse treating pre-approval confirmation as post-approval final confirmation.
+    decision = evaluate(
+        session,
+        EvaluationRequest(
+            principal=world.actors.executor,
+            capability=GATED_CAPABILITY,
+            task_id="task_p3_1_anti_conf_01",
+            task_revision=1,
+            task_idempotency_key="idem_p3_1_anti_conf_01",
+            resource_scope=scope(),
+            priority="normal",
+            execution_mode="advisory",
+            confirmation_ref=old_conf,
+            approval_ref=later_appr,
+            payload_hash=p_hash,
+            policy_set_id=v2_pol.policy_set_id,
+            policy_version=v2_pol.version,
+        ),
+        now=ts,
+        evidence_verifier=verifier,
+    )
+    assert decision.decision == "deny"
+    assert "confirmation_missing" in decision.reason_codes
+
+    # Grant layer defense-in-depth: even if a decision exists, issue_grant MUST
+    # reject pre-approval confirmation under approve_then_confirm.
+    fresh_conf = dict(old_conf)
+    fresh_conf["satisfied_at"] = (ts - timedelta(seconds=10)).isoformat().replace(
+        "+00:00", "Z"
+    )
+    allowed_decision = evaluate(
+        session,
+        EvaluationRequest(
+            principal=world.actors.executor,
+            capability=GATED_CAPABILITY,
+            task_id="task_p3_1_anti_conf_02",
+            task_revision=1,
+            task_idempotency_key="idem_p3_1_anti_conf_02",
+            resource_scope=scope(),
+            priority="normal",
+            execution_mode="advisory",
+            confirmation_ref=fresh_conf,
+            approval_ref=later_appr,
+            payload_hash=p_hash,
+            policy_set_id=v2_pol.policy_set_id,
+            policy_version=v2_pol.version,
+        ),
+        now=ts,
+        evidence_verifier=verifier,
+    )
+    assert allowed_decision.decision == "allow"
+
+    # Mutate stored decision's confirmation_ref back to pre-approval timestamp
+    # to test issue_grant defense-in-depth.
+    rec = session.scalar(
+        select(GovernanceDecisionRecord).where(
+            GovernanceDecisionRecord.decision_id == allowed_decision.decision_id
+        )
+    )
+    assert rec is not None
+    with pytest.raises(GrantError) as issue_exc:
+        issue_grant(
+            session,
+            decision_id=rec.decision_id,
+            principal=world.actors.executor,
+            confirmation_ref=old_conf,
+            approval_ref=later_appr,
+            now=ts,
+            evidence_verifier=verifier,
+        )
+    assert issue_exc.value.reason_code == "confirmation_missing"
+
+    # Issue a valid grant with fresh_conf, then verify consume_grant also blocks old_conf.
+    grant = issue_grant(
+        session,
+        decision_id=rec.decision_id,
+        principal=world.actors.executor,
+        confirmation_ref=fresh_conf,
+        approval_ref=later_appr,
+        now=ts,
+        evidence_verifier=verifier,
+    )
+    with pytest.raises(GrantError) as consume_exc:
+        consume_grant(
+            session,
+            grant_id=grant.grant_id,
+            principal=world.actors.executor,
+            capability=GATED_CAPABILITY,
+            call_id="call_p3_1_anti_conf_1",
+            payload_hash=p_hash,
+            confirmation_ref=old_conf,
+            approval_ref=later_appr,
+            now=ts,
+            evidence_verifier=verifier,
+        )
+    assert consume_exc.value.reason_code == "confirmation_missing"
+
+
+# ---------------------------------------------------------------------------
+# 2. Approval revocation blocks both awaiting_confirmation and queued
+# ---------------------------------------------------------------------------
+
+
+def test_approval_revocation_blocks_awaiting_confirmation_and_queued(
+    session: Session, world: TaskWorld
+) -> None:
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+
+    # Case A: revoke_approval while in awaiting_confirmation (post-approval).
+    t_wait = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_revoke_in_wait_conf",
+        policy_set_id=v2_pol.policy_set_id,
+        policy_version=v2_pol.version,
+        now=ts,
+    )
+    task_service.record_approval(
+        session,
+        task_id=t_wait.task_id,
+        actor=world.actors.approver,
+        decision="approve",
+        now=ts + timedelta(seconds=1),
+    )
+    assert t_wait.state == "awaiting_confirmation"
+    conf_wait = pending_confirmation(session, t_wait)
+
+    revoked_wait = task_service.revoke_approval(
+        session,
+        task_id=t_wait.task_id,
+        actor=world.actors.approver,
+        now=ts + timedelta(seconds=2),
+    )
+    session.flush()
+    session.refresh(conf_wait)
+    assert revoked_wait.state == "denied"
+    assert conf_wait.status == "expired"
+    with pytest.raises(TaskError):
+        task_service.confirm_task(
+            session,
+            task_id=t_wait.task_id,
+            actor=world.actors.requester,
+            confirmation_id=conf_wait.confirmation_id,
+            channel="web",
+            now=ts + timedelta(seconds=3),
+        )
+
+    # Case B: revoke_approval while in queued (with an active lease).
+    t_q, conf_q = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_revoke_in_queued",
+        now=ts + timedelta(seconds=10),
+    )
+    old_grant_id = t_q.grant_id
+    lease_res = worker.claim_specific_task(
+        session,
+        task_id=t_q.task_id,
+        worker_id="p3-1-rev-w1",
+        now=ts + timedelta(seconds=13),
+    )
+    session.flush()
+
+    revoked_q = task_service.revoke_approval(
+        session,
+        task_id=t_q.task_id,
+        actor=world.actors.approver,
+        now=ts + timedelta(seconds=14),
+    )
+    session.flush()
+    session.refresh(conf_q)
+    session.refresh(lease_res.lease)
+    old_grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == old_grant_id)
+    )
+    assert revoked_q.state == "denied"
+    assert revoked_q.grant_status == "revoked"
+    assert old_grant is not None and old_grant.status == "revoked"
+    assert conf_q.status == "expired"
+    assert lease_res.lease.released_at is not None
+
+
+# ---------------------------------------------------------------------------
+# 3. Natural expiration re-sign vs T16 active rejection + concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_natural_expiration_resign_vs_t16_active_rejection_and_concurrent_resign(
+    engine: Engine, session: Session, world: TaskWorld
+) -> None:
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+
+    # (a) Legacy v1.0.0 natural expiration still denies via T16.
+    t_v1_exp = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_v1_exp_t16",
+        policy_set_id=world.policy.policy_set_id,
+        policy_version=world.policy.version,
+        now=ts,
+    )
+    conf_v1_exp = pending_confirmation(session, t_v1_exp)
+    with pytest.raises(ConfirmationError) as v1_exp_exc:
+        task_service.confirm_task(
+            session,
+            task_id=t_v1_exp.task_id,
+            actor=world.actors.requester,
+            confirmation_id=conf_v1_exp.confirmation_id,
+            channel="web",
+            now=ts + timedelta(hours=1),
+        )
+    assert v1_exp_exc.value.reason_code == "task_confirmation_expired"
+    session.refresh(t_v1_exp)
+    assert t_v1_exp.state == "denied"
+
+    # (b) v2.0.0 active rejection takes T16 -> denied.
+    t_v2_rej = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_v2_active_reject",
+        policy_set_id=v2_pol.policy_set_id,
+        policy_version=v2_pol.version,
+        now=ts,
+    )
+    task_service.record_approval(
+        session,
+        task_id=t_v2_rej.task_id,
+        actor=world.actors.approver,
+        decision="approve",
+        now=ts + timedelta(seconds=1),
+    )
+    conf_rej = pending_confirmation(session, t_v2_rej)
+    denied_task = task_service.reject_confirmation(
+        session,
+        task_id=t_v2_rej.task_id,
+        actor=world.actors.requester,
+        confirmation_id=conf_rej.confirmation_id,
+        reason="user_declined",
+        now=ts + timedelta(seconds=2),
+    )
+    session.refresh(conf_rej)
+    assert denied_task.state == "denied"
+    assert denied_task.stop_confirmed is True
+    assert conf_rej.status == "rejected"
+
+    # (c) v2.0.0 natural expiration does NOT deny via T16; safe re-sign preserves
+    #     approval TTL, budget, and deadline; concurrent re-sign yields <= 1
+    #     pending confirmation; old link rejected; confirm re-runs PDP.
+    due_at = ts + timedelta(hours=3)
+    t_resign = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_v2_natural_exp_resign",
+        policy_set_id=v2_pol.policy_set_id,
+        policy_version=v2_pol.version,
+        due_at=due_at,
+        retry_budget=2,
+        now=ts,
+    )
+    task_service.record_approval(
+        session,
+        task_id=t_resign.task_id,
+        actor=world.actors.approver,
+        decision="approve",
+        ttl_seconds=1800,
+        now=ts + timedelta(seconds=1),
+    )
+    assert t_resign.state == "awaiting_confirmation"
+    orig_approval_expires = (t_resign.approval_ref or {}).get("expires_at")
+    orig_budget = t_resign.retry_budget_remaining
+    orig_due = t_resign.due_at
+    old_conf = pending_confirmation(session, t_resign)
+    old_conf.expires_at = ts + timedelta(seconds=60)
+    session.commit()
+
+    # Attempt confirming after natural expiration -> error, but state STAYS awaiting_confirmation.
+    after_exp = ts + timedelta(seconds=120)
+    with pytest.raises(ConfirmationError) as nat_exp_exc:
+        task_service.confirm_task(
+            session,
+            task_id=t_resign.task_id,
+            actor=world.actors.requester,
+            confirmation_id=old_conf.confirmation_id,
+            channel="web",
+            now=after_exp,
+        )
+    assert nat_exp_exc.value.reason_code == "task_confirmation_expired"
+    session.commit()
+    session.refresh(t_resign)
+    assert t_resign.state == "awaiting_confirmation"
+
+    # 4 concurrent threads race reissue_confirmation -> at most 1 pending confirmation.
+    n_threads = 4
+    barrier = threading.Barrier(n_threads)
+    issued_ids: list[str] = []
+    lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def _race_reissue() -> None:
+        try:
+            barrier.wait(timeout=5)
+            with Session(engine) as s:
+                req = resolve_employee_principal(
+                    s, employee_id=world.org.employee.id
+                )
+                row = task_service.reissue_confirmation(
+                    s,
+                    task_id=t_resign.task_id,
+                    actor=req,
+                    ttl_seconds=300,
+                    now=after_exp + timedelta(seconds=1),
+                )
+                s.commit()
+                with lock:
+                    issued_ids.append(row.confirmation_id)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_race_reissue) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+
+    assert not errors, f"unexpected concurrent reissue errors: {errors!r}"
+    assert len(set(issued_ids)) == 1, f"expected single active confirmation, got {issued_ids!r}"
+    new_conf_id = issued_ids[0]
+    assert new_conf_id != old_conf.confirmation_id
+
+    session.expire_all()
+    t_resign = session.scalar(select(Task).where(Task.task_id == t_resign.task_id))
+    assert t_resign is not None
+    pending_rows = list(
+        session.scalars(
+            select(TaskConfirmation).where(
+                TaskConfirmation.task_id == t_resign.task_id,
+                TaskConfirmation.status == "pending",
+            )
+        )
+    )
+    assert len(pending_rows) == 1
+    assert pending_rows[0].confirmation_id == new_conf_id
+
+    # Approval TTL, budget, and deadline MUST NOT be extended or reset.
+    assert (t_resign.approval_ref or {}).get("expires_at") == orig_approval_expires
+    assert t_resign.retry_budget_remaining == orig_budget
+    assert t_resign.due_at == orig_due
+
+    # Old confirmation ID is rejected.
+    with pytest.raises(ConfirmationError) as old_link_exc:
+        task_service.confirm_task(
+            session,
+            task_id=t_resign.task_id,
+            actor=world.actors.requester,
+            confirmation_id=old_conf.confirmation_id,
+            channel="web",
+            now=after_exp + timedelta(seconds=2),
+        )
+    assert old_link_exc.value.reason_code == "task_confirmation_expired"
+
+    # Confirming with new_conf_id re-runs PDP and issues a fresh Grant.
+    decisions_before = len(
+        list(
+            session.scalars(
+                select(GovernanceDecisionRecord).where(
+                    GovernanceDecisionRecord.task_id == t_resign.task_id
+                )
+            )
+        )
+    )
+    task_service.confirm_task(
+        session,
+        task_id=t_resign.task_id,
+        actor=world.actors.requester,
+        confirmation_id=new_conf_id,
+        channel="web",
+        now=after_exp + timedelta(seconds=3),
+    )
+    session.commit()
+    assert t_resign.state == "queued"
+    assert t_resign.grant_id is not None and t_resign.grant_status == "active"
+    decisions_after = len(
+        list(
+            session.scalars(
+                select(GovernanceDecisionRecord).where(
+                    GovernanceDecisionRecord.task_id == t_resign.task_id
+                )
+            )
+        )
+    )
+    assert decisions_after == decisions_before + 1
+
+    # (d) Expired approval blocks reissue_confirmation (never extends approval TTL).
+    t_appr_exp = submit_gated(
+        session,
+        world,
+        key="idem_p3_1_v2_appr_expired",
+        policy_set_id=v2_pol.policy_set_id,
+        policy_version=v2_pol.version,
+        now=ts,
+    )
+    task_service.record_approval(
+        session,
+        task_id=t_appr_exp.task_id,
+        actor=world.actors.approver,
+        decision="approve",
+        ttl_seconds=60,
+        now=ts + timedelta(seconds=1),
+    )
+    with pytest.raises(ConfirmationError) as appr_exp_exc:
+        task_service.reissue_confirmation(
+            session,
+            task_id=t_appr_exp.task_id,
+            actor=world.actors.requester,
+            now=ts + timedelta(seconds=120),
+        )
+    assert appr_exp_exc.value.reason_code == "approval_missing"
+
+
+# ---------------------------------------------------------------------------
+# 4. Queued confirmation expiration re-sign (T74) racing with claim + guards
+# ---------------------------------------------------------------------------
+
+
+def test_queued_confirmation_expiration_t74_race_with_claim_and_committed_intent_block(
+    engine: Engine, session: Session, world: TaskWorld
+) -> None:
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+
+    # Case A: worker already claimed lease before confirmation expired; then
+    # confirmation expires while still queued -> T74 revokes grant, invalidates
+    # lease, blocks old worker, and re-confirm issues brand-new Grant.
+    t_q, old_conf = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_queued_t74_lease",
+        now=ts,
+        confirmation_ttl=60,
+    )
+    old_grant_id = t_q.grant_id
+    old_decision_id = t_q.decision_id
+    lease_res = worker.claim_specific_task(
+        session,
+        task_id=t_q.task_id,
+        worker_id="p3-1-old-w1",
+        now=ts + timedelta(seconds=10),
+    )
+    old_token = lease_res.lease.fencing_token
+    session.commit()
+
+    after_exp = ts + timedelta(seconds=120)
+    # New claim after confirmation expiration MUST fail closed.
+    with pytest.raises(TaskError) as claim_exp_exc:
+        worker.claim_specific_task(
+            session,
+            task_id=t_q.task_id,
+            worker_id="p3-1-new-w2",
+            now=after_exp,
+        )
+    assert claim_exp_exc.value.reason_code in {
+        "task_confirmation_expired",
+        "task_lease_held_by_other",
+    }
+    session.rollback()
+
+    # T74 reissue_confirmation revokes old Grant & invalidates old lease atomically.
+    new_conf = task_service.reissue_confirmation(
+        session,
+        task_id=t_q.task_id,
+        actor=world.actors.requester,
+        ttl_seconds=300,
+        now=after_exp,
+    )
+    session.commit()
+    session.refresh(t_q)
+    session.refresh(lease_res.lease)
+    session.refresh(old_conf)
+    old_grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == old_grant_id)
+    )
+    assert t_q.state == "awaiting_confirmation"
+    assert t_q.grant_status == "revoked"
+    assert old_grant is not None and old_grant.status == "revoked"
+    assert lease_res.lease.released_at is not None
+    assert old_conf.status == "expired"
+    assert new_conf.status == "pending"
+
+    # Verify T74 event persisted in task_events.
+    t74_event = session.scalar(
+        select(TaskEvent).where(
+            TaskEvent.task_id == t_q.task_id,
+            TaskEvent.event_type == "confirmation.reissue_required",
+        )
+    )
+    assert t74_event is not None
+    assert t74_event.from_state == "queued"
+    assert t74_event.to_state == "awaiting_confirmation"
+
+    # Old worker trying to start_attempt with old token MUST be blocked.
+    with pytest.raises(TaskError):
+        task_service.start_attempt(
+            session,
+            task_id=t_q.task_id,
+            actor=world.actors.executor,
+            worker_id="p3-1-old-w1",
+            fencing_token=old_token,
+            execution_ref="exec_p3_1_stale_worker",
+            now=after_exp + timedelta(seconds=1),
+        )
+    session.rollback()
+
+    # Re-confirm re-runs PDP and issues a brand-new decision + Grant.
+    task_service.confirm_task(
+        session,
+        task_id=t_q.task_id,
+        actor=world.actors.requester,
+        confirmation_id=new_conf.confirmation_id,
+        channel="web",
+        now=after_exp + timedelta(seconds=2),
+    )
+    session.commit()
+    session.refresh(t_q)
+    assert t_q.state == "queued"
+    assert t_q.decision_id != old_decision_id
+    assert t_q.grant_id != old_grant_id
+    assert t_q.grant_status == "active"
+
+    # Case B: Concurrent race between reissue_confirmation (2 threads) and
+    # claim_specific_task (2 threads) on a queued task with expired confirmation.
+    t_race, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_queued_t74_race",
+        now=ts,
+        confirmation_ttl=60,
+    )
+    race_old_grant_id = t_race.grant_id
+    session.commit()
+
+    barrier = threading.Barrier(4)
+    race_errors: list[BaseException] = []
+    claim_results: list[str] = []
+    reissue_results: list[str] = []
+    rlock = threading.Lock()
+
+    def _race_reissue_worker() -> None:
+        try:
+            barrier.wait(timeout=5)
+            with Session(engine) as s:
+                req = resolve_employee_principal(
+                    s, employee_id=world.org.employee.id
+                )
+                try:
+                    c = task_service.reissue_confirmation(
+                        s,
+                        task_id=t_race.task_id,
+                        actor=req,
+                        ttl_seconds=300,
+                        now=after_exp,
+                    )
+                    s.commit()
+                    with rlock:
+                        reissue_results.append(c.confirmation_id)
+                except TaskError as exc:
+                    s.rollback()
+                    with rlock:
+                        reissue_results.append(f"err:{exc.reason_code}")
+        except BaseException as exc:  # noqa: BLE001
+            race_errors.append(exc)
+
+    def _race_claim_worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            with Session(engine) as s:
+                try:
+                    worker.claim_specific_task(
+                        s,
+                        task_id=t_race.task_id,
+                        worker_id=f"p3-1-race-claim-{idx}",
+                        now=after_exp,
+                    )
+                    s.commit()
+                    with rlock:
+                        claim_results.append("claimed")
+                except TaskError as exc:
+                    s.rollback()
+                    with rlock:
+                        claim_results.append(f"rejected:{exc.reason_code}")
+        except BaseException as exc:  # noqa: BLE001
+            race_errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_race_reissue_worker),
+        threading.Thread(target=_race_reissue_worker),
+        threading.Thread(target=_race_claim_worker, args=(1,)),
+        threading.Thread(target=_race_claim_worker, args=(2,)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+
+    assert not race_errors, f"unexpected race errors: {race_errors!r}"
+    assert not any(isinstance(e, OperationalError) for e in race_errors)
+    assert all(r.startswith("rejected:") for r in claim_results), claim_results
+
+    session.expire_all()
+    t_race_after = session.scalar(
+        select(Task).where(Task.task_id == t_race.task_id)
+    )
+    assert t_race_after is not None
+    assert t_race_after.state == "awaiting_confirmation"
+    assert t_race_after.grant_status == "revoked"
+    race_old_grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == race_old_grant_id)
+    )
+    assert race_old_grant is not None and race_old_grant.status == "revoked"
+    race_pending = list(
+        session.scalars(
+            select(TaskConfirmation).where(
+                TaskConfirmation.task_id == t_race.task_id,
+                TaskConfirmation.status == "pending",
+            )
+        )
+    )
+    assert len(race_pending) == 1
+    active_leases = list(
+        session.scalars(
+            select(TaskLease).where(
+                TaskLease.task_id == t_race.task_id,
+                TaskLease.released_at.is_(None),
+            )
+        )
+    )
+    assert not active_leases
+
+    # Case C: Committed call intent on a queued task MUST block re-sign (reconcile only).
+    t_intent, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_committed_intent",
+        now=ts,
+        confirmation_ttl=60,
+    )
+    t_intent.result = {
+        **dict(t_intent.result or {}),
+        "committed_call_id": "call_p3_1_committed_1",
+    }
+    session.flush()
+    with pytest.raises(TaskError) as intent_exc:
+        task_service.reissue_confirmation(
+            session,
+            task_id=t_intent.task_id,
+            actor=world.actors.requester,
+            now=after_exp,
+        )
+    assert intent_exc.value.reason_code == "task_reconcile_evidence_missing"
+    session.rollback()
+
+    # Case D: Dispatched / consumed confirmation MUST block re-sign (reconcile only).
+    t_disp, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_dispatched_no_resign",
+        now=ts,
+        confirmation_ttl=60,
+    )
+    c_disp = worker.claim_specific_task(
+        session,
+        task_id=t_disp.task_id,
+        worker_id="p3-1-disp-w1",
+        now=ts + timedelta(seconds=5),
+    )
+    task_service.start_attempt(
+        session,
+        task_id=t_disp.task_id,
+        actor=world.actors.executor,
+        worker_id="p3-1-disp-w1",
+        fencing_token=c_disp.lease.fencing_token,
+        execution_ref="exec_p3_1_disp_1",
+        now=ts + timedelta(seconds=6),
+    )
+    session.flush()
+    with pytest.raises(TaskError) as disp_exc:
+        task_service.reissue_confirmation(
+            session,
+            task_id=t_disp.task_id,
+            actor=world.actors.requester,
+            now=after_exp,
+        )
+    assert disp_exc.value.reason_code == "task_active_attempt_unreconciled"
+
+
+# ---------------------------------------------------------------------------
+# 5. T65 retry-requeued (attempt >= 1) confirmation expiration can re-sign
+# ---------------------------------------------------------------------------
+
+
+def test_t65_retry_requeued_attempt_ge_1_confirmation_expiration_resigns_cleanly(
+    session: Session, world: TaskWorld
+) -> None:
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+
+    t_retry, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_t65_resign",
+        now=ts,
+        approval_ttl=7200,
+        confirmation_ttl=600,
+        max_attempts=3,
+        retry_budget=2,
+        retry_safe=True,
+    )
+    # Claim, start, run (without consuming single-use confirmation), lease expires -> unknown.
+    claim1 = worker.claim_specific_task(
+        session,
+        task_id=t_retry.task_id,
+        worker_id="p3-1-t65-w1",
+        now=ts + timedelta(seconds=5),
+    )
+    task_service.start_attempt(
+        session,
+        task_id=t_retry.task_id,
+        actor=world.actors.executor,
+        worker_id="p3-1-t65-w1",
+        fencing_token=claim1.lease.fencing_token,
+        execution_ref="exec_p3_1_t65_1",
+        now=ts + timedelta(seconds=6),
+    )
+    task_service.mark_running(
+        session,
+        task_id=t_retry.task_id,
+        actor=world.actors.executor,
+        worker_id="p3-1-t65-w1",
+        fencing_token=claim1.lease.fencing_token,
+        evidence_ref="evidence:p3_1_t65_start",
+        now=ts + timedelta(seconds=7),
+    )
+    _expire_lease(session, claim1.lease.id)
+    session.commit()
+
+    recovery_actor = system_recovery_principal(world.org.company.id)
+    worker.recover_expired_leases(
+        session, actor=recovery_actor, now=ts + timedelta(seconds=20)
+    )
+    session.commit()
+    session.refresh(t_retry)
+    assert t_retry.state == "unknown"
+    assert t_retry.attempt == 1
+
+    # T55 NONE -> failed.
+    rec_lease = task_service.acquire_recovery_lease(
+        session,
+        task_id=t_retry.task_id,
+        actor=recovery_actor,
+        now=ts + timedelta(seconds=21),
+    )
+    task_service.reconcile_task(
+        session,
+        task_id=t_retry.task_id,
+        actor=recovery_actor,
+        outcome="failed",
+        evidence_refs=("evidence:p3_1_t65_stop",),
+        stop_confirmed=True,
+        side_effect_conclusion=SIDE_EFFECT_NONE,
+        side_effect_evidence_refs=("evidence:p3_1_t65_none",),
+        attempt_number=1,
+        worker_id=rec_lease.worker_id,
+        fencing_token=rec_lease.fencing_token,
+        now=ts + timedelta(seconds=22),
+    )
+    worker.release_lease(
+        session,
+        task_id=t_retry.task_id,
+        worker_id=rec_lease.worker_id,
+        fencing_token=rec_lease.fencing_token,
+        now=ts + timedelta(seconds=22),
+    )
+    session.commit()
+    session.refresh(t_retry)
+    assert t_retry.state == "failed"
+
+    # T65 retry_task -> back to queued with attempt == 1, retry_budget_remaining == 1.
+    task_service.retry_task(
+        session,
+        task_id=t_retry.task_id,
+        actor=world.actors.owner,
+        now=ts + timedelta(seconds=25),
+    )
+    session.commit()
+    session.refresh(t_retry)
+    assert t_retry.state == "queued"
+    assert t_retry.attempt == 1
+    assert t_retry.retry_budget_remaining == 1
+    grant_after_t65 = t_retry.grant_id
+
+    # Now confirmation expires while queued (attempt == 1)!
+    after_conf_exp = ts + timedelta(seconds=700)
+    new_conf = task_service.reissue_confirmation(
+        session,
+        task_id=t_retry.task_id,
+        actor=world.actors.requester,
+        ttl_seconds=300,
+        now=after_conf_exp,
+    )
+    session.commit()
+    session.refresh(t_retry)
+    assert t_retry.state == "awaiting_confirmation"
+    assert t_retry.attempt == 1
+    assert t_retry.retry_budget_remaining == 1
+    assert t_retry.grant_status == "revoked"
+    old_grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == grant_after_t65)
+    )
+    assert old_grant is not None and old_grant.status == "revoked"
+
+    # Re-confirm -> PDP issues fresh decision + fresh Grant -> back to queued.
+    task_service.confirm_task(
+        session,
+        task_id=t_retry.task_id,
+        actor=world.actors.requester,
+        confirmation_id=new_conf.confirmation_id,
+        channel="web",
+        now=after_conf_exp + timedelta(seconds=5),
+    )
+    session.commit()
+    session.refresh(t_retry)
+    assert t_retry.state == "queued"
+    assert t_retry.attempt == 1
+    assert t_retry.retry_budget_remaining == 1
+    assert t_retry.grant_id != grant_after_t65
+    assert t_retry.grant_status == "active"
+
+
+# ---------------------------------------------------------------------------
+# 6. Alembic 0023 upgrade / downgrade / upgrade & DDL vs runtime role separation
+# ---------------------------------------------------------------------------
+
+
+def test_0023_upgrade_downgrade_upgrade_round_trip_and_role_separation(
+    engine: Engine,
+) -> None:
+    config = alembic_config()
+    runtime_role = "p3_1_runtime_nonddl_role"
+    try:
+        reset_task_state(engine)
+
+        command.upgrade(config, "head")
+        command.check(config)
+
+        # Clean downgrade to 0022 removes confirmation.reissue_required from CHECK.
+        command.downgrade(config, "0022_attempt_side_effect_ev")
+        with engine.begin() as conn:
+            def_before = conn.execute(
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = 'ck_task_events_event_type_allowed'"
+                )
+            ).scalar_one()
+            assert "confirmation.reissue_required" not in def_before
+
+        # Re-upgrade to head restores confirmation.reissue_required in CHECK.
+        command.upgrade(config, "head")
+        command.check(config)
+        with engine.begin() as conn:
+            def_after = conn.execute(
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = 'ck_task_events_event_type_allowed'"
+                )
+            ).scalar_one()
+            assert "confirmation.reissue_required" in def_after
+
+        # Seed a real task and verify:
+        # 1) DDL vs runtime role separation: runtime role can SELECT/INSERT
+        #    confirmation.reissue_required into task_events, but CANNOT ALTER TABLE.
+        # 2) Invalid event_type is rejected by CHECK constraint.
+        # 3) Pre-adoption downgrade guard blocks downgrade once a
+        #    confirmation.reissue_required row exists.
+        with Session(engine) as s:
+            from app.identity.seed import seed_permission_catalog
+            from app.tests.catalog_helpers import publish_catalog_capabilities
+            from app.tests.governance.helpers import make_org, publish_policy
+
+            seed_permission_catalog(s)
+            org = make_org(s)
+            pol = publish_policy(s, org, version="2.0.0")
+            publish_catalog_capabilities(
+                s,
+                company_id=org.company.id,
+                approver_employee_id=org.admin.id,
+                capabilities=(GATED_CAPABILITY,),
+            )
+            req = resolve_employee_principal(s, employee_id=org.employee.id)
+            own = resolve_employee_principal(s, employee_id=org.manager.id)
+            appr = resolve_employee_principal(s, employee_id=org.finance.id)
+            task = task_service.submit_task(
+                s,
+                requester=req,
+                idempotency_key="idem_p3_1_mig_0023",
+                goal=goal(summary="Migration 0023 CHECK & role test"),
+                owner=own,
+                executor=req,
+                approver=appr,
+                execution_mode="advisory",
+                resource_scope=scope(),
+                requested_capabilities=(GATED_CAPABILITY,),
+                policy_set_id=pol.policy_set_id,
+                policy_version=pol.version,
+            )
+            s.commit()
+
+            # Reject unknown event_type via CHECK constraint.
+            with pytest.raises(IntegrityError):
+                s.add(
+                    TaskEvent(
+                        event_id="evt_p3_1_invalid_01",
+                        task_id=task.task_id,
+                        sequence=999,
+                        event_type="confirmation.unknown_bogus",
+                        from_state="queued",
+                        to_state="awaiting_confirmation",
+                        actor_principal_id=req.principal_id,
+                        payload={},
+                    )
+                )
+                s.flush()
+            s.rollback()
+
+            # Verify DDL vs runtime role separation (non-owner runtime role can
+            # INSERT confirmation.reissue_required but cannot ALTER task_events).
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        f"DO $$ BEGIN "
+                        f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{runtime_role}') THEN "
+                        f"CREATE ROLE {runtime_role} NOLOGIN; "
+                        f"END IF; END $$;"
+                    )
+                )
+                conn.execute(
+                    text(
+                        f"GRANT USAGE ON SCHEMA public TO {runtime_role}; "
+                        f"GRANT SELECT, INSERT ON public.task_events TO {runtime_role}; "
+                        f"GRANT SELECT ON public.tasks TO {runtime_role}; "
+                        f"GRANT USAGE, SELECT ON SEQUENCE public.task_events_id_seq TO {runtime_role};"
+                    )
+                )
+
+            with engine.begin() as conn:
+                conn.execute(text(f"SET LOCAL ROLE {runtime_role}"))
+                # Runtime role CANNOT run DDL on task_events.
+                with pytest.raises(ProgrammingError):
+                    conn.execute(text("SAVEPOINT sp_ddl"))
+                    try:
+                        conn.execute(
+                            text(
+                                "ALTER TABLE public.task_events "
+                                "DROP CONSTRAINT ck_task_events_event_type_allowed"
+                            )
+                        )
+                    except ProgrammingError:
+                        conn.execute(text("ROLLBACK TO SAVEPOINT sp_ddl"))
+                        raise
+                # Runtime role CAN insert a valid confirmation.reissue_required row.
+                conn.execute(
+                    text(
+                        "INSERT INTO public.task_events "
+                        "(event_id, task_id, sequence, event_type, from_state, to_state, "
+                        "actor_principal_id, payload, created_at) "
+                        "VALUES (:eid, :tid, 998, 'confirmation.reissue_required', "
+                        "'queued', 'awaiting_confirmation', :actor, '{}'::jsonb, NOW())"
+                    ),
+                    {
+                        "eid": "evt_p3_1_reissue_role_ok",
+                        "tid": task.task_id,
+                        "actor": req.principal_id,
+                    },
+                )
+
+        # Pre-adoption downgrade guard MUST refuse downgrade once a
+        # confirmation.reissue_required row exists.
+        with pytest.raises(
+            RuntimeError, match="cannot downgrade 0023_p3_1_reconfirm_event"
+        ):
+            command.downgrade(config, "0022_attempt_side_effect_ev")
+    finally:
+        reset_task_state(engine)
+        command.upgrade(config, "head")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    f"DO $$ BEGIN "
+                    f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{runtime_role}') THEN "
+                    f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {runtime_role}; "
+                    f"REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {runtime_role}; "
+                    f"REVOKE USAGE ON SCHEMA public FROM {runtime_role}; "
+                    f"DROP ROLE {runtime_role}; "
+                    f"END IF; END $$;"
+                )
+            )

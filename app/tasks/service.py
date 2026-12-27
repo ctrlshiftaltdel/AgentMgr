@@ -134,6 +134,8 @@ from app.tasks._service.gates import (
     _require_confirmation_issuer,
     satisfy_confirmation,
     confirm_task,
+    reject_confirmation,
+    reissue_confirmation,
     consume_confirmation,
     record_approval,
 )
@@ -205,6 +207,8 @@ __all__ = [
     "record_approval",
     "record_attempt_result",
     "record_dispatch_failure",
+    "reissue_confirmation",
+    "reject_confirmation",
     "replace_task_after_consumed_confirmation",
     "request_cancel",
     "resolve_owner_escalation",

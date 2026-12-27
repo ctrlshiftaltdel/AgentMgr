@@ -1,8 +1,8 @@
-# 任务状态机（v1.0.0）
+# 任务状态机（v1.1.0）
 
-- 状态：Phase 0 冻结候选；产品负责人确认前为 Proposed
-- 契约版本：1.0.0（尚未冻结发布的候选版本）
-- 关联：Issue #77、[ADR-001](ADR-001-product-boundary.md)、[task-envelope](../contracts/task-envelope.schema.json)、[execution-grant](../contracts/execution-grant.schema.json)、[runtime-adapter](../contracts/runtime-adapter.md)、[threat-model](../security/threat-model.md)
+- 状态：Phase 3 · P3-1 演进版本（基于 v1.0.0 增量新增 T74 与 `confirmation.reissue_required`）
+- 契约版本：1.1.0（兼容 v1.0.0 全部 72 条转换，新增受控 T74）
+- 关联：Issue #77、Phase 3 P3-1、[ADR-001](ADR-001-product-boundary.md)、[ADR-011](ADR-011-nextcloud-governed-resource-access.md)、[task-envelope](../contracts/task-envelope.schema.json)、[execution-grant](../contracts/execution-grant.schema.json)、[runtime-adapter](../contracts/runtime-adapter.md)、[threat-model](../security/threat-model.md)
 
 ## 1. 原则
 
@@ -89,7 +89,8 @@
 | `governance.approval_required` | 核心服务 | 决策要求审批 |
 | `clarification.provided` | 核心服务 | 请求方补充了输入，需要重新评估 |
 | `confirmation.recorded` | 核心服务 | 有效确认已记录 |
-| `confirmation.rejected` | 核心服务 | 确认被拒绝、过期或 payload 变化 |
+| `confirmation.rejected` | 核心服务 | 确认被主动拒绝、旧策略过期或 payload 变化 |
+| `confirmation.reissue_required` | 核心服务 | 新策略下排队期确认自然过期且未触发调用，撤销 Grant/租约后回退 `awaiting_confirmation` 重签（v1.1.0，T74） |
 | `approval.recorded` | 核心服务 | 有效独立审批已记录 |
 | `approval.rejected` | 核心服务 | 审批被拒绝、过期、撤销或自审 |
 | `worker.leased` | Worker | 获得未过期租约与 fencing token |
@@ -146,9 +147,9 @@
 - 事件幂等键未被消费，或重复事件返回原结果；
 - 写入 task event 与审计事件在同一事务内完成（Outbox 至少一次投递）。
 
-## 6. 允许的转换（共 72 条，含初始创建）
+## 6. 允许的转换（共 73 条，含初始创建）
 
-> 编号 T00–T73 是稳定标识，**T53/T54 已撤销并保留空号，不得重新使用**（原因见 §6.12）：`unknown` 不得直接恢复到 `running`/`verifying`。因此 T00–T73 中实际有效的允许转换是 72 条。
+> 编号 T00–T74 是稳定标识，**T53/T54 已撤销并保留空号，不得重新使用**（原因见 §6.12）：`unknown` 不得直接恢复到 `running`/`verifying`。v1.1.0 新增受控转换 `T74`（`queued → awaiting_confirmation`），因此 T00–T74 中实际有效的允许转换是 73 条。
 >
 > 表格中的“Grant”均指当前任务绑定的、未撤销、未过期、范围/版本匹配、且 `decision.decision_hash` 与 `task_revision` 匹配的 Execution Grant；除 T29 明确允许“由本尝试消费的 `consumed`”之外，进入 `queued`/`dispatched` 必须是 `status=active` 且未消费（消费时点见 §8.3）。任何 Grant 校验失败都不得进入 `queued` 或 `dispatched`。**已 `revoked` 的 Grant 是终态，不得改回 `active` 或在恢复流程中复用。**
 
@@ -191,8 +192,8 @@
 
 | ID | From → To | 事件 | 守卫 |
 |---|---|---|---|
-| T15 | `awaiting_confirmation` → `evaluated` | `confirmation.recorded` | 确认 `status=satisfied`、未过期、未消费；payload hash 与当前 JCS 规范化 payload 一致；确认人有权确认；必须重新走 PDP |
-| T16 | `awaiting_confirmation` → `denied` | `confirmation.rejected` | 确认被拒绝、过期或 payload 已变化且未重新确认 |
+| T15 | `awaiting_confirmation` → `evaluated` | `confirmation.recorded` | 确认 `status=satisfied`、未过期、未消费；payload hash 与当前 JCS 规范化 payload 一致；确认人有权确认；必须重新走 PDP（在 `approve_then_confirm` 策略下，确认时间不得早于有效审批决定时间） |
+| T16 | `awaiting_confirmation` → `denied` | `confirmation.rejected` | 确认被主动拒绝、payload 已变化，或存量 `v1.x` 策略下自然过期（新策略 `approve_then_confirm` 下自然过期不走 T16，保持 `awaiting_confirmation` 允许安全重签） |
 | T17 | `awaiting_confirmation` → `cancelled` | `task.cancelled` | Requester 取消；无副作用 |
 | T18 | `awaiting_confirmation` → `needs_human` | `human.escalation_required` | 无可用确认人，或确认人与 Requester/Executor 冲突 |
 
@@ -219,8 +220,9 @@
 | T67 | `queued` → `unknown` | `dispatch.timeout` | 提交超时且无法确认是否受理；**先按幂等键查询**；禁止重发创建请求 |
 | T68 | `queued` → `unknown` | `dispatch.unknown` | 提交响应不可解析或连接中断；先查询，不得猜测未执行 |
 | T69 | `queued` → `needs_human` | `dispatch.unsupported` | 运行时/连接器不支持该模式或能力；确认无副作用；记录能力缺口，不自动重试 |
+| T74 | `queued` → `awaiting_confirmation` | `confirmation.reissue_required` | **v1.1.0 受控重签**：仅新策略版本（`approve_then_confirm`）下当前确认自然过期且**无未关闭 attempt、无已提交调用意图、当前确认未消费、无在途调用且未取消**（**禁止写死 `attempt == 0`**，须兼容 T65 重试后再入队 `attempt >= 1`）；同一事务按全局锁序（`Plan → Step → BusinessOperation → AuthSource → Task → TaskLease`）显式置 `task.grant_status='revoked'`（同步撤销 Grant）、失效旧租约与旧确认、复核审批仍有效（不延长审批 TTL、不重置预算/截止时间）后签发新确认；重签后必须重跑 PDP 并签发新 Grant 才能重新入队 |
 
-T66–T69 与 Adapter 提交结果一一对应：`rejected → T66`、`unsupported → T69`、`timeout → T67`、`unknown → T68`、`accepted → T23`。
+T66–T69 与 Adapter 提交结果一一对应：`rejected → T66`、`unsupported → T69`、`timeout → T67`、`unknown → T68`、`accepted → T23`；`T74` 仅用于排队期确认自然过期且尚未发生任何调用意图的受控回退重签。
 
 ### 6.8 从 `dispatched`
 
@@ -374,6 +376,7 @@ T66–T69 与 Adapter 提交结果一一对应：`rejected → T66`、`unsupport
 - 确认只能绑定一个 Grant；Grant 引用 `status=satisfied` 且 `consumed_at=null` 的确认。
 - **被拒绝的确认必须 `satisfied_at=null`**：拒绝表示从未生效，不得留下满足时间；`consumed_at`/`consumed_by_call_id` 也必须为 null。
 - `expired` 允许 `satisfied_at` 为空或保留原满足时间，但 `consumed_at`/`consumed_by_call_id` 必须为 null。
+- **策略版本驱动的双门禁顺序与安全重签（v1.1.0）**：`v1.x` 维持先确认后审批；`v2.x+` 启用先审批后确认（`approve_then_confirm`），并禁止把 `satisfied_at < approval.decided_at` 的旧确认当作审批后最终确认。新策略下自然过期允许安全重签（`awaiting_confirmation` 原位重签，或 `queued` 经 `T74` 同事务撤 Grant/租约后回退重签），并发重签保证至多 1 条有效 `pending` 确认，不延长审批 TTL、不重置预算或截止时间；已消费/已派发/发送状态不明禁止回退重签，只能转对账。
 - `payload_hash` 必须覆盖 RFC 8785 JCS 规范化后的执行 payload；字段顺序、Unicode、数字表示必须一致（§16.1 给出 fixture 参考 payload 与真实哈希）。
 - `channel_binding` 保留现有 `tool_confirmations` 的渠道语义；跨渠道消费默认拒绝。
 
@@ -598,7 +601,7 @@ P2 sha256:    sha256:1decdbfffaafb454911d751efd460c23afe6e3cab47230c2d567211c993
 ## 18. 验收要点
 
 - 每个状态至少有一个允许入边和一个允许出边（终态除外）。
-- 72 条有效允许转换（T00–T73，其中 T53/T54 已撤销）必须各有事件、守卫和测试用例；F01–F41 必须各有拒绝用例（F41 的拒绝用例见 §19.1 V3）。
+- 73 条有效允许转换（T00–T74，其中 T53/T54 已撤销，v1.1.0 新增 T74）必须各有事件、守卫和测试用例；F01–F41 必须各有拒绝用例（F41 的拒绝用例见 §19.1 V3）。
 - 每条负向测试必须断言“状态未变 + 安全事件已记录”，而不仅是返回错误。
 - 状态机测试必须覆盖并发 revision、重复事件、取消竞态、提交超时、幂等重取、对账恢复（T55–T58、T71–T73，含撤销 Grant 后禁止 running/verifying）、三种模式的能力守卫、重试新决策与新 Grant（`supersedes_decision_id` 必填）、attempt 记账（首次 queued=0、T65 递减预算且最后一次重试余额为 0、attempt=0 不走 T65）、T61/T62 停止证据与未对账 active attempt、Owner 停用升级（终态可带 disabled Owner + `owner_escalation`）、终态 Grant 失效。
 - 未实现的转换不得注册为可调用 API；不得用文档承诺替代测试。
