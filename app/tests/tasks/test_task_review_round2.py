@@ -103,6 +103,7 @@ def _failed_attempt(
         evidence_refs=["evidence:round2_failed"],
         stop_confirmed=True,
         side_effects_reconciled=side_effects_reconciled,
+        side_effect_conclusion=("NONE" if side_effects_reconciled else None),
         error_code="runtime_error",
     )
     session.commit()
@@ -324,6 +325,7 @@ def test_redispatch_refuses_an_unreconciled_attempt(
         action="redispatch",
         evidence_refs=["evidence:round2_t61_stop"],
         side_effects_reconciled=True,
+        side_effect_conclusion="NONE",
     )
     session.commit()
     session.refresh(attempt)
@@ -514,6 +516,7 @@ def test_t61_guard_failure_revokes_the_new_grant(
             action="redispatch",
             evidence_refs=["evidence:round2_t61_budget_stop"],
             side_effects_reconciled=True,
+            side_effect_conclusion="NONE",
         )
     assert excinfo.value.reason_code == "retry_budget_exhausted"
     session.flush()
@@ -557,6 +560,8 @@ def test_t71_guard_failure_issues_no_grant(
             actor=world.actors.executor,
             outcome="not_found",
             no_side_effect_evidence=True,
+            side_effect_conclusion="NONE",
+            query_window_closed=True,
             evidence_refs=["evidence:round2_t71_never"],
         )
     assert excinfo.value.reason_code == "task_owner_inactive"
@@ -613,6 +618,7 @@ def test_requeued_rejection_escalates_and_stays_dispatchable(
         action="redispatch",
         evidence_refs=["evidence:round2_requeue_rejected_stop"],
         side_effects_reconciled=True,
+        side_effect_conclusion="NONE",
     )
     session.commit()
     assert task.state == "queued"

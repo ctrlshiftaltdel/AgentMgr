@@ -18,6 +18,11 @@ from app.identity.authorization import employee_has_business_approval_authority
 from app.tasks import verification
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation
+from app.tasks.side_effects import (
+    SIDE_EFFECT_NONE,
+    SIDE_EFFECT_PRESENT,
+    evaluate_current_attempt_no_side_effects,
+)
 from app.tasks.state_machine import TransitionContext
 from app.tasks._service.core import (
     _actor_authorized,
@@ -66,6 +71,69 @@ def _has_open_attempt(session: Session, task: Task) -> bool:
             )
         )
         is not None
+    )
+
+
+def _has_consumed_confirmation(session: Session, task: Task) -> bool:
+    """Return True if any single-use confirmation bound to ``task`` was consumed."""
+    conf_id = (task.confirmation_ref or {}).get("confirmation_id")
+    if conf_id:
+        row = _confirmation_row(session, conf_id)
+        if row is not None and (
+            row.status == "consumed"
+            or row.consumed_at is not None
+            or row.consumed_by_call_id is not None
+        ):
+            return True
+    consumed_id = session.scalar(
+        select(TaskConfirmation.id)
+        .where(
+            TaskConfirmation.task_id == task.task_id,
+            (
+                (TaskConfirmation.status == "consumed")
+                | TaskConfirmation.consumed_at.is_not(None)
+                | TaskConfirmation.consumed_by_call_id.is_not(None)
+            ),
+        )
+        .limit(1)
+    )
+    return consumed_id is not None
+
+
+def _linked_business_operation(session: Session, task: Task) -> Any | None:
+    """Return the BusinessOperation linked to ``task`` (if any)."""
+    from app.plans.models import BusinessOperation, BusinessOperationTask
+
+    op_id = session.scalar(
+        select(BusinessOperationTask.operation_id)
+        .where(BusinessOperationTask.task_id == task.task_id)
+        .order_by(BusinessOperationTask.id.desc())
+        .limit(1)
+    )
+    if op_id is None:
+        return None
+    return session.scalar(
+        select(BusinessOperation).where(BusinessOperation.id == op_id)
+    )
+
+
+def _goal_operation_binding(
+    task: Task, linked_op: Any | None = None
+) -> tuple[str | None, str | None]:
+    """Return ``(operation_key, operation_fingerprint)`` from linked op or goal."""
+    if linked_op is not None:
+        return linked_op.operation_key, linked_op.operation_fingerprint
+    goal_doc = task.goal if isinstance(task.goal, Mapping) else {}
+    nested = goal_doc.get("operation_binding") or goal_doc.get("operation")
+    nested_map = nested if isinstance(nested, Mapping) else {}
+    raw_key = nested_map.get("operation_key") or goal_doc.get("operation_key")
+    raw_fp = (
+        nested_map.get("operation_fingerprint")
+        or goal_doc.get("operation_fingerprint")
+    )
+    return (
+        str(raw_key) if isinstance(raw_key, str) and raw_key else None,
+        str(raw_fp) if isinstance(raw_fp, str) and raw_fp else None,
     )
 
 def _confirmation_document(row: TaskConfirmation) -> dict[str, Any]:
@@ -268,19 +336,42 @@ def _base_context(
         .limit(1)
     )
     result_doc = dict(task.result or {})
-    # C7: ``no_side_effects`` is never asserted by the service layer.  It is
-    # derived from persisted reconciliation facts only: an explicit no-side-
-    # effect proof, a reconciled stop, or a task that never opened an attempt.
-    no_side_effects = bool(result_doc.get("no_side_effects")) or bool(
-        result_doc.get("side_effects_reconciled")
+    linked_op = _linked_business_operation(session, task)
+    expected_op_key, expected_op_fp = _goal_operation_binding(task, linked_op)
+    expected_call_id = (
+        confirmation_row.consumed_by_call_id
+        if confirmation_row is not None and confirmation_row.consumed_by_call_id
+        else None
     )
+    # P2-3: ``no_side_effects`` for attempt >= 1 is derived exclusively from
+    # the current attempt's persisted tri-state conclusion (``NONE``) with a
+    # trusted source and valid evidence refs.  ``side_effects_reconciled=True``
+    # with conclusion ``PRESENT`` or ``UNKNOWN`` MUST NEVER derive
+    # ``no_side_effects=True``.
     if task.attempt == 0 and not open_attempt:
-        # No attempt was ever opened, so no side effect can have been produced
-        # through this task.  This is a structural fact, not a caller default.
         no_side_effects = True
-    active_unreconciled = open_attempt and not bool(
-        result_doc.get("no_side_effect_evidence")
-    )
+        effective_conclusion = SIDE_EFFECT_NONE
+        derived_reconciled = bool(result_doc.get("side_effects_reconciled", False))
+    else:
+        recorded_call_ids = (result_doc.get("attempt_call_ids") or {}).get(
+            str(task.attempt)
+        )
+        no_side_effects, effective_conclusion, _ = (
+            evaluate_current_attempt_no_side_effects(
+                task_attempt_number=task.attempt,
+                attempt_row=current_attempt,
+                result_doc=result_doc,
+                expected_operation_key=expected_op_key,
+                expected_operation_fingerprint=expected_op_fp,
+                expected_call_id=expected_call_id,
+                recorded_call_ids=recorded_call_ids,
+            )
+        )
+        derived_reconciled = effective_conclusion in {
+            SIDE_EFFECT_NONE,
+            SIDE_EFFECT_PRESENT,
+        }
+    active_unreconciled = open_attempt and not no_side_effects
 
     # C6: both facts come from the persisted attempt row and its execution
     # result, never from a caller-supplied default.
@@ -393,9 +484,7 @@ def _base_context(
         stop_confirmed=task.stop_confirmed,
         stop_evidence=bool((task.result or {}).get("stop_evidence_refs")),
         no_side_effects=no_side_effects,
-        side_effects_reconciled=bool(
-            (task.result or {}).get("side_effects_reconciled", False)
-        ),
+        side_effects_reconciled=derived_reconciled,
         safely_retryable=retry_safe,
         retry_exhausted=(
             task.attempt >= task.max_attempts

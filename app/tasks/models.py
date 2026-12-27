@@ -67,6 +67,7 @@ from app.db.base import Base
 from app.db.models.organization import TimestampMixin
 
 __all__ = [
+    "SIDE_EFFECT_CONCLUSIONS",
     "TASK_DISPATCH_MODES",
     "TASK_STATES",
     "TASK_TERMINAL_STATES",
@@ -77,6 +78,9 @@ __all__ = [
     "TaskEvent",
     "TaskLease",
 ]
+
+#: Closed per-attempt side-effect conclusion vocabulary (Phase 2 · P2-3).
+SIDE_EFFECT_CONCLUSIONS: tuple[str, ...] = ("NONE", "PRESENT", "UNKNOWN")
 
 #: Closed dispatch-mode vocabulary separating background polling from online claims.
 TASK_DISPATCH_MODES: tuple[str, ...] = ("background", "online")
@@ -772,6 +776,28 @@ class TaskAttempt(Base):
     runtime_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     execution_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    call_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    side_effect_conclusion: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'UNKNOWN'")
+    )
+    side_effect_evidence_refs: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    side_effect_evidence_source: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+    side_effect_reconciled_by: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+    side_effect_reconciled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    side_effect_operation_key: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+    side_effect_operation_fingerprint: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
     error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -803,7 +829,32 @@ class TaskAttempt(Base):
             "state NOT IN ('cancelled', 'timed_out') OR stop_confirmed",
             name="terminal_attempt_stop_confirmed",
         ),
+        CheckConstraint(
+            "side_effect_conclusion IN ('NONE', 'PRESENT', 'UNKNOWN')",
+            name="side_effect_conclusion_allowed",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(side_effect_evidence_refs) = 'array'",
+            name="side_effect_evidence_refs_array",
+        ),
+        CheckConstraint(
+            "side_effect_conclusion = 'UNKNOWN' OR ("
+            "jsonb_array_length(side_effect_evidence_refs) >= 1 "
+            "AND side_effect_evidence_source IS NOT NULL "
+            "AND btrim(side_effect_evidence_source) <> '')",
+            name="side_effect_conclusion_evidence_required",
+        ),
+        CheckConstraint(
+            "side_effect_conclusion <> 'NONE' OR "
+            "(ended_at IS NOT NULL AND stop_confirmed)",
+            name="side_effect_none_requires_stop",
+        ),
         Index("ix_task_attempts_task_id_state", "task_id", "state"),
+        Index(
+            "ix_task_attempts_task_id_conclusion",
+            "task_id",
+            "side_effect_conclusion",
+        ),
     )
 
 

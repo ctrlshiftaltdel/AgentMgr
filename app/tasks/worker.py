@@ -1100,22 +1100,32 @@ def recover_expired_leases(
             # consumed and the original grant remains valid.  ``not_accepted``
             # is an explicit checker guarantee (never inferred from a mere
             # lookup ``not_found``); without it the task takes the ``unknown``
-            # path below and is never replayed.
+            # path below and is never replayed.  If a single-use confirmation
+            # has already been consumed, T33 rollback is forbidden.
             new_attempt = max(0, task.attempt - 1)
-            if new_attempt > 0 and not task.stop_confirmed:
+            if service._has_consumed_confirmation(session, task) or (  # noqa: SLF001
+                new_attempt > 0 and not task.stop_confirmed
+            ):
                 outcome = "unknown"
             else:
                 recovery_actor, recovery_worker, recovery_token, recovery_lease = (
                     _recovery_writer(session, task, actor=task_actor, now=timestamp)
                 )
                 try:
-                    task.result = {
+                    rolled_result = {
                         **dict(task.result or {}),
                         "no_side_effects": True,
                         "side_effect_evidence": [
                             "evidence:worker_lease_expired_no_accept"
                         ],
                     }
+                    if attempt is not None and isinstance(
+                        rolled_result.get("attempt_call_ids"), dict
+                    ):
+                        cleaned_calls = dict(rolled_result["attempt_call_ids"])
+                        cleaned_calls.pop(str(attempt.attempt_number), None)
+                        rolled_result["attempt_call_ids"] = cleaned_calls
+                    task.result = rolled_result
                     task.attempt = new_attempt
                     if attempt is not None:
                         attempt.state = "abandoned"
@@ -1409,21 +1419,90 @@ def escalate_overdue_tasks(
         Task.sla["response_by"].astext, DateTime(timezone=True)
     )
     earliest_deadline = func.least(Task.due_at, response_deadline)
-    rows = list(
-        session.scalars(
-            select(Task)
+    # Global lock DAG: scan candidate tasks unlocked first, then lock the entire
+    # batch in strict BusinessOperation -> AuthorizationSource -> Task order
+    # before mutating any row so two tasks sharing an auth source never deadlock
+    # against concurrent retry_task / reconcile_task transactions (H3).
+    from app.plans.models import BusinessOperationTask
+    from app.plans.service import lock_business_operation_scope
+
+    peeked_candidates = list(
+        session.execute(
+            select(Task.task_id, Task.company_id, Task.result)
             .where(
                 Task.state.in_(("queued", "dispatched", "running")),
                 Task.company_id.is_not(None),
             )
             .order_by(earliest_deadline.asc().nulls_last(), Task.created_at)
             .limit(limit)
-            .with_for_update(skip_locked=True)
+        ).all()
+    )
+    if not peeked_candidates:
+        return []
+
+    candidate_order = [row[0] for row in peeked_candidates]
+    company_by_task = {
+        row[0]: row[1] for row in peeked_candidates if row[1] is not None
+    }
+    op_links = list(
+        session.execute(
+            select(
+                BusinessOperationTask.task_id,
+                BusinessOperationTask.operation_id,
+            )
+            .where(BusinessOperationTask.task_id.in_(candidate_order))
+            .order_by(BusinessOperationTask.id.desc())
+        ).all()
+    )
+    latest_op_by_task: dict[str, int] = {}
+    for link_task_id, link_op_id in op_links:
+        if link_task_id not in latest_op_by_task:
+            latest_op_by_task[link_task_id] = link_op_id
+    distinct_ops = sorted(
+        {
+            (company_by_task[tid], op_id)
+            for tid, op_id in latest_op_by_task.items()
+            if tid in company_by_task
+        }
+    )
+    for op_company_id, op_id in distinct_ops:
+        lock_business_operation_scope(
+            session,
+            company_id=op_company_id,
+            operation_id=op_id,
+            include_parent=False,
+        )
+
+    auth_sources_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    for _tid, _cid, row_result in peeked_candidates:
+        src = service.extract_task_auth_source(row_result)
+        key = service.auth_source_identity(src)
+        if src is not None and key is not None and key not in auth_sources_by_key:
+            auth_sources_by_key[key] = src
+    for auth_key in sorted(auth_sources_by_key):
+        service.lock_auth_source_row(session, auth_sources_by_key[auth_key])
+
+    locked_tasks = list(
+        session.scalars(
+            select(Task)
+            .where(Task.task_id.in_(candidate_order))
+            .order_by(Task.id)
+            .with_for_update()
             .execution_options(populate_existing=True)
         )
     )
+    tasks_by_id = {t.task_id: t for t in locked_tasks}
+
     results: list[SlaEscalation] = []
-    for task in rows:
+    for candidate_task_id in candidate_order:
+        task = tasks_by_id.get(candidate_task_id)
+        if task is None:
+            continue
+        if (
+            task.state not in {"queued", "dispatched", "running"}
+            or task.company_id is None
+        ):
+            continue
         if actor is not None and (
             actor.company_id is None or actor.company_id != task.company_id
         ):

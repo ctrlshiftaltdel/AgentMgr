@@ -475,6 +475,7 @@ def test_retry_refuses_downgrade_when_policy_tightens_to_managed(
         error_code="transient_error",
         evidence_refs=[EVIDENCE_REF],
         side_effects_reconciled=True,
+        side_effect_conclusion="NONE",
         stop_confirmed=True,
     )
     session.flush()

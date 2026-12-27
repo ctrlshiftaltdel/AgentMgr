@@ -2405,6 +2405,7 @@ def test_r4_h1_takeover_redispatch_releases_attempt1_lease_and_blocks_old_token(
         action="redispatch",
         evidence_refs=("evidence:r4_h1_stop_1",),
         side_effects_reconciled=True,
+        side_effect_conclusion="NONE",
     )
     session.commit()
     session.refresh(task)
@@ -2488,6 +2489,7 @@ def test_r4_h1_retry_task_releases_attempt1_lease_and_blocks_old_token(
         evidence_refs=("evidence:r4_h1_retry_fail_1",),
         stop_confirmed=True,
         side_effects_reconciled=True,
+        side_effect_conclusion="NONE",
     )
     session.commit()
     assert task.state == "failed"

@@ -47,6 +47,8 @@ from app.tasks._service.core import (
     _audit,
     _reject_terminal,
     _load_task,
+    _load_task_in_lock_order,
+    _load_task_scope_in_lock_order,
     _audit_company_denied,
     _deny_company_scope,
     _is_privileged,
@@ -85,6 +87,7 @@ from app.tasks._service.context import (
     _decision_record,
     _grant_record,
     _confirmation_row,
+    _has_consumed_confirmation,
     _has_open_attempt,
     _confirmation_document,
     _approval_document,
@@ -145,6 +148,7 @@ from app.tasks._service.execution_ops import (
 )
 from app.tasks._service.recovery import (
     _fresh_retry_decision,
+    replace_task_after_consumed_confirmation,
     retry_task,
     reconcile_task,
     takeover_task,
@@ -201,6 +205,7 @@ __all__ = [
     "record_approval",
     "record_attempt_result",
     "record_dispatch_failure",
+    "replace_task_after_consumed_confirmation",
     "request_cancel",
     "resolve_owner_escalation",
     "retry_task",

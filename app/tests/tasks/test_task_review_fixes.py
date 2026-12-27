@@ -92,6 +92,7 @@ def _failed_attempt(
         evidence_refs=["evidence:execution_failed_fix_0001"],
         stop_confirmed=True,
         side_effects_reconciled=side_effects_reconciled,
+        side_effect_conclusion=("NONE" if side_effects_reconciled else None),
         error_code="runtime_error",
     )
     session.commit()
@@ -284,6 +285,7 @@ def test_third_of_three_attempts_can_dispatch(session: Session, world: TaskWorld
             evidence_refs=[f"evidence:c3_failed_{attempt}"],
             stop_confirmed=True,
             side_effects_reconciled=True,
+            side_effect_conclusion="NONE",
             error_code="runtime_error",
             worker_id="worker-c3",
             fencing_token=lease.lease.fencing_token,
@@ -418,6 +420,7 @@ def test_redispatch_closes_attempt_then_dispatches(session: Session, world: Task
         action="redispatch",
         evidence_refs=["evidence:c5_stopped"],
         side_effects_reconciled=True,
+        side_effect_conclusion="NONE",
     )
     session.commit()
     session.refresh(attempt)

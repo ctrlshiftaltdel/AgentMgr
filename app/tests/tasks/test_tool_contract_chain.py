@@ -145,6 +145,7 @@ def _failed_attempt(session: Session, world: TaskWorld) -> Task:
         evidence_refs=["evidence:contract_failed_0001"],
         stop_confirmed=True,
         side_effects_reconciled=True,
+        side_effect_conclusion="NONE",
         error_code="runtime_error",
     )
     session.commit()
