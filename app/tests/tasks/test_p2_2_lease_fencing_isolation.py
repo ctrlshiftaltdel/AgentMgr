@@ -1303,14 +1303,14 @@ def test_renew_and_release_lease_hardening_and_input_validation(
         outcome="completed",
         worker_id="w-clean-2",
         fencing_token=tok2,
-        result_ref="res_harden_done",
+        result_ref="result_harden_done",
         evidence_refs=(EVIDENCE_REF,),
     )
     task_service.complete_task(
         session,
         task_id=task.task_id,
         actor=world.actors.owner,
-        result_ref="res_harden_done",
+        result_ref="result_harden_done",
         evidence_refs=(EVIDENCE_REF,),
         evidence=_passing_evidence(),
         worker_id="w-clean-2",

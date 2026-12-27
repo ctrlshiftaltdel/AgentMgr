@@ -503,7 +503,7 @@ def evidence_unavailable(
         session,
         actor,
         task,
-        allow_managed_service=True,
+        allow_managed_service=(worker_id is not None or fencing_token is not None),
         operation="evidence_unavailable",
     )
     _assert_execution_lease(
