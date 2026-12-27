@@ -54,8 +54,10 @@ from app.governance.pdp import EvaluationRequest, evaluate
 from app.governance.policies import (
     DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
     DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE,
+    parse_policy_document,
     rollback,
 )
+from app.governance.tool_contract import resolve_tool_contract
 from app.governance.principal import (
     resolve_employee_principal,
     system_recovery_principal,
@@ -254,7 +256,11 @@ def test_policy_v1_and_v2_coexistence_rollback_and_fail_closed(
         target_version="1.0.0",
         principal=admin,
     )
-    assert rolled.version == "1.0.0"
+    assert rolled.version == "2.0.1"
+    assert (
+        parse_policy_document(rolled.document).dual_gate_order
+        == DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
+    )
     session.flush()
 
     t_after_rb = submit_gated(
@@ -304,6 +310,11 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
     from app.tests.governance.helpers import FakeEvidenceVerifier
 
     verifier = FakeEvidenceVerifier()
+    tc = resolve_tool_contract(
+        session,
+        company_id=world.org.company.id,
+        capability=GATED_CAPABILITY,
+    )
     # PDP MUST refuse treating pre-approval confirmation as post-approval final confirmation.
     decision = evaluate(
         session,
@@ -316,6 +327,9 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
             resource_scope=scope(),
             priority="normal",
             execution_mode="advisory",
+            tool_contract_id=tc.tool_contract_id,
+            tool_contract_version=tc.tool_contract_version,
+            tool_contract_hash=tc.tool_contract_hash,
             confirmation_ref=old_conf,
             approval_ref=later_appr,
             payload_hash=p_hash,
@@ -345,6 +359,9 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
             resource_scope=scope(),
             priority="normal",
             execution_mode="advisory",
+            tool_contract_id=tc.tool_contract_id,
+            tool_contract_version=tc.tool_contract_version,
+            tool_contract_hash=tc.tool_contract_hash,
             confirmation_ref=fresh_conf,
             approval_ref=later_appr,
             payload_hash=p_hash,
@@ -369,7 +386,9 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
             session,
             decision_id=rec.decision_id,
             principal=world.actors.executor,
-            tool_contract_version="1.0.0",
+            tool_contract_id=tc.tool_contract_id,
+            tool_contract_version=tc.tool_contract_version,
+            tool_contract_hash=tc.tool_contract_hash,
             confirmation_ref=old_conf,
             approval_ref=later_appr,
             now=ts,
@@ -382,7 +401,9 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
         session,
         decision_id=rec.decision_id,
         principal=world.actors.executor,
-        tool_contract_version="1.0.0",
+        tool_contract_id=tc.tool_contract_id,
+        tool_contract_version=tc.tool_contract_version,
+        tool_contract_hash=tc.tool_contract_hash,
         confirmation_ref=fresh_conf,
         approval_ref=later_appr,
         now=ts,
@@ -400,7 +421,9 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
             capability=GATED_CAPABILITY,
             call_id="call_p3_1_anti_conf_1",
             resource_scope=scope(),
-            tool_contract_version="1.0.0",
+            tool_contract_id=tc.tool_contract_id,
+            tool_contract_version=tc.tool_contract_version,
+            tool_contract_hash=tc.tool_contract_hash,
             payload_hash=p_hash,
             evidence_verifier=verifier,
             now=ts,
@@ -611,6 +634,12 @@ def test_natural_expiration_resign_vs_t16_active_rejection_and_concurrent_resign
     assert t_resign.state == "awaiting_confirmation"
 
     # 4 concurrent threads race reissue_confirmation -> at most 1 pending confirmation.
+    # Capture plain scalars before spawning threads so workers never touch
+    # expired ORM instances bound to the main-thread session.
+    resign_task_id = t_resign.task_id
+    resign_emp_id = world.org.employee.id
+    session.rollback()
+
     n_threads = 4
     barrier = threading.Barrier(n_threads)
     issued_ids: list[str] = []
@@ -622,11 +651,11 @@ def test_natural_expiration_resign_vs_t16_active_rejection_and_concurrent_resign
             barrier.wait(timeout=5)
             with Session(engine) as s:
                 req = resolve_employee_principal(
-                    s, employee_id=world.org.employee.id
+                    s, employee_id=resign_emp_id
                 )
                 row = task_service.reissue_confirmation(
                     s,
-                    task_id=t_resign.task_id,
+                    task_id=resign_task_id,
                     actor=req,
                     ttl_seconds=300,
                     now=after_exp + timedelta(seconds=1),
@@ -860,7 +889,10 @@ def test_queued_confirmation_expiration_t74_race_with_claim_and_committed_intent
         confirmation_ttl=60,
     )
     race_old_grant_id = t_race.grant_id
+    race_task_id = t_race.task_id
+    race_emp_id = world.org.employee.id
     session.commit()
+    session.rollback()
 
     barrier = threading.Barrier(4)
     race_errors: list[BaseException] = []
@@ -873,12 +905,12 @@ def test_queued_confirmation_expiration_t74_race_with_claim_and_committed_intent
             barrier.wait(timeout=5)
             with Session(engine) as s:
                 req = resolve_employee_principal(
-                    s, employee_id=world.org.employee.id
+                    s, employee_id=race_emp_id
                 )
                 try:
                     c = task_service.reissue_confirmation(
                         s,
-                        task_id=t_race.task_id,
+                        task_id=race_task_id,
                         actor=req,
                         ttl_seconds=300,
                         now=after_exp,
@@ -900,7 +932,7 @@ def test_queued_confirmation_expiration_t74_race_with_claim_and_committed_intent
                 try:
                     worker.claim_specific_task(
                         s,
-                        task_id=t_race.task_id,
+                        task_id=race_task_id,
                         worker_id=f"p3-1-race-claim-{idx}",
                         now=after_exp,
                     )
