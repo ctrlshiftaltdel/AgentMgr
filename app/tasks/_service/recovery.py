@@ -1677,6 +1677,7 @@ def replace_task_after_consumed_confirmation(
     base_goal = dict(old_task.goal or {})
     if locked_operation is not None:
         # submit_task rebuilds the layered goal from business_operation_id.
+        base_goal.pop("operation_binding", None)
         base_goal.pop("operation", None)
         for layered_key in (
             "operation_key",

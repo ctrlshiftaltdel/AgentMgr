@@ -778,8 +778,9 @@ def test_consumed_confirmation_forbids_auto_requeue_and_supports_replacement_tas
     assert new_task.task_id != old_task.task_id
     assert new_task.state == "awaiting_confirmation"
     goal_doc = new_task.goal or {}
-    assert goal_doc.get("operation_key") == op.operation_key
-    assert goal_doc.get("operation_fingerprint") == op.operation_fingerprint
+    op_binding = goal_doc.get("operation_binding") or {}
+    assert op_binding.get("operation_key") == op.operation_key
+    assert op_binding.get("operation_fingerprint") == op.operation_fingerprint
     assert new_task.retry_budget_remaining == old_task.retry_budget_remaining
 
     dep = session.scalar(

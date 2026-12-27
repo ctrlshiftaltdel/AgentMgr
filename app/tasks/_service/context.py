@@ -124,7 +124,7 @@ def _goal_operation_binding(
     if linked_op is not None:
         return linked_op.operation_key, linked_op.operation_fingerprint
     goal_doc = task.goal if isinstance(task.goal, Mapping) else {}
-    nested = goal_doc.get("operation")
+    nested = goal_doc.get("operation_binding") or goal_doc.get("operation")
     nested_map = nested if isinstance(nested, Mapping) else {}
     raw_key = nested_map.get("operation_key") or goal_doc.get("operation_key")
     raw_fp = (
