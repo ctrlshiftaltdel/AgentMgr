@@ -102,8 +102,15 @@ def escalate_task(
     elif (
         task.dispatch_mode == "online"
         or task.execution_mode in {"managed_execution", "governed_resource_access"}
-    ) and not is_system_recovery_principal(actor, company_id=task.company_id):
-        if task.state in {"dispatched", "running", "cancel_requested"}:
+    ):
+        is_recovery = is_system_recovery_principal(
+            actor, company_id=task.company_id
+        )
+        if not is_recovery and task.state in {
+            "dispatched",
+            "running",
+            "cancel_requested",
+        }:
             _assert_execution_lease(
                 session,
                 task,
@@ -127,7 +134,7 @@ def escalate_task(
                 )
             )
             now_utc = _to_utc(timestamp)
-            if any(
+            if not is_recovery and any(
                 _to_utc(lease.lease_expires_at) > now_utc  # type: ignore[operator]
                 for lease in unreleased_leases
             ):
@@ -140,8 +147,8 @@ def escalate_task(
                     now=timestamp,
                     require_lease=True,
                 )
-            for expired_lease in unreleased_leases:
-                expired_lease.released_at = timestamp
+            for stale_lease in unreleased_leases:
+                stale_lease.released_at = timestamp
             if unreleased_leases:
                 session.flush()
     if is_terminal(task.state) or task.state not in _ESCALATABLE_STATES:

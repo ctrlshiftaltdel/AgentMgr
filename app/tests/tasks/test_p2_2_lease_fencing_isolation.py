@@ -2006,7 +2006,7 @@ def test_r2_h4_halt_revoked_token_halts_leased_queued_online_task(
     )
     session.commit()
 
-    assert task.task_id in halted
+    assert task.task_id in halted.halted_task_ids
     session.refresh(task)
     session.refresh(claim.lease)
     assert task.state == "needs_human"
@@ -2039,6 +2039,7 @@ def test_r2_m1_escalate_overdue_tasks_handles_requeued_and_leased_online_tasks(
         session, world, key="idem_p2_2_r2_m1_requeued"
     )
     requeued.attempt = 1
+    requeued.stop_confirmed = True
     requeued.due_at = past
 
     # (b) Overdue queued online task with attempt == 0 holding an active lease.
