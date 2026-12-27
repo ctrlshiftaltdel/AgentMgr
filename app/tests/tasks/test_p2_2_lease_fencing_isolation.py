@@ -3430,7 +3430,7 @@ def test_r6_m2_claim_task_locks_all_auth_sources_before_any_task_across_pages(
         with locker_conn.begin():
             locker_conn.execute(
                 text(
-                    "SELECT id FROM hub_tokens WHERE token_id = :tid FOR UPDATE"
+                    "SELECT token_id FROM hub_tokens WHERE token_id = :tid FOR UPDATE"
                 ),
                 {"tid": tok1.token_id},
             )
