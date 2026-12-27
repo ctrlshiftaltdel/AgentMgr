@@ -22,12 +22,22 @@ from app.tasks import verification
 from app.tasks.auth_source import load_task_with_locked_auth_source
 from app.tasks.errors import TaskError, TaskStateConflict
 from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskAttempt, TaskLease
+from app.tasks.side_effects import (
+    SIDE_EFFECT_NONE,
+    SIDE_EFFECT_PRESENT,
+    SIDE_EFFECT_UNKNOWN,
+    derive_trusted_evidence_source,
+    project_side_effect_booleans,
+    resolve_attempt_side_effect_conclusion,
+    validate_side_effect_evidence_refs,
+)
 from app.tasks.state_machine import is_terminal
 from app.tasks._service.context import (
     _assert_completion_authority,
     _base_context,
     _grant_record,
     _invalidate_grant,
+    _linked_business_operation,
     _validate_evidence_refs,
 )
 from app.tasks._service.core import (
@@ -284,6 +294,14 @@ def start_attempt(
             "runtime_ref": attempt.runtime_ref,
             "execution_ref": attempt.execution_ref,
             "idempotency_key": attempt.idempotency_key,
+            "call_id": attempt.call_id,
+            "side_effect_conclusion": attempt.side_effect_conclusion,
+            "side_effect_evidence_refs": list(attempt.side_effect_evidence_refs or []),
+            "side_effect_evidence_source": attempt.side_effect_evidence_source,
+            "side_effect_reconciled_by": attempt.side_effect_reconciled_by,
+            "side_effect_reconciled_at": attempt.side_effect_reconciled_at,
+            "side_effect_operation_key": attempt.side_effect_operation_key,
+            "side_effect_operation_fingerprint": attempt.side_effect_operation_fingerprint,
             "error_code": attempt.error_code,
             "reason": attempt.reason,
         }
@@ -296,6 +314,14 @@ def start_attempt(
         attempt.runtime_ref = runtime_ref
         attempt.execution_ref = execution_ref
         attempt.idempotency_key = idempotency_key
+        attempt.call_id = None
+        attempt.side_effect_conclusion = SIDE_EFFECT_UNKNOWN
+        attempt.side_effect_evidence_refs = []
+        attempt.side_effect_evidence_source = None
+        attempt.side_effect_reconciled_by = None
+        attempt.side_effect_reconciled_at = None
+        attempt.side_effect_operation_key = None
+        attempt.side_effect_operation_fingerprint = None
         attempt.error_code = None
         attempt.reason = None
     else:
@@ -421,6 +447,10 @@ def record_attempt_result(
     error_code: str | None = None,
     reason: str | None = None,
     side_effects_reconciled: bool = False,
+    side_effect_conclusion: str | None = None,
+    side_effect_evidence_refs: Sequence[str] = (),
+    evidence_source: str | None = None,
+    call_id: str | None = None,
     expected_revision: int | None = None,
     boundary: str | None = None,
     now: datetime | None = None,
@@ -477,6 +507,56 @@ def record_attempt_result(
         # expired or otherwise invalid grant/gate.
         _assert_completion_authority(session, task, now=timestamp)
 
+    se_conclusion = SIDE_EFFECT_UNKNOWN
+    se_refs: tuple[str, ...] = ()
+    se_source: str | None = None
+    se_reconciled_by: str | None = None
+    se_reconciled_at: datetime | None = None
+    se_op_key: str | None = None
+    se_op_fp: str | None = None
+    if outcome in {"failed", "timed_out", "stopped"}:
+        raw_se_refs = (
+            side_effect_evidence_refs
+            if side_effect_evidence_refs
+            else (refs if (side_effect_conclusion is not None or side_effects_reconciled) else ())
+        )
+        validated_se_refs = validate_side_effect_evidence_refs(
+            raw_se_refs, require_non_empty=False
+        )
+        se_conclusion = resolve_attempt_side_effect_conclusion(
+            explicit_conclusion=side_effect_conclusion,
+            legacy_no_side_effects=False,
+            legacy_reconciled=side_effects_reconciled,
+            stop_confirmed=stop_confirmed,
+            has_valid_evidence=bool(validated_se_refs),
+            allow_legacy_reconciled_as_none=True,
+        )
+        if se_conclusion in {SIDE_EFFECT_NONE, SIDE_EFFECT_PRESENT}:
+            se_refs = validated_se_refs
+            se_source = derive_trusted_evidence_source(
+                actor, prefix="execution_boundary", explicit_source=evidence_source
+            )
+            se_reconciled_by = actor.principal_id
+            se_reconciled_at = timestamp
+            linked_op = _linked_business_operation(session, task)
+            goal_doc = task.goal if isinstance(task.goal, dict) else {}
+            se_op_key = (
+                linked_op.operation_key
+                if linked_op is not None
+                else goal_doc.get("operation_key")
+            )
+            se_op_fp = (
+                linked_op.operation_fingerprint
+                if linked_op is not None
+                else goal_doc.get("operation_fingerprint")
+            )
+    projected_no_se, projected_reconciled = project_side_effect_booleans(se_conclusion)
+    effective_reconciled = (
+        projected_reconciled
+        if outcome in {"failed", "timed_out", "stopped"}
+        else side_effects_reconciled
+    )
+
     # Validate the target edge *before* any write.  The guard facts
     # (``result_present``/``evidence_present``/``loss_evidence``/stop evidence)
     # are supplied explicitly below, so the context does not depend on the
@@ -487,7 +567,8 @@ def record_attempt_result(
         evidence_present=bool(refs),
         stop_confirmed=stop_confirmed,
         stop_evidence=bool(refs) if stop_confirmed else False,
-        side_effects_reconciled=side_effects_reconciled,
+        no_side_effects=projected_no_se if outcome in {"failed", "timed_out", "stopped"} else False,
+        side_effects_reconciled=effective_reconciled,
         loss_evidence=(outcome == "lost"),
         running_evidence=True,
     )
@@ -538,14 +619,18 @@ def record_attempt_result(
     previous_result = dict(task.result or {})
     previous_stop = task.stop_confirmed
     try:
-        task.result = {
+        result_update: dict[str, Any] = {
             **dict(task.result or {}),
             "outcome": outcome,
             "result_ref": result_ref,
             "evidence_refs": list(refs),
             "stop_confirmed": stop_confirmed,
             "stop_evidence_refs": list(refs) if stop_confirmed else [],
-            "side_effects_reconciled": side_effects_reconciled,
+            "no_side_effects": projected_no_se if outcome in {"failed", "timed_out", "stopped"} else False,
+            "side_effects_reconciled": effective_reconciled,
+            "side_effect_conclusion": se_conclusion if outcome in {"failed", "timed_out", "stopped"} else SIDE_EFFECT_UNKNOWN,
+            "side_effect_evidence_refs": list(se_refs),
+            "side_effect_evidence_source": se_source,
             "error_code": error_code,
             "verification": {
                 "result": "pending",
@@ -554,6 +639,7 @@ def record_attempt_result(
                 "evidence_refs": [],
             },
         }
+        task.result = result_update
         task.stop_confirmed = bool(stop_confirmed)
         if grant_reason is not None:
             # Must reach the database in the same UPDATE as the state change:
@@ -576,12 +662,20 @@ def record_attempt_result(
     if outcome == "completed":
         _close_attempt(
             attempt, state="verifying", now=timestamp, stop_confirmed=False,
-            result_ref=result_ref, evidence_refs=refs,
+            result_ref=result_ref, evidence_refs=refs, call_id=call_id,
         )
     elif outcome == "stopped":
         _close_attempt(
             attempt, state="cancelled", now=timestamp, stop_confirmed=True,
             result_ref=result_ref, evidence_refs=refs, reason=reason,
+            call_id=call_id,
+            side_effect_conclusion=se_conclusion,
+            side_effect_evidence_refs=se_refs,
+            side_effect_evidence_source=se_source,
+            side_effect_reconciled_by=se_reconciled_by,
+            side_effect_reconciled_at=se_reconciled_at,
+            side_effect_operation_key=se_op_key,
+            side_effect_operation_fingerprint=se_op_fp,
         )
     elif outcome == "lost":
         return task
@@ -590,6 +684,14 @@ def record_attempt_result(
             attempt, state=outcome, now=timestamp, stop_confirmed=True,
             result_ref=result_ref, evidence_refs=refs, error_code=error_code,
             reason=reason,
+            call_id=call_id,
+            side_effect_conclusion=se_conclusion,
+            side_effect_evidence_refs=se_refs,
+            side_effect_evidence_source=se_source,
+            side_effect_reconciled_by=se_reconciled_by,
+            side_effect_reconciled_at=se_reconciled_at,
+            side_effect_operation_key=se_op_key,
+            side_effect_operation_fingerprint=se_op_fp,
         )
     session.flush()
     return task

@@ -203,6 +203,45 @@ def _load_task(
         raise TaskNotFound(task_id)
     return task
 
+
+def _load_task_in_lock_order(
+    session: Session,
+    task_id: str,
+    *,
+    now: datetime | None = None,
+) -> tuple[Task, Any | None]:
+    """Lock BusinessOperation -> AuthorizationSource -> Task in global DAG order."""
+    from app.plans.models import BusinessOperationTask
+    from app.plans.service import lock_business_operation_scope
+    from app.tasks.auth_source import (
+        lock_auth_source_row,
+        peek_task_auth_source_unlocked,
+    )
+
+    del now
+    company_id = session.scalar(
+        select(Task.company_id).where(Task.task_id == task_id)
+    )
+    op_id = session.scalar(
+        select(BusinessOperationTask.operation_id)
+        .where(BusinessOperationTask.task_id == task_id)
+        .order_by(BusinessOperationTask.id.desc())
+        .limit(1)
+    )
+    locked_operation = None
+    if op_id is not None and company_id is not None:
+        locked_operation, _siblings, _parent = lock_business_operation_scope(
+            session,
+            company_id=company_id,
+            operation_id=op_id,
+            include_parent=False,
+        )
+    auth_source = peek_task_auth_source_unlocked(session, task_id=task_id)
+    if auth_source is not None:
+        lock_auth_source_row(session, auth_source)
+    task = _load_task(session, task_id, for_update=True)
+    return task, locked_operation
+
 def _audit_company_denied(
     session: Session,
     actor: GovernancePrincipal | None,
@@ -800,6 +839,14 @@ def _close_attempt(
     evidence_refs: Sequence[str] = (),
     error_code: str | None = None,
     reason: str | None = None,
+    call_id: str | None = None,
+    side_effect_conclusion: str | None = None,
+    side_effect_evidence_refs: Sequence[str] | None = None,
+    side_effect_evidence_source: str | None = None,
+    side_effect_reconciled_by: str | None = None,
+    side_effect_reconciled_at: datetime | None = None,
+    side_effect_operation_key: str | None = None,
+    side_effect_operation_fingerprint: str | None = None,
 ) -> None:
     if attempt is None:
         return
@@ -822,6 +869,24 @@ def _close_attempt(
             attempt.error_code = error_code
         if reason is not None:
             attempt.reason = reason
+        if call_id is not None and attempt.call_id is None:
+            attempt.call_id = call_id
+        if side_effect_conclusion is not None:
+            attempt.side_effect_conclusion = side_effect_conclusion
+        if side_effect_evidence_refs is not None:
+            attempt.side_effect_evidence_refs = list(side_effect_evidence_refs)
+        if side_effect_evidence_source is not None:
+            attempt.side_effect_evidence_source = side_effect_evidence_source
+        if side_effect_reconciled_by is not None:
+            attempt.side_effect_reconciled_by = side_effect_reconciled_by
+        if side_effect_reconciled_at is not None:
+            attempt.side_effect_reconciled_at = side_effect_reconciled_at
+        if side_effect_operation_key is not None:
+            attempt.side_effect_operation_key = side_effect_operation_key
+        if side_effect_operation_fingerprint is not None:
+            attempt.side_effect_operation_fingerprint = (
+                side_effect_operation_fingerprint
+            )
         return
     attempt.state = state
     attempt.ended_at = now
@@ -834,6 +899,24 @@ def _close_attempt(
         attempt.error_code = error_code
     if reason is not None:
         attempt.reason = reason
+    if call_id is not None and attempt.call_id is None:
+        attempt.call_id = call_id
+    if side_effect_conclusion is not None:
+        attempt.side_effect_conclusion = side_effect_conclusion
+    if side_effect_evidence_refs is not None:
+        attempt.side_effect_evidence_refs = list(side_effect_evidence_refs)
+    if side_effect_evidence_source is not None:
+        attempt.side_effect_evidence_source = side_effect_evidence_source
+    if side_effect_reconciled_by is not None:
+        attempt.side_effect_reconciled_by = side_effect_reconciled_by
+    if side_effect_reconciled_at is not None:
+        attempt.side_effect_reconciled_at = side_effect_reconciled_at
+    if side_effect_operation_key is not None:
+        attempt.side_effect_operation_key = side_effect_operation_key
+    if side_effect_operation_fingerprint is not None:
+        attempt.side_effect_operation_fingerprint = (
+            side_effect_operation_fingerprint
+        )
 
 @dataclass(frozen=True)
 class _BudgetClamp:

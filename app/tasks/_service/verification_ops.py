@@ -356,6 +356,9 @@ def fail_task(
         "evidence_refs": list(refs),
         "stop_confirmed": bool(stop_confirmed),
         "stop_evidence_refs": list(refs) if stop_confirmed else [],
+        "no_side_effects": False,
+        "side_effects_reconciled": False,
+        "side_effect_conclusion": "UNKNOWN",
         "error_code": error_code,
         "reason": reason,
     }
@@ -383,6 +386,7 @@ def fail_task(
         evidence_refs=refs,
         error_code=error_code,
         reason=reason,
+        side_effect_conclusion="UNKNOWN",
     )
     session.flush()
     return task
@@ -560,6 +564,10 @@ def recheck_execution(
             context=exc.context,
         ) from exc
 
+    attempt = _current_attempt(session, task)
+    if attempt is not None and attempt.call_id is None:
+        attempt.call_id = call_id
+        session.flush()
     if bound_confirmation:
         consume_confirmation(
             session,

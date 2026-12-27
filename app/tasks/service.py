@@ -145,6 +145,7 @@ from app.tasks._service.execution_ops import (
 )
 from app.tasks._service.recovery import (
     _fresh_retry_decision,
+    replace_task_after_consumed_confirmation,
     retry_task,
     reconcile_task,
     takeover_task,
@@ -201,6 +202,7 @@ __all__ = [
     "record_approval",
     "record_attempt_result",
     "record_dispatch_failure",
+    "replace_task_after_consumed_confirmation",
     "request_cancel",
     "resolve_owner_escalation",
     "retry_task",
