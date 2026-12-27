@@ -712,7 +712,9 @@ def issue_grant(
         raise GovernanceError("policy_version_invalid")
     policy_doc = parse_policy_document(
         policy_row.document,
-        allow_order_override=(policy_row.supersedes_id is not None),
+        allow_order_override=(
+            getattr(policy_row, "supersedes_id", None) is not None
+        ),
     )
     if (
         policy_doc.dual_gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
@@ -1346,7 +1348,9 @@ def _consume_grant(
         try:
             policy_doc = parse_policy_document(
                 policy_row.document,
-                allow_order_override=(policy_row.supersedes_id is not None),
+                allow_order_override=(
+                    getattr(policy_row, "supersedes_id", None) is not None
+                ),
             )
         except GovernanceError as exc:
             _deny_grant(

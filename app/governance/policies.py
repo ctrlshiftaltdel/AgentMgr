@@ -1036,7 +1036,9 @@ def _has_prior_non_draft_with_gate_order(
         try:
             doc = parse_policy_document(
                 prior.document,
-                allow_order_override=(prior.supersedes_id is not None),
+                allow_order_override=(
+                    getattr(prior, "supersedes_id", None) is not None
+                ),
             )
         except PolicyError:
             continue
@@ -1098,7 +1100,7 @@ def publish(
     allow_rollback_order = False
     if (
         explicit_order is not None
-        and row.supersedes_id is not None
+        and getattr(row, "supersedes_id", None) is not None
         and isinstance(explicit_order, str)
         and explicit_order in DUAL_GATE_ORDERS
     ):
@@ -1316,7 +1318,9 @@ def rollback(
     document = dict(target.document)
     target_order = parse_policy_document(
         target.document,
-        allow_order_override=(target.supersedes_id is not None),
+        allow_order_override=(
+            getattr(target, "supersedes_id", None) is not None
+        ),
     ).dual_gate_order
     # Preserve the target policy's gate order even when rollback allocates
     # a new semver under a higher major version (e.g. 2.0.0 -> 1.0.0 as 2.0.1).

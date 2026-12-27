@@ -1032,7 +1032,9 @@ def enforce_tool_call(
     try:
         policy = parse_policy_document(
             active_policy.document,
-            allow_order_override=(active_policy.supersedes_id is not None),
+            allow_order_override=(
+                getattr(active_policy, "supersedes_id", None) is not None
+            ),
         )
         _verify_decision_binding(
             session,

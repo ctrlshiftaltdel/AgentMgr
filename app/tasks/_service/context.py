@@ -158,7 +158,9 @@ def _task_dual_gate_order(session: Session, task: Task) -> str:
     try:
         policy_doc = parse_policy_document(
             policy_row.document,
-            allow_order_override=(policy_row.supersedes_id is not None),
+            allow_order_override=(
+                getattr(policy_row, "supersedes_id", None) is not None
+            ),
         )
     except PolicyError as exc:
         raise TaskError(
@@ -425,7 +427,9 @@ def _base_context(
             try:
                 policy_doc = parse_policy_document(
                     policy_row.document,
-                    allow_order_override=(policy_row.supersedes_id is not None),
+                    allow_order_override=(
+                        getattr(policy_row, "supersedes_id", None) is not None
+                    ),
                 )
             except PolicyError:
                 policy_doc = None

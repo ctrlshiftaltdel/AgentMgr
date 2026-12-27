@@ -151,7 +151,9 @@ def check_no_managed_downgrade(
         )
     policy = parse_policy_document(
         policy_row.document,
-        allow_order_override=(policy_row.supersedes_id is not None),
+        allow_order_override=(
+            getattr(policy_row, "supersedes_id", None) is not None
+        ),
     )
     rule = policy.rule_for(capability)
     rule_requires_managed = bool(

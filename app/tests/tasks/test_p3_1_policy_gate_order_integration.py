@@ -395,12 +395,18 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
     )
     assert rec is not None
     orig_doc = dict(rec.document)
+    orig_constraints = dict(rec.constraints)
     orig_hash = rec.decision_hash
+    tampered_constraints = dict(orig_constraints)
+    tampered_constraints["confirmation_ref"] = dict(old_conf)
+    tampered_constraints["approval_ref"] = dict(later_appr)
     tampered_doc = dict(orig_doc)
-    tampered_doc["confirmation_ref"] = dict(old_conf)
-    tampered_doc["approval_ref"] = dict(later_appr)
+    tampered_doc["constraints"] = tampered_constraints
+    tampered_hash = decision_document_hash(tampered_doc)
+    tampered_doc["decision_hash"] = tampered_hash
     rec.document = tampered_doc
-    rec.decision_hash = decision_document_hash(tampered_doc)
+    rec.constraints = tampered_constraints
+    rec.decision_hash = tampered_hash
     session.flush()
     with pytest.raises(GovernanceError) as issue_exc:
         issue_grant(
@@ -418,6 +424,7 @@ def test_anti_confusion_rejects_pre_approval_confirmation_in_pdp_and_grants(
     # Restore the valid decision, issue a valid grant, then tamper its
     # confirmation_ref back to pre-approval timestamp to verify _consume_grant.
     rec.document = orig_doc
+    rec.constraints = orig_constraints
     rec.decision_hash = orig_hash
     session.flush()
     grant = issue_grant(
@@ -1522,13 +1529,11 @@ def test_expired_reject_does_not_deny_and_gate_ops_fail_closed_on_retired_policy
         )
     assert h4_exc.value.reason_code == "confirmation_missing"
 
-    # M4: reissue_confirmation rejects approval_ref missing workflow_instance_id.
+    # M4: reissue_confirmation rejects task missing workflow_instance_id.
     t_m4, _ = _advance_v2_task_to_queued(
         session, world, v2_pol, key="idem_p3_1_m4_appr", now=ts, confirmation_ttl=30
     )
-    bad_appr = dict(t_m4.approval_ref or {})
-    bad_appr["workflow_instance_id"] = None
-    t_m4.approval_ref = bad_appr
+    t_m4.workflow_instance_id = None
     session.flush()
     with pytest.raises(ConfirmationError) as m4_exc:
         task_service.reissue_confirmation(
@@ -1603,6 +1608,7 @@ def test_claim_task_skips_expired_confirmation_without_starvation(
         key="idem_p3_1_m2_expired_head",
         now=ts,
         confirmation_ttl=30,
+        dispatch_mode="background",
     )
     t_fresh, _ = _advance_v2_task_to_queued(
         session,
@@ -1611,6 +1617,7 @@ def test_claim_task_skips_expired_confirmation_without_starvation(
         key="idem_p3_1_m2_fresh_tail",
         now=ts + timedelta(seconds=5),
         confirmation_ttl=600,
+        dispatch_mode="background",
     )
     monkeypatch.setattr(worker, "CLAIM_SCAN_LIMIT", 1)
     claimed = worker.claim_task(

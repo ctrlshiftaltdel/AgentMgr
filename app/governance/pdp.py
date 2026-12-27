@@ -1612,7 +1612,9 @@ def evaluate(
     try:
         policy = parse_policy_document(
             policy_row.document,
-            allow_order_override=(policy_row.supersedes_id is not None),
+            allow_order_override=(
+                getattr(policy_row, "supersedes_id", None) is not None
+            ),
         )
     except GovernanceError as exc:
         return deny([exc.reason_code], policy_row=policy_row)

@@ -1094,7 +1094,9 @@ def reissue_confirmation(
         if policy_row is not None:
             policy_doc = parse_policy_document(
                 policy_row.document,
-                allow_order_override=(policy_row.supersedes_id is not None),
+                allow_order_override=(
+                    getattr(policy_row, "supersedes_id", None) is not None
+                ),
             )
             cap = (task.requested_capabilities or [""])[0]
             rule = policy_doc.rule_for(cap)

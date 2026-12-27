@@ -422,7 +422,9 @@ def _active_policy(session: Session, *, company_id: int | None) -> PolicyDocumen
             return None
         return parse_policy_document(
             row.document,
-            allow_order_override=(row.supersedes_id is not None),
+            allow_order_override=(
+                getattr(row, "supersedes_id", None) is not None
+            ),
         )
     except GovernanceError:
         return None
