@@ -70,9 +70,9 @@ def complete_task(
     ``succeeded`` only after all criteria pass.  ``partial_success`` needs an
     explicitly policy-allowed subset **and** owner acceptance.
     """
-    timestamp = now or _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
+    timestamp = now or _utcnow()
     _require_task_authority(session, actor, task, operation="complete_task")
     _assert_execution_lease(
         session,
@@ -260,8 +260,8 @@ def fail_task(
     ``dispatched``/``running`` stop evidence is required.  From ``needs_human``
     a human declaration requires ``attempt >= 1`` (F39).
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
+    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,

@@ -2609,3 +2609,198 @@ def test_r4_m1_recover_expired_leases_rejects_unauthorized_or_disabled_before_mu
     by_id = {item.task_id: item for item in recovered}
     assert by_id[t_q.task_id].action == "released"
     assert by_id[t_run.task_id].action == "entered_unknown"
+
+
+# ---------------------------------------------------------------------------
+# 10. Round-5 adversarial review regression tests
+#     (H-1 recover_expired_leases binds TaskLease.task_id == task.task_id,
+#      H-2 post-lock clock sampling rejects writes when lock wait spans expiry,
+#      M-1 claim_task rejects disabled human/service actor before claiming)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_h1_recover_expired_leases_rejects_mismatched_candidate_task_and_lease_id(
+    session: Session, world: TaskWorld
+) -> None:
+    task_a = _submit_online_task(session, world, key="idem_p2_2_r5_h1_task_a")
+    task_b = _submit_online_task(session, world, key="idem_p2_2_r5_h1_task_b")
+    claim_a = worker.claim_specific_task(
+        session, task_id=task_a.task_id, worker_id="r5-h1-wa"
+    )
+    claim_b = worker.claim_specific_task(
+        session, task_id=task_b.task_id, worker_id="r5-h1-wb"
+    )
+    _expire_lease(session, claim_b.lease.id)
+    session.commit()
+
+    # Pass task B's expired lease_id paired with task A's task_id: must ignore.
+    recovered = worker.recover_expired_leases(
+        session,
+        actor=world.actors.owner,
+        candidates=[(claim_b.lease.id, task_a.task_id)],
+    )
+    session.commit()
+    assert recovered == []
+
+    session.refresh(claim_a.lease)
+    session.refresh(claim_b.lease)
+    session.refresh(task_a)
+    session.refresh(task_b)
+    assert claim_a.lease.released_at is None
+    assert claim_b.lease.released_at is None
+    assert task_a.state == "queued"
+    assert task_b.state == "queued"
+
+
+def test_r5_h2_lock_wait_across_lease_expiry_rejects_renew_and_result_write(
+    engine: Engine, session: Session, world: TaskWorld
+) -> None:
+    task = _submit_online_task(session, world, key="idem_p2_2_r5_h2_lock_wait")
+    claim = worker.claim_specific_task(
+        session, task_id=task.task_id, worker_id="r5-h2-w1"
+    )
+    tok = claim.lease.fencing_token
+    task_service.start_attempt(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="r5-h2-w1",
+        fencing_token=tok,
+        execution_ref="exec_r5_h2_lock_wait",
+    )
+    task_service.mark_running(
+        session,
+        task_id=task.task_id,
+        actor=world.actors.executor,
+        worker_id="r5-h2-w1",
+        fencing_token=tok,
+        evidence_ref="evidence:r5_h2_start",
+    )
+    session.commit()
+
+    def _run_lock_wait_race(operation: str) -> dict[str, object]:
+        # Set expiry ~120ms in the future so Thread 2 enters BEFORE expiry,
+        # blocks on Task FOR UPDATE, and wakes up AFTER expiry (~260ms).
+        with Session(engine) as s_setup:
+            lease_row = s_setup.get(TaskLease, claim.lease.id)
+            assert lease_row is not None
+            lease_row.lease_expires_at = utcnow() + timedelta(milliseconds=120)
+            s_setup.commit()
+
+        lock_held = threading.Event()
+        outcome: dict[str, object] = {}
+        errors: list[BaseException] = []
+
+        def _holder() -> None:
+            try:
+                with Session(engine) as s1:
+                    s1.scalar(
+                        select(Task)
+                        .where(Task.task_id == task.task_id)
+                        .with_for_update()
+                    )
+                    lock_held.set()
+                    threading.Event().wait(0.26)
+                    s1.commit()
+            except BaseException as exc:  # noqa: BLE001
+                lock_held.set()
+                errors.append(exc)
+
+        def _waiter() -> None:
+            try:
+                assert lock_held.wait(timeout=5)
+                with Session(engine) as s2:
+                    try:
+                        if operation == "renew_lease":
+                            worker.renew_lease(
+                                s2,
+                                task_id=task.task_id,
+                                worker_id="r5-h2-w1",
+                                fencing_token=tok,
+                                now=None,
+                            )
+                        else:
+                            actor2 = resolve_employee_principal(
+                                s2, employee_id=world.org.employee.id
+                            )
+                            task_service.record_attempt_result(
+                                s2,
+                                task_id=task.task_id,
+                                actor=actor2,
+                                outcome="completed",
+                                worker_id="r5-h2-w1",
+                                fencing_token=tok,
+                                result_ref="result_r5_h2_late",
+                                evidence_refs=(EVIDENCE_REF,),
+                                now=None,
+                            )
+                        s2.commit()
+                        outcome["status"] = "allowed"
+                    except TaskError as exc:
+                        s2.rollback()
+                        outcome["status"] = "rejected"
+                        outcome["reason_code"] = exc.reason_code
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_holder)
+        t2 = threading.Thread(target=_waiter)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert not errors, f"unexpected lock-wait race errors: {errors!r}"
+        return outcome
+
+    renew_res = _run_lock_wait_race("renew_lease")
+    assert renew_res == {"status": "rejected", "reason_code": "task_lease_expired"}
+
+    result_res = _run_lock_wait_race("record_attempt_result")
+    assert result_res == {"status": "rejected", "reason_code": "task_lease_expired"}
+
+    session.refresh(task)
+    assert task.state == "running"
+
+
+def test_r5_m1_claim_task_rejects_disabled_actor_before_leasing(
+    session: Session, world: TaskWorld
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from app.governance.principal import resolve_service_principal
+    from app.tests.governance.helpers import make_service_identity
+
+    bg_task = submit_read(
+        session,
+        world,
+        key="idem_p2_2_r5_m1_bg",
+        execution_mode="advisory",
+        priority="high",
+        goal=goal(summary="Background task guarded against disabled actor"),
+    )
+    svc_id = make_service_identity(session, owner=world.org.admin)
+    svc_actor = resolve_service_principal(session, svc_id.id)
+    session.commit()
+
+    disabled_human = dc_replace(world.actors.executor, account_status="disabled")
+    with pytest.raises(TaskError) as exc:
+        worker.claim_task(
+            session, worker_id="disabled-human-w1", actor=disabled_human
+        )
+    assert exc.value.reason_code == "principal_disabled"
+
+    disabled_svc = dc_replace(svc_actor, account_status="disabled")
+    with pytest.raises(TaskError) as exc:
+        worker.claim_task(
+            session, worker_id="disabled-svc-w1", actor=disabled_svc
+        )
+    assert exc.value.reason_code == "principal_disabled"
+
+    leases = list(
+        session.scalars(
+            select(TaskLease).where(TaskLease.task_id == bg_task.task_id)
+        )
+    )
+    assert leases == []
+    session.refresh(bg_task)
+    assert bg_task.state == "queued"

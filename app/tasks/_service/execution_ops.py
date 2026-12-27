@@ -75,7 +75,6 @@ def acquire_recovery_lease(
     :func:`app.tasks.worker.claim_task` (fair ordering, owner refresh), never
     through a recovery lease.
     """
-    timestamp = _to_utc(now) if now is not None else _utcnow()
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(
@@ -108,6 +107,7 @@ def acquire_recovery_lease(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     if current is not None:
         if _to_utc(current.lease_expires_at) > timestamp:  # type: ignore[operator]
             raise TaskError(
@@ -365,9 +365,9 @@ def mark_running(
     ``boundary`` is an optional pass-through into the task event payload and
     audit details (ADR-011 §3.4 item 3/4); omitting it keeps the previous shape.
     """
-    timestamp = now or _utcnow()
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
+    timestamp = now or _utcnow()
     _require_execution_producer(session, actor, task, operation="mark_running")
     _assert_execution_lease(
         session,
@@ -429,9 +429,9 @@ def record_attempt_result(
     ``boundary`` is an optional pass-through into the task event payload and
     audit details (ADR-011 §3.4 item 3/4); omitting it keeps the previous shape.
     """
-    timestamp = now or _utcnow()
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
+    timestamp = now or _utcnow()
     _require_execution_producer(session, actor, task, operation="record_attempt_result")
     _assert_execution_lease(
         session,
@@ -611,8 +611,8 @@ def record_dispatch_failure(
     ``needs_human`` (T26) instead of rewriting the task or revoking its grant
     without a way forward; ``unsupported`` is T69 in both cases.
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
+    timestamp = now or _utcnow()
     _require_execution_producer(
         session, actor, task, operation="record_dispatch_failure"
     )
@@ -857,8 +857,8 @@ def confirm_stop(
     ``stop_confirmed``/``side_effects_reconciled``, revoking a grant or closing
     an attempt.
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
+    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,

@@ -81,8 +81,8 @@ def escalate_task(
     The origin is recorded exactly as the source state so T59 can later require
     a running/dispatched/cancel_requested origin and T60 a verifying origin.
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
+    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
@@ -441,8 +441,8 @@ def dispatch_deadline_exceeded(
       lease, so the bound execution producer (or service/runtime) must supply
       explicit ``no_side_effects_evidence``.
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
+    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
@@ -532,8 +532,8 @@ def evidence_unavailable(
     now: datetime | None = None,
 ) -> Task:
     """T46: the evidence source is unavailable while verifying -> unknown."""
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
+    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,

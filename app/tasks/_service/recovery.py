@@ -488,8 +488,8 @@ def reconcile_task(
     * ``unresolved`` (T57) / ``running`` (T72) / ``completed`` (T73) go to
       ``needs_human`` -- a revoked grant never resumes running/verifying.
     """
-    timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
+    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,

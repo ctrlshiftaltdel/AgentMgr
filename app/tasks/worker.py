@@ -193,6 +193,15 @@ def claim_task(
             context={"field": "worker_id"},
         )
     if actor is not None:
+        if not actor.is_active:
+            raise TaskError(
+                "principal_disabled",
+                "inactive actor cannot claim tasks",
+                context={
+                    "actor": actor.principal_id,
+                    "account_status": actor.account_status,
+                },
+            )
         if actor.company_id is None:
             raise TaskError(
                 "task_unauthorized_actor",
@@ -581,6 +590,7 @@ def claim_specific_task(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     if current is not None and _to_utc(current.lease_expires_at) > timestamp:
         raise TaskError(
             "task_lease_active",
@@ -693,7 +703,6 @@ def renew_lease(
     _validate_lease_holder_args(
         task_id=task_id, worker_id=worker_id, fencing_token=fencing_token
     )
-    timestamp = _to_utc(now) if now is not None else _utcnow()
     # Always lock Task before TaskLease (global lock DAG: Task -> TaskLease).
     task = session.scalar(
         select(Task)
@@ -724,6 +733,7 @@ def renew_lease(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     if lease is None:
         highest = session.scalar(
             select(func.max(TaskLease.fencing_token)).where(
@@ -777,7 +787,6 @@ def release_lease(
     _validate_lease_holder_args(
         task_id=task_id, worker_id=worker_id, fencing_token=fencing_token
     )
-    timestamp = _to_utc(now) if now is not None else _utcnow()
     # Always lock Task before TaskLease (global lock DAG: Task -> TaskLease).
     task = session.scalar(
         select(Task)
@@ -799,6 +808,7 @@ def release_lease(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     if lease is None:
         latest = session.scalar(
             select(TaskLease)
@@ -880,7 +890,7 @@ def recover_expired_leases(
     a cached, no-network checker; otherwise the adapter call blocks external
     writers for its duration.
     """
-    timestamp = _to_utc(now) if now is not None else _utcnow()
+    scan_timestamp = _to_utc(now) if now is not None else _utcnow()
     # I1: take the same lock order as ``claim_task`` / ``acquire_recovery_lease``
     # -- task first, then lease.  The candidate list is read without a lock and
     # every row is re-checked under the task lock, so a worker claiming or a
@@ -893,7 +903,7 @@ def recover_expired_leases(
             .join(Task, Task.task_id == TaskLease.task_id)
             .where(
                 TaskLease.released_at.is_(None),
-                TaskLease.lease_expires_at <= timestamp,
+                TaskLease.lease_expires_at <= scan_timestamp,
             )
             .order_by(TaskLease.id)
             .limit(limit)
@@ -995,10 +1005,14 @@ def recover_expired_leases(
             continue
         lease = session.scalar(
             select(TaskLease)
-            .where(TaskLease.id == lease_id)
+            .where(
+                TaskLease.id == lease_id,
+                TaskLease.task_id == task.task_id,
+            )
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+        timestamp = _to_utc(now) if now is not None else _utcnow()
         if (
             lease is None
             or lease.released_at is not None
