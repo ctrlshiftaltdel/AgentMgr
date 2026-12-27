@@ -850,6 +850,19 @@ def _close_attempt(
 ) -> None:
     if attempt is None:
         return
+    if (
+        call_id is not None
+        and attempt.call_id is not None
+        and attempt.call_id != call_id
+    ):
+        raise TaskError(
+            "task_reconcile_evidence_missing",
+            "attempt call_id does not match the recorded execution call_id",
+            context={
+                "expected_call_id": attempt.call_id,
+                "provided_call_id": call_id,
+            },
+        )
     if attempt.ended_at is not None:
         # A closed attempt is immutable.  The only refinement allowed is the
         # terminal verification outcome of an already-ended ``verifying``

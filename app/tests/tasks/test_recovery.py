@@ -50,6 +50,7 @@ def _failed_attempt(session: Session, world: TaskWorld, **submit_overrides):
         evidence_refs=["evidence:execution_failed_0001"],
         stop_confirmed=True,
         side_effects_reconciled=True,
+        side_effect_conclusion="NONE",
         error_code="runtime_error",
     )
     session.commit()
@@ -84,6 +85,7 @@ def test_not_found_requeues_only_with_a_fresh_decision_and_grant(
         actor=world.actors.executor,
         outcome="not_found",
         no_side_effect_evidence=True,
+        query_window_closed=True,
         evidence_refs=["evidence:not_found_0001"],
     )
     session.commit()

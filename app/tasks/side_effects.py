@@ -103,6 +103,7 @@ def derive_trusted_evidence_source(
     *,
     prefix: str = "reconciler",
     explicit_source: str | None = None,
+    allow_custom_source: bool = False,
 ) -> str:
     """Validate an explicit trusted source or derive one from the verified actor."""
     if explicit_source is not None:
@@ -112,7 +113,22 @@ def derive_trusted_evidence_source(
                 "side_effect_evidence_source must identify a trusted evidence producer",
                 context={"field": "evidence_source"},
             )
-        return explicit_source.strip()
+        cleaned = explicit_source.strip()
+        if (
+            actor.principal_type not in {"service", "runtime"}
+            and not allow_custom_source
+        ):
+            allowed = {
+                f"{prefix}:{actor.principal_id}",
+                f"human_reconciler:{actor.principal_id}",
+            }
+            if cleaned not in allowed:
+                raise TaskError(
+                    "task_reconcile_evidence_missing",
+                    "non-service actor cannot supply an arbitrary evidence_source",
+                    context={"field": "evidence_source"},
+                )
+        return cleaned
     candidate = f"{prefix}:{actor.principal_id}"
     if not is_trusted_evidence_source(candidate):
         raise TaskError(
@@ -149,63 +165,40 @@ def validate_side_effect_evidence_refs(
 def resolve_attempt_side_effect_conclusion(
     *,
     explicit_conclusion: str | None,
-    legacy_no_side_effects: bool = False,
-    legacy_reconciled: bool = False,
     stop_confirmed: bool = False,
     has_valid_evidence: bool = False,
-    allow_legacy_reconciled_as_none: bool = False,
 ) -> str:
     """Resolve the persisted tri-state conclusion with fail-closed validation.
 
-    ``PRESENT`` and ``NONE`` both require valid evidence references; ``NONE``
-    additionally requires confirmed stop.  Stop-only reconciliation (no
-    explicit conclusion and no no-side-effect proof) resolves to ``UNKNOWN``.
+    ``PRESENT`` and ``NONE`` both require an explicit conclusion and valid
+    evidence references; ``NONE`` additionally requires confirmed stop.
+    Legacy booleans never promote an omitted conclusion to ``NONE``.
     """
-    if explicit_conclusion is not None:
-        normalized = normalize_side_effect_conclusion(explicit_conclusion)
-        if normalized == SIDE_EFFECT_NONE:
-            if not stop_confirmed:
-                raise TaskError(
-                    "stop_not_confirmed",
-                    "NONE side-effect conclusion requires confirmed stop",
-                    context={"side_effect_conclusion": SIDE_EFFECT_NONE},
-                )
-            if not has_valid_evidence:
-                raise TaskError(
-                    "evidence_missing",
-                    "NONE side-effect conclusion requires valid evidence references",
-                    context={"side_effect_conclusion": SIDE_EFFECT_NONE},
-                )
-            return SIDE_EFFECT_NONE
-        if normalized == SIDE_EFFECT_PRESENT:
-            if not has_valid_evidence:
-                raise TaskError(
-                    "evidence_missing",
-                    "PRESENT side-effect conclusion requires valid evidence references",
-                    context={"side_effect_conclusion": SIDE_EFFECT_PRESENT},
-                )
-            return SIDE_EFFECT_PRESENT
+    if explicit_conclusion is None:
         return SIDE_EFFECT_UNKNOWN
-
-    if legacy_no_side_effects:
+    normalized = normalize_side_effect_conclusion(explicit_conclusion)
+    if normalized == SIDE_EFFECT_NONE:
         if not stop_confirmed:
             raise TaskError(
                 "stop_not_confirmed",
-                "no-side-effect proof requires confirmed stop",
+                "NONE side-effect conclusion requires confirmed stop",
                 context={"side_effect_conclusion": SIDE_EFFECT_NONE},
             )
         if not has_valid_evidence:
             raise TaskError(
                 "evidence_missing",
-                "no-side-effect proof requires valid evidence references",
+                "NONE side-effect conclusion requires valid evidence references",
                 context={"side_effect_conclusion": SIDE_EFFECT_NONE},
             )
         return SIDE_EFFECT_NONE
-
-    if allow_legacy_reconciled_as_none and legacy_reconciled:
-        if stop_confirmed and has_valid_evidence:
-            return SIDE_EFFECT_NONE
-
+    if normalized == SIDE_EFFECT_PRESENT:
+        if not has_valid_evidence:
+            raise TaskError(
+                "evidence_missing",
+                "PRESENT side-effect conclusion requires valid evidence references",
+                context={"side_effect_conclusion": SIDE_EFFECT_PRESENT},
+            )
+        return SIDE_EFFECT_PRESENT
     return SIDE_EFFECT_UNKNOWN
 
 
@@ -230,6 +223,7 @@ def evaluate_current_attempt_no_side_effects(
     result_doc: Mapping[str, Any] | None = None,
     expected_operation_key: str | None = None,
     expected_operation_fingerprint: str | None = None,
+    expected_call_id: str | None = None,
 ) -> tuple[bool, str, str | None]:
     """Derive ``(no_side_effects_proven, effective_conclusion, failure_reason)``.
 
@@ -240,8 +234,9 @@ def evaluate_current_attempt_no_side_effects(
     4. ``attempt_row.side_effect_evidence_source`` is a trusted source;
     5. ``attempt_row.side_effect_evidence_refs`` is non-empty and valid;
     6. ``result_doc`` does not conflict with ``NONE``;
-    7. If bound to a business operation, ``side_effect_operation_key`` and
-       ``side_effect_operation_fingerprint`` match (when expected or recorded).
+    7. If bound to a call or business operation, ``call_id``,
+       ``side_effect_operation_key``, and ``side_effect_operation_fingerprint``
+       strictly match (missing recorded bindings fail closed).
 
     All missing, stale, untrusted, invalid, or conflicting cases fail closed to
     ``UNKNOWN`` (or ``PRESENT`` when explicitly recorded as ``PRESENT``).
@@ -295,16 +290,18 @@ def evaluate_current_attempt_no_side_effects(
         if result_doc.get("reconcile_outcome") == "completed":
             return False, SIDE_EFFECT_UNKNOWN, "conflicting_reconcile_outcome"
 
+    recorded_call_id = getattr(attempt_row, "call_id", None)
+    if expected_call_id is not None and recorded_call_id != expected_call_id:
+        return False, SIDE_EFFECT_UNKNOWN, "call_id_mismatch"
+
     recorded_op_key = getattr(attempt_row, "side_effect_operation_key", None)
     recorded_op_fp = getattr(attempt_row, "side_effect_operation_fingerprint", None)
-    if expected_operation_key is not None:
-        if recorded_op_key is not None and recorded_op_key != expected_operation_key:
-            return False, SIDE_EFFECT_UNKNOWN, "operation_key_mismatch"
-    if expected_operation_fingerprint is not None:
-        if (
-            recorded_op_fp is not None
-            and recorded_op_fp != expected_operation_fingerprint
-        ):
-            return False, SIDE_EFFECT_UNKNOWN, "operation_fingerprint_mismatch"
+    if expected_operation_key is not None and recorded_op_key != expected_operation_key:
+        return False, SIDE_EFFECT_UNKNOWN, "operation_key_mismatch"
+    if (
+        expected_operation_fingerprint is not None
+        and recorded_op_fp != expected_operation_fingerprint
+    ):
+        return False, SIDE_EFFECT_UNKNOWN, "operation_fingerprint_mismatch"
 
     return True, SIDE_EFFECT_NONE, None

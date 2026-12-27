@@ -775,8 +775,10 @@ def test_consumed_confirmation_forbids_auto_requeue_and_supports_replacement_tas
     assert old_task.state == "cancelled"
     assert new_task.task_id != old_task.task_id
     assert new_task.state == "awaiting_confirmation"
-    assert (new_task.goal or {}).get("operation_key") == op.operation_key
-    assert (new_task.goal or {}).get("operation_fingerprint") == op.operation_fingerprint
+    op_meta = (new_task.goal or {}).get("operation") or {}
+    assert op_meta.get("operation_key") == op.operation_key
+    assert op_meta.get("operation_fingerprint") == op.operation_fingerprint
+    assert new_task.retry_budget_remaining == old_task.retry_budget_remaining
 
     dep = session.scalar(
         select(TaskDependency).where(
@@ -907,7 +909,7 @@ def test_path_isolation_t71_query_window_and_attempt_ge_1_forbidden(
     )
     session.commit()
     assert any(
-        item.task_id == task0.task_id and item.action == "rolled_back"
+        item.task_id == task0.task_id and item.action == "attempt_rolled_back"
         for item in rolled
     )
     session.refresh(task0)
@@ -1101,17 +1103,23 @@ def test_e2e_duplicate_online_request_background_scan_and_lost_executor_late_wri
         fencing_token=1,
         evidence_ref="evidence:e2e_start_1",
     )
-    external_sends = 0
-    task_service.recheck_execution(
-        session,
-        task_id=t1.task_id,
-        actor=world.actors.executor,
-        capability=READ_CAPABILITY,
-        call_id="call_e2e_1",
-        worker_id="online-exec-1",
-        fencing_token=1,
+    recorded_sends: list[str] = []
+
+    def _dispatch_external_call(*, call_id: str, worker_id: str, fencing_token: int) -> None:
+        task_service.recheck_execution(
+            session,
+            task_id=t1.task_id,
+            actor=world.actors.executor,
+            capability=READ_CAPABILITY,
+            call_id=call_id,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+        )
+        recorded_sends.append(call_id)
+
+    _dispatch_external_call(
+        call_id="call_e2e_1", worker_id="online-exec-1", fencing_token=1
     )
-    external_sends += 1
     session.commit()
 
     # Original executor disconnects; lease expires.
@@ -1140,17 +1148,12 @@ def test_e2e_duplicate_online_request_background_scan_and_lost_executor_late_wri
             session, task_id=t1.task_id, worker_id="online-exec-2"
         )
     with pytest.raises(TaskError):
-        task_service.recheck_execution(
-            session,
-            task_id=t1.task_id,
-            actor=world.actors.executor,
-            capability=READ_CAPABILITY,
+        _dispatch_external_call(
             call_id="call_e2e_second_send",
             worker_id="online-exec-1",
             fencing_token=1,
         )
-        external_sends += 1
-    assert external_sends == 1
+    assert recorded_sends == ["call_e2e_1"]
 
     # Reconciler acquires recovery lease (token 3).
     rec_lease = task_service.acquire_recovery_lease(
@@ -1185,7 +1188,7 @@ def test_e2e_duplicate_online_request_background_scan_and_lost_executor_late_wri
 
     session.refresh(rec_lease)
     assert rec_lease.released_at is None
-    assert external_sends == 1
+    assert recorded_sends == ["call_e2e_1"]
 
     # Recovery lease holder (token 3) writes T55 NONE and releases cleanly.
     task_service.reconcile_task(
@@ -1356,3 +1359,199 @@ def test_0022_upgrade_downgrade_upgrade_round_trip_and_constraints(
     finally:
         reset_task_state(engine)
         command.upgrade(config, "head")
+
+
+# ---------------------------------------------------------------------------
+# 7. Round-1 adversarial review regression tests (B1-B4, H1-H5, M1-M4, L1)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_b1_b4_legacy_booleans_never_promote_to_none_and_t73_blocks_t61_at_attempt_zero(
+    session: Session, world: TaskWorld
+) -> None:
+    # B1: record_attempt_result(side_effects_reconciled=True) without explicit NONE stays UNKNOWN.
+    t_fail = submit_read(session, world, key="idem_p2_3_r1_b1_legacy")
+    session.commit()
+    claim_f = worker.claim_task(
+        session, worker_id="r1-b1-w1", actor=world.actors.executor
+    )
+    assert claim_f is not None
+    task_service.start_attempt(
+        session,
+        task_id=t_fail.task_id,
+        actor=world.actors.executor,
+        worker_id="r1-b1-w1",
+        fencing_token=claim_f.lease.fencing_token,
+        execution_ref="exec_r1_b1_1",
+    )
+    task_service.mark_running(
+        session,
+        task_id=t_fail.task_id,
+        actor=world.actors.executor,
+        worker_id="r1-b1-w1",
+        fencing_token=claim_f.lease.fencing_token,
+        evidence_ref="evidence:r1_b1_start",
+    )
+    task_service.record_attempt_result(
+        session,
+        task_id=t_fail.task_id,
+        actor=world.actors.executor,
+        outcome="failed",
+        evidence_refs=("evidence:r1_b1_fail",),
+        stop_confirmed=True,
+        side_effects_reconciled=True,
+        worker_id="r1-b1-w1",
+        fencing_token=claim_f.lease.fencing_token,
+    )
+    session.commit()
+    att = session.scalar(
+        select(TaskAttempt).where(
+            TaskAttempt.task_id == t_fail.task_id, TaskAttempt.attempt_number == 1
+        )
+    )
+    assert att is not None and att.side_effect_conclusion == SIDE_EFFECT_UNKNOWN
+    retried = task_service.retry_task(
+        session, task_id=t_fail.task_id, actor=world.actors.owner
+    )
+    session.commit()
+    assert retried.state == "needs_human"
+
+    # B4: T73 on attempt == 0 blocks T61 redispatch even with side_effect_conclusion=NONE.
+    t_t73 = submit_read(session, world, key="idem_p2_3_r1_b4_t73_att0")
+    session.commit()
+    task_service.record_dispatch_failure(
+        session,
+        task_id=t_t73.task_id,
+        actor=world.actors.executor,
+        outcome="timeout",
+        reason="submit_timeout",
+    )
+    task_service.reconcile_task(
+        session,
+        task_id=t_t73.task_id,
+        actor=world.actors.owner,
+        outcome="completed",
+        evidence_refs=("evidence:r1_b4_external_ok",),
+    )
+    session.commit()
+    assert t_t73.state == "needs_human"
+    assert t_t73.attempt == 0
+    with pytest.raises(TaskError) as exc:
+        task_service.takeover_task(
+            session,
+            task_id=t_t73.task_id,
+            actor=world.actors.owner,
+            action="redispatch",
+            evidence_refs=("evidence:r1_b4_try_t61",),
+            side_effect_conclusion=SIDE_EFFECT_NONE,
+        )
+    assert exc.value.reason_code == "task_unsafe_retry_forbidden"
+
+
+def test_r1_h1_h2_m1_advisory_none_requires_lease_t71_requires_closed_window_and_override_guarded(
+    session: Session, world: TaskWorld
+) -> None:
+    # H1: T55 NONE on advisory task without recovery lease fails closed.
+    t_adv = submit_read(session, world, key="idem_p2_3_r1_h1_adv", retry_safe=False)
+    session.commit()
+    c_adv = worker.claim_task(
+        session, worker_id="r1-h1-w1", actor=world.actors.executor
+    )
+    assert c_adv is not None
+    task_service.start_attempt(
+        session,
+        task_id=t_adv.task_id,
+        actor=world.actors.executor,
+        worker_id="r1-h1-w1",
+        fencing_token=c_adv.lease.fencing_token,
+        execution_ref="exec_r1_h1_1",
+    )
+    task_service.mark_running(
+        session,
+        task_id=t_adv.task_id,
+        actor=world.actors.executor,
+        worker_id="r1-h1-w1",
+        fencing_token=c_adv.lease.fencing_token,
+        evidence_ref="evidence:r1_h1_start",
+    )
+    task_service.record_attempt_result(
+        session,
+        task_id=t_adv.task_id,
+        actor=world.actors.executor,
+        outcome="lost",
+        evidence_refs=("evidence:r1_h1_lost",),
+        worker_id="r1-h1-w1",
+        fencing_token=c_adv.lease.fencing_token,
+    )
+    _expire_lease(session, c_adv.lease.id)
+    session.commit()
+
+    with pytest.raises(TaskError) as no_lease_exc:
+        task_service.reconcile_task(
+            session,
+            task_id=t_adv.task_id,
+            actor=world.actors.owner,
+            outcome="failed",
+            evidence_refs=("evidence:r1_h1_stop",),
+            stop_confirmed=True,
+            side_effect_conclusion=SIDE_EFFECT_NONE,
+            side_effect_evidence_refs=("evidence:r1_h1_none",),
+        )
+    assert no_lease_exc.value.reason_code == "task_lease_not_held"
+
+    # With recovery lease it succeeds.
+    _reconcile_with_recovery_lease(
+        session,
+        world,
+        t_adv,
+        outcome="failed",
+        evidence_refs=("evidence:r1_h1_stop",),
+        stop_confirmed=True,
+        side_effect_conclusion=SIDE_EFFECT_NONE,
+        side_effect_evidence_refs=("evidence:r1_h1_none",),
+        attempt_number=1,
+    )
+    session.commit()
+
+    # M1: non-owner executor cannot override retry_safe=False via action_safely_retryable=True.
+    with pytest.raises(TaskError) as override_exc:
+        task_service.retry_task(
+            session,
+            task_id=t_adv.task_id,
+            actor=world.actors.executor,
+            action_safely_retryable=True,
+        )
+    assert override_exc.value.reason_code == "task_unauthorized_actor"
+
+    # H2: T71 rejects omitted query_window_closed (None) and empty evidence_refs.
+    t_q = submit_read(session, world, key="idem_p2_3_r1_h2_t71")
+    session.commit()
+    task_service.record_dispatch_failure(
+        session,
+        task_id=t_q.task_id,
+        actor=world.actors.executor,
+        outcome="timeout",
+        reason="submit_timeout",
+    )
+    session.commit()
+    with pytest.raises(TaskError) as omitted_win:
+        task_service.reconcile_task(
+            session,
+            task_id=t_q.task_id,
+            actor=world.actors.executor,
+            outcome="not_found",
+            no_side_effect_evidence=True,
+            evidence_refs=("evidence:r1_h2_not_found",),
+        )
+    assert omitted_win.value.reason_code == "task_reconcile_evidence_missing"
+    with pytest.raises(TaskError) as empty_refs:
+        task_service.reconcile_task(
+            session,
+            task_id=t_q.task_id,
+            actor=world.actors.executor,
+            outcome="not_found",
+            no_side_effect_evidence=True,
+            query_window_closed=True,
+            evidence_refs=(),
+        )
+    assert empty_refs.value.reason_code == "evidence_missing"

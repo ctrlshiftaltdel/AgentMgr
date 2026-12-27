@@ -116,6 +116,26 @@ def _linked_business_operation(session: Session, task: Task) -> Any | None:
         select(BusinessOperation).where(BusinessOperation.id == op_id)
     )
 
+
+def _goal_operation_binding(
+    task: Task, linked_op: Any | None = None
+) -> tuple[str | None, str | None]:
+    """Return ``(operation_key, operation_fingerprint)`` from linked op or goal."""
+    if linked_op is not None:
+        return linked_op.operation_key, linked_op.operation_fingerprint
+    goal_doc = task.goal if isinstance(task.goal, Mapping) else {}
+    nested = goal_doc.get("operation")
+    nested_map = nested if isinstance(nested, Mapping) else {}
+    raw_key = nested_map.get("operation_key") or goal_doc.get("operation_key")
+    raw_fp = (
+        nested_map.get("operation_fingerprint")
+        or goal_doc.get("operation_fingerprint")
+    )
+    return (
+        str(raw_key) if isinstance(raw_key, str) and raw_key else None,
+        str(raw_fp) if isinstance(raw_fp, str) and raw_fp else None,
+    )
+
 def _confirmation_document(row: TaskConfirmation) -> dict[str, Any]:
     document: dict[str, Any] = {
         "confirmation_id": row.confirmation_id,
@@ -317,24 +337,11 @@ def _base_context(
     )
     result_doc = dict(task.result or {})
     linked_op = _linked_business_operation(session, task)
-    goal_doc = task.goal if isinstance(task.goal, Mapping) else {}
-    expected_op_key = (
-        linked_op.operation_key
-        if linked_op is not None
-        else (
-            str(goal_doc["operation_key"])
-            if isinstance(goal_doc.get("operation_key"), str)
-            else None
-        )
-    )
-    expected_op_fp = (
-        linked_op.operation_fingerprint
-        if linked_op is not None
-        else (
-            str(goal_doc["operation_fingerprint"])
-            if isinstance(goal_doc.get("operation_fingerprint"), str)
-            else None
-        )
+    expected_op_key, expected_op_fp = _goal_operation_binding(task, linked_op)
+    expected_call_id = (
+        confirmation_row.consumed_by_call_id
+        if confirmation_row is not None and confirmation_row.consumed_by_call_id
+        else None
     )
     # P2-3: ``no_side_effects`` for attempt >= 1 is derived exclusively from
     # the current attempt's persisted tri-state conclusion (``NONE``) with a
@@ -353,6 +360,7 @@ def _base_context(
                 result_doc=result_doc,
                 expected_operation_key=expected_op_key,
                 expected_operation_fingerprint=expected_op_fp,
+                expected_call_id=expected_call_id,
             )
         )
         derived_reconciled = effective_conclusion in {

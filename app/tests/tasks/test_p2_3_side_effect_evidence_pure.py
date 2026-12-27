@@ -51,6 +51,7 @@ def _actor(principal_id: str = "emp:101") -> GovernancePrincipal:
 def _attempt(**overrides) -> SimpleNamespace:
     base = {
         "attempt_number": 1,
+        "call_id": "call_001",
         "ended_at": datetime.now(UTC),
         "stop_confirmed": True,
         "side_effect_conclusion": SIDE_EFFECT_NONE,
@@ -101,12 +102,34 @@ def test_trusted_evidence_source_validation() -> None:
 
     actor = _actor("emp:42")
     assert derive_trusted_evidence_source(actor) == "reconciler:emp:42"
+    # Non-privileged human actor cannot spoof another actor or arbitrary prefix.
     assert (
+        derive_trusted_evidence_source(actor, explicit_source="human_reconciler:emp:42")
+        == "human_reconciler:emp:42"
+    )
+    with pytest.raises(TaskError) as spoof_exc:
         derive_trusted_evidence_source(actor, explicit_source="provider_audit:erp")
+    assert spoof_exc.value.reason_code == "task_reconcile_evidence_missing"
+    with pytest.raises(TaskError) as other_actor_exc:
+        derive_trusted_evidence_source(actor, explicit_source="reconciler:emp:999")
+    assert other_actor_exc.value.reason_code == "task_reconcile_evidence_missing"
+    # Service / system_recovery principal may specify trusted custom source.
+    svc_actor = GovernancePrincipal(
+        principal_id="svc:recovery",
+        principal_type="service",
+        account_status="active",
+        company_id=1,
+        employee_id=None,
+        service_identity_id=None,
+        role_ids=(),
+        identity_assurance="verified",
+    )
+    assert (
+        derive_trusted_evidence_source(svc_actor, explicit_source="provider_audit:erp")
         == "provider_audit:erp"
     )
     with pytest.raises(TaskError) as exc:
-        derive_trusted_evidence_source(actor, explicit_source="caller:spoofed")
+        derive_trusted_evidence_source(svc_actor, explicit_source="caller:spoofed")
     assert exc.value.reason_code == "task_reconcile_evidence_missing"
 
 
@@ -132,12 +155,10 @@ def test_validate_side_effect_evidence_refs() -> None:
 
 
 def test_resolve_attempt_side_effect_conclusion_fail_closed() -> None:
-    # Stop-only evidence without NONE proof resolves to UNKNOWN.
+    # Stop-only evidence without explicit NONE resolves to UNKNOWN.
     assert (
         resolve_attempt_side_effect_conclusion(
             explicit_conclusion=None,
-            legacy_no_side_effects=False,
-            legacy_reconciled=False,
             stop_confirmed=True,
             has_valid_evidence=True,
         )
@@ -173,11 +194,8 @@ def test_resolve_attempt_side_effect_conclusion_fail_closed() -> None:
     assert (
         resolve_attempt_side_effect_conclusion(
             explicit_conclusion=SIDE_EFFECT_PRESENT,
-            legacy_no_side_effects=True,
-            legacy_reconciled=True,
             stop_confirmed=True,
             has_valid_evidence=True,
-            allow_legacy_reconciled_as_none=True,
         )
         == SIDE_EFFECT_PRESENT
     )
@@ -262,7 +280,7 @@ def test_evaluate_current_attempt_no_side_effects_contract() -> None:
         result_doc={"reconcile_outcome": "completed"},
     ) == (False, SIDE_EFFECT_UNKNOWN, "conflicting_reconcile_outcome")
 
-    # Business operation key / digest mismatch -> False / UNKNOWN.
+    # Business operation key / digest / call_id mismatch or missing -> False / UNKNOWN.
     assert evaluate_current_attempt_no_side_effects(
         task_attempt_number=1,
         attempt_row=_attempt(side_effect_operation_key="other_op"),
@@ -270,9 +288,29 @@ def test_evaluate_current_attempt_no_side_effects_contract() -> None:
     ) == (False, SIDE_EFFECT_UNKNOWN, "operation_key_mismatch")
     assert evaluate_current_attempt_no_side_effects(
         task_attempt_number=1,
+        attempt_row=_attempt(side_effect_operation_key=None),
+        expected_operation_key="op_key_1",
+    ) == (False, SIDE_EFFECT_UNKNOWN, "operation_key_mismatch")
+    assert evaluate_current_attempt_no_side_effects(
+        task_attempt_number=1,
         attempt_row=_attempt(side_effect_operation_fingerprint="other_fp"),
         expected_operation_fingerprint="fp_hash_1",
     ) == (False, SIDE_EFFECT_UNKNOWN, "operation_fingerprint_mismatch")
+    assert evaluate_current_attempt_no_side_effects(
+        task_attempt_number=1,
+        attempt_row=_attempt(side_effect_operation_fingerprint=None),
+        expected_operation_fingerprint="fp_hash_1",
+    ) == (False, SIDE_EFFECT_UNKNOWN, "operation_fingerprint_mismatch")
+    assert evaluate_current_attempt_no_side_effects(
+        task_attempt_number=1,
+        attempt_row=_attempt(call_id="call_other"),
+        expected_call_id="call_001",
+    ) == (False, SIDE_EFFECT_UNKNOWN, "call_id_mismatch")
+    assert evaluate_current_attempt_no_side_effects(
+        task_attempt_number=1,
+        attempt_row=_attempt(call_id=None),
+        expected_call_id="call_001",
+    ) == (False, SIDE_EFFECT_UNKNOWN, "call_id_mismatch")
 
 
 def test_0022_migration_is_self_contained() -> None:
@@ -311,3 +349,15 @@ def test_0022_migration_is_self_contained() -> None:
     assert rev_val == "0022_attempt_side_effect_ev"
     assert len(rev_val) <= 32
     assert down_val == "0021_task_lease_fencing"
+    # M3: downgrade precheck must inspect all 8 added columns.
+    for col in (
+        "side_effect_conclusion",
+        "call_id",
+        "side_effect_evidence_refs",
+        "side_effect_evidence_source",
+        "side_effect_reconciled_by",
+        "side_effect_reconciled_at",
+        "side_effect_operation_key",
+        "side_effect_operation_fingerprint",
+    ):
+        assert col in source, f"missing {col} in 0022 downgrade guard"

@@ -565,8 +565,18 @@ def recheck_execution(
         ) from exc
 
     attempt = _current_attempt(session, task)
-    if attempt is not None and attempt.call_id is None:
-        attempt.call_id = call_id
+    if attempt is not None:
+        if attempt.call_id is None:
+            attempt.call_id = call_id
+        attempt_key = str(attempt.attempt_number)
+        current_result = dict(task.result or {})
+        call_ids_map = dict(current_result.get("attempt_call_ids") or {})
+        existing_ids = list(call_ids_map.get(attempt_key) or [])
+        if call_id not in existing_ids:
+            existing_ids.append(call_id)
+        call_ids_map[attempt_key] = existing_ids
+        current_result["attempt_call_ids"] = call_ids_map
+        task.result = current_result
         session.flush()
     if bound_confirmation:
         consume_confirmation(

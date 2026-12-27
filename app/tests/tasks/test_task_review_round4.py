@@ -51,6 +51,7 @@ def _failed_attempt(
         evidence_refs=["evidence:round4_failed"],
         stop_confirmed=True,
         side_effects_reconciled=True,
+        side_effect_conclusion="NONE",
         error_code="runtime_error",
     )
     session.commit()
@@ -217,6 +218,7 @@ def test_t70_escalated_task_can_be_redispatched(
         action="redispatch",
         evidence_refs=["evidence:round4_t61_redispatch"],
         side_effects_reconciled=True,
+        side_effect_conclusion="NONE",
     )
     session.commit()
 

@@ -1100,9 +1100,12 @@ def recover_expired_leases(
             # consumed and the original grant remains valid.  ``not_accepted``
             # is an explicit checker guarantee (never inferred from a mere
             # lookup ``not_found``); without it the task takes the ``unknown``
-            # path below and is never replayed.
+            # path below and is never replayed.  If a single-use confirmation
+            # has already been consumed, T33 rollback is forbidden.
             new_attempt = max(0, task.attempt - 1)
-            if new_attempt > 0 and not task.stop_confirmed:
+            if service._has_consumed_confirmation(session, task) or (  # noqa: SLF001
+                new_attempt > 0 and not task.stop_confirmed
+            ):
                 outcome = "unknown"
             else:
                 recovery_actor, recovery_worker, recovery_token, recovery_lease = (

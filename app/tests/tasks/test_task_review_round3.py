@@ -80,6 +80,7 @@ def _failed_attempt(
         evidence_refs=["evidence:round3_failed"],
         stop_confirmed=True,
         side_effects_reconciled=side_effects_reconciled,
+        side_effect_conclusion=("NONE" if side_effects_reconciled else None),
         error_code="runtime_error",
     )
     session.commit()
@@ -243,6 +244,7 @@ def test_t61_redispatch_after_the_cumulative_runtime_cap_is_refused(
             action="redispatch",
             evidence_refs=["evidence:r3_runtime_t61_stop"],
             side_effects_reconciled=True,
+            side_effect_conclusion="NONE",
         )
     assert excinfo.value.reason_code == "budget_exceeded"
     session.commit()

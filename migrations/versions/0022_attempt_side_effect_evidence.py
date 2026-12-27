@@ -139,7 +139,12 @@ def downgrade() -> None:
                     SELECT 1 FROM public.task_attempts
                     WHERE side_effect_conclusion <> 'UNKNOWN'
                        OR call_id IS NOT NULL
+                       OR side_effect_evidence_refs <> '[]'::jsonb
                        OR side_effect_evidence_source IS NOT NULL
+                       OR side_effect_reconciled_by IS NOT NULL
+                       OR side_effect_reconciled_at IS NOT NULL
+                       OR side_effect_operation_key IS NOT NULL
+                       OR side_effect_operation_fingerprint IS NOT NULL
                 ) THEN
                     RAISE EXCEPTION
                         'cannot downgrade 0022_attempt_side_effect_ev while per-attempt side-effect evidence exists';
@@ -155,7 +160,12 @@ def downgrade() -> None:
                     "SELECT count(*) FROM public.task_attempts "
                     "WHERE side_effect_conclusion <> 'UNKNOWN' "
                     "   OR call_id IS NOT NULL "
-                    "   OR side_effect_evidence_source IS NOT NULL"
+                    "   OR side_effect_evidence_refs <> '[]'::jsonb "
+                    "   OR side_effect_evidence_source IS NOT NULL "
+                    "   OR side_effect_reconciled_by IS NOT NULL "
+                    "   OR side_effect_reconciled_at IS NOT NULL "
+                    "   OR side_effect_operation_key IS NOT NULL "
+                    "   OR side_effect_operation_fingerprint IS NOT NULL"
                 )
             ).scalar_one()
         )

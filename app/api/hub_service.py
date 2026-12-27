@@ -83,6 +83,7 @@ from app.tasks.auth_source import (
 )
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskEvent, TaskLease
+from app.tasks.side_effects import SIDE_EFFECT_NONE
 from app.tasks.service import (
     complete_task,
     confirm_stop,
@@ -1583,6 +1584,7 @@ def execute_hub_task(
                     evidence_refs=err_evidence_refs,
                     stop_confirmed=True,
                     side_effects_reconciled=True,
+                    side_effect_conclusion=SIDE_EFFECT_NONE,
                     error_code=err_code,
                     reason=err_msg,
                     expected_revision=current_revision,

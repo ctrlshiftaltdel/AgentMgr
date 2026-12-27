@@ -35,6 +35,7 @@ from app.tasks.state_machine import is_terminal
 from app.tasks._service.context import (
     _assert_completion_authority,
     _base_context,
+    _goal_operation_binding,
     _grant_record,
     _invalidate_grant,
     _linked_business_operation,
@@ -52,6 +53,7 @@ from app.tasks._service.core import (
     _current_attempt,
     _is_privileged,
     _load_task,
+    _load_task_in_lock_order,
     _preview_transition,
     _reject_terminal,
     _require_actor,
@@ -86,7 +88,9 @@ def acquire_recovery_lease(
     through a recovery lease.
     """
     _require_actor(actor)
-    task = _load_task(session, task_id, for_update=True)
+    task, _locked_operation = _load_task_in_lock_order(
+        session, task_id, now=now
+    )
     _require_task_authority(
         session,
         actor,
@@ -273,6 +277,7 @@ def start_attempt(
     previous_attempt = task.attempt
     previous_runtime = task.runtime_task_id
     previous_execution = task.execution_ref
+    previous_result = dict(task.result or {})
     next_attempt_number = task.attempt + 1
     existing_attempt = session.scalar(
         select(TaskAttempt).where(
@@ -348,11 +353,23 @@ def start_attempt(
     with session.no_autoflush:
         ctx = _base_context(session, task, actor, now=timestamp)
     task.attempt = next_attempt_number
+    cleaned_result = dict(task.result or {})
+    for stale_key in (
+        "side_effect_conclusion",
+        "side_effect_evidence_refs",
+        "side_effect_evidence_source",
+        "no_side_effects",
+        "reconcile_outcome",
+        "external_success_evidence_refs",
+    ):
+        cleaned_result.pop(stale_key, None)
+    task.result = cleaned_result
 
     def _restore() -> None:
         task.attempt = previous_attempt
         task.runtime_task_id = previous_runtime
         task.execution_ref = previous_execution
+        task.result = previous_result
         if reuse_snapshot is None:
             session.expunge(attempt)
         else:
@@ -502,6 +519,20 @@ def record_attempt_result(
         )
 
     attempt = _current_attempt(session, task)
+    if (
+        call_id is not None
+        and attempt is not None
+        and attempt.call_id is not None
+        and attempt.call_id != call_id
+    ):
+        raise TaskError(
+            "task_reconcile_evidence_missing",
+            "call_id does not match the current attempt",
+            context={
+                "expected_call_id": attempt.call_id,
+                "provided_call_id": call_id,
+            },
+        )
     if outcome == "completed":
         # Important 3: T36 must not accept a completed run on a revoked,
         # expired or otherwise invalid grant/gate.
@@ -518,18 +549,15 @@ def record_attempt_result(
         raw_se_refs = (
             side_effect_evidence_refs
             if side_effect_evidence_refs
-            else (refs if (side_effect_conclusion is not None or side_effects_reconciled) else ())
+            else (refs if side_effect_conclusion is not None else ())
         )
         validated_se_refs = validate_side_effect_evidence_refs(
             raw_se_refs, require_non_empty=False
         )
         se_conclusion = resolve_attempt_side_effect_conclusion(
             explicit_conclusion=side_effect_conclusion,
-            legacy_no_side_effects=False,
-            legacy_reconciled=side_effects_reconciled,
             stop_confirmed=stop_confirmed,
             has_valid_evidence=bool(validated_se_refs),
-            allow_legacy_reconciled_as_none=True,
         )
         if se_conclusion in {SIDE_EFFECT_NONE, SIDE_EFFECT_PRESENT}:
             se_refs = validated_se_refs
@@ -539,17 +567,7 @@ def record_attempt_result(
             se_reconciled_by = actor.principal_id
             se_reconciled_at = timestamp
             linked_op = _linked_business_operation(session, task)
-            goal_doc = task.goal if isinstance(task.goal, dict) else {}
-            se_op_key = (
-                linked_op.operation_key
-                if linked_op is not None
-                else goal_doc.get("operation_key")
-            )
-            se_op_fp = (
-                linked_op.operation_fingerprint
-                if linked_op is not None
-                else goal_doc.get("operation_fingerprint")
-            )
+            se_op_key, se_op_fp = _goal_operation_binding(task, linked_op)
     projected_no_se, projected_reconciled = project_side_effect_booleans(se_conclusion)
     effective_reconciled = (
         projected_reconciled
@@ -644,6 +662,16 @@ def record_attempt_result(
                     "side_effect_evidence_source": se_source,
                 }
             )
+        elif outcome == "lost":
+            for stale_key in (
+                "side_effect_conclusion",
+                "side_effect_evidence_refs",
+                "side_effect_evidence_source",
+                "no_side_effects",
+                "reconcile_outcome",
+                "external_success_evidence_refs",
+            ):
+                result_update.pop(stale_key, None)
         task.result = result_update
         task.stop_confirmed = bool(stop_confirmed)
         if grant_reason is not None:
