@@ -176,7 +176,6 @@ def start_attempt(
     task = load_task_with_locked_auth_source(
         session, task_id=task_id, now=now
     )
-    timestamp = now or _utcnow()
     _require_execution_producer(session, actor, task, operation="start_attempt")
     if is_terminal(task.state):
         _reject_terminal(
@@ -190,9 +189,10 @@ def start_attempt(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
         require_lease=True,
     )
+    timestamp = now or _utcnow()
     _assert_task_budget(session, task, _grant_record(session, task), now=timestamp)
     if expected_revision is not None and task.state_revision != expected_revision:
         raise TaskStateConflict(
@@ -367,7 +367,6 @@ def mark_running(
     """
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
-    timestamp = now or _utcnow()
     _require_execution_producer(session, actor, task, operation="mark_running")
     _assert_execution_lease(
         session,
@@ -375,9 +374,16 @@ def mark_running(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
         require_lease=True,
     )
+    timestamp = now or _utcnow()
+    if task.state == "cancel_requested" and expected_revision is None:
+        raise TaskStateConflict(
+            task.task_id,
+            expected=max(0, task.state_revision - 1),
+            actual=task.state_revision,
+        )
     attempt = _current_attempt(session, task)
     ctx = replace(
         _base_context(session, task, actor, now=timestamp),
@@ -431,7 +437,6 @@ def record_attempt_result(
     """
     boundary_fields = _boundary_fields(boundary)
     task = _load_task(session, task_id, for_update=True)
-    timestamp = now or _utcnow()
     _require_execution_producer(session, actor, task, operation="record_attempt_result")
     _assert_execution_lease(
         session,
@@ -439,8 +444,9 @@ def record_attempt_result(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
     )
+    timestamp = now or _utcnow()
     if is_terminal(task.state):
         _reject_terminal(
             session, task, actor,
@@ -612,7 +618,6 @@ def record_dispatch_failure(
     without a way forward; ``unsupported`` is T69 in both cases.
     """
     task = _load_task(session, task_id, for_update=True)
-    timestamp = now or _utcnow()
     _require_execution_producer(
         session, actor, task, operation="record_dispatch_failure"
     )
@@ -622,9 +627,10 @@ def record_dispatch_failure(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
         allow_unleased_pre_exec=True,
     )
+    timestamp = now or _utcnow()
     if task.state != "queued":
         raise TaskError(
             "task_invalid_transition",
@@ -858,7 +864,6 @@ def confirm_stop(
     an attempt.
     """
     task = _load_task(session, task_id, for_update=True)
-    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
@@ -872,9 +877,10 @@ def confirm_stop(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
         allow_unleased_pre_exec=True,
     )
+    timestamp = now or _utcnow()
     if task.state == "cancelled":
         return task
     if is_terminal(task.state):

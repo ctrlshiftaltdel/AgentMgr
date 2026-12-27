@@ -489,7 +489,6 @@ def reconcile_task(
       ``needs_human`` -- a revoked grant never resumes running/verifying.
     """
     task = _load_task(session, task_id, for_update=True)
-    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
@@ -503,8 +502,9 @@ def reconcile_task(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
     )
+    timestamp = now or _utcnow()
     if task.state != "unknown":
         raise TaskError(
             "task_invalid_transition",

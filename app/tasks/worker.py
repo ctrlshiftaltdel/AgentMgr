@@ -245,20 +245,20 @@ def claim_task(
             Task.execution_mode == "managed_execution",
         )
     )
-    # Lock AuthorizationSource BEFORE Task (global lock DAG:
-    # AuthorizationSource -> Task -> TaskLease) using non-blocking SKIP LOCKED
-    # and keyset-paginated refill so a busy source or task never blocks
-    # unrelated candidates or degrades window scanning.
+    # Strict 2-phase lock DAG (AuthorizationSource -> Task -> TaskLease):
+    # Phase 1 peeks candidate Task rows unlocked (no row locks taken).
+    # Phase 2 locks ALL unique AuthorizationSource rows in deterministic sorted
+    # order FIRST, then locks eligible Task rows in one FOR UPDATE SKIP LOCKED
+    # batch ordered by Task.id.
     target_count = max(1, CLAIM_SCAN_LIMIT)
     max_rounds = max(64, target_count)
     cursor: tuple[datetime, int] | None = None
-    candidates: list[Task] = []
-    seen_task_ids: set[int] = set()
+    peeked_ids: list[int] = []
+    seen_peeked_ids: set[int] = set()
     peeked_sources: dict[int, dict[str, Any] | None] = {}
-    locked_sources: dict[tuple[str, int], Any] = {}
-    busy_sources: set[tuple[str, int]] = set()
+    unique_sources: dict[tuple[str, int], dict[str, Any]] = {}
     for _round in range(max_rounds):
-        remaining = target_count - len(candidates)
+        remaining = target_count - len(peeked_ids)
         if remaining <= 0:
             break
         with session.no_autoflush:
@@ -286,48 +286,46 @@ def claim_task(
         if not peeked_rows:
             break
         cursor = (peeked_rows[-1][1], peeked_rows[-1][0])
-        new_sources: dict[tuple[str, int], dict[str, Any]] = {}
         for row_id, _created_at, row_result in peeked_rows:
+            if row_id in seen_peeked_ids:
+                continue
+            seen_peeked_ids.add(row_id)
+            peeked_ids.append(row_id)
             src = service.extract_task_auth_source(row_result)
             peeked_sources[row_id] = src
             key = service.auth_source_identity(src)
-            if (
-                src is not None
-                and key is not None
-                and key not in locked_sources
-                and key not in busy_sources
-                and key not in new_sources
-            ):
-                new_sources[key] = src
-        for key in sorted(new_sources):
-            attempt = service.try_lock_auth_source_row(session, new_sources[key])
-            if attempt.status == "busy":
-                busy_sources.add(key)
-            else:
-                locked_sources[key] = attempt.row
-        eligible_ids: list[int] = []
-        for row_id, _created_at, _row_result in peeked_rows:
-            if row_id in seen_task_ids:
-                continue
-            src_key = service.auth_source_identity(peeked_sources.get(row_id))
-            if src_key is not None and src_key in busy_sources:
-                continue
-            eligible_ids.append(row_id)
-        if eligible_ids:
-            batch = list(
-                session.scalars(
-                    candidate_query.where(Task.id.in_(eligible_ids))
-                    .order_by(Task.created_at, Task.id)
-                    .with_for_update(skip_locked=True)
-                    .execution_options(populate_existing=True)
-                )
-            )
-            for item in batch:
-                if item.id not in seen_task_ids:
-                    seen_task_ids.add(item.id)
-                    candidates.append(item)
+            if src is not None and key is not None and key not in unique_sources:
+                unique_sources[key] = src
         if len(peeked_rows) < remaining:
             break
+    if not peeked_ids:
+        return None
+    locked_sources: dict[tuple[str, int], Any] = {}
+    busy_sources: set[tuple[str, int]] = set()
+    for key in sorted(unique_sources):
+        attempt = service.try_lock_auth_source_row(session, unique_sources[key])
+        if attempt.status == "busy":
+            busy_sources.add(key)
+        else:
+            locked_sources[key] = attempt.row
+    eligible_ids = [
+        row_id
+        for row_id in peeked_ids
+        if (
+            (src_key := service.auth_source_identity(peeked_sources.get(row_id))) is None
+            or src_key not in busy_sources
+        )
+    ]
+    candidates: list[Task] = []
+    if eligible_ids:
+        candidates = list(
+            session.scalars(
+                candidate_query.where(Task.id.in_(eligible_ids))
+                .order_by(Task.id)
+                .with_for_update(skip_locked=True)
+                .execution_options(populate_existing=True)
+            )
+        )
     if not candidates:
         return None
     # Sample clock AFTER acquiring source + task locks so tokens that expire
@@ -452,6 +450,9 @@ def claim_task(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    # Re-sample clock AFTER locking TaskLease so expiry boundary is checked
+    # against the post-lock instant.
+    timestamp = _to_utc(now) if now is not None else _utcnow()
     if current is not None:
         if _to_utc(current.lease_expires_at) > timestamp:
             return None
@@ -1066,49 +1067,68 @@ def recover_expired_leases(
             # is an explicit checker guarantee (never inferred from a mere
             # lookup ``not_found``); without it the task takes the ``unknown``
             # path below and is never replayed.
-            task.result = {
-                **dict(task.result or {}),
-                "no_side_effects": True,
-                "side_effect_evidence": ["evidence:worker_lease_expired_no_accept"],
-            }
             new_attempt = max(0, task.attempt - 1)
             if new_attempt > 0 and not task.stop_confirmed:
                 outcome = "unknown"
             else:
-                task.attempt = new_attempt
-                if attempt is not None:
-                    attempt.state = "abandoned"
-                    attempt.ended_at = timestamp
-                    attempt.reason = "lease_expired_not_accepted"
-                    attempt.evidence_refs = list(
-                        [*attempt.evidence_refs, "evidence:worker_lease_expired_no_accept"]
-                    )
-                with session.no_autoflush:
-                    ctx = service._base_context(  # noqa: SLF001 - same domain
-                        session, task, task_actor, now=timestamp
-                    )
-                ctx = replace(
-                    ctx,
-                    lease_expired_evidence=True,
-                    no_side_effects=True,
-                    stop_confirmed=task.stop_confirmed,
+                recovery_actor, recovery_worker, recovery_token, recovery_lease = (
+                    _recovery_writer(session, task, actor=task_actor, now=timestamp)
                 )
-                service._perform_transition(  # noqa: SLF001
-                    session,
-                    task,
-                    task_actor,
-                    event="worker.lease_expired",
-                    target="queued",
-                    ctx=ctx,
-                    extra={"lease_id": lease.id},
-                    now=timestamp,
-                )
+                try:
+                    task.result = {
+                        **dict(task.result or {}),
+                        "no_side_effects": True,
+                        "side_effect_evidence": [
+                            "evidence:worker_lease_expired_no_accept"
+                        ],
+                    }
+                    task.attempt = new_attempt
+                    if attempt is not None:
+                        attempt.state = "abandoned"
+                        attempt.ended_at = timestamp
+                        attempt.reason = "lease_expired_not_accepted"
+                        attempt.evidence_refs = list(
+                            [
+                                *attempt.evidence_refs,
+                                "evidence:worker_lease_expired_no_accept",
+                            ]
+                        )
+                    with session.no_autoflush:
+                        ctx = service._base_context(  # noqa: SLF001 - same domain
+                            session, task, recovery_actor, now=timestamp
+                        )
+                    ctx = replace(
+                        ctx,
+                        lease_expired_evidence=True,
+                        no_side_effects=True,
+                        stop_confirmed=task.stop_confirmed,
+                    )
+                    service._perform_transition(  # noqa: SLF001
+                        session,
+                        task,
+                        recovery_actor,
+                        event="worker.lease_expired",
+                        target="queued",
+                        ctx=ctx,
+                        extra={
+                            "lease_id": lease.id,
+                            "recovery_worker_id": recovery_worker,
+                            "fencing_token": recovery_token,
+                        },
+                        now=timestamp,
+                    )
+                finally:
+                    _release_recovery_lease(session, recovery_lease, now=timestamp)
                 _audit(
                     session,
                     actor=task_actor,
                     action="task.worker.lease_expired",
                     task=task,
-                    details={"lease_id": lease.id, "action": "attempt_rolled_back"},
+                    details={
+                        "lease_id": lease.id,
+                        "action": "attempt_rolled_back",
+                        "fencing_token": recovery_token,
+                    },
                 )
                 results.append(
                     LeaseRecovery(
@@ -1218,6 +1238,43 @@ def recover_expired_leases(
             )
             continue
 
+        if task.state == "cancel_requested":
+            # Expired lease during cancel_requested: stop was never confirmed,
+            # so fail closed into ``unknown`` (T51) under a higher-generation
+            # recovery lease instead of leaving the task stranded.
+            recovery_actor, recovery_worker, recovery_token, recovery_lease = (
+                _recovery_writer(session, task, actor=task_actor, now=timestamp)
+            )
+            try:
+                service.record_attempt_result(
+                    session,
+                    task_id=task.task_id,
+                    actor=recovery_actor,
+                    outcome="lost",
+                    evidence_refs=["evidence:worker_lease_expired_cancel_lost"],
+                    worker_id=recovery_worker,
+                    fencing_token=recovery_token,
+                    now=timestamp,
+                )
+            finally:
+                _release_recovery_lease(session, recovery_lease, now=timestamp)
+            _audit(
+                session,
+                actor=task_actor,
+                action="task.worker.lease_expired",
+                task=task,
+                details={"lease_id": lease.id, "action": "cancel_entered_unknown"},
+            )
+            results.append(
+                LeaseRecovery(
+                    task_id=task.task_id,
+                    previous_lease_id=lease.id,
+                    action="entered_unknown",
+                    state=task.state,
+                )
+            )
+            continue
+
         _audit(
             session,
             actor=task_actor,
@@ -1246,12 +1303,12 @@ def _recovery_writer(
     *,
     actor: GovernancePrincipal | None,
     now: datetime,
-) -> tuple[GovernancePrincipal, str | None, int | None, TaskLease | None]:
-    """Return the actor/lease a recovery fact write may use.
+) -> tuple[GovernancePrincipal, str, int, TaskLease]:
+    """Return the actor/lease a recovery fact write must use.
 
-    Managed Execution facts require the *current* lease and fencing token, so
-    the recovery path acquires a fresh lease (higher token) instead of reusing
-    the expired one.  The old worker's token is therefore stale immediately.
+    Every recovery fact write (across managed, governed, online, and advisory
+    tasks) acquires a fresh lease with a strictly higher fencing token instead
+    of reusing the expired one, so the old worker's token is stale immediately.
     """
     resolved = actor if actor is not None else _service_principal(task)
     if resolved.is_active and (
@@ -1260,11 +1317,6 @@ def _recovery_writer(
         or service._is_participant(resolved, task)  # noqa: SLF001 - same domain
     ):
         resolved = _service_principal(task)
-    if (
-        task.execution_mode not in {"managed_execution", "governed_resource_access"}
-        and task.dispatch_mode != "online"
-    ):
-        return resolved, None, None, None
     highest = session.scalar(
         select(func.max(TaskLease.fencing_token)).where(
             TaskLease.task_id == task.task_id

@@ -82,7 +82,6 @@ def escalate_task(
     a running/dispatched/cancel_requested origin and T60 a verifying origin.
     """
     task = _load_task(session, task_id, for_update=True)
-    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
@@ -98,7 +97,7 @@ def escalate_task(
             actor=actor,
             worker_id=worker_id,
             fencing_token=fencing_token,
-            now=timestamp,
+            now=now,
             require_lease=True,
         )
     elif (
@@ -119,7 +118,7 @@ def escalate_task(
                 actor=actor,
                 worker_id=worker_id,
                 fencing_token=fencing_token,
-                now=timestamp,
+                now=now,
                 require_lease=True,
             )
         elif task.state == "queued":
@@ -135,7 +134,7 @@ def escalate_task(
                     .execution_options(populate_existing=True)
                 )
             )
-            now_utc = _to_utc(timestamp)
+            now_utc = _to_utc(now) if now is not None else _utcnow()
             if not is_recovery and any(
                 _to_utc(lease.lease_expires_at) > now_utc  # type: ignore[operator]
                 for lease in unreleased_leases
@@ -146,10 +145,11 @@ def escalate_task(
                     actor=actor,
                     worker_id=worker_id,
                     fencing_token=fencing_token,
-                    now=timestamp,
+                    now=now,
                     require_lease=True,
                 )
             leases_to_release = unreleased_leases
+    timestamp = now or _utcnow()
     if is_terminal(task.state) or task.state not in _ESCALATABLE_STATES:
         raise TaskError(
             "task_invalid_transition",
@@ -442,7 +442,6 @@ def dispatch_deadline_exceeded(
       explicit ``no_side_effects_evidence``.
     """
     task = _load_task(session, task_id, for_update=True)
-    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
@@ -466,8 +465,9 @@ def dispatch_deadline_exceeded(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
     )
+    timestamp = now or _utcnow()
     if task.execution_mode != "managed_execution" and no_side_effects_evidence is not True:
         raise TaskError(
             "task_reconcile_evidence_missing",
@@ -533,7 +533,6 @@ def evidence_unavailable(
 ) -> Task:
     """T46: the evidence source is unavailable while verifying -> unknown."""
     task = _load_task(session, task_id, for_update=True)
-    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
@@ -547,8 +546,9 @@ def evidence_unavailable(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
     )
+    timestamp = now or _utcnow()
     if task.state != "verifying":
         raise TaskError(
             "task_invalid_transition",

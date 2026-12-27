@@ -285,6 +285,8 @@ def test_third_of_three_attempts_can_dispatch(session: Session, world: TaskWorld
             stop_confirmed=True,
             side_effects_reconciled=True,
             error_code="runtime_error",
+            worker_id="worker-c3",
+            fencing_token=lease.lease.fencing_token,
         )
         session.flush()
         if attempt < 3:

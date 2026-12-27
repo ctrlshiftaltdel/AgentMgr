@@ -72,7 +72,6 @@ def complete_task(
     """
     _require_actor(actor)
     task = _load_task(session, task_id, for_update=True)
-    timestamp = now or _utcnow()
     _require_task_authority(session, actor, task, operation="complete_task")
     _assert_execution_lease(
         session,
@@ -80,9 +79,10 @@ def complete_task(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
         require_managed_lease=False,
     )
+    timestamp = now or _utcnow()
     if task.state != "verifying":
         raise TaskError(
             "task_invalid_transition",
@@ -261,7 +261,6 @@ def fail_task(
     a human declaration requires ``attempt >= 1`` (F39).
     """
     task = _load_task(session, task_id, for_update=True)
-    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
@@ -275,9 +274,10 @@ def fail_task(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
         allow_unleased_pre_exec=(task.state == "queued"),
     )
+    timestamp = now or _utcnow()
     if is_terminal(task.state):
         _reject_terminal(
             session, task, actor,
@@ -305,7 +305,7 @@ def fail_task(
             evidence_refs=evidence_refs,
             reason=reason or error_code,
             expected_revision=expected_revision,
-            now=timestamp,
+            now=now,
         )
     refs = tuple(evidence_refs)
     if refs:
@@ -416,7 +416,6 @@ def recheck_execution(
     task = load_task_with_locked_auth_source(
         session, task_id=task_id, now=now
     )
-    timestamp = now or _utcnow()
     _require_task_authority(
         session,
         actor,
@@ -468,7 +467,6 @@ def recheck_execution(
         task.state in {"running", "verifying"} and task.attempt >= 1
     ):
         raise TaskError("grant_consumed", context={"grant_id": grant.grant_id})
-    _assert_task_budget(session, task, grant, now=timestamp)
     # Enforce lease + fencing token before PEP consumption (covers managed,
     # online, and any caller supplying worker_id/fencing_token).
     _assert_execution_lease(
@@ -477,8 +475,10 @@ def recheck_execution(
         actor=actor,
         worker_id=worker_id,
         fencing_token=fencing_token,
-        now=timestamp,
+        now=now,
     )
+    timestamp = now or _utcnow()
+    _assert_task_budget(session, task, grant, now=timestamp)
 
     try:
         assert_no_managed_downgrade_for_decision(

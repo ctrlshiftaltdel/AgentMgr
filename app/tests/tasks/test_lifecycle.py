@@ -379,10 +379,11 @@ def test_expired_lease_with_proof_of_no_acceptance_rolls_back_the_attempt(
     )
     assert attempt.state == "abandoned"
 
-    # A fresh worker can pick it up with a new fencing token.
+    # A fresh worker can pick it up with a strictly higher fencing token
+    # (T33 recovery minted an intermediate recovery token).
     again = claim(session, world, worker_id="worker-2")
     session.commit()
-    assert again.lease.fencing_token == lease.lease.fencing_token + 1
+    assert again.lease.fencing_token > lease.lease.fencing_token
 
 
 def test_no_blind_replay_after_unknown(session: Session, world: TaskWorld) -> None:

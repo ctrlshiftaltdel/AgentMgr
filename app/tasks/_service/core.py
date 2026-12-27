@@ -507,7 +507,7 @@ def _assert_lease(
     *,
     worker_id: str | None,
     fencing_token: int | None,
-    now: datetime,
+    now: datetime | None = None,
 ) -> TaskLease:
     """Require the *current*, unexpired lease and its fencing token.
 
@@ -548,6 +548,9 @@ def _assert_lease(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
+    # Sample clock AFTER locking TaskLease so a lease expiring while waiting
+    # on a row lock fails closed.
+    now_utc = _to_utc(now) if now is not None else _utcnow()
     if lease is None:
         highest = session.scalar(
             select(func.max(TaskLease.fencing_token)).where(
@@ -583,7 +586,6 @@ def _assert_lease(
             "no active lease is held by this worker",
             context={"task_id": task.task_id, "worker_id": worker_id},
         )
-    now_utc = _to_utc(now)
     if _to_utc(lease.lease_expires_at) <= now_utc:  # type: ignore[operator]
         raise TaskError(
             "task_lease_expired",
@@ -599,7 +601,7 @@ def _assert_execution_lease(
     actor: GovernancePrincipal,
     worker_id: str | None,
     fencing_token: int | None,
-    now: datetime,
+    now: datetime | None = None,
     allow_unleased_pre_exec: bool = False,
     require_managed_lease: bool = True,
     require_lease: bool = False,
@@ -616,6 +618,11 @@ def _assert_execution_lease(
       always require an active lease and current fencing token, except
       pre-execution cancellation/timeout (``attempt == 0`` in
       ``queued``/``cancel_requested``) when no unreleased lease exists.
+    * Legacy background ``advisory`` callers omitting ``worker_id`` and
+      ``fencing_token`` are only tolerated while no lease exists or a single
+      generation-1 lease is still live and unexpired; once a lease expires, is
+      released, or is superseded by a higher fencing token, omission fails
+      closed.
     """
     if require_lease or worker_id is not None or fencing_token is not None:
         if require_managed_lease and task.execution_mode == "managed_execution":
@@ -674,6 +681,47 @@ def _assert_execution_lease(
             fencing_token=fencing_token,
             now=now,
         )
+    latest_lease = session.scalar(
+        select(TaskLease)
+        .where(TaskLease.task_id == task.task_id)
+        .order_by(TaskLease.id.desc())
+        .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if latest_lease is None:
+        return None
+    now_utc = _to_utc(now) if now is not None else _utcnow()
+    if latest_lease.released_at is not None:
+        if latest_lease.fencing_token > 1:
+            raise TaskError(
+                "task_fencing_token_stale",
+                "the fencing token has been superseded by a newer lease",
+                context={
+                    "task_id": task.task_id,
+                    "current_token": latest_lease.fencing_token,
+                },
+            )
+        raise TaskError(
+            "task_lease_not_held",
+            "no active lease is held by this worker",
+            context={"task_id": task.task_id},
+        )
+    if _to_utc(latest_lease.lease_expires_at) <= now_utc:  # type: ignore[operator]
+        raise TaskError(
+            "task_lease_expired",
+            "the lease has expired; recover it before writing execution state",
+            context={"task_id": task.task_id},
+        )
+    if latest_lease.fencing_token > 1:
+        raise TaskError(
+            "task_lease_not_held",
+            "a worker lease and fencing token are required after lease recovery or supersession",
+            context={
+                "task_id": task.task_id,
+                "current_token": latest_lease.fencing_token,
+            },
+        )
     return None
 
 def _assert_managed_lease(
@@ -683,7 +731,7 @@ def _assert_managed_lease(
     actor: GovernancePrincipal,
     worker_id: str | None,
     fencing_token: int | None,
-    now: datetime,
+    now: datetime | None = None,
 ) -> None:
     """Backward-compatible wrapper delegating to :func:`_assert_execution_lease`."""
     _assert_execution_lease(
