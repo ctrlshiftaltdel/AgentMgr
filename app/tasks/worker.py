@@ -1375,7 +1375,7 @@ def escalate_overdue_tasks(
                             service.record_dispatch_failure(
                                 session,
                                 task_id=task.task_id,
-                                actor=resolved_actor,
+                                actor=escalation_actor,
                                 outcome="deadline_exceeded",
                                 evidence_refs=["evidence:sla_deadline_exceeded"],
                                 reason="task_deadline_exceeded",
