@@ -2110,4 +2110,3 @@ def test_r2_l1_l2_release_lease_exact_expiry_boundary_and_whitespace_worker_id(
             fencing_token=claim.lease.fencing_token,
         )
     assert exc.value.reason_code == "task_lease_not_held"
-
