@@ -663,7 +663,9 @@ def renew_lease(
         if task is None:
             raise TaskNotFound(task_id)
         if task.state_revision != expected_revision:
-            raise TaskStateConflict(task_id, expected_revision, task.state_revision)
+            raise TaskStateConflict(
+                task_id, expected=expected_revision, actual=task.state_revision
+            )
     lease = session.scalar(
         select(TaskLease)
         .where(
@@ -730,7 +732,9 @@ def release_lease(
         if task is None:
             raise TaskNotFound(task_id)
         if task.state_revision != expected_revision:
-            raise TaskStateConflict(task_id, expected_revision, task.state_revision)
+            raise TaskStateConflict(
+                task_id, expected=expected_revision, actual=task.state_revision
+            )
     lease = session.scalar(
         select(TaskLease)
         .where(TaskLease.task_id == task_id, TaskLease.released_at.is_(None))
