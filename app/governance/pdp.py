@@ -60,7 +60,7 @@ from app.governance.policies import (
     capability_matches,
     content_hash,
     get_active,
-    parse_policy_document,
+    parse_policy_row,
     rule_satisfies_confirmation_policy,
     scope_is_subset,
     sha256_digest,
@@ -1610,12 +1610,7 @@ def evaluate(
         reason = "policy_version_invalid" if request.policy_version else "policy_unavailable"
         return deny([reason])
     try:
-        policy = parse_policy_document(
-            policy_row.document,
-            allow_order_override=(
-                getattr(policy_row, "supersedes_id", None) is not None
-            ),
-        )
+        policy = parse_policy_row(session, policy_row)
     except GovernanceError as exc:
         return deny([exc.reason_code], policy_row=policy_row)
     if content_hash(policy_row.document) != policy_row.content_hash:

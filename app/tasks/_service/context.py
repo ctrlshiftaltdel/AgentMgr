@@ -17,7 +17,7 @@ from app.governance.policies import (
     DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
     content_hash,
     get_active,
-    parse_policy_document,
+    parse_policy_row,
     payload_hash,
 )
 from app.governance.principal import GovernancePrincipal, resolve_principal
@@ -156,12 +156,7 @@ def _task_dual_gate_order(session: Session, task: Task) -> str:
             context={"task_id": task.task_id},
         )
     try:
-        policy_doc = parse_policy_document(
-            policy_row.document,
-            allow_order_override=(
-                getattr(policy_row, "supersedes_id", None) is not None
-            ),
-        )
+        policy_doc = parse_policy_row(session, policy_row)
     except PolicyError as exc:
         raise TaskError(
             exc.reason_code,
@@ -413,31 +408,15 @@ def _base_context(
         and confirmation_required
         and approval_required
         and confirmation_row is not None
-        and task.company_id is not None
-        and task.policy_set_id
-        and task.policy_version
     ):
-        policy_row = get_active(
-            session,
-            task.policy_set_id,
-            task.policy_version,
-            company_id=task.company_id,
-        )
-        if policy_row is not None:
-            try:
-                policy_doc = parse_policy_document(
-                    policy_row.document,
-                    allow_order_override=(
-                        getattr(policy_row, "supersedes_id", None) is not None
-                    ),
-                )
-            except PolicyError:
-                policy_doc = None
-            if (
-                policy_doc is not None
-                and policy_doc.dual_gate_order
-                == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
-            ):
+        try:
+            gate_order = _task_dual_gate_order(session, task)
+        except TaskError:
+            # Fail closed (N1): missing/retired/invalid policy invalidates
+            # dual-gate confirmation satisfaction.
+            confirmation_valid = False
+        else:
+            if gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
                 appr_decided = _parse_rfc3339(approval.get("decided_at"))
                 conf_sat = _to_utc(confirmation_row.satisfied_at)
                 if (

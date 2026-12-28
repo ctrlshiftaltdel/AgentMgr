@@ -1630,6 +1630,228 @@ def test_claim_task_skips_expired_confirmation_without_starvation(
     assert claimed.task.task_id != t_expired.task_id
 
 
+def test_b1_forged_supersedes_override_rejected_by_parse_policy_row_and_publish(
+    session: Session, world: TaskWorld
+) -> None:
+    """B1: Superseding a policy must not allow forged dual_gate_order overrides."""
+    from app.governance.models import GovernancePolicyVersion
+    from app.governance.policies import (
+        content_hash,
+        parse_policy_row,
+        publish,
+    )
+
+    admin = admin_principal(session, world.org)
+    v2_pol = _publish_v2_policy(
+        session,
+        world,
+        policy_set_id=world.policy.policy_set_id,
+        version="2.0.0",
+    )
+    # Tamper a persisted draft that supersedes v2.0.0 with a modified rule and
+    # forged dual_gate_order=confirm_then_approve -> publish() & parse_policy_row()
+    # MUST both fail closed because no historical confirm_then_approve row matches.
+    forged_doc = dict(v2_pol.row.document)
+    forged_doc["version"] = "2.1.0"
+    forged_doc["dual_gate_order"] = DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
+    forged_rules = list(forged_doc.get("rules") or [])
+    forged_rules.append(
+        {
+            "rule_id": "forged_rule_b1",
+            "capability": "nextcloud.file.read",
+            "effect": "allow",
+            "allowed_scope_types": ["workspace"],
+            "execution_mode": "governed_resource_access",
+            "ttl_seconds": 300,
+            "max_calls": 1,
+        }
+    )
+    forged_doc["rules"] = forged_rules
+    forged_row = GovernancePolicyVersion(
+        company_id=world.org.company.id,
+        policy_set_id=world.policy.policy_set_id,
+        version="2.1.0",
+        status="draft",
+        document=forged_doc,
+        content_hash=content_hash(forged_doc),
+        supersedes_id=v2_pol.row.id,
+        created_by_employee_id=world.org.admin.id,
+    )
+    session.add(forged_row)
+    session.flush()
+
+    with pytest.raises(PolicyError) as parse_exc:
+        parse_policy_row(session, forged_row)
+    assert parse_exc.value.reason_code == "policy_version_invalid"
+
+    with pytest.raises(PolicyError) as pub_exc:
+        publish(session, forged_row.id, principal=admin)
+    assert pub_exc.value.reason_code == "policy_version_invalid"
+
+    # Genuine rollback to v1.0.0 still passes parse_policy_row().
+    rolled = rollback(
+        session,
+        policy_set_id=world.policy.policy_set_id,
+        target_version="1.0.0",
+        principal=admin,
+    )
+    assert (
+        parse_policy_row(session, rolled).dual_gate_order
+        == DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
+    )
+
+
+def test_h3_consume_grant_fails_closed_on_retired_policy_for_ungated_grant(
+    session: Session, world: TaskWorld
+) -> None:
+    """H3: _consume_grant unconditionally validates active policy even without gates."""
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+    t_ungated = task_service.submit_task(
+        session,
+        requester=world.actors.requester,
+        idempotency_key="idem_p3_1_h3_ungated_consume",
+        goal=goal(summary="P3-1 H3 ungated grant"),
+        capability="nextcloud.file.read",
+        resource_scope=scope(),
+        policy_set_id=v2_pol.policy_set_id,
+        policy_version=v2_pol.version,
+        owner=world.actors.owner,
+        executor=world.actors.executor,
+        now=ts,
+    )
+    assert t_ungated.state == "queued"
+    grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == t_ungated.grant_id)
+    )
+    assert grant is not None
+    assert grant.confirmation_ref is None
+    assert grant.approval_ref is None
+    tc = resolve_tool_contract(
+        session, company_id=world.org.company.id, capability="nextcloud.file.read"
+    )
+    # Retire v2.0.0 by publishing v2.1.0 on the same policy_set_id.
+    _publish_v2_policy(
+        session,
+        world,
+        policy_set_id=v2_pol.policy_set_id,
+        version="2.1.0",
+    )
+    with pytest.raises(GovernanceError) as exc:
+        _consume_grant(
+            session,
+            grant_id=grant.grant_id,
+            principal=world.actors.executor,
+            task_id=grant.task_id,
+            task_revision=grant.task_revision,
+            task_idempotency_key=grant.task_idempotency_key,
+            capability="nextcloud.file.read",
+            call_id="call_p3_1_h3_ungated",
+            resource_scope=scope(),
+            tool_contract_id=tc.tool_contract_id,
+            tool_contract_version=tc.tool_contract_version,
+            tool_contract_hash=tc.tool_contract_hash,
+            now=ts + timedelta(seconds=5),
+        )
+    assert exc.value.reason_code == "policy_version_invalid"
+
+
+def test_h4_reissue_confirmation_rejects_expired_status_with_future_expires_at(
+    session: Session, world: TaskWorld
+) -> None:
+    """H4: T74 refuses reissue when status='expired' but expires_at is still in the future."""
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+    t_q, conf = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_h4_premature_expired_status",
+        now=ts,
+        confirmation_ttl=600,
+    )
+    conf.status = "expired"
+    session.flush()
+    with pytest.raises(TaskError) as exc:
+        task_service.reissue_confirmation(
+            session,
+            task_id=t_q.task_id,
+            actor=world.actors.requester,
+            now=ts + timedelta(seconds=10),
+        )
+    assert exc.value.reason_code == "task_invalid_transition"
+
+
+def test_n1_n2_worker_fail_closed_on_retired_policy_and_skips_misordered_without_starvation(
+    session: Session, world: TaskWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N1 & N2: Retired policy fails closed in worker & _base_context; misordered task does not starve claim_task."""
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+    t_misordered, conf_m = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_n2_misordered_head",
+        now=ts,
+        confirmation_ttl=600,
+        dispatch_mode="background",
+    )
+    # Force satisfied_at < approval_ref.decided_at on the older task.
+    conf_m.satisfied_at = ts - timedelta(seconds=60)
+    session.flush()
+
+    t_valid, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_n2_valid_tail",
+        now=ts + timedelta(seconds=5),
+        confirmation_ttl=600,
+        dispatch_mode="background",
+    )
+    monkeypatch.setattr(worker, "CLAIM_SCAN_LIMIT", 1)
+    claimed = worker.claim_task(
+        session,
+        worker_id="p3-1-n2-w1",
+        now=ts + timedelta(seconds=10),
+    )
+    assert claimed is not None
+    assert claimed.task.task_id == t_valid.task_id
+    assert claimed.task.task_id != t_misordered.task_id
+
+    # N1: Create a queued governed task on v2.0.0, then retire v2.0.0.
+    t_retired, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_n1_retired_policy",
+        now=ts + timedelta(seconds=15),
+        confirmation_ttl=600,
+        dispatch_mode="online",
+    )
+    _publish_v2_policy(
+        session,
+        world,
+        policy_set_id=v2_pol.policy_set_id,
+        version="2.1.0",
+    )
+    ctx = task_service._base_context(  # noqa: SLF001
+        session, t_retired, world.actors.requester, now=ts + timedelta(seconds=20)
+    )
+    assert ctx.confirmation_valid is False
+
+    with pytest.raises(TaskError) as spec_exc:
+        worker.claim_specific_task(
+            session,
+            task_id=t_retired.task_id,
+            worker_id="p3-1-n1-spec-w1",
+            execution_mode=t_retired.execution_mode,
+            now=ts + timedelta(seconds=20),
+        )
+    assert spec_exc.value.reason_code == "policy_version_invalid"
+
+
 # ---------------------------------------------------------------------------
 # 6. Alembic 0023 upgrade / downgrade / upgrade & DDL vs runtime role separation
 # ---------------------------------------------------------------------------

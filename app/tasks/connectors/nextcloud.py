@@ -102,7 +102,7 @@ from app.governance.policies import (
     PolicyRule,
     canonical_json,
     get_active,
-    parse_policy_document,
+    parse_policy_row,
     payload_hash,
 )
 from app.governance.principal import GovernancePrincipal
@@ -420,12 +420,7 @@ def _active_policy(session: Session, *, company_id: int | None) -> PolicyDocumen
         )
         if row is None:
             return None
-        return parse_policy_document(
-            row.document,
-            allow_order_override=(
-                getattr(row, "supersedes_id", None) is not None
-            ),
-        )
+        return parse_policy_row(self.session, row)
     except GovernanceError:
         return None
 

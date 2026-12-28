@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.audit.service import record_event
 from app.db.models.organization import Employee
+from app.governance.models import GovernancePolicyVersion
 from app.governance.pdp import _parse_rfc3339
 from app.governance.policies import DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
 from app.governance.principal import (
@@ -301,6 +302,48 @@ def claim_task(
             TaskConfirmation.expires_at > scan_timestamp,
         )
     )
+    has_valid_dual_gate_order = exists(
+        select(1)
+        .select_from(TaskConfirmation)
+        .join(
+            GovernancePolicyVersion,
+            and_(
+                GovernancePolicyVersion.company_id == Task.company_id,
+                GovernancePolicyVersion.policy_set_id == Task.policy_set_id,
+                GovernancePolicyVersion.version == Task.policy_version,
+                GovernancePolicyVersion.status == "published",
+            ),
+        )
+        .where(
+            TaskConfirmation.confirmation_id
+            == Task.confirmation_ref["confirmation_id"].astext,
+            TaskConfirmation.task_id == Task.task_id,
+            or_(
+                Task.policy_content_hash.is_(None),
+                GovernancePolicyVersion.content_hash
+                == Task.policy_content_hash,
+            ),
+            or_(
+                GovernancePolicyVersion.document["dual_gate_order"].astext
+                == "confirm_then_approve",
+                and_(
+                    GovernancePolicyVersion.document[
+                        "dual_gate_order"
+                    ].astext.is_(None),
+                    func.split_part(GovernancePolicyVersion.version, ".", 1)
+                    == "1",
+                ),
+                and_(
+                    TaskConfirmation.satisfied_at.is_not(None),
+                    TaskConfirmation.satisfied_at
+                    >= cast(
+                        Task.approval_ref["decided_at"].astext,
+                        DateTime(timezone=True),
+                    ),
+                ),
+            ),
+        )
+    )
     cursor: tuple[datetime, int] | None = None
     seen_peeked_ids: set[int] = set()
     peeked_sources: dict[int, dict[str, Any] | None] = {}
@@ -317,6 +360,13 @@ def claim_task(
                     Task.confirmation_ref.is_(None),
                     Task.confirmation_ref["confirmation_id"].astext.is_(None),
                     has_valid_bound_confirmation,
+                ),
+                or_(
+                    Task.confirmation_ref.is_(None),
+                    Task.confirmation_ref["confirmation_id"].astext.is_(None),
+                    Task.approval_ref.is_(None),
+                    Task.approval_ref["decided_at"].astext.is_(None),
+                    has_valid_dual_gate_order,
                 ),
             )
             if cursor is not None:
@@ -513,7 +563,7 @@ def claim_task(
                         session, task
                     )
                 except TaskError:
-                    gate_order = None
+                    continue
                 if gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
                     appr_decided = _parse_rfc3339(
                         task.approval_ref.get("decided_at")
@@ -746,12 +796,9 @@ def claim_specific_task(
         if isinstance(task.approval_ref, dict) and task.approval_ref.get(
             "decided_at"
         ):
-            try:
-                gate_order = service._task_dual_gate_order(  # noqa: SLF001
-                    session, task
-                )
-            except TaskError:
-                gate_order = None
+            gate_order = service._task_dual_gate_order(  # noqa: SLF001
+                session, task
+            )
             if gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
                 appr_decided = _parse_rfc3339(
                     task.approval_ref.get("decided_at")

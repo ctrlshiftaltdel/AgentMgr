@@ -60,6 +60,7 @@ __all__ = [
     "get_version",
     "list_versions",
     "parse_policy_document",
+    "parse_policy_row",
     "policy_supports_confirmation_policy",
     "publish",
     "resolve_dual_gate_order",
@@ -1014,37 +1015,114 @@ def create_draft(
     )
 
 
-def _has_prior_non_draft_with_gate_order(
+def _canonical_rollback_body(document: Mapping[str, Any]) -> str:
+    """Canonical hash of a policy document excluding only rollback metadata.
+
+    Rollback legitimately rewrites ``version`` and preserves the target's
+    effective ``dual_gate_order``; every other field (rules, hard_denies,
+    default_effect, policy_set_id, decision_ttl_seconds, description) MUST
+    match the historical rollback target byte-for-byte under JCS.
+    """
+    body = dict(document)
+    body.pop("version", None)
+    body.pop("dual_gate_order", None)
+    return content_hash(body)
+
+
+def _is_verified_rollback_override(
     session: Session,
+    row: Any,
     *,
-    company_id: int,
-    policy_set_id: str,
-    exclude_id: int,
-    expected_order: str,
+    explicit_order: str,
 ) -> bool:
+    """Verify that a contradictory ``dual_gate_order`` comes from a real rollback.
+
+    A policy row may carry a ``dual_gate_order`` that contradicts its semver
+    major ONLY when:
+    1. ``supersedes_id`` is set (pointing at a superseded version);
+    2. an earlier non-draft row (``id < row.id``, ``status in (published,
+       retired)``) in the same ``(company_id, policy_set_id)`` has an intact
+       ``content_hash``, identical canonical policy body (excluding only
+       ``version`` and ``dual_gate_order``), and a native semver-major default
+       order equal to ``explicit_order``.
+    """
+    if getattr(row, "supersedes_id", None) is None:
+        return False
+    company_id = getattr(row, "company_id", None)
+    policy_set_id = getattr(row, "policy_set_id", None)
+    row_id = getattr(row, "id", None)
+    document = getattr(row, "document", None)
+    if (
+        company_id is None
+        or not isinstance(policy_set_id, str)
+        or not policy_set_id
+        or row_id is None
+        or not isinstance(document, Mapping)
+    ):
+        return False
+    try:
+        expected_body = _canonical_rollback_body(document)
+    except (TypeError, ValueError):
+        return False
     prior_rows = list(
         session.scalars(
             select(GovernancePolicyVersion).where(
                 GovernancePolicyVersion.company_id == company_id,
                 GovernancePolicyVersion.policy_set_id == policy_set_id,
-                GovernancePolicyVersion.id != exclude_id,
+                GovernancePolicyVersion.id < row_id,
                 GovernancePolicyVersion.status.in_(("published", "retired")),
             )
         )
     )
     for prior in prior_rows:
+        if not isinstance(prior.document, Mapping):
+            continue
+        if content_hash(prior.document) != prior.content_hash:
+            continue
         try:
-            doc = parse_policy_document(
-                prior.document,
-                allow_order_override=(
-                    getattr(prior, "supersedes_id", None) is not None
-                ),
+            native_order = resolve_dual_gate_order(
+                prior.version, explicit_order=None
             )
         except PolicyError:
             continue
-        if doc.dual_gate_order == expected_order:
-            return True
+        if native_order != explicit_order:
+            continue
+        try:
+            if _canonical_rollback_body(prior.document) == expected_body:
+                return True
+        except (TypeError, ValueError):
+            continue
     return False
+
+
+def parse_policy_row(session: Session, row: Any) -> PolicyDocument:
+    """Parse a persisted policy row with centralized rollback-provenance verification.
+
+    Normal policies (no ``dual_gate_order`` override contradicting their semver
+    major) are parsed directly without extra queries.  Contradictory orders are
+    accepted ONLY when :func:`_is_verified_rollback_override` proves the row's
+    canonical body matches an earlier non-draft version whose native major
+    version carried that gate order.
+    """
+    document = getattr(row, "document", None)
+    if not isinstance(document, Mapping):
+        raise PolicyError("policy_version_invalid", context={"field": "document"})
+    explicit_order = document.get("dual_gate_order")
+    allow_override = False
+    if isinstance(explicit_order, str) and explicit_order in DUAL_GATE_ORDERS:
+        try:
+            native_order = resolve_dual_gate_order(
+                document.get("version"), explicit_order=None
+            )
+        except PolicyError:
+            native_order = None
+        if native_order is not None and explicit_order != native_order:
+            allow_override = _is_verified_rollback_override(
+                session, row, explicit_order=explicit_order
+            )
+    return parse_policy_document(
+        document, allow_order_override=allow_override
+    )
 
 
 def publish(
@@ -1096,24 +1174,7 @@ def publish(
             "policy_version_invalid",
             context={"policy_set_id": row.policy_set_id, "version": row.version},
         )
-    explicit_order = (row.document or {}).get("dual_gate_order")
-    allow_rollback_order = False
-    if (
-        explicit_order is not None
-        and getattr(row, "supersedes_id", None) is not None
-        and isinstance(explicit_order, str)
-        and explicit_order in DUAL_GATE_ORDERS
-    ):
-        allow_rollback_order = _has_prior_non_draft_with_gate_order(
-            session,
-            company_id=row.company_id,
-            policy_set_id=row.policy_set_id,
-            exclude_id=row.id,
-            expected_order=explicit_order,
-        )
-    parse_policy_document(
-        row.document, allow_order_override=allow_rollback_order
-    )
+    parse_policy_row(session, row)
 
     session.execute(
         update(GovernancePolicyVersion)
@@ -1316,12 +1377,7 @@ def rollback(
         )
 
     document = dict(target.document)
-    target_order = parse_policy_document(
-        target.document,
-        allow_order_override=(
-            getattr(target, "supersedes_id", None) is not None
-        ),
-    ).dual_gate_order
+    target_order = parse_policy_row(session, target).dual_gate_order
     # Preserve the target policy's gate order even when rollback allocates
     # a new semver under a higher major version (e.g. 2.0.0 -> 1.0.0 as 2.0.1).
     document["dual_gate_order"] = target_order

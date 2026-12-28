@@ -51,7 +51,7 @@ from app.governance.policies import (
     CAPABILITY_PATTERN,
     EXECUTION_MODES,
     get_active,
-    parse_policy_document,
+    parse_policy_row,
     rule_satisfies_confirmation_policy,
     scope_is_subset,
 )
@@ -1030,12 +1030,7 @@ def enforce_tool_call(
 
     # Decision document + binding + current RBAC authority.
     try:
-        policy = parse_policy_document(
-            active_policy.document,
-            allow_order_override=(
-                getattr(active_policy, "supersedes_id", None) is not None
-            ),
-        )
+        policy = parse_policy_row(session, active_policy)
         _verify_decision_binding(
             session,
             grant=grant,

@@ -16,7 +16,7 @@ from app.governance.pdp import DEFAULT_POLICY_SET_ID, EvaluationRequest, evaluat
 from app.governance.policies import (
     DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
     get_active,
-    parse_policy_document,
+    parse_policy_row,
     payload_hash,
 )
 from app.governance.principal import GovernancePrincipal, resolve_principal
@@ -1092,12 +1092,7 @@ def reissue_confirmation(
             company_id=task.company_id,
         )
         if policy_row is not None:
-            policy_doc = parse_policy_document(
-                policy_row.document,
-                allow_order_override=(
-                    getattr(policy_row, "supersedes_id", None) is not None
-                ),
-            )
+            policy_doc = parse_policy_row(session, policy_row)
             cap = (task.requested_capabilities or [""])[0]
             rule = policy_doc.rule_for(cap)
             if rule is not None:
@@ -1290,13 +1285,10 @@ def reissue_confirmation(
             "queued task has no naturally expired confirmation eligible for re-sign",
             context={"task_id": task.task_id, "confirmation_id": bound_conf_id},
         )
-    if (
-        bound_row.status == "satisfied"
-        and _to_utc(bound_row.expires_at) > timestamp  # type: ignore[operator]
-    ):
+    if _to_utc(bound_row.expires_at) > timestamp:  # type: ignore[operator]
         raise ConfirmationError(
             "task_invalid_transition",
-            "queued task confirmation is still valid; re-sign requires expiration",
+            "queued task confirmation has not reached its natural expiration",
             context={
                 "task_id": task.task_id,
                 "confirmation_id": bound_row.confirmation_id,
