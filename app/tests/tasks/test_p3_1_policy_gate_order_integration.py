@@ -1717,6 +1717,54 @@ def test_b1_forged_supersedes_override_rejected_by_parse_policy_row_and_publish(
         publish(session, exact_forged_row.id, principal=admin)
     assert exact_pub_exc.value.reason_code == "policy_version_invalid"
 
+    # Incomplete rollback audit metadata (missing policy_version_id,
+    # target_policy_version_id, or target_content_hash) MUST fail closed even
+    # for a published exact-body copy.
+    from app.audit.service import record_event
+
+    incomplete_doc = dict(world.policy.row.document)
+    incomplete_doc["version"] = "2.3.0"
+    incomplete_doc["dual_gate_order"] = DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
+    incomplete_row = GovernancePolicyVersion(
+        company_id=world.org.company.id,
+        policy_set_id=world.policy.policy_set_id,
+        version="2.3.0",
+        status="retired",
+        document=incomplete_doc,
+        content_hash=content_hash(incomplete_doc),
+        supersedes_id=v2_pol.row.id,
+        created_by_employee_id=world.org.admin.id,
+    )
+    session.add(incomplete_row)
+    session.flush()
+    for omitted_key in (
+        "policy_version_id",
+        "target_policy_version_id",
+        "target_content_hash",
+    ):
+        incomplete_details = {
+            "company_id": world.org.company.id,
+            "policy_set_id": world.policy.policy_set_id,
+            "version": incomplete_row.version,
+            "content_hash": incomplete_row.content_hash,
+            "policy_version_id": incomplete_row.id,
+            "target_version": world.policy.row.version,
+            "target_policy_version_id": world.policy.row.id,
+            "target_content_hash": world.policy.row.content_hash,
+        }
+        incomplete_details.pop(omitted_key)
+        record_event(
+            session,
+            actor_id=world.org.admin.id,
+            action="governance.policy.rolled_back",
+            resource_type="governance_policy_version",
+            resource_id=f"{incomplete_row.policy_set_id}@{incomplete_row.version}",
+            details=incomplete_details,
+        )
+        with pytest.raises(PolicyError) as inc_exc:
+            parse_policy_row(session, incomplete_row)
+        assert inc_exc.value.reason_code == "policy_version_invalid"
+
     # Genuine rollback to v1.0.0 still passes parse_policy_row().
     rolled = rollback(
         session,

@@ -1105,8 +1105,7 @@ def _is_verified_rollback_override(
             continue
         if details.get("content_hash") != row_hash:
             continue
-        audited_row_id = details.get("policy_version_id")
-        if audited_row_id is not None and audited_row_id != row_id:
+        if details.get("policy_version_id") != row_id:
             continue
         target_version = details.get("target_version")
         if not isinstance(target_version, str) or not target_version:
@@ -1125,14 +1124,9 @@ def _is_verified_rollback_override(
                 continue
         except (TypeError, ValueError):
             continue
-        audited_target_id = details.get("target_policy_version_id")
-        if audited_target_id is not None and audited_target_id != target.id:
+        if details.get("target_policy_version_id") != target.id:
             continue
-        audited_target_hash = details.get("target_content_hash")
-        if (
-            audited_target_hash is not None
-            and audited_target_hash != target.content_hash
-        ):
+        if details.get("target_content_hash") != target.content_hash:
             continue
         try:
             if _canonical_rollback_body(target.document) != expected_body:
