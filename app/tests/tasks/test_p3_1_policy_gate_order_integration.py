@@ -82,9 +82,11 @@ from app.tests.governance.helpers import (
 from app.tests.tasks.conftest import TaskWorld, reset_task_state
 from app.tests.tasks.helpers import (
     GATED_CAPABILITY,
+    READ_CAPABILITY,
     goal,
     pending_confirmation,
     submit_gated,
+    submit_read,
     utcnow,
 )
 
@@ -1707,17 +1709,13 @@ def test_h3_consume_grant_fails_closed_on_retired_policy_for_ungated_grant(
     """H3: _consume_grant unconditionally validates active policy even without gates."""
     ts = utcnow()
     v2_pol = _publish_v2_policy(session, world)
-    t_ungated = task_service.submit_task(
+    t_ungated = submit_read(
         session,
-        requester=world.actors.requester,
-        idempotency_key="idem_p3_1_h3_ungated_consume",
+        world,
+        key="idem_p3_1_h3_ungated_consume",
         goal=goal(summary="P3-1 H3 ungated grant"),
-        capability="nextcloud.file.read",
-        resource_scope=scope(),
         policy_set_id=v2_pol.policy_set_id,
         policy_version=v2_pol.version,
-        owner=world.actors.owner,
-        executor=world.actors.executor,
         now=ts,
     )
     assert t_ungated.state == "queued"
@@ -1728,7 +1726,7 @@ def test_h3_consume_grant_fails_closed_on_retired_policy_for_ungated_grant(
     assert grant.confirmation_ref is None
     assert grant.approval_ref is None
     tc = resolve_tool_contract(
-        session, company_id=world.org.company.id, capability="nextcloud.file.read"
+        session, company_id=world.org.company.id, capability=READ_CAPABILITY
     )
     # Retire v2.0.0 by publishing v2.1.0 on the same policy_set_id.
     _publish_v2_policy(
@@ -1745,7 +1743,7 @@ def test_h3_consume_grant_fails_closed_on_retired_policy_for_ungated_grant(
             task_id=grant.task_id,
             task_revision=grant.task_revision,
             task_idempotency_key=grant.task_idempotency_key,
-            capability="nextcloud.file.read",
+            capability=READ_CAPABILITY,
             call_id="call_p3_1_h3_ungated",
             resource_scope=scope(),
             tool_contract_id=tc.tool_contract_id,

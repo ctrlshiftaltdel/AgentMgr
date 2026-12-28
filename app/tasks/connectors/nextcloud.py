@@ -420,7 +420,7 @@ def _active_policy(session: Session, *, company_id: int | None) -> PolicyDocumen
         )
         if row is None:
             return None
-        return parse_policy_row(self.session, row)
+        return parse_policy_row(session, row)
     except GovernanceError:
         return None
 
