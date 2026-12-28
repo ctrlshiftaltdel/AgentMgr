@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
-from sqlalchemy import DateTime, and_, cast, exists, func, or_, select
+from sqlalchemy import DateTime, and_, case, cast, exists, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.audit.service import record_event
@@ -67,6 +67,22 @@ __all__ = [
 #: fair/ageing order.  A larger window is required so an urgent arrival cannot
 #: be hidden behind a burst of older low-priority rows.
 CLAIM_SCAN_LIMIT = 500
+
+#: Strict PostgreSQL-safe RFC 3339 / ISO-8601 regex that validates calendar
+#: dates (including leap years) and PostgreSQL timezone displacement bounds
+#: ([-15:59, +15:59]) before evaluating ``CAST(... AS TIMESTAMPTZ)`` inside a
+#: short-circuiting ``CASE WHEN`` expression.
+_PG_SAFE_TIMESTAMPTZ_REGEX = (
+    r"^(?:"
+    r"(?:000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})"
+    r"-(?:(?:01|03|05|07|08|10|12)-(?:0[1-9]|[12][0-9]|3[01])"
+    r"|(?:04|06|09|11)-(?:0[1-9]|[12][0-9]|30)"
+    r"|02-(?:0[1-9]|1[0-9]|2[0-8]))"
+    r"|(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])"
+    r"|(?:0[48]|[2468][048]|[13579][26])00)-02-29)"
+    r"[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?"
+    r"(?:[Zz]|[+-](?:0[0-9]|1[0-5]):[0-5][0-9])$"
+)
 
 
 @dataclass(frozen=True)
@@ -302,6 +318,14 @@ def claim_task(
             TaskConfirmation.expires_at > scan_timestamp,
         )
     )
+    decided_at_text = Task.approval_ref["decided_at"].astext
+    safe_decided_at = case(
+        (
+            decided_at_text.op("~")(_PG_SAFE_TIMESTAMPTZ_REGEX),
+            cast(decided_at_text, DateTime(timezone=True)),
+        ),
+        else_=None,
+    )
     has_valid_dual_gate_order = exists(
         select(1)
         .select_from(TaskConfirmation)
@@ -335,11 +359,8 @@ def claim_task(
                 ),
                 and_(
                     TaskConfirmation.satisfied_at.is_not(None),
-                    TaskConfirmation.satisfied_at
-                    >= cast(
-                        Task.approval_ref["decided_at"].astext,
-                        DateTime(timezone=True),
-                    ),
+                    safe_decided_at.is_not(None),
+                    TaskConfirmation.satisfied_at >= safe_decided_at,
                 ),
             ),
         )

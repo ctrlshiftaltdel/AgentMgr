@@ -1690,6 +1690,33 @@ def test_b1_forged_supersedes_override_rejected_by_parse_policy_row_and_publish(
         publish(session, forged_row.id, principal=admin)
     assert pub_exc.value.reason_code == "policy_version_invalid"
 
+    # Exact-body forged superseding draft copying v1.0.0 verbatim with v2.2.0
+    # and dual_gate_order=confirm_then_approve MUST ALSO fail closed without an
+    # authorized rollback audit record.
+    exact_forged_doc = dict(world.policy.row.document)
+    exact_forged_doc["version"] = "2.2.0"
+    exact_forged_doc["dual_gate_order"] = DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
+    exact_forged_row = GovernancePolicyVersion(
+        company_id=world.org.company.id,
+        policy_set_id=world.policy.policy_set_id,
+        version="2.2.0",
+        status="draft",
+        document=exact_forged_doc,
+        content_hash=content_hash(exact_forged_doc),
+        supersedes_id=v2_pol.row.id,
+        created_by_employee_id=world.org.admin.id,
+    )
+    session.add(exact_forged_row)
+    session.flush()
+
+    with pytest.raises(PolicyError) as exact_parse_exc:
+        parse_policy_row(session, exact_forged_row)
+    assert exact_parse_exc.value.reason_code == "policy_version_invalid"
+
+    with pytest.raises(PolicyError) as exact_pub_exc:
+        publish(session, exact_forged_row.id, principal=admin)
+    assert exact_pub_exc.value.reason_code == "policy_version_invalid"
+
     # Genuine rollback to v1.0.0 still passes parse_policy_row().
     rolled = rollback(
         session,
@@ -1848,6 +1875,59 @@ def test_n1_n2_worker_fail_closed_on_retired_policy_and_skips_misordered_without
             now=ts + timedelta(seconds=20),
         )
     assert spec_exc.value.reason_code == "policy_version_invalid"
+
+
+def test_claim_task_skips_malformed_approval_decided_at_without_error_or_starvation(
+    session: Session, world: TaskWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Malformed approval decided_at text must not abort worker scan or starve valid tasks."""
+    ts = utcnow()
+    v2_pol = _publish_v2_policy(session, world)
+    t_bad_syntax, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_bad_ts_syntax",
+        now=ts,
+        confirmation_ttl=600,
+        dispatch_mode="background",
+    )
+    t_bad_syntax.approval_ref = {
+        **dict(t_bad_syntax.approval_ref or {}),
+        "decided_at": "not-a-timestamp",
+    }
+    t_bad_cal, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_bad_ts_calendar",
+        now=ts + timedelta(seconds=2),
+        confirmation_ttl=600,
+        dispatch_mode="background",
+    )
+    t_bad_cal.approval_ref = {
+        **dict(t_bad_cal.approval_ref or {}),
+        "decided_at": "2026-02-30T12:00:00Z",
+    }
+    t_valid, _ = _advance_v2_task_to_queued(
+        session,
+        world,
+        v2_pol,
+        key="idem_p3_1_good_ts_tail",
+        now=ts + timedelta(seconds=5),
+        confirmation_ttl=600,
+        dispatch_mode="background",
+    )
+    session.flush()
+    monkeypatch.setattr(worker, "CLAIM_SCAN_LIMIT", 1)
+    claimed = worker.claim_task(
+        session,
+        worker_id="p3-1-bad-ts-w1",
+        now=ts + timedelta(seconds=10),
+    )
+    assert claimed is not None
+    assert claimed.task.task_id == t_valid.task_id
+    assert claimed.task.task_id not in {t_bad_syntax.task_id, t_bad_cal.task_id}
 
 
 # ---------------------------------------------------------------------------
