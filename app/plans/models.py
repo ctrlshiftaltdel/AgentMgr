@@ -623,3 +623,647 @@ class ClarificationQuestion(Base):
             "status",
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 · P4-1 (Issue #198): static DAG plans, immutable steps,
+# historical step-task bindings, and append-only call budget ledger.
+# Matches migration ``0026_static_dag`` column-for-column,
+# constraint-for-constraint, and index-for-index.
+# ---------------------------------------------------------------------------
+
+from decimal import Decimal  # noqa: E402
+
+from sqlalchemy import Numeric  # noqa: E402
+
+PLAN_MAX_EXPANDED_STEPS = 10
+PLAN_REVISION_STATES: frozenset[str] = frozenset(
+    {"pending", "active", "superseded", "closed"}
+)
+PLAN_STATUSES: frozenset[str] = frozenset(
+    {
+        "awaiting_input",
+        "awaiting_authorization",
+        "awaiting_approval",
+        "awaiting_confirmation",
+        "running",
+        "reconciling",
+        "needs_human",
+        "succeeded",
+        "partially_succeeded",
+        "failed",
+        "cancelled",
+    }
+)
+PLAN_TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {"succeeded", "partially_succeeded", "failed", "cancelled"}
+)
+PLAN_STEP_BINDING_STATUSES: frozenset[str] = frozenset(
+    {"active", "superseded", "closed"}
+)
+
+_PLAN_ID_PATTERN = r"^plan_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
+_CALL_ID_PATTERN = r"^call_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
+_REQUESTER_PRINCIPAL_PATTERN = r"^(prin|svc)_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
+_OWNER_PRINCIPAL_PATTERN = r"^(prin|role)_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
+_SERVICE_KEY_PATTERN = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$"
+_SEMVER_PATTERN = r"^[0-9]+\.[0-9]+\.[0-9]+$"
+_PLAN_STATUSES_SQL = (
+    "'awaiting_input', 'awaiting_authorization', 'awaiting_approval', "
+    "'awaiting_confirmation', 'running', 'reconciling', 'needs_human', "
+    "'succeeded', 'partially_succeeded', 'failed', 'cancelled'"
+)
+_PLAN_TERMINAL_STATUSES_SQL = (
+    "'succeeded', 'partially_succeeded', 'failed', 'cancelled'"
+)
+
+
+class Plan(Base):
+    """Immutable-content execution plan revision anchored to ``requests.input_revision``.
+
+    Each request owns an independent ``revision`` sequence sharing one
+    ``plan_id``, with at most one ``active`` revision at any time.
+    """
+
+    __tablename__ = "plans"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    plan_id: Mapped[str] = mapped_column(Text, nullable=False)
+    company_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "companies.id",
+            ondelete="RESTRICT",
+            name="fk_plans_company_id_companies",
+        ),
+        nullable=False,
+    )
+    request_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    input_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    plan_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_plan: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    requester_principal_id: Mapped[str] = mapped_column(Text, nullable=False)
+    requester_employee_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employees.id",
+            ondelete="RESTRICT",
+            name="fk_plans_requester_employee_id_employees",
+        ),
+        nullable=True,
+    )
+    owner_principal_id: Mapped[str] = mapped_column(Text, nullable=False)
+    owner_employee_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employees.id",
+            ondelete="RESTRICT",
+            name="fk_plans_owner_employee_id_employees",
+        ),
+        nullable=True,
+    )
+    deadline_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    budget_max_steps: Mapped[int] = mapped_column(Integer, nullable=False)
+    budget_max_calls: Mapped[int] = mapped_column(Integer, nullable=False)
+    budget_max_cost_units: Mapped[Decimal | None] = mapped_column(
+        Numeric(precision=18, scale=6), nullable=True
+    )
+    budget_max_runtime_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    step_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    revision_state: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'pending'")
+    )
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'awaiting_authorization'")
+    )
+    status_summary: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    superseded_by_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    superseded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["request_id", "company_id"],
+            ["requests.id", "requests.company_id"],
+            ondelete="RESTRICT",
+            name="fk_plans_request_company",
+        ),
+        UniqueConstraint("plan_id", "revision", name="uq_plans_plan_id_revision"),
+        UniqueConstraint("request_id", "revision", name="uq_plans_request_revision"),
+        UniqueConstraint(
+            "id",
+            "company_id",
+            "request_id",
+            "plan_id",
+            "revision",
+            name="uq_plans_identity",
+        ),
+        CheckConstraint(f"plan_id ~ '{_PLAN_ID_PATTERN}'", name="plan_id_format"),
+        CheckConstraint("revision >= 1", name="revision_positive"),
+        CheckConstraint("input_revision >= 1", name="input_revision_positive"),
+        CheckConstraint(f"plan_hash ~ '{_SHA256_PREFIXED}'", name="plan_hash_format"),
+        CheckConstraint(
+            "jsonb_typeof(canonical_plan) = 'object' AND canonical_plan <> '{}'::jsonb",
+            name="canonical_plan_object",
+        ),
+        CheckConstraint(
+            f"requester_principal_id ~ '{_REQUESTER_PRINCIPAL_PATTERN}'",
+            name="requester_principal_format",
+        ),
+        CheckConstraint(
+            f"owner_principal_id ~ '{_OWNER_PRINCIPAL_PATTERN}'",
+            name="owner_principal_format",
+        ),
+        CheckConstraint(
+            "owner_principal_id NOT LIKE 'prin_%' OR owner_employee_id IS NOT NULL",
+            name="owner_person_requires_employee",
+        ),
+        CheckConstraint(
+            f"budget_max_steps >= 1 AND budget_max_steps <= {PLAN_MAX_EXPANDED_STEPS}",
+            name="budget_max_steps_bounds",
+        ),
+        CheckConstraint(
+            "budget_max_calls >= 1 AND budget_max_calls <= 1000",
+            name="budget_max_calls_bounds",
+        ),
+        CheckConstraint(
+            "budget_max_cost_units IS NULL OR budget_max_cost_units >= 0",
+            name="budget_max_cost_non_negative",
+        ),
+        CheckConstraint(
+            "budget_max_runtime_seconds >= 1 AND budget_max_runtime_seconds <= 86400",
+            name="budget_max_runtime_bounds",
+        ),
+        CheckConstraint(
+            f"step_count >= 1 AND step_count <= {PLAN_MAX_EXPANDED_STEPS} "
+            "AND step_count <= budget_max_steps",
+            name="step_count_bounds",
+        ),
+        CheckConstraint(
+            "revision_state IN ('pending', 'active', 'superseded', 'closed')",
+            name="revision_state_allowed",
+        ),
+        CheckConstraint(f"status IN ({_PLAN_STATUSES_SQL})", name="status_allowed"),
+        CheckConstraint(
+            "status_summary IS NULL OR jsonb_typeof(status_summary) = 'object'",
+            name="status_summary_object",
+        ),
+        CheckConstraint(
+            "superseded_by_revision IS NULL OR superseded_by_revision > revision",
+            name="superseded_revision_forward",
+        ),
+        CheckConstraint(
+            "(revision_state = 'pending' AND activated_at IS NULL "
+            "AND superseded_at IS NULL AND superseded_by_revision IS NULL "
+            "AND closed_at IS NULL) OR "
+            "(revision_state = 'active' AND activated_at IS NOT NULL "
+            "AND superseded_at IS NULL AND superseded_by_revision IS NULL "
+            "AND closed_at IS NULL) OR "
+            "(revision_state = 'superseded' AND superseded_at IS NOT NULL "
+            "AND closed_at IS NULL) OR "
+            "(revision_state = 'closed' AND closed_at IS NOT NULL "
+            "AND superseded_at IS NULL AND superseded_by_revision IS NULL "
+            f"AND status IN ({_PLAN_TERMINAL_STATUSES_SQL}))",
+            name="revision_state_timestamps",
+        ),
+        Index(
+            "uq_plans_active_request",
+            "request_id",
+            unique=True,
+            postgresql_where=text("revision_state = 'active'"),
+        ),
+        Index("ix_plans_company_id", "company_id"),
+        Index("ix_plans_company_status", "company_id", "status"),
+        Index("ix_plans_request_revision_state", "request_id", "revision_state"),
+        Index("ix_plans_owner_employee_id", "owner_employee_id"),
+        Index("ix_plans_requester_employee_id", "requester_employee_id"),
+    )
+
+
+class PlanStep(Base):
+    """Fully immutable expanded authorized call step inside a ``Plan`` revision."""
+
+    __tablename__ = "plan_steps"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    plan_row_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    company_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    request_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    plan_id: Mapped[str] = mapped_column(Text, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    step_id: Mapped[str] = mapped_column(Text, nullable=False)
+    step_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    action_id: Mapped[str] = mapped_column(Text, nullable=False)
+    call_role: Mapped[str] = mapped_column(Text, nullable=False)
+    service_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "dispatch_services.id",
+            ondelete="RESTRICT",
+            name="fk_plan_steps_service_id_dispatch_services",
+        ),
+        nullable=False,
+    )
+    capability_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "dispatch_capabilities.id",
+            ondelete="RESTRICT",
+            name="fk_plan_steps_capability_id_dispatch_capabilities",
+        ),
+        nullable=False,
+    )
+    service_key: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_contract_id: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_contract_version: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_contract_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    operation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    operation_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    operation_fingerprint: Mapped[str | None] = mapped_column(Text, nullable=True)
+    depends_on: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    resource_scope: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    argument_template: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    allowed_input_fields: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    allowed_output_fields: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    completion_condition: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    estimated_calls: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("1")
+    )
+    estimated_cost_units: Mapped[Decimal] = mapped_column(
+        Numeric(precision=18, scale=6), nullable=False, server_default=text("0")
+    )
+    timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["plan_row_id", "company_id", "request_id", "plan_id", "revision"],
+            [
+                "plans.id",
+                "plans.company_id",
+                "plans.request_id",
+                "plans.plan_id",
+                "plans.revision",
+            ],
+            ondelete="RESTRICT",
+            name="fk_plan_steps_plan_identity",
+        ),
+        ForeignKeyConstraint(
+            ["operation_id", "company_id"],
+            ["business_operations.id", "business_operations.company_id"],
+            ondelete="RESTRICT",
+            name="fk_plan_steps_operation_company",
+        ),
+        UniqueConstraint(
+            "plan_id",
+            "revision",
+            "step_id",
+            name="uq_plan_steps_plan_rev_step",
+        ),
+        UniqueConstraint(
+            "plan_row_id",
+            "step_order",
+            name="uq_plan_steps_plan_row_order",
+        ),
+        UniqueConstraint(
+            "id",
+            "company_id",
+            "request_id",
+            "plan_id",
+            "revision",
+            "step_id",
+            name="uq_plan_steps_identity",
+        ),
+        CheckConstraint(f"step_id ~ '{_STEP_ID_PATTERN}'", name="step_id_format"),
+        CheckConstraint(
+            f"step_order >= 0 AND step_order < {PLAN_MAX_EXPANDED_STEPS}",
+            name="step_order_bounds",
+        ),
+        CheckConstraint(f"action_id ~ '{_ACTION_PATTERN}'", name="action_id_format"),
+        CheckConstraint(
+            "call_role IN ('preview', 'primary_write', 'verify_readback', 'compensation')",
+            name="call_role_allowed",
+        ),
+        CheckConstraint(
+            f"service_key ~ '{_SERVICE_KEY_PATTERN}'",
+            name="service_key_format",
+        ),
+        CheckConstraint(
+            f"tool_contract_id ~ '{_SERVICE_KEY_PATTERN}'",
+            name="tool_contract_id_format",
+        ),
+        CheckConstraint(
+            f"tool_contract_version ~ '{_SEMVER_PATTERN}'",
+            name="tool_contract_version_format",
+        ),
+        CheckConstraint(
+            f"tool_contract_hash ~ '{_SHA256_HEX}'",
+            name="tool_contract_hash_format",
+        ),
+        CheckConstraint(
+            "operation_key IS NULL OR "
+            "(length(trim(operation_key)) > 0 AND length(operation_key) <= 255)",
+            name="operation_key_bounds",
+        ),
+        CheckConstraint(
+            f"operation_fingerprint IS NULL OR operation_fingerprint ~ '{_SHA256_HEX}'",
+            name="operation_fingerprint_format",
+        ),
+        CheckConstraint(
+            "(operation_key IS NULL) = (operation_fingerprint IS NULL)",
+            name="operation_pair",
+        ),
+        CheckConstraint(
+            "operation_id IS NULL OR "
+            "(operation_key IS NOT NULL AND operation_fingerprint IS NOT NULL)",
+            name="operation_id_requires_key",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(depends_on) = 'array'",
+            name="depends_on_array",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(resource_scope) = 'object' AND resource_scope <> '{}'::jsonb",
+            name="resource_scope_object",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(argument_template) = 'object'",
+            name="argument_template_object",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(allowed_input_fields) = 'array'",
+            name="allowed_input_fields_array",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(allowed_output_fields) = 'array'",
+            name="allowed_output_fields_array",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(completion_condition) = 'object' "
+            "AND completion_condition <> '{}'::jsonb",
+            name="completion_condition_object",
+        ),
+        CheckConstraint(
+            "estimated_calls >= 1 AND estimated_calls <= 100",
+            name="estimated_calls_bounds",
+        ),
+        CheckConstraint(
+            "estimated_cost_units >= 0",
+            name="estimated_cost_non_negative",
+        ),
+        CheckConstraint(
+            "timeout_seconds >= 1 AND timeout_seconds <= 86400",
+            name="timeout_seconds_bounds",
+        ),
+        Index("ix_plan_steps_plan_row_id", "plan_row_id"),
+        Index("ix_plan_steps_company_request", "company_id", "request_id"),
+        Index("ix_plan_steps_service_id", "service_id"),
+        Index("ix_plan_steps_capability_id", "capability_id"),
+        Index("ix_plan_steps_operation_id", "operation_id"),
+    )
+
+
+class PlanStepTask(Base):
+    """Historical step-to-task binding.
+
+    Each task belongs to at most one step and can never be unbound or moved;
+    each step has at most one ``active`` binding at any time.
+    """
+
+    __tablename__ = "plan_step_tasks"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    company_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "companies.id",
+            ondelete="RESTRICT",
+            name="fk_plan_step_tasks_company_id_companies",
+        ),
+        nullable=False,
+    )
+    request_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    plan_row_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    plan_id: Mapped[str] = mapped_column(Text, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    step_row_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    step_id: Mapped[str] = mapped_column(Text, nullable=False)
+    task_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey(
+            "tasks.task_id",
+            ondelete="RESTRICT",
+            name="fk_plan_step_tasks_task_id_tasks",
+        ),
+        nullable=False,
+    )
+    call_role: Mapped[str] = mapped_column(Text, nullable=False)
+    binding_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'active'")
+    )
+    replaces_binding_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    deactivation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    bound_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    deactivated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["step_row_id", "company_id", "request_id", "plan_id", "revision", "step_id"],
+            [
+                "plan_steps.id",
+                "plan_steps.company_id",
+                "plan_steps.request_id",
+                "plan_steps.plan_id",
+                "plan_steps.revision",
+                "plan_steps.step_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_plan_step_tasks_step_identity",
+        ),
+        ForeignKeyConstraint(
+            ["replaces_binding_id", "step_row_id"],
+            ["plan_step_tasks.id", "plan_step_tasks.step_row_id"],
+            ondelete="RESTRICT",
+            name="fk_plan_step_tasks_replaces_same_step",
+        ),
+        UniqueConstraint("task_id", name="uq_plan_step_tasks_task_id"),
+        UniqueConstraint("id", "step_row_id", name="uq_plan_step_tasks_id_step_row"),
+        CheckConstraint(
+            "call_role IN ('preview', 'primary_write', 'verify_readback', 'compensation')",
+            name="call_role_allowed",
+        ),
+        CheckConstraint(
+            "binding_status IN ('active', 'superseded', 'closed')",
+            name="binding_status_allowed",
+        ),
+        CheckConstraint(
+            "replaces_binding_id IS NULL OR replaces_binding_id <> id",
+            name="replaces_not_self",
+        ),
+        CheckConstraint(
+            "(binding_status = 'active' AND deactivation_reason IS NULL "
+            "AND deactivated_at IS NULL) OR "
+            "(binding_status IN ('superseded', 'closed') "
+            "AND deactivation_reason IS NOT NULL "
+            "AND length(trim(deactivation_reason)) > 0 "
+            "AND deactivated_at IS NOT NULL)",
+            name="deactivation_pairing",
+        ),
+        Index(
+            "uq_plan_step_tasks_one_active_per_step",
+            "step_row_id",
+            unique=True,
+            postgresql_where=text("binding_status = 'active'"),
+        ),
+        Index(
+            "uq_plan_step_tasks_replaces_binding",
+            "replaces_binding_id",
+            unique=True,
+            postgresql_where=text("replaces_binding_id IS NOT NULL"),
+        ),
+        Index("ix_plan_step_tasks_company_request", "company_id", "request_id"),
+        Index("ix_plan_step_tasks_plan_step", "plan_id", "revision", "step_id"),
+        Index("ix_plan_step_tasks_step_row_id", "step_row_id"),
+    )
+
+
+class PlanBudgetLedger(Base):
+    """Append-only call budget ledger keyed by globally unique ``call_id``.
+
+    Consumption accumulates across all plan revisions of a request and cannot
+    be reset by creating a new revision.
+    """
+
+    __tablename__ = "plan_budget_ledger"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    call_id: Mapped[str] = mapped_column(Text, nullable=False)
+    company_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "companies.id",
+            ondelete="RESTRICT",
+            name="fk_plan_budget_ledger_company_id_companies",
+        ),
+        nullable=False,
+    )
+    request_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    plan_row_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    plan_id: Mapped[str] = mapped_column(Text, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    step_row_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    step_id: Mapped[str] = mapped_column(Text, nullable=False)
+    task_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey(
+            "tasks.task_id",
+            ondelete="RESTRICT",
+            name="fk_plan_budget_ledger_task_id_tasks",
+        ),
+        nullable=False,
+    )
+    call_role: Mapped[str] = mapped_column(Text, nullable=False)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False)
+    cost_units: Mapped[Decimal] = mapped_column(
+        Numeric(precision=18, scale=6), nullable=False
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["request_id", "company_id"],
+            ["requests.id", "requests.company_id"],
+            ondelete="RESTRICT",
+            name="fk_plan_budget_ledger_request_company",
+        ),
+        ForeignKeyConstraint(
+            ["plan_row_id", "company_id", "request_id", "plan_id", "revision"],
+            [
+                "plans.id",
+                "plans.company_id",
+                "plans.request_id",
+                "plans.plan_id",
+                "plans.revision",
+            ],
+            ondelete="RESTRICT",
+            name="fk_plan_budget_ledger_plan_identity",
+        ),
+        ForeignKeyConstraint(
+            ["step_row_id", "company_id", "request_id", "plan_id", "revision", "step_id"],
+            [
+                "plan_steps.id",
+                "plan_steps.company_id",
+                "plan_steps.request_id",
+                "plan_steps.plan_id",
+                "plan_steps.revision",
+                "plan_steps.step_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_plan_budget_ledger_step_identity",
+        ),
+        UniqueConstraint("call_id", name="uq_plan_budget_ledger_call_id"),
+        CheckConstraint(f"call_id ~ '{_CALL_ID_PATTERN}'", name="call_id_format"),
+        CheckConstraint(
+            "call_role IN ('preview', 'primary_write', 'verify_readback', 'compensation')",
+            name="call_role_allowed",
+        ),
+        CheckConstraint("attempt >= 1", name="attempt_positive"),
+        CheckConstraint("cost_units >= 0", name="cost_units_non_negative"),
+        Index("ix_plan_budget_ledger_request", "request_id"),
+        Index("ix_plan_budget_ledger_plan_rev", "plan_id", "revision"),
+        Index("ix_plan_budget_ledger_task", "task_id"),
+        Index("ix_plan_budget_ledger_company_request", "company_id", "request_id"),
+        Index("ix_plan_budget_ledger_step_row_id", "step_row_id"),
+    )
+
+
+__all__ = [
+    *__all__,
+    "PLAN_MAX_EXPANDED_STEPS",
+    "PLAN_REVISION_STATES",
+    "PLAN_STATUSES",
+    "PLAN_STEP_BINDING_STATUSES",
+    "PLAN_TERMINAL_STATUSES",
+    "Plan",
+    "PlanBudgetLedger",
+    "PlanStep",
+    "PlanStepTask",
+]
