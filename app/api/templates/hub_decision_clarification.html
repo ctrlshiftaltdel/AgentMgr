@@ -1,0 +1,77 @@
+{% extends "hub_decision_base.html" %}
+{% block content %}
+<div class="card">
+  <h1>补充必要信息（独立受信决策）</h1>
+  <p class="muted">
+    问题类型：
+    <strong>
+      {% if scope == "plan" %}计划级补充（建任务前 · 原子升版输入，不激活 DAG）{% else %}任务级补充（原地补缺 · T11，不覆盖既有载荷或权限字段）{% endif %}
+    </strong>
+  </p>
+  <p class="muted">已认证请求人：<strong>{{ verified_label }}</strong>（<code>{{ verified_ref }}</code>）· 重认证窗口剩余约 {{ reauth_remaining_seconds }} 秒</p>
+  <div class="warn">
+    {% if scope == "plan" %}
+    <strong>提示：</strong>提交后仅保存版本化补充输入并升版请求计划版本（保留原幂等摘要），不会创建任务或激活执行 DAG。
+    {% else %}
+    <strong>提示：</strong>提交后仅补全缺失字段并按 T11 重新评估任务，不允许覆盖既有载荷或任何权限、审批字段。
+    {% endif %}
+  </div>
+</div>
+
+<div class="card">
+  <h2>问题绑定信息</h2>
+  <table>
+    <tr><th>问题标识</th><td><code>{{ question_id }}</code></td></tr>
+    <tr><th>关联请求</th><td><code>{{ request_id }}</code></td></tr>
+    <tr><th>计划版本</th><td><code>{{ plan_revision }}</code>（当前输入版本 <code>{{ input_revision }}</code>）</td></tr>
+    {% if step_id %}<tr><th>关联步骤</th><td><code>{{ step_id }}</code></td></tr>{% endif %}
+    {% if task_id %}<tr><th>关联任务</th><td><code>{{ task_id }}</code>（Revision <code>{{ task_state_revision }}</code>）</td></tr>{% endif %}
+    {% if task_payload_hash %}<tr><th>载荷摘要</th><td><code>{{ task_payload_hash }}</code></td></tr>{% endif %}
+    <tr><th>有效期至</th><td>{{ expires_at }}</td></tr>
+  </table>
+</div>
+
+<div class="card">
+  <h2>待补充内容</h2>
+  <p>{{ prompt }}</p>
+  <form method="post" action="/decisions/questions/{{ question_id }}/answer">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="expected_revision" value="{{ plan_revision }}">
+    <input type="hidden" name="expected_task_revision" value="{{ task_state_revision if task_state_revision is not none else '' }}">
+    <input type="hidden" name="expected_task_payload_hash" value="{{ task_payload_hash }}">
+    <table>
+      {% for field in fields %}
+      <tr>
+        <th>
+          <label for="f_{{ field.name }}">{{ field.label }}</label>
+          <div class="muted"><code>{{ field.name }}</code>{% if field.required %} · 必填{% else %} · 选填{% endif %}</div>
+        </th>
+        <td>
+          {% if field.type == "enum" %}
+          <select id="f_{{ field.name }}" name="answer.{{ field.name }}"{% if field.required %} required{% endif %}>
+            <option value="">请选择…</option>
+            {% for opt in field.allowed_values %}
+            <option value="{{ opt }}">{{ opt }}</option>
+            {% endfor %}
+          </select>
+          {% elif field.type == "boolean" %}
+          <select id="f_{{ field.name }}" name="answer.{{ field.name }}"{% if field.required %} required{% endif %}>
+            <option value="">请选择…</option>
+            <option value="true">是（true）</option>
+            <option value="false">否（false）</option>
+          </select>
+          {% elif field.type == "integer" %}
+          <input id="f_{{ field.name }}" type="number" name="answer.{{ field.name }}"{% if field.min_value is defined %} min="{{ field.min_value }}"{% endif %}{% if field.max_value is defined %} max="{{ field.max_value }}"{% endif %}{% if field.required %} required{% endif %}>
+          {% else %}
+          <input id="f_{{ field.name }}" type="text" name="answer.{{ field.name }}" maxlength="{{ field.max_length or 128 }}"{% if field.required %} required{% endif %}>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    <p style="margin-top:14px">
+      <button class="btn" type="submit">提交补充信息</button>
+    </p>
+  </form>
+</div>
+{% endblock %}
