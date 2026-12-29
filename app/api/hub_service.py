@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -1880,36 +1881,49 @@ def execute_hub_task(
         task.result = merged_result
         session.flush()
 
-        task = complete_task(
-            session,
-            task_id=task.task_id,
-            actor=actor.governance,
-            result_ref=exec_result.result_ref,
-            evidence_refs=all_evidence,
-            worker_id=lease_worker_id,
-            fencing_token=lease_fencing_token,
-            expected_revision=current_revision,
-            evidence=(
-                EvidenceRecord(
-                    criterion_id=HUB_IN_PROCESS_CRITERION_ID,
-                    verifier_id=HUB_IN_PROCESS_VERIFIER_ID,
-                    verifier_version=HUB_IN_PROCESS_VERIFIER_VERSION,
-                    evidence_ref=verified_evidence_ref,
-                    observed="passed",
-                    source="verifier",
+        tx_ctx = session.begin_nested() if plan_lock is not None else nullcontext()
+        with tx_ctx:
+            task = complete_task(
+                session,
+                task_id=task.task_id,
+                actor=actor.governance,
+                result_ref=exec_result.result_ref,
+                evidence_refs=all_evidence,
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                expected_revision=current_revision,
+                evidence=(
+                    EvidenceRecord(
+                        criterion_id=HUB_IN_PROCESS_CRITERION_ID,
+                        verifier_id=HUB_IN_PROCESS_VERIFIER_ID,
+                        verifier_version=HUB_IN_PROCESS_VERIFIER_VERSION,
+                        evidence_ref=verified_evidence_ref,
+                        observed="passed",
+                        source="verifier",
+                    ),
                 ),
-            ),
-            now=now,
-        )
-        current_revision = task.state_revision
-        task_worker.release_lease(
-            session,
-            task_id=task.task_id,
-            worker_id=lease_worker_id,
-            fencing_token=lease_fencing_token,
-            expected_revision=current_revision,
-            now=now,
-        )
+                now=now,
+            )
+            if plan_lock is not None and task.state == "succeeded":
+                from app.plans.outputs import issue_step_output
+
+                issue_step_output(
+                    session,
+                    plan=plan_lock.plan,
+                    step=plan_lock.step,
+                    task=task,
+                    call_id=call_id,
+                    now=now,
+                )
+            current_revision = task.state_revision
+            task_worker.release_lease(
+                session,
+                task_id=task.task_id,
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                expected_revision=current_revision,
+                now=now,
+            )
     except (TaskError, GovernanceError) as exc:
         raise _translate_task_error(exc) from exc
 

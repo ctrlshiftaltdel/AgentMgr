@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -179,21 +179,157 @@ class VerifiedPlanExecution:
     payload_hash: str
 
 
-def plan_task_payload(plan: Plan, step: PlanStep) -> dict[str, Any]:
+def plan_task_payload(
+    plan: Plan,
+    step: PlanStep,
+    *,
+    business_content: Mapping[str, Any] | None = None,
+    step_outputs: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Return the canonical task payload envelope for an explicitly bound plan task."""
-    return {
-        "business_content": dict(step.argument_template),
-        "plan_context": {
-            "plan_id": plan.plan_id,
-            "revision": plan.revision,
-            "plan_hash": plan.plan_hash,
-            "step_id": step.step_id,
-            "input_revision": plan.input_revision,
-            "service_key": step.service_key,
-            "tool_contract_hash": step.tool_contract_hash,
-            "resource_scope": step.resource_scope,
-        },
+    plan_context: dict[str, Any] = {
+        "plan_id": plan.plan_id,
+        "revision": plan.revision,
+        "plan_hash": plan.plan_hash,
+        "step_id": step.step_id,
+        "input_revision": plan.input_revision,
+        "service_key": step.service_key,
+        "tool_contract_hash": step.tool_contract_hash,
+        "resource_scope": step.resource_scope,
     }
+    if step_outputs:
+        plan_context["step_outputs"] = [dict(item) for item in step_outputs]
+    return {
+        "business_content": (
+            dict(business_content)
+            if business_content is not None
+            else dict(step.argument_template)
+        ),
+        "plan_context": plan_context,
+    }
+
+
+def _resolve_plan_step_envelope(
+    session: Session,
+    *,
+    plan: Plan,
+    step: PlanStep,
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    """Resolve step inputs via ``app.plans.outputs`` and return final envelope."""
+    from app.plans.dag import extract_step_input_refs
+    from app.plans.outputs import resolve_plan_inputs
+
+    raw_template = step.argument_template
+    if not isinstance(raw_template, Mapping):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "plan step argument_template must be a mapping",
+            context={
+                "plan_id": plan.plan_id,
+                "revision": plan.revision,
+                "step_id": step.step_id,
+            },
+        )
+    expected_refs = extract_step_input_refs(raw_template)
+    resolved_content, step_outputs = resolve_plan_inputs(
+        session,
+        plan=plan,
+        step=step,
+    )
+    if not isinstance(resolved_content, Mapping) or not isinstance(step_outputs, list):
+        raise TaskError(
+            "task_guard_rejected",
+            "resolve_plan_inputs returned an invalid payload shape",
+            context={
+                "plan_id": plan.plan_id,
+                "revision": plan.revision,
+                "step_id": step.step_id,
+            },
+        )
+    if not expected_refs:
+        if step_outputs:
+            raise TaskError(
+                "payload_hash_mismatch",
+                "unexpected step_outputs metadata for a step without input references",
+                context={
+                    "plan_id": plan.plan_id,
+                    "revision": plan.revision,
+                    "step_id": step.step_id,
+                },
+            )
+        if payload_hash(dict(resolved_content)) != payload_hash(dict(raw_template)):
+            raise TaskError(
+                "payload_hash_mismatch",
+                "resolved business_content changed a step without input references",
+                context={
+                    "plan_id": plan.plan_id,
+                    "revision": plan.revision,
+                    "step_id": step.step_id,
+                },
+            )
+    else:
+        if len(step_outputs) != len(expected_refs) or any(
+            not isinstance(item, Mapping) for item in step_outputs
+        ):
+            raise TaskError(
+                "payload_hash_mismatch",
+                "resolved step_outputs metadata does not match declared input references",
+                context={
+                    "plan_id": plan.plan_id,
+                    "revision": plan.revision,
+                    "step_id": step.step_id,
+                },
+            )
+        if set(resolved_content.keys()) != set(raw_template.keys()):
+            raise TaskError(
+                "payload_hash_mismatch",
+                "resolved business_content keys do not match step argument_template",
+                context={
+                    "plan_id": plan.plan_id,
+                    "revision": plan.revision,
+                    "step_id": step.step_id,
+                },
+            )
+        ref_target_keys = {target_field for target_field, _src, _out in expected_refs}
+        for key, template_val in raw_template.items():
+            if key in ref_target_keys:
+                resolved_val = resolved_content[key]
+                if isinstance(resolved_val, Mapping) and (
+                    "source_step" in resolved_val or "output_field" in resolved_val
+                ):
+                    raise TaskError(
+                        "payload_hash_mismatch",
+                        "resolved business_content retained an unresolved step reference",
+                        context={
+                            "plan_id": plan.plan_id,
+                            "revision": plan.revision,
+                            "step_id": step.step_id,
+                            "field": key,
+                        },
+                    )
+                continue
+            if payload_hash({"v": resolved_content[key]}) != payload_hash(
+                {"v": template_val}
+            ):
+                raise TaskError(
+                    "payload_hash_mismatch",
+                    "resolved business_content modified a non-reference argument",
+                    context={
+                        "plan_id": plan.plan_id,
+                        "revision": plan.revision,
+                        "step_id": step.step_id,
+                        "field": key,
+                    },
+                )
+    cleaned_content = dict(resolved_content)
+    cleaned_outputs = [dict(item) for item in step_outputs]
+    envelope = plan_task_payload(
+        plan,
+        step,
+        business_content=cleaned_content,
+        step_outputs=cleaned_outputs,
+    )
+    return cleaned_content, cleaned_outputs, envelope
 
 
 def validate_plan_execution_lock(
@@ -1223,7 +1359,6 @@ def verify_plan_execution(
         or set(raw_payload.keys()) != {"business_content", "plan_context"}
         or not isinstance(raw_payload.get("business_content"), Mapping)
         or not isinstance(raw_payload.get("plan_context"), Mapping)
-        or set(raw_payload["plan_context"].keys()) != _PLAN_CONTEXT_KEYS
     ):
         raise TaskError(
             "payload_hash_mismatch",
@@ -1235,7 +1370,50 @@ def verify_plan_execution(
                 "reason": "plan_payload_invalid_envelope",
             },
         )
-    expected_envelope = plan_task_payload(plan, step)
+    raw_plan_ctx = raw_payload["plan_context"]
+    raw_ctx_keys = set(raw_plan_ctx.keys())
+    if raw_ctx_keys not in {
+        _PLAN_CONTEXT_KEYS,
+        _PLAN_CONTEXT_KEYS | {"step_outputs"},
+    } or (
+        "step_outputs" in raw_plan_ctx
+        and (
+            not isinstance(raw_plan_ctx["step_outputs"], list)
+            or any(
+                not isinstance(item, Mapping)
+                for item in raw_plan_ctx["step_outputs"]
+            )
+        )
+    ):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "task payload does not match the required plan envelope schema",
+            context={
+                "task_id": task.task_id,
+                "plan_id": plan.plan_id,
+                "step_id": step.step_id,
+                "reason": "plan_payload_invalid_envelope",
+            },
+        )
+    _resolved_content, resolved_step_outputs, expected_envelope = (
+        _resolve_plan_step_envelope(session, plan=plan, step=step)
+    )
+    expected_ctx_keys = (
+        _PLAN_CONTEXT_KEYS | {"step_outputs"}
+        if resolved_step_outputs
+        else _PLAN_CONTEXT_KEYS
+    )
+    if raw_ctx_keys != expected_ctx_keys:
+        raise TaskError(
+            "payload_hash_mismatch",
+            "task payload does not match the required plan envelope schema",
+            context={
+                "task_id": task.task_id,
+                "plan_id": plan.plan_id,
+                "step_id": step.step_id,
+                "reason": "plan_payload_invalid_envelope",
+            },
+        )
     expected_payload_hash = payload_hash(expected_envelope)
     actual_payload_hash = payload_hash(dict(raw_payload))
     if (

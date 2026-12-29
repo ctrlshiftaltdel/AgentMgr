@@ -347,6 +347,7 @@ def _step_spec(
     operation_key: str | None = "finance:create_voucher:inv_001",
     operation_fingerprint: str | None = _HEX_B,
     argument_template: dict[str, Any] | None = None,
+    allowed_output_fields: tuple[str, ...] = (),
     completion_condition: dict[str, Any] | None = None,
     estimated_calls: int = 1,
     estimated_cost_units: Decimal = Decimal("1.00"),
@@ -363,7 +364,7 @@ def _step_spec(
         resource_scope=_scope(),
         argument_template=argument_template or {"invoice_ref": "inv_001"},
         allowed_input_fields=("invoice_ref",),
-        allowed_output_fields=("voucher_id",),
+        allowed_output_fields=allowed_output_fields,
         completion_condition=completion_condition or {"validator": "voucher_readback"},
         operation_key=operation_key,
         operation_fingerprint=operation_fingerprint,
@@ -735,6 +736,39 @@ def test_submit_rejects_untrusted_definition_dynamic_constructs_and_bad_actors(
                     now=_NOW,
                 )
             assert exc.value.reason_code == "plan_untrusted_definition"
+
+            # Unauthorized allowed_output_fields must be rejected without persisting plan/step rows
+            unauth_output_spec = _plan_spec(
+                fx,
+                (_step_spec("s1", allowed_output_fields=("voucher_id",)),),
+            )
+            with pytest.raises(
+                PlanCoordinatorError,
+                match="capability is not authorized to issue StepOutput snapshots",
+            ) as exc_out:
+                submit_plan_revision(
+                    session,
+                    actor=actor,
+                    definition=unauth_output_spec,
+                    request_id=fx["req_id"],
+                    owner_employee_id=fx["emp_a1"],
+                    registry=registry,
+                    now=_NOW,
+                )
+            assert exc_out.value.reason_code == "plan_untrusted_definition"
+            assert exc_out.value.context.get("reason") == "output_source_not_authorized"
+            assert (
+                session.scalars(
+                    select(Plan.id).where(Plan.request_id == fx["req_id"])
+                ).all()
+                == []
+            )
+            assert (
+                session.scalars(
+                    select(PlanStep.id).where(PlanStep.request_id == fx["req_id"])
+                ).all()
+                == []
+            )
 
             valid_spec = _plan_spec(fx, (_step_spec("s1"),))
 

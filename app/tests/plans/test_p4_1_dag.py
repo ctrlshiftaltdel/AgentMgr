@@ -596,7 +596,10 @@ def test_dag_strict_typing_and_forbidden_fields() -> None:
 def test_migration_0026_single_head_and_no_app_imports() -> None:
     cfg = alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0026_static_dag"]
+    assert scripts.get_heads() == ["0027_step_outputs"]
+    rev_0027 = scripts.get_revision("0027_step_outputs")
+    assert rev_0027 is not None
+    assert rev_0027.down_revision == "0026_static_dag"
     rev = scripts.get_revision("0026_static_dag")
     assert rev is not None
     assert rev.down_revision == "0025_outbox_leases"
