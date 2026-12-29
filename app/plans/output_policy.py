@@ -29,7 +29,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models.organization import Employee
-from app.dispatch.contracts import TEST_DOUBLE_EVIDENCE_PREFIX
+from app.dispatch.contracts import (
+    EVIDENCE_REF_PATTERN,
+    TEST_DOUBLE_EVIDENCE_PREFIX,
+    EvidenceProvenance,
+)
 from app.expense.models import CostCenter, ExpenseCategory, ExpenseClaim, ExpenseLine
 from app.expense.money import quantize, sum_amounts, to_decimal
 from app.governance.policies import (
@@ -69,6 +73,20 @@ _TEMPLATE_EXPR_RE = re.compile(
 )
 _KEY_SEP_RE = re.compile(r"[-_.\s]+")
 _MAX_SCAN_DEPTH = 32
+_ALLOWED_INTEGER_SCHEMA_KEYS: frozenset[str] = frozenset(
+    {"type", "minimum", "maximum", "enum"}
+)
+_REIMB_ALLOWED_BUSINESS_KEYS: frozenset[str] = frozenset({"currency", "lines"})
+_REIMB_ALLOWED_LINE_KEYS: frozenset[str] = frozenset(
+    {
+        "expense_date",
+        "category_id",
+        "cost_center_id",
+        "description",
+        "amount",
+        "tax_amount",
+    }
+)
 
 _CROSS_STEP_REF_KEYS: frozenset[str] = frozenset(
     {"source_step", "output_field", "$ref", "step_output", "from_step", "output_ref"}
@@ -224,7 +242,24 @@ def _thaw_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _is_strict_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+    return type(value) is int
+
+
+def _safe_payload_hash(value: Any, *, step_id: str, reason: str) -> str:
+    if not isinstance(value, Mapping) or not all(isinstance(k, str) for k in value):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "payload mapping is malformed",
+            context={"reason": reason, "step_id": step_id},
+        )
+    try:
+        return payload_hash(dict(value))
+    except (TypeError, ValueError) as exc:
+        raise TaskError(
+            "payload_hash_mismatch",
+            "payload mapping is not canonically serializable",
+            context={"reason": reason, "step_id": step_id},
+        ) from exc
 
 
 def _norm_key(value: str) -> str:
@@ -277,9 +312,16 @@ class OutputFieldPolicy:
 
     def __post_init__(self) -> None:
         assert_safe_output_field_name(self.field_name, role="output_field")
-        if self.classification not in DATA_CLASSIFICATIONS:
+        if (
+            not isinstance(self.classification, str)
+            or self.classification not in DATA_CLASSIFICATIONS
+        ):
             raise ValueError(f"invalid classification: {self.classification!r}")
-        if not isinstance(self.schema, Mapping) or "type" not in self.schema:
+        if (
+            not isinstance(self.schema, Mapping)
+            or not all(isinstance(k, str) for k in self.schema)
+            or "type" not in self.schema
+        ):
             raise ValueError("output field schema must declare a type")
         object.__setattr__(self, "schema", _freeze_schema(self.schema))
 
@@ -308,13 +350,35 @@ class OutputSourcePolicy:
             {"primary_write", "verify_readback", "compensation"}
         )
     )
+    allowed_provenances: frozenset[str] = field(
+        default_factory=lambda: frozenset(
+            {
+                EvidenceProvenance.INTERNAL_PRODUCTION.value,
+                EvidenceProvenance.REAL_UPSTREAM.value,
+            }
+        )
+    )
+    verify_result_ref: Callable[[str, Mapping[str, Any], str], None] | None = None
 
     def __post_init__(self) -> None:
-        if any(
-            ref.lower().startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
+        if not self.allowed_evidence_refs or any(
+            not isinstance(ref, str)
+            or not EVIDENCE_REF_PATTERN.fullmatch(ref)
+            or ref.lower().startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
             for ref in self.allowed_evidence_refs
         ):
-            raise ValueError("test_double evidence refs cannot authorize StepOutput")
+            raise ValueError(
+                "allowed_evidence_refs must contain valid non-test_double refs"
+            )
+        if (
+            not self.allowed_provenances
+            or EvidenceProvenance.TEST_DOUBLE.value in self.allowed_provenances
+        ):
+            raise ValueError(
+                "allowed_provenances must be non-empty and exclude test_double"
+            )
+        if not self.fields:
+            raise ValueError("output source policy must declare at least one field")
         object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
 
 
@@ -332,9 +396,16 @@ class OutputTransferRule:
     def __post_init__(self) -> None:
         assert_safe_output_field_name(self.source_field, role="output_field")
         assert_safe_output_field_name(self.target_field, role="input_field")
-        if self.classification not in DATA_CLASSIFICATIONS:
+        if (
+            not isinstance(self.classification, str)
+            or self.classification not in DATA_CLASSIFICATIONS
+        ):
             raise ValueError(f"invalid classification: {self.classification!r}")
-        if not isinstance(self.schema, Mapping) or "type" not in self.schema:
+        if (
+            not isinstance(self.schema, Mapping)
+            or not all(isinstance(k, str) for k in self.schema)
+            or "type" not in self.schema
+        ):
             raise ValueError("transfer rule schema must declare a type")
         object.__setattr__(self, "schema", _freeze_schema(self.schema))
 
@@ -475,7 +546,7 @@ def validate_classification_allowed(
     step_id: str,
 ) -> None:
     """Verify ``classification`` is allowed by resource_scope (and optional declaration)."""
-    if classification not in DATA_CLASSIFICATIONS:
+    if not isinstance(classification, str) or classification not in DATA_CLASSIFICATIONS:
         raise TaskError(
             "data_classification_denied",
             "field data classification is invalid",
@@ -542,7 +613,9 @@ def check_schema_compatibility(
     step_id: str,
 ) -> dict[str, Any]:
     """Verify a published capability's input/output schema declares ``field_name`` compatibly."""
-    if not isinstance(declared_root_schema, Mapping):
+    if not isinstance(declared_root_schema, Mapping) or not all(
+        isinstance(k, str) for k in declared_root_schema
+    ):
         raise TaskError(
             "tool_contract_mismatch",
             f"published {schema_label} is missing",
@@ -555,7 +628,11 @@ def check_schema_compatibility(
             context={"reason": "schema_not_object", "schema": schema_label, "step_id": step_id},
         )
     props = declared_root_schema.get("properties")
-    if not isinstance(props, Mapping) or field_name not in props:
+    if (
+        not isinstance(props, Mapping)
+        or not all(isinstance(k, str) for k in props)
+        or field_name not in props
+    ):
         raise TaskError(
             "tool_contract_mismatch",
             f"published {schema_label} does not declare field '{field_name}'",
@@ -567,12 +644,28 @@ def check_schema_compatibility(
             },
         )
     prop_schema = props[field_name]
-    if not isinstance(prop_schema, Mapping):
+    if not isinstance(prop_schema, Mapping) or not all(
+        isinstance(k, str) for k in prop_schema
+    ):
         raise TaskError(
             "tool_contract_mismatch",
             f"published {schema_label} property '{field_name}' must be an object schema",
             context={
                 "reason": "schema_field_invalid",
+                "schema": schema_label,
+                "field": field_name,
+                "step_id": step_id,
+            },
+        )
+    _scan_no_nested_refs(prop_schema, path=f"{schema_label}.{field_name}", depth=1)
+    if not isinstance(expected_schema, Mapping) or not all(
+        isinstance(k, str) for k in expected_schema
+    ):
+        raise TaskError(
+            "tool_contract_mismatch",
+            f"expected {schema_label} policy for '{field_name}' is invalid",
+            context={
+                "reason": "schema_policy_invalid",
                 "schema": schema_label,
                 "field": field_name,
                 "step_id": step_id,
@@ -592,10 +685,39 @@ def check_schema_compatibility(
             },
         )
     if expected_type == "integer":
+        extra_keys = set(prop_schema.keys()) - _ALLOWED_INTEGER_SCHEMA_KEYS
+        if extra_keys:
+            raise TaskError(
+                "tool_contract_mismatch",
+                f"published {schema_label} field '{field_name}' contains illegal schema keys",
+                context={
+                    "reason": "schema_field_illegal",
+                    "schema": schema_label,
+                    "field": field_name,
+                    "step_id": step_id,
+                },
+            )
+        act_min = prop_schema.get("minimum")
+        if "minimum" in prop_schema and (
+            not _is_strict_int(act_min) or abs(act_min) > MAX_SAFE_INTEGER
+        ):
+            raise TaskError(
+                "tool_contract_mismatch",
+                f"published {schema_label} field '{field_name}' minimum is invalid",
+                context={
+                    "reason": "schema_minimum_invalid",
+                    "schema": schema_label,
+                    "field": field_name,
+                    "step_id": step_id,
+                },
+            )
         if "minimum" in expected_schema:
             exp_min = expected_schema["minimum"]
-            act_min = prop_schema.get("minimum")
-            if not _is_strict_int(act_min) or act_min < exp_min:
+            if (
+                not _is_strict_int(exp_min)
+                or not _is_strict_int(act_min)
+                or act_min < exp_min
+            ):
                 raise TaskError(
                     "tool_contract_mismatch",
                     f"published {schema_label} field '{field_name}' minimum is weaker than policy",
@@ -606,10 +728,42 @@ def check_schema_compatibility(
                         "step_id": step_id,
                     },
                 )
+        act_max = prop_schema.get("maximum")
+        if "maximum" in prop_schema and (
+            not _is_strict_int(act_max) or abs(act_max) > MAX_SAFE_INTEGER
+        ):
+            raise TaskError(
+                "tool_contract_mismatch",
+                f"published {schema_label} field '{field_name}' maximum is invalid",
+                context={
+                    "reason": "schema_maximum_invalid",
+                    "schema": schema_label,
+                    "field": field_name,
+                    "step_id": step_id,
+                },
+            )
+        if (
+            _is_strict_int(act_min)
+            and _is_strict_int(act_max)
+            and act_max < act_min
+        ):
+            raise TaskError(
+                "tool_contract_mismatch",
+                f"published {schema_label} field '{field_name}' maximum is below minimum",
+                context={
+                    "reason": "schema_bounds_invalid",
+                    "schema": schema_label,
+                    "field": field_name,
+                    "step_id": step_id,
+                },
+            )
         if "maximum" in expected_schema:
             exp_max = expected_schema["maximum"]
-            act_max = prop_schema.get("maximum")
-            if act_max is not None and (not _is_strict_int(act_max) or act_max > exp_max):
+            if act_max is not None and (
+                not _is_strict_int(exp_max)
+                or not _is_strict_int(act_max)
+                or act_max > exp_max
+            ):
                 raise TaskError(
                     "tool_contract_mismatch",
                     f"published {schema_label} field '{field_name}' maximum exceeds policy",
@@ -648,6 +802,18 @@ def validate_value_against_schema(
     step_id: str,
 ) -> None:
     """Strictly validate a runtime value against a field schema (no coercion)."""
+    if not isinstance(schema, Mapping) or not all(
+        isinstance(k, str) for k in schema
+    ):
+        raise TaskError(
+            "tool_contract_mismatch",
+            f"invalid output field schema for '{field_name}'",
+            context={
+                "reason": "schema_field_invalid",
+                "field": field_name,
+                "step_id": step_id,
+            },
+        )
     schema_type = schema.get("type")
     if schema_type == "integer":
         if not _is_strict_int(value) or abs(value) > MAX_SAFE_INTEGER:
@@ -660,26 +826,50 @@ def validate_value_against_schema(
                     "step_id": step_id,
                 },
             )
-        if "minimum" in schema and value < schema["minimum"]:
-            raise TaskError(
-                "payload_hash_mismatch",
-                f"output field '{field_name}' violates schema minimum",
-                context={
-                    "reason": "output_value_bound_mismatch",
-                    "field": field_name,
-                    "step_id": step_id,
-                },
-            )
-        if "maximum" in schema and value > schema["maximum"]:
-            raise TaskError(
-                "payload_hash_mismatch",
-                f"output field '{field_name}' violates schema maximum",
-                context={
-                    "reason": "output_value_bound_mismatch",
-                    "field": field_name,
-                    "step_id": step_id,
-                },
-            )
+        if "minimum" in schema:
+            min_bound = schema["minimum"]
+            if not _is_strict_int(min_bound):
+                raise TaskError(
+                    "tool_contract_mismatch",
+                    f"schema minimum for '{field_name}' is invalid",
+                    context={
+                        "reason": "schema_minimum_invalid",
+                        "field": field_name,
+                        "step_id": step_id,
+                    },
+                )
+            if value < min_bound:
+                raise TaskError(
+                    "payload_hash_mismatch",
+                    f"output field '{field_name}' violates schema minimum",
+                    context={
+                        "reason": "output_value_bound_mismatch",
+                        "field": field_name,
+                        "step_id": step_id,
+                    },
+                )
+        if "maximum" in schema:
+            max_bound = schema["maximum"]
+            if not _is_strict_int(max_bound):
+                raise TaskError(
+                    "tool_contract_mismatch",
+                    f"schema maximum for '{field_name}' is invalid",
+                    context={
+                        "reason": "schema_maximum_invalid",
+                        "field": field_name,
+                        "step_id": step_id,
+                    },
+                )
+            if value > max_bound:
+                raise TaskError(
+                    "payload_hash_mismatch",
+                    f"output field '{field_name}' violates schema maximum",
+                    context={
+                        "reason": "output_value_bound_mismatch",
+                        "field": field_name,
+                        "step_id": step_id,
+                    },
+                )
     elif schema_type == "string":
         if not isinstance(value, str):
             raise TaskError(
@@ -691,26 +881,50 @@ def validate_value_against_schema(
                     "step_id": step_id,
                 },
             )
-        if "minLength" in schema and len(value) < schema["minLength"]:
-            raise TaskError(
-                "payload_hash_mismatch",
-                f"output field '{field_name}' violates schema minLength",
-                context={
-                    "reason": "output_value_bound_mismatch",
-                    "field": field_name,
-                    "step_id": step_id,
-                },
-            )
-        if "maxLength" in schema and len(value) > schema["maxLength"]:
-            raise TaskError(
-                "payload_hash_mismatch",
-                f"output field '{field_name}' violates schema maxLength",
-                context={
-                    "reason": "output_value_bound_mismatch",
-                    "field": field_name,
-                    "step_id": step_id,
-                },
-            )
+        if "minLength" in schema:
+            min_len = schema["minLength"]
+            if not _is_strict_int(min_len) or min_len < 0:
+                raise TaskError(
+                    "tool_contract_mismatch",
+                    f"schema minLength for '{field_name}' is invalid",
+                    context={
+                        "reason": "schema_field_invalid",
+                        "field": field_name,
+                        "step_id": step_id,
+                    },
+                )
+            if len(value) < min_len:
+                raise TaskError(
+                    "payload_hash_mismatch",
+                    f"output field '{field_name}' violates schema minLength",
+                    context={
+                        "reason": "output_value_bound_mismatch",
+                        "field": field_name,
+                        "step_id": step_id,
+                    },
+                )
+        if "maxLength" in schema:
+            max_len = schema["maxLength"]
+            if not _is_strict_int(max_len) or max_len < 0:
+                raise TaskError(
+                    "tool_contract_mismatch",
+                    f"schema maxLength for '{field_name}' is invalid",
+                    context={
+                        "reason": "schema_field_invalid",
+                        "field": field_name,
+                        "step_id": step_id,
+                    },
+                )
+            if len(value) > max_len:
+                raise TaskError(
+                    "payload_hash_mismatch",
+                    f"output field '{field_name}' violates schema maxLength",
+                    context={
+                        "reason": "output_value_bound_mismatch",
+                        "field": field_name,
+                        "step_id": step_id,
+                    },
+                )
     elif schema_type == "boolean":
         if not isinstance(value, bool):
             raise TaskError(
@@ -745,7 +959,9 @@ def validate_value_against_schema(
                 },
             )
     elif schema_type == "object":
-        if not isinstance(value, Mapping):
+        if not isinstance(value, Mapping) or not all(
+            isinstance(k, str) for k in value
+        ):
             raise TaskError(
                 "payload_hash_mismatch",
                 f"output field '{field_name}' is not an object",
@@ -765,18 +981,30 @@ def validate_value_against_schema(
                 "step_id": step_id,
             },
         )
-    if "enum" in schema and not any(
-        type(value) is type(cand) and value == cand for cand in schema["enum"]
-    ):
-        raise TaskError(
-            "payload_hash_mismatch",
-            f"output field '{field_name}' is not in schema enum",
-            context={
-                "reason": "output_value_enum_mismatch",
-                "field": field_name,
-                "step_id": step_id,
-            },
-        )
+    if "enum" in schema:
+        enum_vals = schema["enum"]
+        if not isinstance(enum_vals, (list, tuple)) or not enum_vals:
+            raise TaskError(
+                "tool_contract_mismatch",
+                f"schema enum for '{field_name}' is invalid",
+                context={
+                    "reason": "schema_enum_invalid",
+                    "field": field_name,
+                    "step_id": step_id,
+                },
+            )
+        if not any(
+            type(value) is type(cand) and value == cand for cand in enum_vals
+        ):
+            raise TaskError(
+                "payload_hash_mismatch",
+                f"output field '{field_name}' is not in schema enum",
+                context={
+                    "reason": "output_value_enum_mismatch",
+                    "field": field_name,
+                    "step_id": step_id,
+                },
+            )
 
 
 def compute_step_output_hash(
@@ -802,7 +1030,22 @@ def compute_step_output_hash(
     values_json: Mapping[str, Any],
 ) -> str:
     """Compute canonical RFC 8785 JCS SHA-256 ``output_hash`` (``sha256:`` prefix)."""
-    return payload_hash(
+    if (
+        not isinstance(evidence_refs, (list, tuple))
+        or not all(isinstance(item, str) for item in evidence_refs)
+        or not isinstance(output_schema, Mapping)
+        or not all(isinstance(k, str) for k in output_schema)
+        or not isinstance(classifications, Mapping)
+        or not all(isinstance(k, str) for k in classifications)
+        or not isinstance(values_json, Mapping)
+        or not all(isinstance(k, str) for k in values_json)
+    ):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "StepOutput hash inputs are malformed",
+            context={"reason": "step_output_malformed", "step_id": step_id},
+        )
+    return _safe_payload_hash(
         {
             "schema_version": STEP_OUTPUT_SCHEMA_VERSION,
             "company_id": company_id,
@@ -824,7 +1067,9 @@ def compute_step_output_hash(
             "output_schema": dict(output_schema),
             "classifications": dict(classifications),
             "values_json": dict(values_json),
-        }
+        },
+        step_id=step_id,
+        reason="step_output_malformed",
     )
 
 
@@ -867,6 +1112,50 @@ def _parse_iso_date_strict(value: Any, *, field_label: str) -> date:
         ) from exc
 
 
+def _verify_reimbursement_result_ref_binding(
+    result_ref: str,
+    values_json: Mapping[str, Any],
+    step_id: str,
+) -> None:
+    """Ensure ``result_ref`` strictly matches the snapshot's positive integer ``claim_id``."""
+    if not isinstance(result_ref, str):
+        raise TaskError(
+            "evidence_missing",
+            "reimbursement result_ref must be a string",
+            context={"reason": "result_ref_invalid", "step_id": step_id},
+        )
+    match = _REIMB_RESULT_REF_RE.fullmatch(result_ref)
+    if match is None:
+        raise TaskError(
+            "evidence_missing",
+            "reimbursement result_ref does not identify a positive integer claim_id",
+            context={"reason": "result_ref_invalid", "step_id": step_id},
+        )
+    bound_claim_id = int(match.group(1))
+    if bound_claim_id > MAX_SAFE_INTEGER:
+        raise TaskError(
+            "evidence_missing",
+            "reimbursement result_ref claim_id exceeds safe integer range",
+            context={"reason": "result_ref_invalid", "step_id": step_id},
+        )
+    if not isinstance(values_json, Mapping) or set(values_json.keys()) != {"claim_id"}:
+        raise TaskError(
+            "policy_denied",
+            "reimbursement StepOutput values must contain only claim_id",
+            context={"reason": "step_output_keys_mismatch", "step_id": step_id},
+        )
+    claim_id = values_json.get("claim_id")
+    if not _is_strict_int(claim_id) or claim_id != bound_claim_id:
+        raise TaskError(
+            "payload_hash_mismatch",
+            "StepOutput claim_id does not match bound result_ref",
+            context={
+                "reason": "step_output_result_ref_mismatch",
+                "step_id": step_id,
+            },
+        )
+
+
 def _extract_reimbursement_claim_facts(
     session: Session,
     plan: Any,
@@ -879,6 +1168,18 @@ def _extract_reimbursement_claim_facts(
 
     Never reads ``task.result["adapter_output"]`` or performs network I/O.
     """
+    if set(requested_fields) != {"claim_id"}:
+        raise TaskError(
+            "policy_denied",
+            "only claim_id may be verified for internal.reimbursement",
+            context={"reason": "output_field_not_authorized", "step_id": step.step_id},
+        )
+    if not isinstance(result_ref, str):
+        raise TaskError(
+            "evidence_missing",
+            "reimbursement result_ref must be a string",
+            context={"reason": "result_ref_invalid", "step_id": step.step_id},
+        )
     match = _REIMB_RESULT_REF_RE.fullmatch(result_ref)
     if match is None:
         raise TaskError(
@@ -900,6 +1201,7 @@ def _extract_reimbursement_claim_facts(
         or set(raw_payload.keys()) != {"business_content", "plan_context"}
         or not isinstance(raw_payload.get("business_content"), Mapping)
         or not isinstance(raw_payload.get("plan_context"), Mapping)
+        or not all(isinstance(k, str) for k in raw_payload["business_content"])
         or set(raw_payload["plan_context"].keys()) != _PLAN_CONTEXT_KEYS
     ):
         raise TaskError(
@@ -907,7 +1209,9 @@ def _extract_reimbursement_claim_facts(
             "task payload does not match the plan envelope schema",
             context={"reason": "task_payload_invalid", "step_id": step.step_id},
         )
-    if task.payload_hash != payload_hash(dict(raw_payload)):
+    if task.payload_hash != _safe_payload_hash(
+        raw_payload, step_id=step.step_id, reason="task_payload_invalid"
+    ):
         raise TaskError(
             "payload_hash_mismatch",
             "task payload_hash does not match task payload",
@@ -923,8 +1227,14 @@ def _extract_reimbursement_claim_facts(
         "tool_contract_hash": step.tool_contract_hash,
         "resource_scope": step.resource_scope,
     }
-    if payload_hash(dict(raw_payload["plan_context"])) != payload_hash(
-        expected_plan_ctx
+    if _safe_payload_hash(
+        raw_payload["plan_context"],
+        step_id=step.step_id,
+        reason="task_plan_context_mismatch",
+    ) != _safe_payload_hash(
+        expected_plan_ctx,
+        step_id=step.step_id,
+        reason="task_plan_context_mismatch",
     ):
         raise TaskError(
             "grant_scope_mismatch",
@@ -932,6 +1242,13 @@ def _extract_reimbursement_claim_facts(
             context={"reason": "task_plan_context_mismatch", "step_id": step.step_id},
         )
     biz = raw_payload["business_content"]
+    unknown_biz = set(biz.keys()) - _REIMB_ALLOWED_BUSINESS_KEYS
+    if unknown_biz:
+        raise TaskError(
+            "required_input_missing",
+            "task business_content contains unsupported keys",
+            context={"reason": "claim_input_invalid", "field": "business_content"},
+        )
     raw_currency = biz.get("currency", "CNY")
     if not isinstance(raw_currency, str) or not _CURRENCY_RE.fullmatch(
         raw_currency.strip()
@@ -957,10 +1274,16 @@ def _extract_reimbursement_claim_facts(
 
     expected_lines: list[tuple[date, int, int | None, str, Decimal, Decimal]] = []
     for idx, item in enumerate(raw_lines):
-        if not isinstance(item, Mapping):
+        if not isinstance(item, Mapping) or not all(isinstance(k, str) for k in item):
             raise TaskError(
                 "required_input_missing",
                 f"lines[{idx}] must be a mapping",
+                context={"reason": "claim_input_invalid", "field": f"lines[{idx}]"},
+            )
+        if set(item.keys()) - _REIMB_ALLOWED_LINE_KEYS:
+            raise TaskError(
+                "required_input_missing",
+                f"lines[{idx}] contains unsupported keys",
                 context={"reason": "claim_input_invalid", "field": f"lines[{idx}]"},
             )
         exp_date = _parse_iso_date_strict(
@@ -1104,6 +1427,7 @@ def _extract_reimbursement_claim_facts(
         )
 
     verified: dict[str, Any] = {"claim_id": int(claim.id)}
+    _verify_reimbursement_result_ref_binding(result_ref, verified, step.step_id)
     return {name: verified[name] for name in requested_fields}
 
 
@@ -1145,6 +1469,10 @@ _OUTPUT_SOURCE_POLICIES: Mapping[ContractIdentity, OutputSourcePolicy] = (
                     )
                 },
                 extract_facts=_extract_reimbursement_claim_facts,
+                allowed_provenances=frozenset(
+                    {EvidenceProvenance.INTERNAL_PRODUCTION.value}
+                ),
+                verify_result_ref=_verify_reimbursement_result_ref_binding,
             )
         }
     )

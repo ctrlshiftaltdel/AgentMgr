@@ -1086,3 +1086,821 @@ def test_resolve_and_issue_compat_and_early_guards() -> None:
     with pytest.raises(TaskError) as exc:
         resolve_plan_inputs(None, plan=plan, step=wrong_step)  # type: ignore[arg-type]
     assert exc.value.reason_code == "grant_scope_mismatch"
+
+    # String allowed_output_fields is rejected rather than iterated as characters.
+    str_fields_step = SimpleNamespace(
+        **{**plain_step.__dict__, "allowed_output_fields": "claim_id"}
+    )
+    with pytest.raises(TaskError) as exc:
+        issue_step_output(None, plan=plan, step=str_fields_step, task=dummy_task, call_id="call_0001")  # type: ignore[arg-type]
+    assert exc.value.reason_code == "policy_denied"
+
+
+# ---------------------------------------------------------------------------
+# 5. P4-2 hardening regressions (formal StepOutput, tamper & schema guards)
+# ---------------------------------------------------------------------------
+
+
+def test_outputs_imports_step_output_model_directly() -> None:
+    from app.plans import outputs as outputs_mod
+    from app.plans.models import StepOutput
+
+    assert not hasattr(outputs_mod, "_step_output_model")
+    assert outputs_mod.StepOutput is StepOutput
+
+
+def test_output_policy_rejects_illegal_schemas_and_bad_types_without_type_error(
+    session: Session,
+) -> None:
+    # Illegal / extra / nested schema fields in check_schema_compatibility.
+    illegal_prop_schemas = [
+        {"type": "integer", "minimum": 1, "extra": 1},
+        {"type": "integer", "minimum": 1, "$ref": "#/defs/id"},
+        {"type": "integer", "minimum": 1, "properties": {"a": {"source_step": "s"}}},
+        {"type": "integer", "minimum": 1, "default": 1},
+        {"type": "integer", "minimum": True},
+        {"type": "integer", "minimum": "1"},
+        {"type": "integer", "minimum": 5, "maximum": 1},
+        {"type": "integer", "minimum": 1, "maximum": "10"},
+        {"type": "integer", "minimum": 1, "enum": "123"},
+        {"type": "integer", "minimum": 1, "enum": []},
+    ]
+    for prop_schema in illegal_prop_schemas:
+        with pytest.raises(TaskError):
+            check_schema_compatibility(
+                {"type": "object", "properties": {"claim_id": prop_schema}},
+                field_name="claim_id",
+                expected_schema=_POS_INT_SCHEMA,
+                schema_label="output_schema",
+                step_id="step_write",
+            )
+
+    # Non-string keys in root/properties/prop schemas raise TaskError, never TypeError.
+    with pytest.raises(TaskError):
+        check_schema_compatibility(
+            {"type": "object", "properties": {1: _POS_INT_SCHEMA}},
+            field_name="claim_id",
+            expected_schema=_POS_INT_SCHEMA,
+            schema_label="output_schema",
+            step_id="step_write",
+        )
+
+    # Unhashable classification raises TaskError, never TypeError.
+    with pytest.raises(TaskError) as exc_cls:
+        validate_classification_allowed(
+            ["internal"],  # type: ignore[arg-type]
+            resource_scope=_scope(),
+            side="source",
+            step_id="step_write",
+        )
+    assert exc_cls.value.reason_code == "data_classification_denied"
+
+    # Malformed runtime schema dicts in validate_value_against_schema raise TaskError.
+    for bad_schema in (
+        None,
+        123,
+        {1: "integer"},
+        {"type": "integer", "minimum": "1"},
+        {"type": "integer", "maximum": True},
+        {"type": "integer", "enum": "12"},
+        {"type": "string", "minLength": "1"},
+        {"type": "string", "maxLength": True},
+    ):
+        val = "abc" if isinstance(bad_schema, dict) and bad_schema.get("type") == "string" else 1
+        with pytest.raises(TaskError):
+            validate_value_against_schema(
+                val,
+                bad_schema,  # type: ignore[arg-type]
+                field_name="claim_id",
+                step_id="step_write",
+            )
+
+    # compute_step_output_hash rejects malformed/non-serializable inputs with TaskError.
+    base_hash_kwargs: dict[str, Any] = {
+        "company_id": 1,
+        "request_id": 2,
+        "plan_row_id": 3,
+        "step_row_id": 4,
+        "plan_id": "plan_0001",
+        "revision": 1,
+        "step_id": "step_write",
+        "task_id": "task_0001",
+        "call_id": "call_0001",
+        "requester_principal_id": "prin_1",
+        "plan_hash": "sha256:" + "a" * 64,
+        "tool_contract_hash": "b" * 64,
+        "verifier_id": "ver_hub_in_process",
+        "verifier_version": "1.0.0",
+        "result_ref": "result_claim_10",
+        "evidence_refs": ["evidence:hub:in_process:verified"],
+        "output_schema": {"claim_id": _POS_INT_SCHEMA},
+        "classifications": {"claim_id": "internal"},
+        "values_json": {"claim_id": 10},
+    }
+    for bad_override in (
+        {"evidence_refs": "evidence:hub:in_process:verified"},
+        {"output_schema": {1: _POS_INT_SCHEMA}},
+        {"values_json": {"claim_id": object()}},
+        {"values_json": {"claim_id": float("nan")}},
+    ):
+        with pytest.raises(TaskError) as exc_h:
+            compute_step_output_hash(**{**base_hash_kwargs, **bad_override})
+        assert exc_h.value.reason_code == "payload_hash_mismatch"
+
+    # Independent fact verifier rejects extra payload keys and non-claim_id requests.
+    w = _make_claim_world(session)
+    src_policy = get_output_source_policy(
+        ContractIdentity(
+            adapter_id="internal.reimbursement",
+            adapter_version="1.0.0",
+            internal_operation="claim.create_and_submit",
+            tool_contract_id=REIMB_CREATE_CONTRACT,
+            tool_contract_version="1.0.0",
+        )
+    )
+    assert src_policy is not None
+    with pytest.raises(TaskError) as exc_rf:
+        src_policy.extract_facts(
+            session,
+            w["plan"],
+            w["step"],
+            w["task"],
+            f"result_claim_{w['claim'].id}",
+            ("claim_id", "status"),
+        )
+    assert exc_rf.value.reason_code == "policy_denied"
+
+    tampered_biz = {**w["task"].payload["business_content"], "extra": "x"}
+    tampered_env = {**w["task"].payload, "business_content": tampered_biz}
+    tampered_task = SimpleNamespace(
+        **{
+            **w["task"].__dict__,
+            "payload": tampered_env,
+            "payload_hash": payload_hash(tampered_env),
+        }
+    )
+    with pytest.raises(TaskError) as exc_extra:
+        src_policy.extract_facts(
+            session,
+            w["plan"],
+            w["step"],
+            tampered_task,
+            f"result_claim_{w['claim'].id}",
+            ("claim_id",),
+        )
+    assert exc_extra.value.reason_code == "required_input_missing"
+
+
+def test_verify_snapshot_rejects_recomputed_digest_tampering_and_extra_keys() -> None:
+    from app.plans.outputs import _verify_snapshot_bindings_and_hash
+
+    src_policy = get_output_source_policy(
+        ContractIdentity(
+            adapter_id="internal.reimbursement",
+            adapter_version="1.0.0",
+            internal_operation="claim.create_and_submit",
+            tool_contract_id=REIMB_CREATE_CONTRACT,
+            tool_contract_version="1.0.0",
+        )
+    )
+    assert src_policy is not None
+
+    plan = SimpleNamespace(
+        id=3,
+        company_id=1,
+        request_id=2,
+        plan_id="plan_snap_01",
+        revision=1,
+        plan_hash="sha256:" + "a" * 64,
+        requester_principal_id="prin_1",
+    )
+    upstream_step = SimpleNamespace(
+        id=4,
+        plan_row_id=3,
+        company_id=1,
+        request_id=2,
+        plan_id="plan_snap_01",
+        revision=1,
+        step_id="step_write",
+        tool_contract_hash="b" * 64,
+        allowed_output_fields=["claim_id"],
+    )
+
+    def _make_snapshot(
+        *,
+        result_ref: str = "result_claim_10",
+        evidence_refs: Any = None,
+        output_schema: Any = None,
+        classifications: Any = None,
+        values_json: Any = None,
+        recompute: bool = True,
+    ) -> SimpleNamespace:
+        ev = (
+            ["evidence:hub:in_process:verified"]
+            if evidence_refs is None
+            else evidence_refs
+        )
+        sch = {"claim_id": dict(_POS_INT_SCHEMA)} if output_schema is None else output_schema
+        cls = {"claim_id": "internal"} if classifications is None else classifications
+        vals = {"claim_id": 10} if values_json is None else values_json
+        digest = (
+            compute_step_output_hash(
+                company_id=1,
+                request_id=2,
+                plan_row_id=3,
+                step_row_id=4,
+                plan_id="plan_snap_01",
+                revision=1,
+                step_id="step_write",
+                task_id="task_0001",
+                call_id="call_0001",
+                requester_principal_id="prin_1",
+                plan_hash="sha256:" + "a" * 64,
+                tool_contract_hash="b" * 64,
+                verifier_id="ver_hub_in_process",
+                verifier_version="1.0.0",
+                result_ref=result_ref,
+                evidence_refs=ev,
+                output_schema=sch,
+                classifications=cls,
+                values_json=vals,
+            )
+            if recompute
+            else "sha256:" + "0" * 64
+        )
+        return SimpleNamespace(
+            company_id=1,
+            request_id=2,
+            plan_row_id=3,
+            step_row_id=4,
+            plan_id="plan_snap_01",
+            revision=1,
+            step_id="step_write",
+            task_id="task_0001",
+            call_id="call_0001",
+            requester_principal_id="prin_1",
+            plan_hash="sha256:" + "a" * 64,
+            tool_contract_hash="b" * 64,
+            verifier_id="ver_hub_in_process",
+            verifier_version="1.0.0",
+            result_ref=result_ref,
+            evidence_refs=ev,
+            output_schema=sch,
+            classifications=cls,
+            values_json=vals,
+            output_hash=digest,
+        )
+
+    # Positive baseline.
+    assert (
+        _verify_snapshot_bindings_and_hash(
+            snapshot=_make_snapshot(),
+            plan=plan,
+            upstream_step=upstream_step,
+            source_policy=src_policy,
+            expected_task_id="task_0001",
+            expected_field="claim_id",
+            expected_classification="internal",
+            expected_schema=_POS_INT_SCHEMA,
+        )
+        == 10
+    )
+
+    # Recomputed-digest tampering cases MUST all raise specific TaskError (never TypeError).
+    recomputed_negatives: list[tuple[dict[str, Any], str]] = [
+        # claim_id does not match bound result_ref
+        (
+            {"result_ref": "result_claim_10", "values_json": {"claim_id": 11}},
+            "payload_hash_mismatch",
+        ),
+        (
+            {"result_ref": "result_claim_99", "values_json": {"claim_id": 10}},
+            "payload_hash_mismatch",
+        ),
+        # malformed result_ref
+        (
+            {"result_ref": "result_claim_0", "values_json": {"claim_id": 10}},
+            "evidence_missing",
+        ),
+        (
+            {"result_ref": "result_claim_read_10", "values_json": {"claim_id": 10}},
+            "evidence_missing",
+        ),
+        (
+            {"result_ref": "result_other_10", "values_json": {"claim_id": 10}},
+            "evidence_missing",
+        ),
+        # extra keys in values_json / output_schema / classifications
+        ({"values_json": {"claim_id": 10, "extra": 1}}, "policy_denied"),
+        (
+            {
+                "output_schema": {
+                    "claim_id": dict(_POS_INT_SCHEMA),
+                    "extra": {"type": "string"},
+                }
+            },
+            "tool_contract_mismatch",
+        ),
+        (
+            {"classifications": {"claim_id": "internal", "extra": "internal"}},
+            "data_classification_denied",
+        ),
+        # illegal / extra / nested forged / non-mapping schema field
+        (
+            {"output_schema": {"claim_id": {"type": "integer", "minimum": 1, "extra": 1}}},
+            "tool_contract_mismatch",
+        ),
+        (
+            {"output_schema": {"claim_id": {"type": "integer", "minimum": True}}},
+            "tool_contract_mismatch",
+        ),
+        (
+            {
+                "output_schema": {
+                    "claim_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "properties": {"x": {"source_step": "step_write"}},
+                    }
+                }
+            },
+            "tool_contract_mismatch",
+        ),
+        (
+            {"output_schema": {"claim_id": [("type", "integer"), ("minimum", 1)]}},
+            "tool_contract_mismatch",
+        ),
+        ({"output_schema": {"claim_id": 123}}, "tool_contract_mismatch"),
+        ({"output_schema": {"claim_id": None}}, "tool_contract_mismatch"),
+        # non-internal / unhashable classification
+        ({"classifications": {"claim_id": "public"}}, "data_classification_denied"),
+        ({"classifications": {"claim_id": "confidential"}}, "data_classification_denied"),
+        ({"classifications": {"claim_id": ["internal"]}}, "data_classification_denied"),
+        # invalid claim_id types/bounds
+        (
+            {"result_ref": "result_claim_1", "values_json": {"claim_id": True}},
+            "payload_hash_mismatch",
+        ),
+        (
+            {"result_ref": "result_claim_1", "values_json": {"claim_id": 0}},
+            "payload_hash_mismatch",
+        ),
+        (
+            {"result_ref": "result_claim_1", "values_json": {"claim_id": -1}},
+            "payload_hash_mismatch",
+        ),
+        (
+            {"result_ref": "result_claim_1", "values_json": {"claim_id": "1"}},
+            "payload_hash_mismatch",
+        ),
+        (
+            {"result_ref": "result_claim_1", "values_json": {"claim_id": 1.0}},
+            "payload_hash_mismatch",
+        ),
+        # invalid / test_double evidence_refs
+        (
+            {"evidence_refs": ["evidence:test_double:hub:in_process:verified"]},
+            "evidence_missing",
+        ),
+        ({"evidence_refs": ["not_an_evidence_ref"]}, "evidence_missing"),
+        ({"evidence_refs": ["evidence:other:verified"]}, "evidence_missing"),
+    ]
+    for kwargs, expected_code in recomputed_negatives:
+        snap = _make_snapshot(**kwargs, recompute=True)
+        with pytest.raises(TaskError) as exc:
+            _verify_snapshot_bindings_and_hash(
+                snapshot=snap,
+                plan=plan,
+                upstream_step=upstream_step,
+                source_policy=src_policy,
+                expected_task_id="task_0001",
+                expected_field="claim_id",
+                expected_classification="internal",
+                expected_schema=_POS_INT_SCHEMA,
+            )
+        assert exc.value.reason_code == expected_code
+
+    # Values exceeding JCS safe integer range (2**53) fail at both hash time and read time.
+    overflow_kwargs = {
+        "result_ref": f"result_claim_{2**53}",
+        "values_json": {"claim_id": 2**53},
+    }
+    with pytest.raises(TaskError) as exc_overflow_build:
+        _make_snapshot(**overflow_kwargs, recompute=True)
+    assert exc_overflow_build.value.reason_code == "payload_hash_mismatch"
+
+    overflow_snap = _make_snapshot(**overflow_kwargs, recompute=False)
+    with pytest.raises(TaskError) as exc_overflow_read:
+        _verify_snapshot_bindings_and_hash(
+            snapshot=overflow_snap,
+            plan=plan,
+            upstream_step=upstream_step,
+            source_policy=src_policy,
+            expected_task_id="task_0001",
+            expected_field="claim_id",
+            expected_classification="internal",
+            expected_schema=_POS_INT_SCHEMA,
+        )
+    assert exc_overflow_read.value.reason_code == "payload_hash_mismatch"
+
+    # String evidence_refs (not list/tuple) raises TaskError, never iterates chars.
+    str_ev_snap = _make_snapshot(
+        evidence_refs="evidence:hub:in_process:verified", recompute=False
+    )
+    with pytest.raises(TaskError) as exc_str_ev:
+        _verify_snapshot_bindings_and_hash(
+            snapshot=str_ev_snap,
+            plan=plan,
+            upstream_step=upstream_step,
+            source_policy=src_policy,
+            expected_task_id="task_0001",
+            expected_field="claim_id",
+            expected_classification="internal",
+            expected_schema=_POS_INT_SCHEMA,
+        )
+    assert exc_str_ev.value.reason_code == "evidence_missing"
+
+
+def test_step_output_end_to_end_persistence_resolution_and_immutability(
+    session: Session,
+) -> None:
+    from datetime import timedelta
+
+    from sqlalchemy import delete, select, update
+    from sqlalchemy.exc import DBAPIError
+
+    from app.api.hub_auth import HubActor, HubAuthorizationSource
+    from app.api.hub_service import (
+        HUB_IN_PROCESS_CRITERION_ID,
+        HUB_IN_PROCESS_EVIDENCE_REF,
+        HUB_IN_PROCESS_VERIFIER_ID,
+        HUB_IN_PROCESS_VERIFIER_VERSION,
+        execute_hub_task,
+    )
+    from app.governance.policies import DEFAULT_POLICY_SET_ID
+    from app.governance.principal import resolve_employee_principal
+    from app.identity.authorization import Principal
+    from app.identity.hub_tokens import issue_token
+    from app.identity.models import EmployeeChannelBinding
+    from app.plans.coordinator import activate_plan_revision, submit_plan_revision
+    from app.plans.dag import PlanBudgetSpec, PlanDagSpec
+    from app.plans.dispatch import dispatch_step_task
+    from app.plans.keys import canonical_operation_fingerprint
+    from app.plans.models import PlanBudgetLedger, PlanStep, StepOutput
+    from app.plans.service import (
+        register_or_get_request,
+        register_or_resolve_business_operation,
+    )
+    from app.tasks.models import Task, TaskConfirmation
+    from app.tasks.service import confirm_task, record_approval
+    from app.tests.governance.helpers import publish_policy
+
+    now = _utcnow()
+    w = _setup_reimb_catalog(session)
+    org: Org = w["org"]
+    svc: DispatchService = w["svc"]
+    create_cap: DispatchCapability = w["create_cap"]
+    read_cap: DispatchCapability = w["read_cap"]
+
+    org.employee.manager_id = org.manager.id
+    cat = ExpenseCategory(
+        company_id=org.company.id, code="TRV", name="Travel", status="active"
+    )
+    cc = CostCenter(
+        company_id=org.company.id, code="CC1", name="Ops", status="active"
+    )
+    session.add_all([cat, cc])
+    session.add(
+        EmployeeChannelBinding(
+            employee_id=org.employee.id,
+            channel_type="oidc",
+            external_user_id=f"oidc-p42-{uuid.uuid4().hex[:8]}",
+            status="active",
+            verified_at=now,
+        )
+    )
+    session.flush()
+
+    policy = publish_policy(
+        session,
+        org,
+        policy_set_id=DEFAULT_POLICY_SET_ID,
+        version="2.0.0",
+        rules=[
+            {
+                "rule_id": "reimb_submit_dual_gate",
+                "capability": f"{REIMB_CREATE_CONTRACT}@{CONTRACT_VERSION}",
+                "allowed_execution_modes": ["governed_resource_access"],
+                "allowed_scope_types": ["connector"],
+                "allowed_connector_ids": [REIMB_CONNECTOR_ID],
+                "allowed_data_classifications": ["internal"],
+                "required_confirmation": True,
+                "required_approval": True,
+                "max_calls": 5,
+                "max_runtime_seconds": 300,
+                "ttl_seconds": 3600,
+            },
+            {
+                "rule_id": "reimb_read_gate",
+                "capability": f"{REIMB_READ_CONTRACT}@{CONTRACT_VERSION}",
+                "allowed_execution_modes": ["governed_resource_access"],
+                "allowed_scope_types": ["connector"],
+                "allowed_connector_ids": [REIMB_CONNECTOR_ID],
+                "allowed_data_classifications": ["internal"],
+                "required_confirmation": False,
+                "required_approval": False,
+                "max_calls": 5,
+                "max_runtime_seconds": 300,
+                "ttl_seconds": 3600,
+            },
+        ],
+        hard_denies=[],
+    )
+    issued = issue_token(
+        session,
+        principal=Principal(employee_id=org.admin.id, company_id=org.company.id),
+        employee_id=org.employee.id,
+        scopes=("hub.read", "hub.write"),
+        ttl=3600,
+        now=now,
+    )
+    gov = resolve_employee_principal(
+        session,
+        employee_id=org.employee.id,
+        identity_assurance="verified_signed_token",
+        principal_type="person",
+    )
+    actor = HubActor(
+        identity=Principal(employee_id=org.employee.id, company_id=org.company.id),
+        governance=gov,
+        auth_source=HubAuthorizationSource(
+            source_kind="hub_token",
+            company_id=org.company.id,
+            employee_id=org.employee.id,
+            token_id=issued.token_id,
+            audience="hub",
+            scopes=tuple(issued.scopes),
+            expires_at=issued.expires_at,
+        ),
+        request_id=f"hubreq_{uuid.uuid4().hex[:16]}",
+    )
+    approver = resolve_employee_principal(session, employee_id=org.manager.id)
+    session.commit()
+
+    biz = {
+        "currency": "CNY",
+        "lines": [
+            {
+                "expense_date": "2026-12-20",
+                "category_id": cat.id,
+                "cost_center_id": cc.id,
+                "description": "P4-2 train ticket",
+                "amount": "150.00",
+                "tax_amount": "0.00",
+            }
+        ],
+    }
+    cleaned_content, op_fp = canonical_operation_fingerprint(biz)
+    req_reg = register_or_get_request(
+        session,
+        company_id=org.company.id,
+        requester_principal_id=gov.principal_id,
+        source="hub_api",
+        idempotency_key=f"p42-req-{uuid.uuid4().hex[:12]}",
+        normalized_input={"intent": "p42_outputs", "payload": cleaned_content},
+        requester_employee_id=org.employee.id,
+        source_token_id=issued.token_id,
+        now=now,
+    )
+    op_res = register_or_resolve_business_operation(
+        session,
+        company_id=org.company.id,
+        service_id=svc.id,
+        business_domain=REIMB_SERVICE_KEY,
+        action="claim.create_and_submit",
+        business_content=cleaned_content,
+        natural_id=f"reimb-p42-{uuid.uuid4().hex[:10]}",
+        first_request_id=req_reg.request.id,
+        now=now,
+    )
+    hub_criteria = [
+        {
+            "criterion_id": HUB_IN_PROCESS_CRITERION_ID,
+            "type": "verifier_result",
+            "verifier": {
+                "verifier_id": HUB_IN_PROCESS_VERIFIER_ID,
+                "version": HUB_IN_PROCESS_VERIFIER_VERSION,
+            },
+            "expected": "passed",
+            "evidence_ref": HUB_IN_PROCESS_EVIDENCE_REF,
+        }
+    ]
+    hub_cond = {"completion_criteria": hub_criteria}
+    hub_goal = {"summary": "P4-2 step output test", "completion_criteria": hub_criteria}
+
+    plan_id = f"plan_{uuid.uuid4().hex[:12]}"
+    s1 = PlanStepSpec(
+        step_id="step_write",
+        action_id=REIMB_CREATE_CONTRACT,
+        call_role="primary_write",
+        service_key=svc.service_key,
+        tool_contract_id=create_cap.tool_contract_id,
+        tool_contract_version=create_cap.tool_contract_version,
+        tool_contract_hash=create_cap.tool_contract_hash,
+        resource_scope=_scope(),
+        argument_template=cleaned_content,
+        allowed_output_fields=("claim_id",),
+        completion_condition=hub_cond,
+        operation_key=op_res.operation.operation_key,
+        operation_fingerprint=op_fp,
+        estimated_calls=1,
+        estimated_cost_units=Decimal("10"),
+        timeout_seconds=120,
+    )
+    s2 = PlanStepSpec(
+        step_id="step_read",
+        action_id=REIMB_READ_CONTRACT,
+        call_role="verify_readback",
+        service_key=svc.service_key,
+        tool_contract_id=read_cap.tool_contract_id,
+        tool_contract_version=read_cap.tool_contract_version,
+        tool_contract_hash=read_cap.tool_contract_hash,
+        depends_on=("step_write",),
+        resource_scope=_scope(),
+        argument_template={
+            "claim_id": {"source_step": "step_write", "output_field": "claim_id"}
+        },
+        allowed_input_fields=("claim_id",),
+        completion_condition=hub_cond,
+        estimated_calls=1,
+        estimated_cost_units=Decimal("1"),
+        timeout_seconds=60,
+    )
+    plan_spec = PlanDagSpec(
+        company_id=org.company.id,
+        plan_id=plan_id,
+        revision=1,
+        input_revision=1,
+        requester_principal_id=gov.principal_id,
+        owner_principal_id=gov.principal_id,
+        budget=PlanBudgetSpec(
+            max_calls=2,
+            max_cost_units=Decimal("20"),
+            max_runtime_seconds=600,
+        ),
+        steps=(s1, s2),
+    )
+    sub = submit_plan_revision(
+        session,
+        actor=gov,
+        definition=plan_spec,
+        request_id=req_reg.request.id,
+        requester_employee_id=org.employee.id,
+        owner_employee_id=org.employee.id,
+        operation_bindings={"step_write": op_res.operation.id},
+        now=now,
+    )
+    act = activate_plan_revision(
+        session,
+        actor=gov,
+        company_id=org.company.id,
+        request_id=req_reg.request.id,
+        revision=1,
+        expected_active_revision=0,
+        now=now,
+    )
+    disp = dispatch_step_task(
+        session,
+        plan_id=plan_id,
+        revision=1,
+        step_id="step_write",
+        actor=actor,
+        goal=hub_goal,
+        approver=approver,
+        policy_set_id=policy.policy_set_id,
+        policy_version=policy.version,
+        now=now,
+    )
+    approved = record_approval(
+        session, task_id=disp.task.task_id, actor=approver, decision="approve", now=now
+    )
+    conf = session.scalar(
+        select(TaskConfirmation).where(
+            TaskConfirmation.task_id == approved.task_id,
+            TaskConfirmation.status == "pending",
+        )
+    )
+    assert conf is not None
+    queued = confirm_task(
+        session,
+        task_id=approved.task_id,
+        actor=gov,
+        confirmation_id=conf.confirmation_id,
+        channel="web",
+        now=now,
+    )
+    session.commit()
+
+    exec_out = execute_hub_task(
+        session,
+        actor=actor,
+        task_id=queued.task_id,
+        expected_revision=queued.state_revision,
+        now=now + timedelta(seconds=1),
+    )
+    session.commit()
+    assert exec_out["state"] == "succeeded"
+    claim_id = exec_out["result"]["adapter_output"]["claim_id"]
+
+    step_write_row = session.scalar(
+        select(PlanStep).where(
+            PlanStep.plan_row_id == act.plan.id, PlanStep.step_id == "step_write"
+        )
+    )
+    step_read_row = session.scalar(
+        select(PlanStep).where(
+            PlanStep.plan_row_id == act.plan.id, PlanStep.step_id == "step_read"
+        )
+    )
+    assert step_write_row is not None and step_read_row is not None
+    snap = session.scalar(
+        select(StepOutput).where(StepOutput.step_row_id == step_write_row.id)
+    )
+    assert snap is not None
+    assert snap.values_json == {"claim_id": claim_id}
+    assert snap.classifications == {"claim_id": "internal"}
+    assert snap.output_schema == {"claim_id": _POS_INT_SCHEMA}
+    assert snap.result_ref == f"result_claim_{claim_id}"
+
+    # Poison raw adapter_output on upstream Task; resolve_plan_inputs MUST still
+    # return the verified StepOutput claim_id and never read adapter_output.
+    write_task = session.scalar(
+        select(Task)
+        .where(Task.task_id == queued.task_id)
+        .execution_options(populate_existing=True)
+    )
+    assert write_task is not None
+    orig_result = dict(write_task.result or {})
+    poisoned_result = {**orig_result, "adapter_output": {"claim_id": 999999}}
+    write_task.result = poisoned_result
+    session.commit()
+
+    resolved_args, ref_meta = resolve_plan_inputs(
+        session, plan=act.plan, step=step_read_row
+    )
+    assert resolved_args == {"claim_id": claim_id}
+    assert len(ref_meta) == 1
+    assert ref_meta[0]["output_hash"] == snap.output_hash
+    assert ref_meta[0]["call_id"] == snap.call_id
+
+    # Idempotent re-entry returns exact same row; different call_id conflicts.
+    ledger_row = session.scalar(
+        select(PlanBudgetLedger).where(PlanBudgetLedger.call_id == snap.call_id)
+    )
+    assert ledger_row is not None
+    again = issue_step_output(
+        session,
+        plan=act.plan,
+        step=step_write_row,
+        task=write_task,
+        call_id=snap.call_id,
+        now=now,
+    )
+    assert again is not None and again.id == snap.id
+
+    with pytest.raises(TaskError) as exc_call:
+        issue_step_output(
+            session,
+            plan=act.plan,
+            step=step_write_row,
+            task=write_task,
+            call_id="call_other_9999",
+            now=now,
+        )
+    assert exc_call.value.reason_code == "grant_scope_mismatch"
+
+    # Tampered upstream provenance is rejected by resolve_plan_inputs.
+    write_task.result = {**orig_result, "evidence_provenance": "test_double"}
+    session.flush()
+    with pytest.raises(TaskError) as exc_prov:
+        resolve_plan_inputs(session, plan=act.plan, step=step_read_row)
+    assert exc_prov.value.reason_code == "evidence_missing"
+    write_task.result = {**orig_result, "is_test_double": True}
+    session.flush()
+    with pytest.raises(TaskError) as exc_td:
+        resolve_plan_inputs(session, plan=act.plan, step=step_read_row)
+    assert exc_td.value.reason_code == "evidence_missing"
+    write_task.result = orig_result
+    session.commit()
+
+    # Migration 0027 immutability trigger blocks UPDATE and DELETE on step_outputs.
+    with pytest.raises(DBAPIError):
+        with session.begin_nested():
+            session.execute(
+                update(StepOutput)
+                .where(StepOutput.id == snap.id)
+                .values(values_json={"claim_id": claim_id + 1})
+            )
+    with pytest.raises(DBAPIError):
+        with session.begin_nested():
+            session.execute(delete(StepOutput).where(StepOutput.id == snap.id))

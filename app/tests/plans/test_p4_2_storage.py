@@ -18,10 +18,13 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.hub_service import (
+    HUB_IN_PROCESS_EVIDENCE_REF,
     HUB_IN_PROCESS_VERIFIER_ID,
     HUB_IN_PROCESS_VERIFIER_VERSION,
     execute_hub_task,
 )
+from app.dispatch.catalog import DispatchCapability
+from app.expense.models import ExpenseClaim
 from app.plans import outputs as plan_outputs
 from app.plans.dispatch import dispatch_step_task
 from app.plans.models import PlanBudgetLedger, StepOutput
@@ -292,6 +295,39 @@ def test_step_output_persists_immutable_and_rejects_duplicates(
     _assert_insert_rejected(session, dict(valid), expect_unique=True)
 
 
+def _with_rehashed(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    row = {**base, **patch}
+    if (
+        "output_hash" not in patch
+        and isinstance(row["evidence_refs"], list)
+        and isinstance(row["output_schema"], dict)
+        and isinstance(row["classifications"], dict)
+        and isinstance(row["values_json"], dict)
+    ):
+        row["output_hash"] = compute_step_output_hash(
+            company_id=row["company_id"],
+            request_id=row["request_id"],
+            plan_row_id=row["plan_row_id"],
+            step_row_id=row["step_row_id"],
+            plan_id=row["plan_id"],
+            revision=row["revision"],
+            step_id=row["step_id"],
+            task_id=row["task_id"],
+            call_id=row["call_id"],
+            requester_principal_id=row["requester_principal_id"],
+            plan_hash=row["plan_hash"],
+            tool_contract_hash=row["tool_contract_hash"],
+            verifier_id=row["verifier_id"],
+            verifier_version=row["verifier_version"],
+            result_ref=row["result_ref"],
+            evidence_refs=row["evidence_refs"],
+            output_schema=row["output_schema"],
+            classifications=row["classifications"],
+            values_json=row["values_json"],
+        )
+    return row
+
+
 def test_step_output_rejects_bad_json_extra_keys_and_tampered_provenance(
     session: Session,
     monkeypatch: pytest.MonkeyPatch,
@@ -301,37 +337,110 @@ def test_step_output_rejects_bad_json_extra_keys_and_tampered_provenance(
     monkeypatch.setattr(
         plan_outputs, "issue_step_output", lambda *_args, **_kwargs: None
     )
-    valid, _ctx = _execute_succeeded_claim_step(session)
+    valid, ctx = _execute_succeeded_claim_step(session)
     assert session.scalar(select(func.count(StepOutput.id))) == 0
 
+    real_claim_id = valid["values_json"]["claim_id"]
+    other_claim_id = real_claim_id + 1
+    non_verified_refs = [
+        ref for ref in valid["evidence_refs"] if ref != HUB_IN_PROCESS_EVIDENCE_REF
+    ]
+    assert non_verified_refs
     bad_hash = "a" * 64
     cases: list[dict[str, Any]] = [
         {"output_hash": bad_hash},
         {"evidence_refs": []},
         {"evidence_refs": ["evidence:forged:not_verified"]},
+        {"evidence_refs": ["evidence:test_double:hub:in_process:verified"]},
+        {"evidence_refs": non_verified_refs},
         {"output_schema": {}},
         {"output_schema": ["not_an_object"]},
+        {
+            "output_schema": {
+                "type": "object",
+                "properties": {"claim_id": {"type": "integer", "minimum": 1}},
+            }
+        },
+        {"output_schema": {"claim_id": {"type": "integer", "minimum": 0}}},
+        {"output_schema": {"claim_id": {"type": "integer", "minimum": 1.0}}},
+        {"output_schema": {"claim_id": {"type": "integer", "minimum": 1, "extra": True}}},
+        {
+            "output_schema": {
+                "claim_id": {"type": "integer", "minimum": 1},
+                "extra": {"type": "string"},
+            }
+        },
+        {"output_schema": {"claim_id": {"type": "string"}}},
         {"classifications": ["not_an_object"]},
-        {"values_json": ["not_an_object"]},
         {"classifications": {"claim_id": "top_secret"}},
+        {"classifications": {"claim_id": "public"}},
         {"classifications": {}},
         {"classifications": {"claim_id": "internal", "extra": "internal"}},
+        {"values_json": ["not_an_object"]},
+        {"values_json": {}},
+        {"values_json": {"claim_id": str(real_claim_id)}},
+        {"values_json": {"claim_id": True}},
+        {"values_json": {"claim_id": float(real_claim_id)}},
+        {"values_json": {"claim_id": 0}},
+        {"values_json": {"claim_id": other_claim_id}},
         {
-            "values_json": {"claim_id": valid["values_json"]["claim_id"], "claim_no": "X"},
+            "values_json": {"claim_id": other_claim_id},
+            "result_ref": f"result_claim_{other_claim_id}",
+        },
+        {
+            "values_json": {"claim_id": real_claim_id, "claim_no": "X"},
             "classifications": {"claim_id": "internal", "claim_no": "internal"},
+        },
+        {
+            "values_json": {
+                "claim_id": real_claim_id,
+                "adapter_output": {"claim_id": real_claim_id},
+            }
         },
         {"plan_hash": f"sha256:{bad_hash}"},
         {"tool_contract_hash": bad_hash},
         {"requester_principal_id": "prin_999999"},
         {"verifier_id": "ver_tampered_0001"},
+        {"verifier_version": "2.0.0"},
         {"result_ref": "result_tampered_0001"},
         {"call_id": "call_missing_0001"},
     ]
     for patch in cases:
-        _assert_insert_rejected(session, {**valid, **patch}, forbid_unique=True)
+        _assert_insert_rejected(session, _with_rehashed(valid, patch), forbid_unique=True)
+
+    # DB-state tampering (unpublished source capability, non-submitted claim, owner mismatch).
+    w = ctx["world"]
+    for mutate in (
+        lambda: session.execute(
+            update(ExpenseClaim)
+            .where(ExpenseClaim.id == real_claim_id)
+            .values(status="draft", submitted_at=None)
+        ),
+        lambda: session.execute(
+            update(ExpenseClaim)
+            .where(ExpenseClaim.id == real_claim_id)
+            .values(employee_id=w["org"].manager.id)
+        ),
+        lambda: session.execute(
+            update(DispatchCapability)
+            .where(DispatchCapability.id == w["write_cap"].id)
+            .values(
+                lifecycle_status="SUSPENDED",
+                suspension_reason="storage guard test",
+                suspended_at=w["now"],
+            )
+        ),
+    ):
+        sp = session.begin_nested()
+        try:
+            mutate()
+            session.flush()
+            _assert_insert_rejected(session, dict(valid), forbid_unique=True)
+        finally:
+            sp.rollback()
 
     assert session.scalar(select(func.count(StepOutput.id))) == 0
-    # Positive control: the untampered snapshot inserts cleanly through all triggers.
+    # Positive control: the untampered snapshot (exact field-mapping schema + real claim_id) inserts cleanly.
     control = StepOutput(**valid)
     session.add(control)
     session.commit()

@@ -36,6 +36,7 @@ from app.dispatch.catalog.models import (
     DispatchServiceCompany,
 )
 from app.dispatch.contracts import (
+    EVIDENCE_REF_PATTERN,
     LIVE_ACCEPTANCE_OUTCOMES,
     TEST_DOUBLE_EVIDENCE_PREFIX,
 )
@@ -48,6 +49,7 @@ from app.plans.models import (
     PlanBudgetLedger,
     PlanStep,
     PlanStepTask,
+    StepOutput,
 )
 from app.plans.output_policy import (
     ContractIdentity,
@@ -94,20 +96,149 @@ def _utcnow(now: datetime | None = None) -> datetime:
 
 
 def _is_positive_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    return type(value) is int and value > 0
 
 
-def _step_output_model() -> type[Any]:
-    from app.plans import models as plan_models
-
-    model = getattr(plan_models, "StepOutput", None)
-    if model is None:
+def _normalize_field_list(
+    raw_fields: Any,
+    *,
+    field_label: str,
+    step_id: str,
+    allow_empty: bool = True,
+) -> tuple[str, ...]:
+    if raw_fields is None:
+        if allow_empty:
+            return ()
         raise TaskError(
-            "task_guard_rejected",
-            "StepOutput model is not yet installed (migration 0027 pending)",
-            context={"reason": "step_output_model_unavailable"},
+            "policy_denied",
+            f"{field_label} must declare at least one field",
+            context={"reason": "output_fields_invalid", "step_id": step_id},
         )
-    return model
+    if not isinstance(raw_fields, (list, tuple)) or not all(
+        isinstance(item, str) for item in raw_fields
+    ):
+        raise TaskError(
+            "policy_denied",
+            f"{field_label} must be a list of strings",
+            context={"reason": "output_fields_invalid", "step_id": step_id},
+        )
+    if not allow_empty and not raw_fields:
+        raise TaskError(
+            "policy_denied",
+            f"{field_label} must declare at least one field",
+            context={"reason": "output_fields_invalid", "step_id": step_id},
+        )
+    if len(raw_fields) != len(set(raw_fields)):
+        raise TaskError(
+            "policy_denied",
+            f"duplicate field in {field_label}",
+            context={"reason": "duplicate_output_field", "step_id": step_id},
+        )
+    return tuple(sorted(raw_fields))
+
+
+def _exact_json_equal(actual: Any, expected: Any) -> bool:
+    if isinstance(actual, Mapping) and isinstance(expected, Mapping):
+        if not all(isinstance(k, str) for k in actual) or not all(
+            isinstance(k, str) for k in expected
+        ):
+            return False
+        if set(actual.keys()) != set(expected.keys()):
+            return False
+        return all(_exact_json_equal(actual[k], expected[k]) for k in actual)
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _exact_json_equal(a, b) for a, b in zip(actual, expected, strict=True)
+        )
+    return type(actual) is type(expected) and actual == expected
+
+
+def _safe_payload_hash(value: Any, *, step_id: str, reason: str) -> str:
+    if not isinstance(value, Mapping) or not all(isinstance(k, str) for k in value):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "StepOutput mapping payload is malformed",
+            context={"reason": reason, "step_id": step_id},
+        )
+    try:
+        return payload_hash(dict(value))
+    except (TypeError, ValueError) as exc:
+        raise TaskError(
+            "payload_hash_mismatch",
+            "StepOutput mapping payload is not canonically serializable",
+            context={"reason": reason, "step_id": step_id},
+        ) from exc
+
+
+def _assert_exact_schema_mapping(
+    actual: Any,
+    expected: Mapping[str, Any],
+    *,
+    field_name: str,
+    step_id: str,
+) -> None:
+    if not isinstance(actual, Mapping) or not all(isinstance(k, str) for k in actual):
+        raise TaskError(
+            "tool_contract_mismatch",
+            f"StepOutput schema for field '{field_name}' must be an object",
+            context={
+                "reason": "step_output_schema_invalid",
+                "source_step": step_id,
+                "output_field": field_name,
+            },
+        )
+    if set(actual.keys()) != set(expected.keys()):
+        raise TaskError(
+            "tool_contract_mismatch",
+            f"StepOutput schema for field '{field_name}' contains unexpected or missing keys",
+            context={
+                "reason": "step_output_schema_keys_mismatch",
+                "source_step": step_id,
+                "output_field": field_name,
+            },
+        )
+    if not _exact_json_equal(actual, expected) or _safe_payload_hash(
+        actual, step_id=step_id, reason="step_output_schema_mismatch"
+    ) != _safe_payload_hash(
+        expected, step_id=step_id, reason="step_output_schema_mismatch"
+    ):
+        raise TaskError(
+            "tool_contract_mismatch",
+            "StepOutput field schema does not match server policy",
+            context={
+                "reason": "step_output_schema_mismatch",
+                "source_step": step_id,
+                "output_field": field_name,
+            },
+        )
+
+
+def _validate_evidence_ref_list(
+    raw_refs: Any,
+    *,
+    step_id: str,
+    reason: str,
+) -> tuple[str, ...]:
+    if not isinstance(raw_refs, (list, tuple)) or not (1 <= len(raw_refs) <= 100):
+        raise TaskError(
+            "evidence_missing",
+            "evidence_refs must be a non-empty list of valid references",
+            context={"reason": reason, "step_id": step_id},
+        )
+    refs: list[str] = []
+    for ref in raw_refs:
+        if (
+            not isinstance(ref, str)
+            or not EVIDENCE_REF_PATTERN.fullmatch(ref)
+            or ref.lower().startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
+        ):
+            raise TaskError(
+                "evidence_missing",
+                "invalid or test_double evidence_ref cannot authorize StepOutput",
+                context={"reason": reason, "step_id": step_id},
+            )
+        refs.append(ref)
+    return tuple(refs)
 
 
 def _resolve_published_contract(
@@ -339,7 +470,17 @@ def _validate_transfer_edge(
     assert_safe_output_field_name(source_field, role="output_field")
     assert_safe_output_field_name(target_field, role="input_field")
 
-    if source_field not in (source_step.allowed_output_fields or ()):
+    src_outputs = _normalize_field_list(
+        source_step.allowed_output_fields,
+        field_label="allowed_output_fields",
+        step_id=source_step.step_id,
+    )
+    tgt_inputs = _normalize_field_list(
+        target_step.allowed_input_fields,
+        field_label="allowed_input_fields",
+        step_id=target_step.step_id,
+    )
+    if source_field not in src_outputs:
         raise TaskError(
             "policy_denied",
             f"source step '{source_step.step_id}' does not declare output field '{source_field}'",
@@ -349,7 +490,7 @@ def _validate_transfer_edge(
                 "output_field": source_field,
             },
         )
-    if target_field not in (target_step.allowed_input_fields or ()):
+    if target_field not in tgt_inputs:
         raise TaskError(
             "policy_denied",
             f"target step '{target_step.step_id}' does not declare input field '{target_field}'",
@@ -400,7 +541,7 @@ def _validate_transfer_edge(
             },
         )
     rule_schema = rule.schema_dict()
-    if payload_hash(rule_schema) != payload_hash(field_policy.schema_dict()):
+    if not _exact_json_equal(rule_schema, field_policy.schema_dict()):
         raise TaskError(
             "tool_contract_mismatch",
             "transfer rule schema does not match source field policy",
@@ -515,17 +656,12 @@ def validate_output_edges(
         seen_order[sid] = idx
 
     for idx, step in enumerate(steps):
-        declared_outputs = list(step.allowed_output_fields or ())
+        declared_outputs = _normalize_field_list(
+            step.allowed_output_fields,
+            field_label="allowed_output_fields",
+            step_id=step.step_id,
+        )
         if declared_outputs:
-            if len(declared_outputs) != len(set(declared_outputs)):
-                raise TaskError(
-                    "policy_denied",
-                    "duplicate field in allowed_output_fields",
-                    context={
-                        "reason": "duplicate_output_field",
-                        "step_id": step.step_id,
-                    },
-                )
             src_contract = _contract_for(step, side="source")
             src_policy = _source_policy_for(step, src_contract, side="source")
             _validate_source_output_declarations(
@@ -539,7 +675,13 @@ def validate_output_edges(
         if not refs:
             continue
 
-        direct_deps = set(step.depends_on or ())
+        direct_deps = set(
+            _normalize_field_list(
+                step.depends_on,
+                field_label="depends_on",
+                step_id=step.step_id,
+            )
+        )
         tgt_contract = _contract_for(step, side="target")
         for ref in refs:
             if ref.source_step not in direct_deps:
@@ -639,17 +781,12 @@ def _verify_snapshot_bindings_and_hash(
                 "source_step": upstream_step.step_id,
             },
         )
-    evidence_refs = list(snapshot.evidence_refs or ())
-    if (
-        not evidence_refs
-        or any(
-            not isinstance(ref, str)
-            or not ref.strip()
-            or ref.lower().startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
-            for ref in evidence_refs
-        )
-        or not any(ref in source_policy.allowed_evidence_refs for ref in evidence_refs)
-    ):
+    evidence_refs = _validate_evidence_ref_list(
+        snapshot.evidence_refs,
+        step_id=upstream_step.step_id,
+        reason="step_output_evidence_invalid",
+    )
+    if not any(ref in source_policy.allowed_evidence_refs for ref in evidence_refs):
         raise TaskError(
             "evidence_missing",
             "StepOutput contains invalid or unauthorized evidence_refs",
@@ -660,14 +797,64 @@ def _verify_snapshot_bindings_and_hash(
         )
     if (
         not isinstance(snapshot.values_json, Mapping)
+        or not all(isinstance(k, str) for k in snapshot.values_json)
         or not isinstance(snapshot.output_schema, Mapping)
+        or not all(isinstance(k, str) for k in snapshot.output_schema)
         or not isinstance(snapshot.classifications, Mapping)
+        or not all(isinstance(k, str) for k in snapshot.classifications)
     ):
         raise TaskError(
             "payload_hash_mismatch",
             "StepOutput JSON payload is malformed",
             context={
                 "reason": "step_output_malformed",
+                "source_step": upstream_step.step_id,
+            },
+        )
+    declared_outputs = _normalize_field_list(
+        upstream_step.allowed_output_fields,
+        field_label="allowed_output_fields",
+        step_id=upstream_step.step_id,
+        allow_empty=False,
+    )
+    declared_set = set(declared_outputs)
+    if (
+        not declared_set.issubset(source_policy.fields.keys())
+        or expected_field not in declared_set
+    ):
+        raise TaskError(
+            "policy_denied",
+            "StepOutput fields are not authorized by upstream declaration and server policy",
+            context={
+                "reason": "step_output_field_not_authorized",
+                "source_step": upstream_step.step_id,
+                "output_field": expected_field,
+            },
+        )
+    if set(snapshot.values_json.keys()) != declared_set:
+        raise TaskError(
+            "policy_denied",
+            "StepOutput values_json keys do not match declared output fields",
+            context={
+                "reason": "step_output_keys_mismatch",
+                "source_step": upstream_step.step_id,
+            },
+        )
+    if set(snapshot.output_schema.keys()) != declared_set:
+        raise TaskError(
+            "tool_contract_mismatch",
+            "StepOutput output_schema keys do not match declared output fields",
+            context={
+                "reason": "step_output_schema_keys_mismatch",
+                "source_step": upstream_step.step_id,
+            },
+        )
+    if set(snapshot.classifications.keys()) != declared_set:
+        raise TaskError(
+            "data_classification_denied",
+            "StepOutput classifications keys do not match declared output fields",
+            context={
+                "reason": "step_output_classification_keys_mismatch",
                 "source_step": upstream_step.step_id,
             },
         )
@@ -701,49 +888,59 @@ def _verify_snapshot_bindings_and_hash(
                 "source_step": upstream_step.step_id,
             },
         )
-    if (
-        expected_field not in snapshot.values_json
-        or expected_field not in snapshot.classifications
-        or expected_field not in snapshot.output_schema
-    ):
-        raise TaskError(
-            "policy_denied",
-            f"StepOutput does not contain field '{expected_field}'",
-            context={
-                "reason": "step_output_field_missing",
-                "source_step": upstream_step.step_id,
-                "output_field": expected_field,
-            },
+    for field_name in declared_outputs:
+        assert_safe_output_field_name(field_name, role="output_field")
+        field_policy = source_policy.fields[field_name]
+        actual_class = snapshot.classifications[field_name]
+        if (
+            not isinstance(actual_class, str)
+            or actual_class != field_policy.classification
+        ):
+            raise TaskError(
+                "data_classification_denied",
+                "StepOutput field classification does not match server policy",
+                context={
+                    "reason": "step_output_classification_mismatch",
+                    "source_step": upstream_step.step_id,
+                    "output_field": field_name,
+                },
+            )
+        policy_schema = field_policy.schema_dict()
+        _assert_exact_schema_mapping(
+            snapshot.output_schema[field_name],
+            policy_schema,
+            field_name=field_name,
+            step_id=upstream_step.step_id,
         )
-    if snapshot.classifications[expected_field] != expected_classification:
+        validate_value_against_schema(
+            snapshot.values_json[field_name],
+            policy_schema,
+            field_name=field_name,
+            step_id=upstream_step.step_id,
+        )
+    if source_policy.fields[expected_field].classification != expected_classification:
         raise TaskError(
             "data_classification_denied",
-            "StepOutput field classification does not match server policy",
+            "StepOutput field classification does not match transfer rule",
             context={
                 "reason": "step_output_classification_mismatch",
                 "source_step": upstream_step.step_id,
                 "output_field": expected_field,
             },
         )
-    if payload_hash(dict(snapshot.output_schema[expected_field])) != payload_hash(
-        dict(expected_schema)
-    ):
-        raise TaskError(
-            "tool_contract_mismatch",
-            "StepOutput field schema does not match server policy",
-            context={
-                "reason": "step_output_schema_mismatch",
-                "source_step": upstream_step.step_id,
-                "output_field": expected_field,
-            },
-        )
-    value = snapshot.values_json[expected_field]
-    validate_value_against_schema(
-        value,
+    _assert_exact_schema_mapping(
+        snapshot.output_schema[expected_field],
         expected_schema,
         field_name=expected_field,
         step_id=upstream_step.step_id,
     )
+    if source_policy.verify_result_ref is not None:
+        source_policy.verify_result_ref(
+            snapshot.result_ref,
+            snapshot.values_json,
+            upstream_step.step_id,
+        )
+    value = snapshot.values_json[expected_field]
     return copy.deepcopy(value)
 
 
@@ -766,8 +963,13 @@ def resolve_plan_inputs(
     if not refs:
         return resolved_args, []
 
-    step_output_cls = _step_output_model()
-    direct_deps = set(step.depends_on or ())
+    direct_deps = set(
+        _normalize_field_list(
+            step.depends_on,
+            field_label="depends_on",
+            step_id=step.step_id,
+        )
+    )
     tgt_contract = _resolve_published_contract(
         session, company_id=plan.company_id, step=step, side="target"
     )
@@ -814,6 +1016,18 @@ def resolve_plan_inputs(
         src_policy = _require_source_policy(
             src_contract, step=upstream_step, side="source"
         )
+        declared_outputs = _normalize_field_list(
+            upstream_step.allowed_output_fields,
+            field_label="allowed_output_fields",
+            step_id=upstream_step.step_id,
+            allow_empty=False,
+        )
+        _validate_source_output_declarations(
+            step=upstream_step,
+            resolved=src_contract,
+            policy=src_policy,
+            allowed_fields=declared_outputs,
+        )
         rule = _validate_transfer_edge(
             source_step=upstream_step,
             target_step=step,
@@ -824,7 +1038,8 @@ def resolve_plan_inputs(
             target_field=ref.input_field,
         )
 
-        # Unlocked reads of active binding and succeeded upstream task.
+        # Unlocked reads of active binding, succeeded task evidence metadata
+        # (never reading adapter_output), billed ledger call, and attempt.
         upstream_binding = session.scalar(
             select(PlanStepTask)
             .where(
@@ -841,6 +1056,7 @@ def resolve_plan_inputs(
             or upstream_binding.plan_id != plan.plan_id
             or upstream_binding.revision != plan.revision
             or upstream_binding.step_id != upstream_step.step_id
+            or upstream_binding.call_role != upstream_step.call_role
         ):
             raise TaskError(
                 "task_dependency_blocked",
@@ -851,7 +1067,23 @@ def resolve_plan_inputs(
                 },
             )
         upstream_task_row = session.execute(
-            select(Task.task_id, Task.company_id, Task.state, Task.requester_principal_id)
+            select(
+                Task.task_id,
+                Task.company_id,
+                Task.state,
+                Task.attempt,
+                Task.requester_principal_id,
+                Task.goal,
+                Task.result["tool_contract"]["tool_contract_hash"].label(
+                    "tool_contract_hash"
+                ),
+                Task.result["result_ref"].label("result_ref"),
+                Task.result["is_test_double"].label("is_test_double"),
+                Task.result["evidence_provenance"].label("evidence_provenance"),
+                Task.result["outcome_category"].label("outcome_category"),
+                Task.result["all_criteria_passed"].label("all_criteria_passed"),
+                Task.result["verification"].label("verification"),
+            )
             .where(Task.task_id == upstream_binding.task_id)
             .execution_options(populate_existing=True)
         ).one_or_none()
@@ -859,7 +1091,13 @@ def resolve_plan_inputs(
             upstream_task_row is None
             or upstream_task_row.company_id != plan.company_id
             or upstream_task_row.state != "succeeded"
+            or not _is_positive_int(upstream_task_row.attempt)
             or upstream_task_row.requester_principal_id != plan.requester_principal_id
+            or not isinstance(upstream_task_row.tool_contract_hash, str)
+            or not tool_contract_hash_matches(
+                upstream_task_row.tool_contract_hash,
+                upstream_step.tool_contract_hash,
+            )
         ):
             raise TaskError(
                 "task_dependency_blocked",
@@ -871,8 +1109,8 @@ def resolve_plan_inputs(
             )
 
         snapshot = session.scalar(
-            select(step_output_cls)
-            .where(step_output_cls.step_row_id == upstream_step.id)
+            select(StepOutput)
+            .where(StepOutput.step_row_id == upstream_step.id)
             .execution_options(populate_existing=True)
         )
         if snapshot is None:
@@ -896,6 +1134,84 @@ def resolve_plan_inputs(
             expected_classification=rule.classification,
             expected_schema=rule_schema,
         )
+
+        # Verify billed ledger call and succeeded attempt provenance for snapshot.
+        ledger = session.scalar(
+            select(PlanBudgetLedger)
+            .where(PlanBudgetLedger.call_id == snapshot.call_id)
+            .execution_options(populate_existing=True)
+        )
+        if (
+            ledger is None
+            or ledger.company_id != plan.company_id
+            or ledger.request_id != plan.request_id
+            or ledger.plan_row_id != plan.id
+            or ledger.plan_id != plan.plan_id
+            or ledger.revision != plan.revision
+            or ledger.step_row_id != upstream_step.id
+            or ledger.step_id != upstream_step.step_id
+            or ledger.task_id != upstream_binding.task_id
+            or ledger.call_role != upstream_step.call_role
+            or ledger.attempt != upstream_task_row.attempt
+        ):
+            raise TaskError(
+                "grant_scope_mismatch",
+                "StepOutput call_id is not bound to upstream plan step attempt",
+                context={
+                    "reason": "ledger_call_binding_mismatch",
+                    "source_step": upstream_step.step_id,
+                },
+            )
+        attempt = session.scalar(
+            select(TaskAttempt)
+            .where(
+                TaskAttempt.task_id == upstream_binding.task_id,
+                TaskAttempt.attempt_number == upstream_task_row.attempt,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if (
+            attempt is None
+            or attempt.state != "succeeded"
+            or attempt.ended_at is None
+            or not attempt.stop_confirmed
+            or attempt.call_id != snapshot.call_id
+            or attempt.result_ref != snapshot.result_ref
+        ):
+            raise TaskError(
+                "evidence_missing",
+                "succeeded upstream TaskAttempt matching StepOutput is missing",
+                context={
+                    "reason": "attempt_binding_mismatch",
+                    "source_step": upstream_step.step_id,
+                },
+            )
+        verified_result_ref, verified_evidence_refs = _verify_verification_evidence_doc(
+            result_doc={
+                "result_ref": upstream_task_row.result_ref,
+                "is_test_double": upstream_task_row.is_test_double,
+                "evidence_provenance": upstream_task_row.evidence_provenance,
+                "outcome_category": upstream_task_row.outcome_category,
+                "all_criteria_passed": upstream_task_row.all_criteria_passed,
+                "verification": upstream_task_row.verification,
+            },
+            goal_doc=upstream_task_row.goal,
+            attempt_result_ref=attempt.result_ref,
+            policy=src_policy,
+            step_id=upstream_step.step_id,
+        )
+        if snapshot.result_ref != verified_result_ref or any(
+            ev not in verified_evidence_refs for ev in snapshot.evidence_refs
+        ):
+            raise TaskError(
+                "evidence_missing",
+                "StepOutput evidence does not match upstream verification record",
+                context={
+                    "reason": "step_output_evidence_mismatch",
+                    "source_step": upstream_step.step_id,
+                },
+            )
+
         resolved_args[ref.input_field] = value
         ref_meta.append(
             {
@@ -910,29 +1226,33 @@ def resolve_plan_inputs(
     return resolved_args, ref_meta
 
 
-def _verify_task_verification_evidence(
+def _verify_verification_evidence_doc(
     *,
-    task: Task,
-    attempt: TaskAttempt,
+    result_doc: Mapping[str, Any],
+    goal_doc: Any,
+    attempt_result_ref: Any,
     policy: OutputSourcePolicy,
     step_id: str,
 ) -> tuple[str, tuple[str, ...]]:
-    """Verify non-test-double, non-unknown passed verification evidence."""
-    result_doc = task.result if isinstance(task.result, Mapping) else {}
-    if result_doc.get("is_test_double") is True:
+    """Verify non-test-double, live-provenance passed verification evidence."""
+    if result_doc.get("is_test_double") is not False:
         raise TaskError(
             "evidence_missing",
-            "test_double executions cannot issue StepOutput snapshots",
+            "test_double or unverified-provenance executions cannot issue StepOutput snapshots",
             context={"reason": "test_double_output_forbidden", "step_id": step_id},
         )
-    if result_doc.get("evidence_provenance") == "test_double":
+    provenance = result_doc.get("evidence_provenance")
+    if (
+        not isinstance(provenance, str)
+        or provenance not in policy.allowed_provenances
+    ):
         raise TaskError(
             "evidence_missing",
-            "test_double provenance cannot issue StepOutput snapshots",
-            context={"reason": "test_double_output_forbidden", "step_id": step_id},
+            "evidence provenance is not authorized for StepOutput snapshots",
+            context={"reason": "evidence_provenance_denied", "step_id": step_id},
         )
     outcome_cat = result_doc.get("outcome_category")
-    if outcome_cat not in _LIVE_OUTCOME_VALUES:
+    if not isinstance(outcome_cat, str) or outcome_cat not in _LIVE_OUTCOME_VALUES:
         raise TaskError(
             "task_guard_rejected",
             "only VERIFIED or REPORTED_SUCCESS outcomes may issue StepOutput snapshots",
@@ -964,7 +1284,7 @@ def _verify_task_verification_evidence(
     if (
         not isinstance(result_ref, str)
         or not result_ref.strip()
-        or attempt.result_ref != result_ref
+        or attempt_result_ref != result_ref
     ):
         raise TaskError(
             "evidence_missing",
@@ -972,29 +1292,14 @@ def _verify_task_verification_evidence(
             context={"reason": "result_ref_mismatch", "step_id": step_id},
         )
 
-    raw_evidence = verification_doc.get("evidence_refs")
-    if not isinstance(raw_evidence, (list, tuple)) or not raw_evidence:
-        raise TaskError(
-            "evidence_missing",
-            "verification evidence_refs must be a non-empty list",
-            context={"reason": "evidence_refs_missing", "step_id": step_id},
-        )
-    evidence_refs = tuple(str(r) for r in raw_evidence)
-    if any(
-        not isinstance(r, str)
-        or not r.strip()
-        or r.lower().startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
-        for r in raw_evidence
-    ):
-        raise TaskError(
-            "evidence_missing",
-            "invalid or test_double evidence_ref cannot issue StepOutput",
-            context={"reason": "evidence_ref_invalid", "step_id": step_id},
-        )
+    evidence_refs = _validate_evidence_ref_list(
+        verification_doc.get("evidence_refs"),
+        step_id=step_id,
+        reason="evidence_ref_invalid",
+    )
 
     # Confirm the goal criterion binds the exact authorized verifier version & evidence.
-    goal_doc = task.goal if isinstance(task.goal, Mapping) else {}
-    criteria = goal_doc.get("completion_criteria")
+    criteria = goal_doc.get("completion_criteria") if isinstance(goal_doc, Mapping) else None
     matched_criterion = False
     if isinstance(criteria, (list, tuple)):
         for crit in criteria:
@@ -1003,12 +1308,14 @@ def _verify_task_verification_evidence(
             verifier = crit.get("verifier")
             if not isinstance(verifier, Mapping):
                 continue
+            crit_ref = crit.get("evidence_ref")
             if (
                 verifier.get("verifier_id") == policy.verifier_id
                 and verifier.get("version") == policy.verifier_version
                 and crit.get("expected") == "passed"
-                and crit.get("evidence_ref") in policy.allowed_evidence_refs
-                and crit.get("evidence_ref") in evidence_refs
+                and isinstance(crit_ref, str)
+                and crit_ref in policy.allowed_evidence_refs
+                and crit_ref in evidence_refs
             ):
                 matched_criterion = True
                 break
@@ -1020,6 +1327,33 @@ def _verify_task_verification_evidence(
         )
 
     return result_ref, evidence_refs
+
+
+def _verify_task_verification_evidence(
+    *,
+    task: Task,
+    attempt: TaskAttempt,
+    policy: OutputSourcePolicy,
+    step_id: str,
+) -> tuple[str, tuple[str, ...]]:
+    """Verify non-test-double, non-unknown passed verification evidence."""
+    raw_result = task.result if isinstance(task.result, Mapping) else {}
+    # Project verification metadata only; never read adapter_output.
+    projected = {
+        "result_ref": raw_result.get("result_ref"),
+        "is_test_double": raw_result.get("is_test_double"),
+        "evidence_provenance": raw_result.get("evidence_provenance"),
+        "outcome_category": raw_result.get("outcome_category"),
+        "all_criteria_passed": raw_result.get("all_criteria_passed"),
+        "verification": raw_result.get("verification"),
+    }
+    return _verify_verification_evidence_doc(
+        result_doc=projected,
+        goal_doc=task.goal,
+        attempt_result_ref=attempt.result_ref,
+        policy=policy,
+        step_id=step_id,
+    )
 
 
 def _assert_existing_snapshot_matches(
@@ -1061,7 +1395,7 @@ def _assert_existing_snapshot_matches(
                     context={"reason": "step_output_snapshot_conflict", "field": key},
                 )
         elif key in {"output_schema", "classifications", "values_json"}:
-            if payload_hash(dict(actual_val or {})) != payload_hash(dict(exp_val)):
+            if not _exact_json_equal(actual_val, exp_val):
                 raise TaskError(
                     "task_idempotency_conflict",
                     "existing StepOutput conflicts with newly verified snapshot",
@@ -1092,19 +1426,13 @@ def issue_step_output(
     business writer slot; NEVER reads ``task.result["adapter_output"]``.
     """
     _assert_step_belongs_to_plan(plan, step)
-    raw_declared = list(step.allowed_output_fields or ())
-    if not raw_declared:
+    declared_outputs = _normalize_field_list(
+        step.allowed_output_fields,
+        field_label="allowed_output_fields",
+        step_id=step.step_id,
+    )
+    if not declared_outputs:
         return None
-    if len(raw_declared) != len(set(raw_declared)):
-        raise TaskError(
-            "policy_denied",
-            "duplicate field in allowed_output_fields",
-            context={
-                "reason": "duplicate_output_field",
-                "step_id": step.step_id,
-            },
-        )
-    declared_outputs = tuple(sorted(raw_declared))
 
     if not isinstance(call_id, str) or not _CALL_ID_RE.fullmatch(call_id):
         raise TaskError(
@@ -1281,6 +1609,8 @@ def issue_step_output(
             step_id=step.step_id,
         )
         values_json[field_name] = val
+    if src_policy.verify_result_ref is not None:
+        src_policy.verify_result_ref(result_ref, values_json, step.step_id)
 
     output_hash = compute_step_output_hash(
         company_id=plan.company_id,
@@ -1327,15 +1657,14 @@ def issue_step_output(
         "output_hash": output_hash,
     }
 
-    step_output_cls = _step_output_model()
     existing_by_step = session.scalar(
-        select(step_output_cls)
-        .where(step_output_cls.step_row_id == step.id)
+        select(StepOutput)
+        .where(StepOutput.step_row_id == step.id)
         .execution_options(populate_existing=True)
     )
     existing_by_task = session.scalar(
-        select(step_output_cls)
-        .where(step_output_cls.task_id == task.task_id)
+        select(StepOutput)
+        .where(StepOutput.task_id == task.task_id)
         .execution_options(populate_existing=True)
     )
     existing = existing_by_step if existing_by_step is not None else existing_by_task
@@ -1356,21 +1685,21 @@ def issue_step_output(
         _assert_existing_snapshot_matches(existing=existing, expected=expected_doc)
         return existing
 
-    snapshot = step_output_cls(**expected_doc, created_at=_utcnow(now))
+    snapshot = StepOutput(**expected_doc, created_at=_utcnow(now))
     try:
         with session.begin_nested():
             session.add(snapshot)
             session.flush()
     except IntegrityError as exc:
         reread = session.scalar(
-            select(step_output_cls)
-            .where(step_output_cls.step_row_id == step.id)
+            select(StepOutput)
+            .where(StepOutput.step_row_id == step.id)
             .execution_options(populate_existing=True)
         )
         if reread is None:
             reread = session.scalar(
-                select(step_output_cls)
-                .where(step_output_cls.task_id == task.task_id)
+                select(StepOutput)
+                .where(StepOutput.task_id == task.task_id)
                 .execution_options(populate_existing=True)
             )
         if reread is None:
