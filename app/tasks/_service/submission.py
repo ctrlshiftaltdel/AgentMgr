@@ -15,6 +15,7 @@ from app.governance.errors import GovernanceError
 from app.governance.pdp import DEFAULT_POLICY_SET_ID, EvaluationRequest, evaluate
 from app.governance.policies import payload_hash
 from app.governance.principal import GovernancePrincipal, resolve_principal
+from app.governance.tool_contract import tool_contract_hash_matches
 from app.tasks import priority as scheduling, verification
 from app.tasks.auth_source import (
     HUB_AUTH_RESULT_KEY,
@@ -239,6 +240,390 @@ def _request_fingerprint(
         body["dispatch_mode"] = dispatch_mode
     return payload_hash(body)
 
+_PLAN_STEP_TOKEN = object()
+_PLAN_CONTEXT_KEYS: frozenset[str] = frozenset(
+    {
+        "plan_id",
+        "revision",
+        "plan_hash",
+        "step_id",
+        "input_revision",
+        "service_key",
+        "tool_contract_hash",
+        "resource_scope",
+    }
+)
+_COMPLETION_CONDITION_KEYS: frozenset[str] = frozenset(
+    {"summary", "completion_criteria", "required_inputs", "out_of_scope"}
+)
+
+
+@dataclass(frozen=True)
+class _PlanStepRef:
+    """Private token authorizing atomic plan-step binding inside ``submit_task``."""
+
+    plan_row_id: int
+    step_row_id: int
+    replaces_binding_id: int | None = None
+    bound_at: datetime | None = None
+    _token: object = field(default=None, repr=False, compare=False)
+
+
+def _make_plan_step_ref(
+    *,
+    plan_row_id: int,
+    step_row_id: int,
+    replaces_binding_id: int | None = None,
+    bound_at: datetime | None = None,
+) -> _PlanStepRef:
+    return _PlanStepRef(
+        plan_row_id=plan_row_id,
+        step_row_id=step_row_id,
+        replaces_binding_id=replaces_binding_id,
+        bound_at=bound_at,
+        _token=_PLAN_STEP_TOKEN,
+    )
+
+
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _validate_step_completion_condition(
+    step_row: Any,
+    normalized_goal: Mapping[str, Any],
+) -> None:
+    """Ensure caller ``goal`` matches the frozen ``PlanStep.completion_condition``."""
+    cond = getattr(step_row, "completion_condition", None)
+    if not isinstance(cond, Mapping) or "completion_criteria" not in cond:
+        raise TaskError(
+            "task_completion_criteria_missing",
+            "plan step completion_condition must define frozen completion_criteria",
+            context={"reason": "plan_completion_condition_invalid"},
+        )
+    if set(cond.keys()) - _COMPLETION_CONDITION_KEYS:
+        raise TaskError(
+            "task_idempotency_conflict",
+            "plan step completion_condition contains unsupported fields",
+            context={"reason": "plan_completion_condition_invalid"},
+        )
+    cond_goal: dict[str, Any] = {
+        "summary": normalized_goal.get("summary")
+        or cond.get("summary")
+        or step_row.action_id,
+        **{
+            key: cond[key]
+            for key in ("completion_criteria", "required_inputs", "out_of_scope")
+            if key in cond
+        },
+    }
+    validated_cond = verification.validate_goal(cond_goal)
+    if payload_hash(
+        {"completion_criteria": normalized_goal["completion_criteria"]}
+    ) != payload_hash({"completion_criteria": validated_cond["completion_criteria"]}):
+        raise TaskError(
+            "task_idempotency_conflict",
+            "goal completion_criteria does not match frozen plan step completion_condition",
+            context={"reason": "plan_completion_condition_mismatch"},
+        )
+    for opt_key in ("required_inputs", "out_of_scope"):
+        if opt_key in validated_cond and normalized_goal.get(
+            opt_key
+        ) != validated_cond.get(opt_key):
+            raise TaskError(
+                "task_idempotency_conflict",
+                f"goal.{opt_key} does not match frozen plan step completion_condition",
+                context={"reason": "plan_completion_condition_mismatch"},
+            )
+
+
+def _validate_plan_step_submission(
+    session: Session,
+    *,
+    plan_step_ref: _PlanStepRef | None,
+    company_id: int,
+    request_record_id: int | None,
+    business_operation_id: int | None,
+    locked_operation: Any | None,
+    effective_call_role: str | None,
+    execution_mode: str,
+    dispatch_mode: str,
+    sla_value: Mapping[str, Any],
+    auth_source: Mapping[str, Any] | None,
+    capabilities: tuple[str, ...],
+    scope: Mapping[str, Any],
+    payload: Mapping[str, Any] | None,
+    business_content: Mapping[str, Any] | None,
+    normalized_goal: Mapping[str, Any],
+) -> tuple[Any | None, Any | None]:
+    """Validate plan-bound envelope strictly on the internal plan path."""
+    if plan_step_ref is None:
+        return None, None
+
+    if (
+        type(plan_step_ref) is not _PlanStepRef
+        or plan_step_ref._token is not _PLAN_STEP_TOKEN
+    ):
+        raise TaskError(
+            "task_unauthorized_actor",
+            "direct _plan_step_ref submission is forbidden; use plan step dispatch",
+            context={"reason": "plan_step_ref_untrusted"},
+        )
+    if (
+        not _is_positive_int(plan_step_ref.plan_row_id)
+        or not _is_positive_int(plan_step_ref.step_row_id)
+        or (
+            plan_step_ref.replaces_binding_id is not None
+            and not _is_positive_int(plan_step_ref.replaces_binding_id)
+        )
+    ):
+        raise TaskError(
+            "required_input_missing",
+            "plan step binding reference must contain positive integer IDs",
+            context={"field": "_plan_step_ref"},
+        )
+    if execution_mode != "governed_resource_access":
+        raise TaskError(
+            "unsupported_execution_mode",
+            "plan-bound tasks require governed_resource_access execution_mode",
+            context={
+                "reason": "plan_advisory_downgrade_forbidden",
+                "execution_mode": execution_mode,
+            },
+        )
+    if dispatch_mode != "background":
+        raise TaskError(
+            "unsupported_execution_mode",
+            "online handoff steps cannot be created via plan background submission",
+            context={"reason": "online_handoff_duplicate_task_forbidden"},
+        )
+    if sla_value.get("confirmation_channel") != "web":
+        raise TaskError(
+            "task_confirmation_channel_mismatch",
+            "plan-bound tasks require confirmation_channel='web'",
+            context={"reason": "plan_requires_web_decision_channel"},
+        )
+    if sla_value.get("decision_auth_source") != "hub":
+        raise TaskError(
+            "task_confirmation_channel_mismatch",
+            "plan-bound tasks require decision_auth_source='hub'",
+            context={"reason": "plan_requires_hub_decision_auth_source"},
+        )
+    if auth_source is None:
+        raise TaskError(
+            "identity_unverified",
+            "plan-bound tasks require a verified Hub authorization source",
+            context={"reason": "auth_source_required"},
+        )
+    if request_record_id is None or business_operation_id is None or locked_operation is None:
+        raise TaskError(
+            "required_input_missing",
+            "plan-bound task submission requires request_record_id and business_operation_id",
+            context={"reason": "plan_binding_context_missing"},
+        )
+    if not isinstance(payload, Mapping) or set(payload.keys()) != {
+        "business_content",
+        "plan_context",
+    }:
+        raise TaskError(
+            "task_idempotency_conflict",
+            "plan-bound payload must contain exactly business_content and plan_context",
+            context={"reason": "plan_payload_invalid_envelope"},
+        )
+    nested_content = payload["business_content"]
+    plan_ctx = payload["plan_context"]
+    if not isinstance(nested_content, Mapping):
+        raise TaskError(
+            "required_input_missing",
+            "payload.business_content must be a mapping",
+            context={"field": "payload.business_content"},
+        )
+    if (
+        not isinstance(plan_ctx, Mapping)
+        or set(plan_ctx.keys()) != _PLAN_CONTEXT_KEYS
+    ):
+        raise TaskError(
+            "task_idempotency_conflict",
+            "payload.plan_context must match the exact plan context schema",
+            context={"reason": "plan_context_invalid_schema"},
+        )
+
+    from app.plans.errors import PlanError
+    from app.plans.keys import canonical_operation_fingerprint
+    from app.plans.models import Plan, PlanStep
+
+    plan_row_id = plan_step_ref.plan_row_id
+    step_row_id = plan_step_ref.step_row_id
+    with session.no_autoflush:
+        plan_row = session.scalar(
+            select(Plan)
+            .where(Plan.id == plan_row_id)
+            .execution_options(populate_existing=True)
+        )
+        step_row = session.scalar(
+            select(PlanStep)
+            .where(PlanStep.id == step_row_id)
+            .execution_options(populate_existing=True)
+        )
+    if plan_row is None or step_row is None or step_row.plan_row_id != plan_row.id:
+        raise TaskError(
+            "required_input_missing",
+            "plan step binding target not found",
+            context={"reason": "plan_step_not_found"},
+        )
+    if plan_row.company_id != company_id or step_row.company_id != company_id:
+        raise TaskError(
+            "identity_unverified",
+            "plan step binding belongs to a different company",
+            context={"reason": "plan_company_mismatch"},
+        )
+    if plan_row.request_id != request_record_id or step_row.request_id != request_record_id:
+        raise TaskError(
+            "task_idempotency_conflict",
+            "plan step binding does not match request_record_id",
+            context={"reason": "plan_request_mismatch"},
+        )
+    if plan_row.revision_state != "active":
+        raise TaskError(
+            "task_idempotency_conflict",
+            "plan revision is not active",
+            context={
+                "reason": "plan_revision_not_active",
+                "revision_state": plan_row.revision_state,
+            },
+        )
+    if effective_call_role != step_row.call_role:
+        raise TaskError(
+            "task_idempotency_conflict",
+            "call_role does not match plan step call_role",
+            context={"reason": "plan_call_role_mismatch"},
+        )
+    if locked_operation.company_id != company_id:
+        raise TaskError(
+            "identity_unverified",
+            "business operation belongs to a different company",
+            context={"reason": "business_operation_company_mismatch"},
+        )
+    if locked_operation.service_id != step_row.service_id:
+        raise TaskError(
+            "capability_not_granted",
+            "business operation service does not match plan step service",
+            context={"reason": "business_operation_service_mismatch"},
+        )
+    if step_row.operation_id is not None and locked_operation.id != step_row.operation_id:
+        raise TaskError(
+            "task_idempotency_conflict",
+            "business operation does not match plan step operation_id",
+            context={"reason": "plan_operation_mismatch"},
+        )
+    if step_row.operation_key is not None and (
+        locked_operation.operation_key != step_row.operation_key
+        or locked_operation.operation_fingerprint != step_row.operation_fingerprint
+    ):
+        raise TaskError(
+            "task_idempotency_conflict",
+            "business operation does not match plan step operation key/fingerprint",
+            context={"reason": "plan_operation_key_mismatch"},
+        )
+    expected_capability = f"{step_row.tool_contract_id}@{step_row.tool_contract_version}"
+    if capabilities != (expected_capability,):
+        raise TaskError(
+            "capability_not_granted",
+            "requested capabilities must match the single bound plan step contract",
+            context={"reason": "plan_capability_mismatch"},
+        )
+    if payload_hash(dict(scope)) != payload_hash(dict(step_row.resource_scope)):
+        raise TaskError(
+            "resource_scope_denied",
+            "resource_scope does not match plan step resource_scope",
+            context={"reason": "plan_resource_scope_mismatch"},
+        )
+    expected_plan_context = {
+        "plan_id": plan_row.plan_id,
+        "revision": plan_row.revision,
+        "plan_hash": plan_row.plan_hash,
+        "step_id": step_row.step_id,
+        "input_revision": plan_row.input_revision,
+        "service_key": step_row.service_key,
+        "tool_contract_hash": step_row.tool_contract_hash,
+        "resource_scope": step_row.resource_scope,
+    }
+    if payload_hash(dict(plan_ctx)) != payload_hash(expected_plan_context):
+        raise TaskError(
+            "task_idempotency_conflict",
+            "payload.plan_context does not match the bound plan step",
+            context={"reason": "plan_context_mismatch"},
+        )
+    if payload_hash(dict(nested_content)) != payload_hash(
+        dict(step_row.argument_template)
+    ):
+        raise TaskError(
+            "task_idempotency_conflict",
+            "payload.business_content does not match the bound plan step template",
+            context={"reason": "plan_business_content_mismatch"},
+        )
+    _validate_step_completion_condition(step_row, normalized_goal)
+    try:
+        _cleaned_nested, nested_fp = canonical_operation_fingerprint(nested_content)
+    except PlanError as exc:
+        raise TaskError(
+            "required_input_missing",
+            str(exc),
+            context={"reason": exc.reason_code, **exc.context},
+        ) from exc
+    if business_content is not None:
+        try:
+            _cleaned_arg, arg_fp = canonical_operation_fingerprint(business_content)
+        except PlanError as exc:
+            raise TaskError(
+                "required_input_missing",
+                str(exc),
+                context={"reason": exc.reason_code, **exc.context},
+            ) from exc
+        if arg_fp != nested_fp:
+            raise TaskError(
+                "task_idempotency_conflict",
+                "business_content conflicts with payload.business_content",
+                context={"reason": "business_content_payload_mismatch"},
+            )
+    return plan_row, step_row
+
+
+def _assert_plan_idempotency_task_allowed(
+    session: Session,
+    *,
+    existing_task: Task,
+    company_id: int,
+    plan_row: Any,
+    plan_step: Any,
+) -> None:
+    """Prevent plan-bound idempotency hits from reusing any other task."""
+    from app.plans.models import PlanStepTask
+
+    binding = session.scalar(
+        select(PlanStepTask)
+        .where(PlanStepTask.task_id == existing_task.task_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        binding is None
+        or binding.company_id != company_id
+        or binding.step_row_id != plan_step.id
+        or binding.plan_id != plan_row.plan_id
+        or binding.revision != plan_row.revision
+        or binding.step_id != plan_step.step_id
+        or binding.binding_status != "active"
+    ):
+        raise TaskError(
+            "task_idempotency_conflict",
+            "idempotency key matched an existing task outside this active plan step",
+            context={
+                "existing_task_id": existing_task.task_id,
+                "reason": "plan_task_idempotency_reuse_forbidden",
+            },
+        )
+
+
 def submit_task(
     session: Session,
     *,
@@ -284,6 +669,7 @@ def submit_task(
     verification_target: str | None = None,
     verification_round: int | None = None,
     now: datetime | None = None,
+    _plan_step_ref: _PlanStepRef | None = None,
 ) -> Task:
     """Create, evaluate and (when admissible) queue one task.
 
@@ -575,6 +961,28 @@ def submit_task(
                 },
             )
 
+        if _plan_step_ref is not None:
+            plan_row, plan_step = _validate_plan_step_submission(
+                session,
+                plan_step_ref=_plan_step_ref,
+                company_id=company_id,
+                request_record_id=request_record_id,
+                business_operation_id=business_operation_id,
+                locked_operation=locked_operation,
+                effective_call_role=effective_call_role,
+                execution_mode=execution_mode,
+                dispatch_mode=dispatch_mode,
+                sla_value=sla_value,
+                auth_source=auth_source,
+                capabilities=capabilities,
+                scope=scope,
+                payload=payload,
+                business_content=business_content,
+                normalized_goal=normalized_goal,
+            )
+        else:
+            plan_row, plan_step = None, None
+
         if effective_call_role in SIDE_EFFECT_CALL_ROLES:
             if payload is None and business_content is None:
                 raise TaskError(
@@ -597,7 +1005,11 @@ def submit_task(
                 derived_execution_payload = dict(business_content)
             else:
                 derived_execution_payload = dict(payload)
-                if "business_content" in derived_execution_payload:
+                if plan_step is not None:
+                    payload_source: Mapping[str, Any] = derived_execution_payload[
+                        "business_content"
+                    ]
+                elif "business_content" in derived_execution_payload:
                     nested = derived_execution_payload["business_content"]
                     if not isinstance(nested, Mapping):
                         raise TaskError(
@@ -621,7 +1033,7 @@ def submit_task(
                                 "fields": extra_keys,
                             },
                         )
-                    payload_source: Mapping[str, Any] = nested
+                    payload_source = nested
                 else:
                     payload_source = derived_execution_payload
                 try:
@@ -699,6 +1111,25 @@ def submit_task(
                 context={"reason": exc.reason_code, **exc.context},
             ) from exc
         goal_hash = payload_hash(normalized_goal)
+    else:
+        plan_row, plan_step = _validate_plan_step_submission(
+            session,
+            plan_step_ref=_plan_step_ref,
+            company_id=company_id,
+            request_record_id=request_record_id,
+            business_operation_id=business_operation_id,
+            locked_operation=None,
+            effective_call_role=call_role,
+            execution_mode=execution_mode,
+            dispatch_mode=dispatch_mode,
+            sla_value=sla_value,
+            auth_source=auth_source,
+            capabilities=capabilities,
+            scope=scope,
+            payload=payload,
+            business_content=business_content,
+            normalized_goal=normalized_goal,
+        )
 
     execution_payload = (
         derived_execution_payload
@@ -754,6 +1185,14 @@ def submit_task(
         if existing.request_hash != request_hash:
             raise IdempotencyConflict(
                 existing.task_id, idempotency_key=idempotency_key
+            )
+        if plan_step is not None:
+            _assert_plan_idempotency_task_allowed(
+                session,
+                existing_task=existing,
+                company_id=company_id,
+                plan_row=plan_row,
+                plan_step=plan_step,
             )
         return existing
 
@@ -824,6 +1263,19 @@ def submit_task(
     contract = resolve_capability_contract(
         session, company_id=company_id, capability=primary_capability
     )
+    if plan_step is not None and (
+        contract.service_key != plan_step.service_key
+        or contract.tool_contract_id != plan_step.tool_contract_id
+        or contract.tool_contract_version != plan_step.tool_contract_version
+        or not tool_contract_hash_matches(
+            contract.tool_contract_hash, plan_step.tool_contract_hash
+        )
+    ):
+        raise TaskError(
+            "tool_contract_mismatch",
+            "resolved catalog contract does not match the bound plan step",
+            context={"reason": "plan_step_contract_mismatch"},
+        )
     if locked_operation is not None and effective_call_role is not None:
         from app.dispatch.catalog.models import DispatchCapability, DispatchService
         from app.tasks.auth_source import contract_declaration_is_read_only
@@ -1000,6 +1452,14 @@ def submit_task(
                 raise IdempotencyConflict(
                     existing.task_id, idempotency_key=idempotency_key
                 ) from None
+            if plan_step is not None:
+                _assert_plan_idempotency_task_allowed(
+                    session,
+                    existing_task=existing,
+                    company_id=company_id,
+                    plan_row=plan_row,
+                    plan_step=plan_step,
+                )
             return existing
         # C8: the partial unique index serialised two equivalent goals that
         # were submitted concurrently with different idempotency keys.  The
@@ -1052,6 +1512,43 @@ def submit_task(
                 mapped_code,
                 str(exc),
                 context={"reason": exc.reason_code, **exc.context},
+            ) from exc
+
+    if plan_step is not None and plan_row is not None:
+        from app.plans.models import PlanStepTask
+
+        assert _plan_step_ref is not None
+        bound_at = _plan_step_ref.bound_at or timestamp
+        new_binding = PlanStepTask(
+            company_id=company_id,
+            request_id=plan_row.request_id,
+            plan_row_id=plan_row.id,
+            plan_id=plan_row.plan_id,
+            revision=plan_row.revision,
+            step_row_id=plan_step.id,
+            step_id=plan_step.step_id,
+            task_id=task.task_id,
+            call_role=plan_step.call_role,
+            binding_status="active",
+            replaces_binding_id=_plan_step_ref.replaces_binding_id,
+            bound_at=bound_at,
+            created_at=bound_at,
+            updated_at=bound_at,
+        )
+        try:
+            with session.begin_nested():
+                session.add(new_binding)
+                session.flush()
+        except IntegrityError as exc:
+            raise TaskError(
+                "task_duplicate",
+                "plan step already has an active bound task",
+                context={
+                    "plan_id": plan_row.plan_id,
+                    "revision": plan_row.revision,
+                    "step_id": plan_step.step_id,
+                    "reason": "plan_step_binding_conflict",
+                },
             ) from exc
 
     ctx = _base_context(session, task, requester, now=timestamp)
