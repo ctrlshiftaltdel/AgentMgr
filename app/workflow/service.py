@@ -32,11 +32,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import uuid
 from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, event as sa_event, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.workflow.models import (
@@ -47,14 +52,19 @@ from app.workflow.models import (
 )
 
 __all__ = [
+    "DEFAULT_LEASE_SECONDS",
     "InvalidDecisionError",
+    "LEGACY_PROCESSING_STALE_SECONDS",
+    "LeaseLost",
     "MAX_ATTEMPTS",
     "StepAlreadyDecidedError",
     "WorkflowError",
     "WorkflowInstanceNotFoundError",
     "claim_batch",
+    "claim_notification",
     "enqueue_event",
     "get_or_create_governance_notification",
+    "lock_claimed_event",
     "mark_failed",
     "mark_published",
     "process_event",
@@ -68,6 +78,18 @@ MAX_ATTEMPTS = 5
 
 #: 退避上限（秒）：``available_at = now() + min(2**attempt_count, 300)``。
 MAX_BACKOFF_SECONDS = 300
+
+#: Outbox / 通知默认租约时长（秒）。
+DEFAULT_LEASE_SECONDS = 120
+
+#: 无租约历史 ``processing`` 事件允许回收前的最小停滞时长（秒）。
+LEGACY_PROCESSING_STALE_SECONDS = 120
+
+#: 同事务 ``claim_batch`` 兼容映射键（保存在 ``session.info``，随根事务结束清空）。
+_SESSION_CLAIMS_KEY = "_workflow_tx_outbox_claims"
+
+#: 显式渠道/收件人通知去重键前缀（不含冒号，绝不与 ``legacy`` 键碰撞）。
+_SCOPED_NOTIFICATION_KEY_PREFIX = "notif_scoped_v1_"
 
 #: 审批决定允许的取值。
 ALLOWED_DECISIONS = ("approve", "reject", "return")
@@ -117,7 +139,285 @@ class StepAlreadyDecidedError(WorkflowError):
         )
 
 
+class LeaseLost(WorkflowError):
+    """当前持有者已失去事件或通知租约（失效、过期、不存在或凭据不匹配）。"""
+
+    def __init__(
+        self,
+        resource: str = "outbox_event",
+        resource_id: int | None = None,
+        reason: str = "lease_lost",
+    ) -> None:
+        self.resource = resource
+        self.resource_id = resource_id
+        self.reason = reason
+        super().__init__(f"lease lost for {resource} id={resource_id}: {reason}")
+
+
+@sa_event.listens_for(Session, "after_transaction_end")
+def _clear_tx_outbox_claims(session: Session, transaction: Any) -> None:
+    if transaction.parent is None:
+        session.info.pop(_SESSION_CLAIMS_KEY, None)
+
+
 # --- 内部辅助 -----------------------------------------------------------------
+
+
+def _db_now(session: Session) -> datetime:
+    """Return the current PostgreSQL wall-clock timestamp."""
+    return session.execute(select(func.clock_timestamp())).scalar_one()
+
+
+def _validate_lease_seconds(lease_seconds: int | float) -> float:
+    if (
+        isinstance(lease_seconds, bool)
+        or not isinstance(lease_seconds, (int, float))
+        or not math.isfinite(lease_seconds)
+        or lease_seconds <= 0
+    ):
+        raise ValueError("lease_seconds must be a positive finite number")
+    return float(lease_seconds)
+
+
+def _validate_claim_id(
+    resource: str, resource_id: int | None, claim_id: Any
+) -> str:
+    if not isinstance(claim_id, str) or not claim_id.strip():
+        raise LeaseLost(resource, resource_id, "invalid_claim_id")
+    return claim_id
+
+
+def _record_tx_claim(session: Session, event_id: int, claim_id: str) -> None:
+    claims = session.info.get(_SESSION_CLAIMS_KEY)
+    if not isinstance(claims, dict):
+        claims = {}
+        session.info[_SESSION_CLAIMS_KEY] = claims
+    claims[event_id] = claim_id
+
+
+def _get_tx_claim(session: Session, event_id: int) -> str | None:
+    claims = session.info.get(_SESSION_CLAIMS_KEY)
+    if not isinstance(claims, dict):
+        return None
+    value = claims.get(event_id)
+    return value if isinstance(value, str) else None
+
+
+def _pop_tx_claim(session: Session, event_id: int) -> None:
+    claims = session.info.get(_SESSION_CLAIMS_KEY)
+    if isinstance(claims, dict):
+        claims.pop(event_id, None)
+
+
+def _lock_event(session: Session, event_id: int) -> OutboxEvent | None:
+    return session.scalar(
+        select(OutboxEvent)
+        .where(OutboxEvent.id == event_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def _lock_notification(
+    session: Session, notification_id: int
+) -> Notification | None:
+    return session.scalar(
+        select(Notification)
+        .where(Notification.id == notification_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def _assert_active_event_lease(
+    event: OutboxEvent | None,
+    *,
+    event_id: int,
+    claim_id: str,
+    db_now: datetime,
+) -> OutboxEvent:
+    if event is None:
+        raise LeaseLost("outbox_event", event_id, "not_found")
+    if event.status != "processing":
+        raise LeaseLost("outbox_event", event_id, "not_processing")
+    if event.locked_by is None or event.locked_by != claim_id:
+        raise LeaseLost("outbox_event", event_id, "claim_mismatch")
+    if event.lease_expires_at is None or event.lease_expires_at <= db_now:
+        raise LeaseLost("outbox_event", event_id, "lease_expired")
+    return event
+
+
+def _authorize_locked_event(
+    session: Session,
+    locked_event: OutboxEvent | None,
+    *,
+    event_id: int,
+    claim_id: str | None,
+    db_now: datetime,
+) -> OutboxEvent:
+    if claim_id is not None:
+        return _assert_active_event_lease(
+            locked_event,
+            event_id=event_id,
+            claim_id=claim_id,
+            db_now=db_now,
+        )
+    if locked_event is None:
+        raise LeaseLost("outbox_event", event_id, "not_found")
+    if (
+        locked_event.status == "pending"
+        and locked_event.locked_by is None
+        and locked_event.lease_expires_at is None
+    ):
+        return locked_event
+    tx_claim_id = _get_tx_claim(session, event_id)
+    if tx_claim_id is not None:
+        return _assert_active_event_lease(
+            locked_event,
+            event_id=event_id,
+            claim_id=tx_claim_id,
+            db_now=db_now,
+        )
+    raise LeaseLost("outbox_event", event_id, "claim_required")
+
+
+def _apply_published(
+    session: Session, event: OutboxEvent, *, db_now: datetime
+) -> None:
+    event.status = "published"
+    event.published_at = db_now
+    event.locked_by = None
+    event.lease_expires_at = None
+    event.updated_at = db_now
+    _pop_tx_claim(session, event.id)
+
+
+def _apply_failed(
+    session: Session, event: OutboxEvent, error: str, *, db_now: datetime
+) -> None:
+    event.attempt_count = event.attempt_count + 1
+    event.last_error = error
+    event.locked_by = None
+    event.lease_expires_at = None
+    event.updated_at = db_now
+    if event.attempt_count >= MAX_ATTEMPTS:
+        event.status = "failed"
+    else:
+        event.status = "pending"
+        backoff = min(2 ** event.attempt_count, MAX_BACKOFF_SECONDS)
+        event.available_at = db_now + timedelta(seconds=backoff)
+    _pop_tx_claim(session, event.id)
+
+
+def _normalize_channel_type(channel_type: str) -> str:
+    if (
+        not isinstance(channel_type, str)
+        or not channel_type
+        or channel_type != channel_type.strip()
+        or any(ch.isspace() or ch == ":" for ch in channel_type)
+    ):
+        raise ValueError("channel_type must be a non-empty token without ':' or whitespace")
+    return channel_type
+
+
+def _legacy_notification_dedup_key(event: OutboxEvent) -> str:
+    return f"{event.event_type}:{event.idempotency_key}"
+
+
+def _scoped_notification_dedup_key(
+    event: OutboxEvent,
+    *,
+    channel: str,
+    recipient_id: int,
+) -> str:
+    canonical = json.dumps(
+        [event.event_type, event.idempotency_key, channel, recipient_id],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    return f"{_SCOPED_NOTIFICATION_KEY_PREFIX}{digest}"
+
+
+def _notification_matches_binding(
+    notification: Notification,
+    *,
+    event_type: str,
+    recipient_id: int,
+    channel_type: str,
+) -> bool:
+    return (
+        notification.event_type == event_type
+        and notification.recipient_id == recipient_id
+        and notification.channel_type == channel_type
+    )
+
+
+def _assert_notification_belongs_to_event(
+    event: OutboxEvent, notification: Notification
+) -> None:
+    if notification.event_type != event.event_type:
+        raise LeaseLost("notification", notification.id, "event_mismatch")
+    try:
+        channel = _normalize_channel_type(notification.channel_type)
+    except ValueError as exc:
+        raise LeaseLost(
+            "notification", notification.id, "event_mismatch"
+        ) from exc
+    legacy_key = _legacy_notification_dedup_key(event)
+    scoped_key = _scoped_notification_dedup_key(
+        event,
+        channel=channel,
+        recipient_id=notification.recipient_id,
+    )
+    if notification.dedup_key == scoped_key:
+        return
+    if channel == "weixin" and notification.dedup_key == legacy_key:
+        return
+    raise LeaseLost("notification", notification.id, "event_mismatch")
+
+
+def _insert_notification_if_absent(
+    session: Session,
+    *,
+    recipient_id: int,
+    channel_type: str,
+    event_type: str,
+    dedup_key: str,
+    payload: Mapping[str, Any],
+) -> tuple[Notification, bool]:
+    """Concurrency-safe insert using ``ON CONFLICT (dedup_key) DO NOTHING``."""
+    session.flush()
+    stmt = (
+        pg_insert(Notification)
+        .values(
+            recipient_id=recipient_id,
+            channel_type=channel_type,
+            event_type=event_type,
+            dedup_key=dedup_key,
+            payload=dict(payload),
+            delivery_status="pending",
+        )
+        .on_conflict_do_nothing(index_elements=[Notification.dedup_key])
+        .returning(Notification.id)
+    )
+    inserted_id = session.execute(stmt).scalar_one_or_none()
+    if inserted_id is not None:
+        notification = session.scalar(
+            select(Notification)
+            .where(Notification.id == inserted_id)
+            .execution_options(populate_existing=True)
+        )
+        assert notification is not None
+        return notification, True
+
+    existing = session.scalar(
+        select(Notification)
+        .where(Notification.dedup_key == dedup_key)
+        .execution_options(populate_existing=True)
+    )
+    assert existing is not None
+    return existing, False
 
 
 def _existing_event(session: Session, idempotency_key: str) -> OutboxEvent | None:
@@ -169,65 +469,261 @@ def claim_batch(
     limit: int = 10,
     event_types: Collection[str] | None = None,
     payload_key: str | None = None,
+    task_company_id: int | None = None,
+    lease_seconds: int | float = DEFAULT_LEASE_SECONDS,
 ) -> list[OutboxEvent]:
-    """抢占一批可处理事件：``pending`` 且 ``available_at <= now()``。
+    """抢占一批可处理事件：``pending``、租约已过期的 ``processing``、
+    以及 ``updated_at`` 已超过 120 秒的无租约历史 ``processing``。
 
-    用 ``ORDER BY id`` + ``FOR UPDATE SKIP LOCKED`` 选取 ``limit`` 条，并**在同一
-    事务内**把它们置为 ``processing`` 后 ``flush``；返回被抢占的事件列表。
+    用 ``ORDER BY id`` + ``FOR UPDATE SKIP LOCKED`` 按数据库当前时间选取
+    ``limit`` 条，并**在同一事务内**为每行写入全新 UUID ``locked_by`` 与
+    ``lease_expires_at``、置为 ``processing`` 后 ``flush``；返回被抢占的事件列表。
 
     ``event_types`` 给定时只抢占这些 ``event_type`` 的事件；``payload_key`` 给定时
     只抢占 JSON payload 含该键的事件（用于区分 #113 的门禁事件与任务状态机写入
-    的同名任务生命周期事件）。两者默认均为 ``None``，保持原有行为：不按类型或
-    payload 过滤。
+    的同名任务生命周期事件）；``task_company_id`` 给定时，仅针对
+    ``aggregate_type='task'`` 在 SQL ``LIMIT`` 之前排除存在且 ``company_id`` 不匹配
+    或为空的 ``Task``（不存在的 ``Task`` 仍被认领，交由 Worker 按原 unresolved
+    流程处理，且绝不锁定 ``tasks`` 行）。三者默认均为 ``None``，保持原有行为。
 
     ``SKIP LOCKED`` 让并发的多个 Worker 跳过已被他人锁定的行，互不阻塞、也不会
     重复消费同一条事件。锁在调用方 ``commit``/``rollback`` 时释放。
     """
+    duration = _validate_lease_seconds(lease_seconds)
+    if task_company_id is not None:
+        if (
+            isinstance(task_company_id, bool)
+            or not isinstance(task_company_id, int)
+            or task_company_id <= 0
+        ):
+            raise ValueError("task_company_id must be a positive integer")
+    db_now = _db_now(session)
+    stale_before = db_now - timedelta(seconds=LEGACY_PROCESSING_STALE_SECONDS)
+    lease_expires_at = db_now + timedelta(seconds=duration)
+
     stmt = select(OutboxEvent).where(
-        OutboxEvent.status == "pending",
-        OutboxEvent.available_at <= datetime.now(UTC),
+        or_(
+            and_(
+                OutboxEvent.status == "pending",
+                OutboxEvent.available_at <= db_now,
+                OutboxEvent.locked_by.is_(None),
+                OutboxEvent.lease_expires_at.is_(None),
+            ),
+            and_(
+                OutboxEvent.status == "processing",
+                or_(
+                    and_(
+                        OutboxEvent.lease_expires_at.is_not(None),
+                        OutboxEvent.lease_expires_at <= db_now,
+                    ),
+                    and_(
+                        OutboxEvent.locked_by.is_(None),
+                        OutboxEvent.lease_expires_at.is_(None),
+                        OutboxEvent.updated_at < stale_before,
+                    ),
+                ),
+            ),
+        )
     )
     if event_types is not None:
         stmt = stmt.where(OutboxEvent.event_type.in_(tuple(event_types)))
     if payload_key is not None:
         stmt = stmt.where(OutboxEvent.payload.has_key(payload_key))
+    if task_company_id is not None:
+        from app.tasks.models import Task
+
+        foreign_or_unscoped_task = (
+            select(1)
+            .select_from(Task)
+            .where(
+                Task.task_id == OutboxEvent.aggregate_id,
+                or_(
+                    Task.company_id.is_(None),
+                    Task.company_id != task_company_id,
+                ),
+            )
+            .exists()
+        )
+        stmt = stmt.where(
+            or_(
+                OutboxEvent.aggregate_type != "task",
+                ~foreign_or_unscoped_task,
+            )
+        )
     stmt = (
         stmt.order_by(OutboxEvent.id)
         .limit(limit)
-        .with_for_update(skip_locked=True)
+        .with_for_update(skip_locked=True, of=OutboxEvent)
+        .execution_options(populate_existing=True)
     )
     events = list(session.scalars(stmt))
     for event in events:
+        claim_id = str(uuid.uuid4())
         event.status = "processing"
+        event.locked_by = claim_id
+        event.lease_expires_at = lease_expires_at
+        event.updated_at = db_now
+        _record_tx_claim(session, event.id, claim_id)
     session.flush()
     return events
 
 
-def mark_published(session: Session, event: OutboxEvent) -> None:
-    """标记事件已成功发布：``status='published'``、``published_at=now()``。"""
-    event.status = "published"
-    event.published_at = datetime.now(UTC)
+def lock_claimed_event(
+    session: Session,
+    event_id: int,
+    *,
+    claim_id: str,
+) -> OutboxEvent:
+    """按 ``FOR UPDATE`` 锁行并刷新，校验该事件仍由 ``claim_id`` 持有活租约。"""
+    valid_claim_id = _validate_claim_id("outbox_event", event_id, claim_id)
+    event = _lock_event(session, event_id)
+    db_now = _db_now(session)
+    return _assert_active_event_lease(
+        event,
+        event_id=event_id,
+        claim_id=valid_claim_id,
+        db_now=db_now,
+    )
+
+
+def claim_notification(
+    session: Session,
+    event: OutboxEvent,
+    notification: Notification,
+    *,
+    claim_id: str,
+) -> None:
+    """按事件→通知顺序锁行并刷新，校验活租约并把通知租约对齐为同一
+    ``claim_id`` 与到期时间（不 commit）。
+
+    当已重新领取的事件以新 ``claim_id`` 接管归属正确且处于 ``failed`` 的通知时，
+    将 ``delivery_status`` 置为 ``pending``，保留既有 ``attempt_count`` 与
+    ``last_error``；``sent`` 通知与未重新领取的事件一律拒绝。
+    """
+    event_id = event.id
+    notification_id = notification.id
+    valid_claim_id = _validate_claim_id("outbox_event", event_id, claim_id)
+
+    locked_event = _lock_event(session, event_id)
+    db_now = _db_now(session)
+    checked_event = _assert_active_event_lease(
+        locked_event,
+        event_id=event_id,
+        claim_id=valid_claim_id,
+        db_now=db_now,
+    )
+
+    locked_notification = _lock_notification(session, notification_id)
+    db_now = _db_now(session)
+    _assert_active_event_lease(
+        checked_event,
+        event_id=event_id,
+        claim_id=valid_claim_id,
+        db_now=db_now,
+    )
+    if locked_notification is None:
+        raise LeaseLost("notification", notification_id, "not_found")
+    _assert_notification_belongs_to_event(checked_event, locked_notification)
+    if locked_notification.delivery_status == "sent":
+        raise LeaseLost("notification", notification_id, "already_sent")
+
+    if locked_notification.locked_by is not None:
+        if locked_notification.locked_by == valid_claim_id:
+            if (
+                locked_notification.lease_expires_at is None
+                or locked_notification.lease_expires_at <= db_now
+            ):
+                raise LeaseLost(
+                    "notification", notification_id, "lease_expired"
+                )
+        elif (
+            locked_notification.lease_expires_at is not None
+            and locked_notification.lease_expires_at > db_now
+        ):
+            raise LeaseLost(
+                "notification", notification_id, "held_by_other"
+            )
+
+    if (
+        locked_notification.locked_by != valid_claim_id
+        or locked_notification.lease_expires_at != checked_event.lease_expires_at
+    ):
+        if (
+            locked_notification.delivery_status == "failed"
+            and locked_notification.locked_by != valid_claim_id
+        ):
+            locked_notification.delivery_status = "pending"
+        locked_notification.locked_by = valid_claim_id
+        locked_notification.lease_expires_at = checked_event.lease_expires_at
+        locked_notification.updated_at = db_now
+        session.flush()
+
+
+def mark_published(
+    session: Session,
+    event: OutboxEvent,
+    *,
+    claim_id: str | None = None,
+) -> None:
+    """标记事件已成功发布：``status='published'``、``published_at=db_now``
+    并释放租约（不 commit）。
+
+    Worker 必须传入 ``claim_id``；仅保留无租约 ``pending`` 及同事务
+    ``claim_batch`` 的无凭据兼容调用。
+    """
+    event_id = event.id
+    valid_claim_id = (
+        _validate_claim_id("outbox_event", event_id, claim_id)
+        if claim_id is not None
+        else None
+    )
+    locked_event = _lock_event(session, event_id)
+    db_now = _db_now(session)
+    checked_event = _authorize_locked_event(
+        session,
+        locked_event,
+        event_id=event_id,
+        claim_id=valid_claim_id,
+        db_now=db_now,
+    )
+    _apply_published(session, checked_event, db_now=db_now)
     session.flush()
 
 
-def mark_failed(session: Session, event: OutboxEvent, error: str) -> None:
-    """标记一次处理失败（不 commit）。
+def mark_failed(
+    session: Session,
+    event: OutboxEvent,
+    error: str,
+    *,
+    claim_id: str | None = None,
+) -> None:
+    """标记一次处理失败并释放租约（不 commit）。
 
     递增 ``attempt_count``，写入 ``last_error``：
 
     * 未达 ``MAX_ATTEMPTS`` → ``status='pending'``，``available_at =
-      now() + min(2**attempt_count, 300)`` 秒（指数退避，供 Worker 稍后重试）；
+      db_now + min(2**attempt_count, 300)`` 秒（指数退避，供 Worker 稍后重试）；
     * 达到 ``MAX_ATTEMPTS`` → ``status='failed'``（不再重试）。
-    """
-    event.attempt_count = event.attempt_count + 1
-    event.last_error = error
 
-    if event.attempt_count >= MAX_ATTEMPTS:
-        event.status = "failed"
-    else:
-        event.status = "pending"
-        backoff = min(2 ** event.attempt_count, MAX_BACKOFF_SECONDS)
-        event.available_at = datetime.now(UTC) + timedelta(seconds=backoff)
+    Worker 必须传入 ``claim_id``；仅保留无租约 ``pending`` 及同事务
+    ``claim_batch`` 的无凭据兼容调用。
+    """
+    event_id = event.id
+    valid_claim_id = (
+        _validate_claim_id("outbox_event", event_id, claim_id)
+        if claim_id is not None
+        else None
+    )
+    locked_event = _lock_event(session, event_id)
+    db_now = _db_now(session)
+    checked_event = _authorize_locked_event(
+        session,
+        locked_event,
+        event_id=event_id,
+        claim_id=valid_claim_id,
+        db_now=db_now,
+    )
+    _apply_failed(session, checked_event, error, db_now=db_now)
     session.flush()
 
 
@@ -245,24 +741,15 @@ def process_event(session: Session, event: OutboxEvent) -> Notification | None:
         return None
 
     approver_id = event.payload["approver_id"]
-    dedup_key = f"{event.event_type}:{event.idempotency_key}"
-
-    existing = session.scalar(
-        select(Notification).where(Notification.dedup_key == dedup_key)
-    )
-    if existing is not None:
-        return existing
-
-    notification = Notification(
+    dedup_key = _legacy_notification_dedup_key(event)
+    notification, _ = _insert_notification_if_absent(
+        session,
         recipient_id=approver_id,
         channel_type="weixin",
         event_type=event.event_type,
         dedup_key=dedup_key,
-        payload=dict(event.payload),
-        delivery_status="pending",
+        payload=event.payload,
     )
-    session.add(notification)
-    session.flush()
     return notification
 
 
@@ -272,35 +759,128 @@ def get_or_create_governance_notification(
     *,
     recipient_id: int,
     payload: Mapping[str, Any],
+    channel_type: str | None = None,
 ) -> tuple[Notification, bool]:
     """幂等创建治理通知并返回 ``(notification, created)``（不 commit）。
 
-    ``dedup_key = f"{event.event_type}:{event.idempotency_key}"``（ADR-011 §3.8
-    第 2 条）；同一键已存在时**原样返回既有行**，不新建、不覆盖 payload 或
-    ``delivery_status``。
+    * 未传 ``channel_type``（``None``）时保持原兼容语义：
+      ``dedup_key = f"{event.event_type}:{event.idempotency_key}"``、
+      ``channel_type="weixin"``，已存在则原样返回既有行；
+    * 显式传入 ``channel_type`` 时按 ``(event, recipient_id, channel_type)``
+      并发安全去重：
+      - ``weixin`` 优先沿用既有 ``dedup_key = f"{event.event_type}:{event.idempotency_key}"``
+        （保留首个 ``weixin`` 键与 ``sent`` 重放保护），但若该键已被其他事件类型、
+        收件人或渠道占用，则绝不误复用，改用独立去重键；
+      - 其他渠道及回退的 ``weixin`` 统一使用无冒号固定前缀 + 规范元组 SHA-256
+        摘要键（绝不与 ``legacy`` 键碰撞），并校验冲突行归属。
 
     ``payload`` 必须是调用方已按白名单投影好的内容（**不是** ``event.payload``
     全文——Outbox 事件可能携带文件名、凭据或其它禁字段）。本函数只负责去重与
     落库，不解释任何敏感字段。
     """
-    dedup_key = f"{event.event_type}:{event.idempotency_key}"
-    existing = session.scalar(
-        select(Notification).where(Notification.dedup_key == dedup_key)
-    )
-    if existing is not None:
-        return existing, False
+    legacy_dedup_key = _legacy_notification_dedup_key(event)
+    if channel_type is None:
+        return _insert_notification_if_absent(
+            session,
+            recipient_id=recipient_id,
+            channel_type="weixin",
+            event_type=event.event_type,
+            dedup_key=legacy_dedup_key,
+            payload=payload,
+        )
 
-    notification = Notification(
+    channel = _normalize_channel_type(channel_type)
+    scoped_dedup_key = _scoped_notification_dedup_key(
+        event,
+        channel=channel,
+        recipient_id=recipient_id,
+    )
+
+    if channel != "weixin":
+        candidate, created = _insert_notification_if_absent(
+            session,
+            recipient_id=recipient_id,
+            channel_type=channel,
+            event_type=event.event_type,
+            dedup_key=scoped_dedup_key,
+            payload=payload,
+        )
+        if not created and not _notification_matches_binding(
+            candidate,
+            event_type=event.event_type,
+            recipient_id=recipient_id,
+            channel_type=channel,
+        ):
+            raise WorkflowError(
+                f"notification dedup_key conflict for {scoped_dedup_key!r}"
+            )
+        return candidate, created
+
+    legacy_existing = session.scalar(
+        select(Notification)
+        .where(Notification.dedup_key == legacy_dedup_key)
+        .execution_options(populate_existing=True)
+    )
+    if legacy_existing is not None and _notification_matches_binding(
+        legacy_existing,
+        event_type=event.event_type,
+        recipient_id=recipient_id,
+        channel_type="weixin",
+    ):
+        return legacy_existing, False
+
+    scoped_existing = session.scalar(
+        select(Notification)
+        .where(Notification.dedup_key == scoped_dedup_key)
+        .execution_options(populate_existing=True)
+    )
+    if scoped_existing is not None:
+        if _notification_matches_binding(
+            scoped_existing,
+            event_type=event.event_type,
+            recipient_id=recipient_id,
+            channel_type="weixin",
+        ):
+            return scoped_existing, False
+        raise WorkflowError(
+            f"notification dedup_key conflict for {scoped_dedup_key!r}"
+        )
+
+    if legacy_existing is None:
+        candidate, created = _insert_notification_if_absent(
+            session,
+            recipient_id=recipient_id,
+            channel_type="weixin",
+            event_type=event.event_type,
+            dedup_key=legacy_dedup_key,
+            payload=payload,
+        )
+        if created or _notification_matches_binding(
+            candidate,
+            event_type=event.event_type,
+            recipient_id=recipient_id,
+            channel_type="weixin",
+        ):
+            return candidate, created
+
+    scoped_candidate, created = _insert_notification_if_absent(
+        session,
         recipient_id=recipient_id,
         channel_type="weixin",
         event_type=event.event_type,
-        dedup_key=dedup_key,
-        payload=dict(payload),
-        delivery_status="pending",
+        dedup_key=scoped_dedup_key,
+        payload=payload,
     )
-    session.add(notification)
-    session.flush()
-    return notification, True
+    if not created and not _notification_matches_binding(
+        scoped_candidate,
+        event_type=event.event_type,
+        recipient_id=recipient_id,
+        channel_type="weixin",
+    ):
+        raise WorkflowError(
+            f"notification dedup_key conflict for {scoped_dedup_key!r}"
+        )
+    return scoped_candidate, created
 
 
 def settle_governance_notification(
@@ -310,31 +890,79 @@ def settle_governance_notification(
     *,
     delivered: bool,
     code: str | None,
+    claim_id: str | None = None,
 ) -> None:
     """在一次投递尝试后同步结算通知与 Outbox 事件（不 commit）。
 
+    按事件→通知顺序锁行并复核租约；任一失效/过期/不匹配直接抛
+    :class:`LeaseLost` 且不写入任何列。
+
     * 成功（``delivered=True``）：``notification.delivery_status='sent'``、
-      ``last_error=None``，``notification.attempt_count += 1``，并
-      ``mark_published(event)``；
-    * 失败：``notification.attempt_count += 1``、``last_error=code``，
-      ``mark_failed(event, code)`` 应用既有退避；事件在达到 ``MAX_ATTEMPTS``
-      前保持 ``pending``（通知也随之 ``pending``），达上限事件 ``failed`` 时通知
-      置 ``failed``。
+      ``last_error=None``，``notification.attempt_count += 1``，清除两端租约，并
+      发布 ``event``；
+    * 失败：``notification.attempt_count += 1``、``last_error=code``，清除两端
+      租约，并按既有 ``MAX_ATTEMPTS`` 退避失败 ``event``；事件在达到上限前保持
+      ``pending``（通知也随之 ``pending``），达上限事件 ``failed`` 时通知置
+      ``failed``。
 
     ``code`` 必须是稳定码（不含渠道用户标识、消息正文或异常原文）；缺失时使用
     稳定回退码 ``notification_delivery_failed``。
     """
-    notification.attempt_count = notification.attempt_count + 1
+    event_id = event.id
+    notification_id = notification.id
+    valid_claim_id = (
+        _validate_claim_id("outbox_event", event_id, claim_id)
+        if claim_id is not None
+        else None
+    )
+
+    locked_event = _lock_event(session, event_id)
+    locked_notification = _lock_notification(session, notification_id)
+    db_now = _db_now(session)
+
+    checked_event = _authorize_locked_event(
+        session,
+        locked_event,
+        event_id=event_id,
+        claim_id=valid_claim_id,
+        db_now=db_now,
+    )
+    if locked_notification is None:
+        raise LeaseLost("notification", notification_id, "not_found")
+    _assert_notification_belongs_to_event(checked_event, locked_notification)
+    if locked_notification.delivery_status == "sent":
+        raise LeaseLost("notification", notification_id, "already_sent")
+    if valid_claim_id is not None:
+        if (
+            locked_notification.locked_by is None
+            or locked_notification.locked_by != valid_claim_id
+        ):
+            raise LeaseLost("notification", notification_id, "claim_mismatch")
+        if (
+            locked_notification.lease_expires_at is None
+            or locked_notification.lease_expires_at <= db_now
+        ):
+            raise LeaseLost("notification", notification_id, "lease_expired")
+    elif (
+        locked_notification.locked_by is not None
+        or locked_notification.lease_expires_at is not None
+    ):
+        raise LeaseLost("notification", notification_id, "claim_required")
+
+    locked_notification.attempt_count = locked_notification.attempt_count + 1
+    locked_notification.locked_by = None
+    locked_notification.lease_expires_at = None
+    locked_notification.updated_at = db_now
     if delivered:
-        notification.delivery_status = "sent"
-        notification.last_error = None
-        mark_published(session, event)
+        locked_notification.delivery_status = "sent"
+        locked_notification.last_error = None
+        _apply_published(session, checked_event, db_now=db_now)
     else:
         error_code = code if code else "notification_delivery_failed"
-        mark_failed(session, event, error_code)
-        notification.last_error = error_code
-        notification.delivery_status = (
-            "failed" if event.status == "failed" else "pending"
+        _apply_failed(session, checked_event, error_code, db_now=db_now)
+        locked_notification.last_error = error_code
+        locked_notification.delivery_status = (
+            "failed" if checked_event.status == "failed" else "pending"
         )
     session.flush()
 

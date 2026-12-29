@@ -47,7 +47,6 @@ from app.tasks.models import (
     TaskLease,
 )
 from app.tasks.service import DEFAULT_LEASE_SECONDS
-from app.workflow.service import enqueue_event
 
 __all__ = [
     "LeaseClaim",
@@ -641,6 +640,7 @@ def claim_task(
     )
     session.add(lease)
     session.flush()
+    # ``worker.leased`` is a high-frequency internal event: audit only (P3-3 #196).
     _audit(
         session,
         actor=actor,
@@ -650,18 +650,6 @@ def claim_task(
             "worker_id": worker_id,
             "fencing_token": lease.fencing_token,
             "lease_expires_at": lease.lease_expires_at.isoformat(),
-        },
-    )
-    enqueue_event(
-        session,
-        event_type="worker.leased",
-        aggregate_type="task",
-        aggregate_id=task.task_id,
-        idempotency_key=f"task:worker.leased:{task.task_id}:{lease.fencing_token}",
-        payload={
-            "task_id": task.task_id,
-            "fencing_token": lease.fencing_token,
-            "worker_id": worker_id,
         },
     )
     return LeaseClaim(task=task, lease=lease)
@@ -859,6 +847,7 @@ def claim_specific_task(
     )
     session.add(lease)
     session.flush()
+    # ``worker.leased`` is a high-frequency internal event: audit only (P3-3 #196).
     _audit(
         session,
         actor=None,
@@ -869,18 +858,6 @@ def claim_specific_task(
             "fencing_token": lease.fencing_token,
             "lease_expires_at": lease.lease_expires_at.isoformat(),
             "claim": "specific",
-        },
-    )
-    enqueue_event(
-        session,
-        event_type="worker.leased",
-        aggregate_type="task",
-        aggregate_id=task.task_id,
-        idempotency_key=f"task:worker.leased:{task.task_id}:{lease.fencing_token}",
-        payload={
-            "task_id": task.task_id,
-            "fencing_token": lease.fencing_token,
-            "worker_id": worker_id,
         },
     )
     return LeaseClaim(task=task, lease=lease)

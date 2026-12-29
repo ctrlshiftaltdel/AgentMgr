@@ -1322,6 +1322,22 @@ def _append_event(
     task.last_event_id = event.event_id
     return event
 
+#: High-frequency internal lifecycle/worker events routed to ``audit_events``
+#: and ``task_events`` only (``HUB_EVOLUTION_DESIGN.md`` §4.3 / P3-3 #196).
+#: User-visible receipts (``task.created`` / ``task.queued``), gates, human
+#: escalations, and business terminal states continue into ``outbox_events``.
+_INTERNAL_AUDIT_ONLY_EVENTS: frozenset[str] = frozenset(
+    {
+        "task.evaluated",
+        "worker.leased",
+        "worker.lease_expired",
+        "dispatch.accepted",
+        "execution.started",
+        "execution.completed",
+        "reconcile.running",
+    }
+)
+
 def _emit_outbox(
     session: Session,
     task: Task,
@@ -1329,6 +1345,8 @@ def _emit_outbox(
     *,
     reason_code: str | None,
 ) -> None:
+    if transition.event in _INTERNAL_AUDIT_ONLY_EVENTS:
+        return
     enqueue_event(
         session,
         event_type=transition.event,
