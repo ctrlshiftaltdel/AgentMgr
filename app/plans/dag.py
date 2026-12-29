@@ -9,7 +9,10 @@ Implements the §3.1 / §3.2 contract without touching the database or network:
   hard ceiling of ``MAX_EXPANDED_STEPS = 10``;
 * cycle, self-dependency, duplicate-step, unknown-dependency and total-budget
   rejection;
-* unconditional rejection of cross-step data references until P4-2;
+* strict top-level-only cross-step output references (exact
+  ``{"source_step": "<direct_dep>", "output_field": "<field>"}`` shape,
+  sender/receiver whitelists required, nested/template/control/unauthorized
+  references rejected);
 * credential and temporary-URL rejection;
 * deterministic topological ordering (Kahn + min-heap on ``step_id``) and
   RFC 8785 JCS SHA-256 ``plan_hash`` reusing
@@ -49,6 +52,8 @@ __all__ = [
     "PlanStepSpec",
     "compute_plan_hash",
     "expand_action_calls",
+    "extract_step_input_refs",
+    "is_step_output_ref",
     "normalize_plan_dag",
     "validate_and_normalize_plan_dag",
 ]
@@ -84,6 +89,7 @@ DAG_REASON_CODES: frozenset[str] = frozenset(
     }
 )
 
+_EXACT_STEP_REF_KEYS: frozenset[str] = frozenset({"source_step", "output_field"})
 _CROSS_STEP_REF_KEYS: frozenset[str] = frozenset(
     {
         "source_step",
@@ -92,6 +98,69 @@ _CROSS_STEP_REF_KEYS: frozenset[str] = frozenset(
         "step_output",
         "from_step",
         "output_ref",
+    }
+)
+_CONTROL_TARGET_KEYS: frozenset[str] = frozenset(
+    {
+        "company_id",
+        "plan_id",
+        "revision",
+        "input_revision",
+        "plan_hash",
+        "step_id",
+        "step_order",
+        "action_id",
+        "call_role",
+        "call_id",
+        "service_id",
+        "service_key",
+        "capability",
+        "capability_id",
+        "tool_contract_id",
+        "tool_contract_version",
+        "tool_contract_hash",
+        "hub_tool_name",
+        "internal_adapter_id",
+        "internal_adapter_version",
+        "internal_operation",
+        "endpoint",
+        "url",
+        "base_url",
+        "method",
+        "headers",
+        "resource_scope",
+        "operation_id",
+        "operation_key",
+        "operation_fingerprint",
+        "requester_principal_id",
+        "requester_employee_id",
+        "owner_principal_id",
+        "owner_employee_id",
+        "executor_principal_id",
+        "executor_employee_id",
+        "assignee_principal_id",
+        "approver_principal_id",
+        "approver_employee_id",
+        "principal_id",
+        "employee_id",
+        "auth_source",
+        "plan_context",
+        "business_content",
+        "step_outputs",
+        "completion_condition",
+        "policy_set_id",
+        "policy_version",
+        "execution_mode",
+        "dispatch_mode",
+        "payload_hash",
+        "request_id",
+        "task_id",
+        "grant_id",
+        "confirmation_id",
+        "confirm",
+        "approve",
+        "approval",
+        "confirmation",
     }
 )
 _FORBIDDEN_KEY_FRAGMENTS: tuple[str, ...] = (
@@ -133,6 +202,9 @@ _CROSS_STEP_TEMPLATE_RE = re.compile(
 _KEY_SEP_RE = re.compile(r"[-_.\s]+")
 _CROSS_STEP_REF_KEYS_NORM: frozenset[str] = frozenset(
     _KEY_SEP_RE.sub("", key.lower()) for key in _CROSS_STEP_REF_KEYS
+)
+_CONTROL_TARGET_KEYS_NORM: frozenset[str] = frozenset(
+    _KEY_SEP_RE.sub("", key.lower()) for key in _CONTROL_TARGET_KEYS
 )
 _FORBIDDEN_KEY_FRAGMENTS_NORM: tuple[str, ...] = tuple(
     _KEY_SEP_RE.sub("", fragment.lower()) for fragment in _FORBIDDEN_KEY_FRAGMENTS
@@ -374,6 +446,204 @@ def _require_field_list(value: Any, *, field: str) -> tuple[str, ...]:
         seen.add(name)
         items.append(name)
     return tuple(sorted(items))
+
+
+def is_step_output_ref(value: Any) -> bool:
+    """Return True only for an exact top-level step output reference object."""
+    return (
+        isinstance(value, Mapping)
+        and all(isinstance(k, str) for k in value)
+        and set(value.keys()) == _EXACT_STEP_REF_KEYS
+        and isinstance(value["source_step"], str)
+        and isinstance(value["output_field"], str)
+    )
+
+
+def extract_step_input_refs(
+    argument_template: Mapping[str, Any],
+) -> tuple[tuple[str, str, str], ...]:
+    """Return sorted ``(target_field, source_step, output_field)`` tuples."""
+    if not isinstance(argument_template, Mapping):
+        return ()
+    refs: list[tuple[str, str, str]] = []
+    for target_field in sorted(argument_template):
+        value = argument_template[target_field]
+        if is_step_output_ref(value):
+            refs.append(
+                (target_field, value["source_step"], value["output_field"])
+            )
+    return tuple(refs)
+
+
+def _validate_step_output_ref(
+    *,
+    target_field: str,
+    raw_ref: Mapping[str, Any],
+    step_id: str,
+) -> dict[str, str]:
+    ctx = {"field": "step.argument_template", "step_id": step_id, "target_field": target_field}
+    if any(not isinstance(k, str) for k in raw_ref) or set(raw_ref.keys()) != _EXACT_STEP_REF_KEYS:
+        raise DagValidationError(
+            "plan_cross_step_ref_rejected",
+            "cross-step reference must be exact {'source_step', 'output_field'} object at top level",
+            context={**ctx, "reason": "invalid_ref_shape"},
+        )
+    if not _FIELD_NAME_RE.fullmatch(target_field):
+        raise DagValidationError(
+            "plan_cross_step_ref_rejected",
+            "cross-step reference target field name is invalid",
+            context={**ctx, "reason": "invalid_target_field"},
+        )
+    if _KEY_SEP_RE.sub("", target_field.lower()) in _CONTROL_TARGET_KEYS_NORM:
+        raise DagValidationError(
+            "plan_cross_step_ref_rejected",
+            "cross-step reference cannot target control, endpoint, or identity fields",
+            context={**ctx, "reason": "control_target_field"},
+        )
+    source_step = raw_ref["source_step"]
+    output_field = raw_ref["output_field"]
+    if (
+        not isinstance(source_step, str)
+        or source_step != source_step.strip()
+        or not _STEP_ID_RE.fullmatch(source_step)
+    ):
+        raise DagValidationError(
+            "plan_cross_step_ref_rejected",
+            "cross-step reference source_step format is invalid",
+            context={**ctx, "reason": "invalid_source_step"},
+        )
+    if source_step == step_id:
+        raise DagValidationError(
+            "plan_cross_step_ref_rejected",
+            "step cannot reference its own output",
+            context={**ctx, "source_step": source_step, "reason": "self_reference"},
+        )
+    if (
+        not isinstance(output_field, str)
+        or output_field != output_field.strip()
+        or not _FIELD_NAME_RE.fullmatch(output_field)
+    ):
+        raise DagValidationError(
+            "plan_cross_step_ref_rejected",
+            "cross-step reference output_field format is invalid",
+            context={**ctx, "reason": "invalid_output_field"},
+        )
+    normalized_output = _KEY_SEP_RE.sub("", output_field.lower())
+    if any(fragment in normalized_output for fragment in _FORBIDDEN_KEY_FRAGMENTS_NORM):
+        raise DagValidationError(
+            "plan_forbidden_field",
+            "credential material or temporary authorization URL is forbidden in plan DAG",
+            context={**ctx, "reason": "forbidden_output_field"},
+        )
+    return {"source_step": source_step, "output_field": output_field}
+
+
+def _sanitize_argument_template(
+    value: Mapping[str, Any], *, step_id: str
+) -> dict[str, Any]:
+    if any(not isinstance(k, str) for k in value):
+        raise DagValidationError(
+            "invalid_plan_dag",
+            "step.argument_template object keys must be strings",
+            context={"field": "step.argument_template", "step_id": step_id},
+        )
+    ref_hits = sorted(
+        k for k in value if _KEY_SEP_RE.sub("", k.lower()) in _CROSS_STEP_REF_KEYS_NORM
+    )
+    if ref_hits:
+        raise DagValidationError(
+            "plan_cross_step_ref_rejected",
+            "cross-step reference keys are not allowed at argument_template root",
+            context={
+                "field": "step.argument_template",
+                "step_id": step_id,
+                "ref_keys": ref_hits,
+            },
+        )
+    out: dict[str, Any] = {}
+    for key, item in value.items():
+        normalized_key = _KEY_SEP_RE.sub("", key.lower())
+        if any(
+            fragment in normalized_key for fragment in _FORBIDDEN_KEY_FRAGMENTS_NORM
+        ):
+            raise DagValidationError(
+                "plan_forbidden_field",
+                "credential material or temporary authorization URL is forbidden in plan DAG",
+                context={
+                    "field": "step.argument_template",
+                    "step_id": step_id,
+                    "reason": "forbidden_field",
+                },
+            )
+        if isinstance(item, Mapping) and any(
+            isinstance(k, str)
+            and _KEY_SEP_RE.sub("", k.lower()) in _CROSS_STEP_REF_KEYS_NORM
+            for k in item
+        ):
+            out[key] = _validate_step_output_ref(
+                target_field=key,
+                raw_ref=item,
+                step_id=step_id,
+            )
+        else:
+            out[key] = _sanitize_json_value(
+                item,
+                field="step.argument_template",
+                step_id=step_id,
+                _depth=1,
+            )
+    return out
+
+
+def _validate_step_input_refs(
+    ordered_steps: Sequence[PlanStepSpec],
+    steps_by_id: Mapping[str, PlanStepSpec],
+) -> None:
+    """Enforce direct-dependency and dual-sided whitelist rules for output refs."""
+    for step in ordered_steps:
+        refs = extract_step_input_refs(step.argument_template)
+        if not refs:
+            continue
+        direct_deps = set(step.depends_on)
+        allowed_in = set(step.allowed_input_fields)
+        for target_field, source_step_id, output_field in refs:
+            if source_step_id not in direct_deps:
+                raise DagValidationError(
+                    "plan_cross_step_ref_rejected",
+                    f"step '{step.step_id}' field '{target_field}' references non-direct dependency '{source_step_id}'",
+                    context={
+                        "step_id": step.step_id,
+                        "target_field": target_field,
+                        "source_step": source_step_id,
+                        "output_field": output_field,
+                        "reason": "not_direct_dependency",
+                    },
+                )
+            if target_field not in allowed_in:
+                raise DagValidationError(
+                    "plan_cross_step_ref_rejected",
+                    f"step '{step.step_id}' field '{target_field}' is not in allowed_input_fields",
+                    context={
+                        "step_id": step.step_id,
+                        "target_field": target_field,
+                        "source_step": source_step_id,
+                        "output_field": output_field,
+                        "reason": "input_field_not_allowed",
+                    },
+                )
+            source_step = steps_by_id[source_step_id]
+            if output_field not in set(source_step.allowed_output_fields):
+                raise DagValidationError(
+                    "plan_cross_step_ref_rejected",
+                    f"step '{source_step_id}' output field '{output_field}' is not in allowed_output_fields",
+                    context={
+                        "step_id": step.step_id,
+                        "target_field": target_field,
+                        "source_step": source_step_id,
+                        "output_field": output_field,
+                        "reason": "output_field_not_allowed",
+                    },
+                )
 
 
 def _sanitize_json_value(
@@ -787,9 +1057,8 @@ def _normalize_step(raw: PlanStepSpec | Mapping[str, Any]) -> PlanStepSpec:
             "step.argument_template must be a mapping",
             context={"step_id": checked_step_id, "field": "step.argument_template"},
         )
-    normalized_args = _sanitize_json_value(
+    normalized_args = _sanitize_argument_template(
         argument_template_raw,
-        field="step.argument_template",
         step_id=checked_step_id,
     )
     if not isinstance(completion_raw, Mapping) or not completion_raw:
@@ -1117,6 +1386,7 @@ def validate_and_normalize_plan_dag(
         steps_by_id[step.step_id] = step
 
     ordered_steps = tuple(_topological_sort(steps_by_id))
+    _validate_step_input_refs(ordered_steps, steps_by_id)
     step_order_map = {step.step_id: idx for idx, step in enumerate(ordered_steps)}
 
     total_calls = sum(step.estimated_calls for step in ordered_steps)

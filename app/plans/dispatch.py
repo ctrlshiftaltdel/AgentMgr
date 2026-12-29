@@ -49,7 +49,7 @@ from app.governance.principal import (
     resolve_principal,
 )
 from app.plans.errors import PlanError
-from app.plans.execution import assert_plan_ready, plan_task_payload
+from app.plans.execution import _resolve_plan_step_envelope, assert_plan_ready
 from app.plans.keys import canonical_operation_fingerprint
 from app.plans.models import (
     BusinessOperation,
@@ -1281,10 +1281,17 @@ def dispatch_step_task(
         now=timestamp,
     )
 
-    # Validate template & caller business_content against locked BusinessOperation.
+    # 10. Reuse shared plan readiness check (active revision, deps, budget, deadline).
+    assert_plan_ready(session, plan=plan, step=step, now=timestamp)
+
+    # Resolve cross-step inputs (or original template with empty metadata) and
+    # validate fingerprints / caller business_content against final inputs.
+    resolved_content, _resolved_step_outputs, execution_payload = (
+        _resolve_plan_step_envelope(session, plan=plan, step=step)
+    )
     try:
-        cleaned_template, template_fp = canonical_operation_fingerprint(
-            step.argument_template
+        cleaned_content, content_fp = canonical_operation_fingerprint(
+            resolved_content
         )
     except PlanError as exc:
         raise _translate_plan_error(exc) from exc
@@ -1293,24 +1300,21 @@ def dispatch_step_task(
             _cleaned_arg, arg_fp = canonical_operation_fingerprint(business_content)
         except PlanError as exc:
             raise _translate_plan_error(exc) from exc
-        if arg_fp != template_fp:
+        if arg_fp != content_fp:
             raise TaskError(
                 "task_idempotency_conflict",
-                "supplied business_content does not match plan step template",
+                "supplied business_content does not match resolved plan step inputs",
                 context={"reason": "plan_business_content_mismatch"},
             )
     if (
         step.call_role in SIDE_EFFECT_CALL_ROLES
-        and template_fp != locked_operation.operation_fingerprint
+        and content_fp != locked_operation.operation_fingerprint
     ):
         raise TaskError(
             "task_idempotency_conflict",
-            "plan step template fingerprint does not match registered business operation",
+            "resolved plan step fingerprint does not match registered business operation",
             context={"reason": "business_operation_fingerprint_mismatch"},
         )
-
-    # 10. Reuse shared plan readiness check (active revision, deps, budget, deadline).
-    assert_plan_ready(session, plan=plan, step=step, now=timestamp)
 
     normalized_goal = verification.validate_goal(goal)
     _validate_step_completion_condition(step, normalized_goal)
@@ -1372,8 +1376,6 @@ def dispatch_step_task(
             if effective_max_cost is None
             else min(effective_max_cost, float(max_cost_units))
         )
-
-    execution_payload = plan_task_payload(plan, step)
 
     # 11. Atomic savepoint: replacement deactivation + Task submit + binding insert.
     replaced_binding_id: int | None = None
@@ -1471,7 +1473,7 @@ def dispatch_step_task(
                 auth_source=verified_auth_source_doc,
                 request_record_id=plan.request_id,
                 business_operation_id=locked_operation.id,
-                business_content=cleaned_template,
+                business_content=cleaned_content,
                 call_role=step.call_role,
                 target_object_version=target_object_version,
                 verification_target=verification_target,

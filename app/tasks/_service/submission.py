@@ -440,7 +440,18 @@ def _validate_plan_step_submission(
         )
     if (
         not isinstance(plan_ctx, Mapping)
-        or set(plan_ctx.keys()) != _PLAN_CONTEXT_KEYS
+        or set(plan_ctx.keys())
+        not in {_PLAN_CONTEXT_KEYS, _PLAN_CONTEXT_KEYS | {"step_outputs"}}
+        or (
+            "step_outputs" in plan_ctx
+            and (
+                not isinstance(plan_ctx["step_outputs"], list)
+                or any(
+                    not isinstance(item, Mapping)
+                    for item in plan_ctx["step_outputs"]
+                )
+            )
+        )
     ):
         raise TaskError(
             "task_idempotency_conflict",
@@ -538,28 +549,34 @@ def _validate_plan_step_submission(
             "resource_scope does not match plan step resource_scope",
             context={"reason": "plan_resource_scope_mismatch"},
         )
-    expected_plan_context = {
-        "plan_id": plan_row.plan_id,
-        "revision": plan_row.revision,
-        "plan_hash": plan_row.plan_hash,
-        "step_id": step_row.step_id,
-        "input_revision": plan_row.input_revision,
-        "service_key": step_row.service_key,
-        "tool_contract_hash": step_row.tool_contract_hash,
-        "resource_scope": step_row.resource_scope,
-    }
+    from app.plans.execution import _resolve_plan_step_envelope
+
+    _resolved_content, resolved_step_outputs, expected_envelope = (
+        _resolve_plan_step_envelope(session, plan=plan_row, step=step_row)
+    )
+    expected_plan_context = expected_envelope["plan_context"]
+    expected_content = expected_envelope["business_content"]
+    expected_ctx_keys = (
+        _PLAN_CONTEXT_KEYS | {"step_outputs"}
+        if resolved_step_outputs
+        else _PLAN_CONTEXT_KEYS
+    )
+    if set(plan_ctx.keys()) != expected_ctx_keys:
+        raise TaskError(
+            "task_idempotency_conflict",
+            "payload.plan_context must match the exact plan context schema",
+            context={"reason": "plan_context_invalid_schema"},
+        )
     if payload_hash(dict(plan_ctx)) != payload_hash(expected_plan_context):
         raise TaskError(
             "task_idempotency_conflict",
             "payload.plan_context does not match the bound plan step",
             context={"reason": "plan_context_mismatch"},
         )
-    if payload_hash(dict(nested_content)) != payload_hash(
-        dict(step_row.argument_template)
-    ):
+    if payload_hash(dict(nested_content)) != payload_hash(expected_content):
         raise TaskError(
             "task_idempotency_conflict",
-            "payload.business_content does not match the bound plan step template",
+            "payload.business_content does not match the bound plan step inputs",
             context={"reason": "plan_business_content_mismatch"},
         )
     _validate_step_completion_condition(step_row, normalized_goal)

@@ -3012,6 +3012,20 @@ def submit_plan_revision(
         steps=canonical.ordered_steps,
         registry=registry,
     )
+    from app.plans.outputs import validate_output_edges
+
+    try:
+        validate_output_edges(
+            session,
+            company_id=company_id,
+            steps=canonical.ordered_steps,
+        )
+    except TaskError as exc:
+        raise PlanCoordinatorError(
+            "plan_untrusted_definition",
+            str(exc),
+            context={"reason": exc.reason_code, **exc.context},
+        ) from exc
     bound_op_ids = _validate_and_bind_operations(
         session,
         ctx,

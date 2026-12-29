@@ -1267,3 +1267,188 @@ __all__ = [
     "PlanStep",
     "PlanStepTask",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 · P4-2 (Issue #200): immutable verified step output snapshots.
+# Matches migration ``0027_step_outputs`` column-for-column,
+# constraint-for-constraint, and index-for-index.
+# ---------------------------------------------------------------------------
+
+STEP_OUTPUT_DATA_CLASSIFICATIONS: frozenset[str] = frozenset(
+    {"public", "internal", "confidential", "restricted"}
+)
+
+_TASK_ID_PATTERN = r"^task_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
+_VERIFIER_ID_PATTERN = r"^ver_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
+_RESULT_REF_PATTERN = r"^result_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
+
+
+class StepOutput(Base):
+    """Immutable verified output snapshot issued after a plan step succeeds.
+
+    Links organization, request, plan revision, step, active step-task binding,
+    succeeded task, and one billed successful call in ``plan_budget_ledger``.
+    Row-level DB triggers prevent ``UPDATE`` / ``DELETE`` and verify provenance,
+    succeeded-call evidence, evidence references, classifications, and
+    ``plan_steps.allowed_output_fields`` membership on ``INSERT``.
+    """
+
+    __tablename__ = "step_outputs"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    company_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "companies.id",
+            ondelete="RESTRICT",
+            name="fk_step_outputs_company_id_companies",
+        ),
+        nullable=False,
+    )
+    request_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    plan_row_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    step_row_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    plan_id: Mapped[str] = mapped_column(Text, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    step_id: Mapped[str] = mapped_column(Text, nullable=False)
+    task_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey(
+            "tasks.task_id",
+            ondelete="RESTRICT",
+            name="fk_step_outputs_task_id_tasks",
+        ),
+        nullable=False,
+    )
+    call_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey(
+            "plan_budget_ledger.call_id",
+            ondelete="RESTRICT",
+            name="fk_step_outputs_call_id_ledger",
+        ),
+        nullable=False,
+    )
+    requester_principal_id: Mapped[str] = mapped_column(Text, nullable=False)
+    plan_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_contract_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    verifier_id: Mapped[str] = mapped_column(Text, nullable=False)
+    verifier_version: Mapped[str] = mapped_column(Text, nullable=False)
+    result_ref: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence_refs: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    output_schema: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    classifications: Mapped[dict[str, str]] = mapped_column(JSONB, nullable=False)
+    values_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    output_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["request_id", "company_id"],
+            ["requests.id", "requests.company_id"],
+            ondelete="RESTRICT",
+            name="fk_step_outputs_request_company",
+        ),
+        ForeignKeyConstraint(
+            ["plan_row_id", "company_id", "request_id", "plan_id", "revision"],
+            [
+                "plans.id",
+                "plans.company_id",
+                "plans.request_id",
+                "plans.plan_id",
+                "plans.revision",
+            ],
+            ondelete="RESTRICT",
+            name="fk_step_outputs_plan_identity",
+        ),
+        ForeignKeyConstraint(
+            ["step_row_id", "company_id", "request_id", "plan_id", "revision", "step_id"],
+            [
+                "plan_steps.id",
+                "plan_steps.company_id",
+                "plan_steps.request_id",
+                "plan_steps.plan_id",
+                "plan_steps.revision",
+                "plan_steps.step_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_step_outputs_step_identity",
+        ),
+        ForeignKeyConstraint(
+            ["task_id"],
+            ["plan_step_tasks.task_id"],
+            ondelete="RESTRICT",
+            name="fk_step_outputs_task_binding",
+        ),
+        UniqueConstraint("step_row_id", name="uq_step_outputs_step_row_id"),
+        UniqueConstraint("task_id", name="uq_step_outputs_task_id"),
+        UniqueConstraint("call_id", name="uq_step_outputs_call_id"),
+        UniqueConstraint(
+            "plan_id",
+            "revision",
+            "step_id",
+            name="uq_step_outputs_plan_rev_step",
+        ),
+        CheckConstraint(f"plan_id ~ '{_PLAN_ID_PATTERN}'", name="plan_id_format"),
+        CheckConstraint("revision >= 1", name="revision_positive"),
+        CheckConstraint(f"step_id ~ '{_STEP_ID_PATTERN}'", name="step_id_format"),
+        CheckConstraint(f"task_id ~ '{_TASK_ID_PATTERN}'", name="task_id_format"),
+        CheckConstraint(f"call_id ~ '{_CALL_ID_PATTERN}'", name="call_id_format"),
+        CheckConstraint(
+            f"requester_principal_id ~ '{_REQUESTER_PRINCIPAL_PATTERN}'",
+            name="requester_principal_format",
+        ),
+        CheckConstraint(f"plan_hash ~ '{_SHA256_PREFIXED}'", name="plan_hash_format"),
+        CheckConstraint(
+            f"tool_contract_hash ~ '{_SHA256_HEX}'",
+            name="tool_contract_hash_format",
+        ),
+        CheckConstraint(
+            f"verifier_id ~ '{_VERIFIER_ID_PATTERN}'",
+            name="verifier_id_format",
+        ),
+        CheckConstraint(
+            f"verifier_version ~ '{_SEMVER_PATTERN}'",
+            name="verifier_version_format",
+        ),
+        CheckConstraint(
+            f"result_ref ~ '{_RESULT_REF_PATTERN}'",
+            name="result_ref_format",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(evidence_refs) = 'array' "
+            "AND jsonb_array_length(evidence_refs) >= 1 "
+            "AND jsonb_array_length(evidence_refs) <= 100",
+            name="evidence_refs_array",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(output_schema) = 'object' "
+            "AND output_schema <> '{}'::jsonb",
+            name="output_schema_object",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(classifications) = 'object'",
+            name="classifications_object",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(values_json) = 'object'",
+            name="values_json_object",
+        ),
+        CheckConstraint(
+            f"output_hash ~ '{_SHA256_PREFIXED}'",
+            name="output_hash_format",
+        ),
+        Index("ix_step_outputs_company_id", "company_id"),
+        Index("ix_step_outputs_company_request", "company_id", "request_id"),
+        Index("ix_step_outputs_plan_row_id", "plan_row_id"),
+    )
+
+
+__all__ = [
+    *__all__,
+    "STEP_OUTPUT_DATA_CLASSIFICATIONS",
+    "StepOutput",
+]

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import copy
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -1049,7 +1050,8 @@ def test_token_expiring_during_row_lock_wait_fails_closed(
     engine: Engine, session: Session
 ) -> None:
     org, policy, requester, owner, _admin = _setup_world(session)
-    # Issue a valid 60s-TTL token whose expires_at falls ~500ms from now
+    # Issue a valid 60s-TTL token whose expires_at falls ~5s from now so slow CI
+    # can still claim and block on the HubToken row lock before expiry
     # (never updating the immutable expires_at column enforced by trigger).
     issued = issue_token(
         session,
@@ -1057,7 +1059,7 @@ def test_token_expiring_during_row_lock_wait_fails_closed(
         employee_id=org.employee.id,
         scopes=("hub.read",),
         ttl=60,
-        now=_utcnow() - timedelta(seconds=59, milliseconds=500),
+        now=_utcnow() - timedelta(seconds=55),
     )
     session.commit()
     issued_source = _token_auth_source(issued)
@@ -1077,53 +1079,144 @@ def test_token_expiring_during_row_lock_wait_fails_closed(
     fencing = claim_res.lease.fencing_token
     session.commit()
 
+    employee_id = org.employee.id
+    token_id = issued.token_id
+    expires_at = issued.expires_at
+    task_id = task.task_id
+
     lock_held = threading.Event()
+    dispatch_pid_ready = threading.Event()
+    release_lock = threading.Event()
+    state_lock = threading.Lock()
+    pids: dict[str, int] = {}
+    errors: list[BaseException] = []
     dispatch_result: dict[str, object] = {}
 
     def _hold_token_lock() -> None:
-        with Session(engine) as s1:
-            s1.scalar(
-                select(HubToken)
-                .where(HubToken.token_id == issued.token_id)
-                .with_for_update()
-            )
+        try:
+            with Session(engine) as s1:
+                try:
+                    holder_pid = int(
+                        s1.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                    )
+                    s1.scalar(
+                        select(HubToken)
+                        .where(HubToken.token_id == token_id)
+                        .with_for_update()
+                    )
+                    with state_lock:
+                        pids["holder"] = holder_pid
+                    lock_held.set()
+                    release_lock.wait(timeout=15)
+                finally:
+                    s1.rollback()
+        except BaseException as exc:  # noqa: BLE001
+            with state_lock:
+                errors.append(exc)
+        finally:
             lock_held.set()
-            threading.Event().wait(0.85)
-            s1.rollback()
 
     def _attempt_dispatch() -> None:
-        lock_held.wait(timeout=5)
-        with Session(engine) as s2:
-            try:
-                actor = resolve_employee_principal(s2, employee_id=org.employee.id)
-                task_service.start_attempt(
-                    s2,
-                    task_id=task.task_id,
-                    actor=actor,
-                    worker_id="w-expire",
-                    fencing_token=fencing,
-                    execution_ref="exec_expire_on_wait",
-                )
-                s2.commit()
-                dispatch_result["outcome"] = "dispatched"
-            except TaskError as exc:
-                s2.rollback()
-                dispatch_result["outcome"] = "rejected"
-                dispatch_result["reason_code"] = exc.reason_code
-                dispatch_result["reason"] = exc.context.get("reason")
+        try:
+            if not lock_held.wait(timeout=5):
+                raise TimeoutError("timed out waiting for token row lock")
+            with Session(engine) as s2:
+                try:
+                    dispatch_pid = int(
+                        s2.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                    )
+                    with state_lock:
+                        pids["dispatch"] = dispatch_pid
+                    dispatch_pid_ready.set()
+                    actor = resolve_employee_principal(s2, employee_id=employee_id)
+                    task_service.start_attempt(
+                        s2,
+                        task_id=task_id,
+                        actor=actor,
+                        worker_id="w-expire",
+                        fencing_token=fencing,
+                        execution_ref="exec_expire_on_wait",
+                    )
+                    s2.commit()
+                    with state_lock:
+                        dispatch_result["outcome"] = "dispatched"
+                except TaskError as exc:
+                    s2.rollback()
+                    with state_lock:
+                        dispatch_result["outcome"] = "rejected"
+                        dispatch_result["reason_code"] = exc.reason_code
+                        dispatch_result["reason"] = exc.context.get("reason")
+        except BaseException as exc:  # noqa: BLE001
+            with state_lock:
+                errors.append(exc)
+        finally:
+            dispatch_pid_ready.set()
 
     t_lock = threading.Thread(target=_hold_token_lock)
     t_disp = threading.Thread(target=_attempt_dispatch)
-    t_lock.start()
-    t_disp.start()
-    t_lock.join(timeout=10)
-    t_disp.join(timeout=10)
+    try:
+        t_lock.start()
+        t_disp.start()
+        assert lock_held.wait(timeout=5), "lock holder did not acquire lock"
+        assert dispatch_pid_ready.wait(timeout=5), "dispatch thread did not start"
+        with state_lock:
+            holder_pid = pids.get("holder")
+            dispatch_pid = pids.get("dispatch")
+            thread_errors = list(errors)
+        assert not thread_errors, f"unexpected thread errors: {thread_errors!r}"
+        assert holder_pid is not None and dispatch_pid is not None
 
+        blocking: list[int] = []
+        deadline = time.monotonic() + 5.0
+        with engine.connect() as obs:
+            while time.monotonic() < deadline:
+                blocking = list(
+                    obs.execute(
+                        text("SELECT pg_blocking_pids(:pid)"),
+                        {"pid": dispatch_pid},
+                    ).scalar_one()
+                )
+                if holder_pid in blocking or not t_disp.is_alive():
+                    break
+                threading.Event().wait(0.02)
+
+        with state_lock:
+            thread_errors = list(errors)
+        assert not thread_errors, f"unexpected thread errors: {thread_errors!r}"
+        assert holder_pid in blocking, (
+            f"dispatch pid {dispatch_pid} not blocked by holder pid {holder_pid}: {blocking!r}"
+        )
+        assert _utcnow() < expires_at, (
+            "token expired before lock-wait blocking was confirmed"
+        )
+
+        remaining = (expires_at - _utcnow()).total_seconds()
+        if remaining > 0:
+            threading.Event().wait(remaining + 0.05)
+        while _utcnow() < expires_at:
+            threading.Event().wait(0.02)
+    finally:
+        release_lock.set()
+        for t in (t_lock, t_disp):
+            if t.ident is not None:
+                t.join(timeout=10)
+
+    assert not t_lock.is_alive()
+    assert not t_disp.is_alive()
+    with state_lock:
+        thread_errors = list(errors)
+    assert not thread_errors, f"unexpected thread errors: {thread_errors!r}"
     assert dispatch_result == {
         "outcome": "rejected",
         "reason_code": "identity_unverified",
         "reason": "token_expired",
     }
+
+    with Session(engine) as verify_s:
+        fresh_task = verify_s.scalar(select(Task).where(Task.task_id == task_id))
+        assert fresh_task is not None
+        assert fresh_task.state == "queued"
+        assert fresh_task.attempt == 0
 
 
 def test_readonly_named_capability_with_write_contract_rejects_readonly_token_submit_and_reauthorize(
