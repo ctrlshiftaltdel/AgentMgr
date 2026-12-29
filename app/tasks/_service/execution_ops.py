@@ -18,6 +18,13 @@ from app.governance.managed_guard import (
     assert_no_managed_downgrade_for_decision,
 )
 from app.governance.principal import GovernancePrincipal
+from app.plans.execution import (
+    lock_plan_business_operation,
+    lock_plan_execution,
+    validate_plan_business_operation_lock,
+    validate_plan_execution_lock,
+    verify_plan_execution,
+)
 from app.tasks import verification
 from app.tasks.auth_source import load_task_with_locked_auth_source
 from app.tasks.errors import TaskError, TaskStateConflict
@@ -185,8 +192,75 @@ def start_attempt(
     ``boundary`` is an optional pass-through into the task event payload and
     audit details (e.g. ``b2_pep``); omitting it keeps the previous behaviour.
     """
+    return _start_attempt_impl(
+        session,
+        task_id=task_id,
+        actor=actor,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        runtime_ref=runtime_ref,
+        execution_ref=execution_ref,
+        idempotency_key=idempotency_key,
+        expected_revision=expected_revision,
+        boundary=boundary,
+        now=now,
+    )
+
+
+def _start_attempt_impl(
+    session: Session,
+    *,
+    task_id: str,
+    actor: GovernancePrincipal,
+    worker_id: str | None = None,
+    fencing_token: int | None = None,
+    runtime_ref: str | None = None,
+    execution_ref: str | None = None,
+    idempotency_key: str | None = None,
+    expected_revision: int | None = None,
+    boundary: str | None = None,
+    now: datetime | None = None,
+    _plan_lock: Any = None,
+    _plan_op_lock: Any = None,
+) -> Task:
+    """``queued -> dispatched`` (T23): the boundary accepted the submission.
+
+    This is the **only** place ``attempt`` increments.  A lease with a current
+    fencing token is mandatory, and the mode determines which execution handle
+    must be bound (``rtask_*`` for Managed, ``exec_*`` otherwise).
+
+    ``boundary`` is an optional pass-through into the task event payload and
+    audit details (e.g. ``b2_pep``); omitting it keeps the previous behaviour.
+    """
     boundary_fields = _boundary_fields(boundary)
     _require_actor(actor)
+    if _plan_lock is not None:
+        if _plan_op_lock is None:
+            raise TaskError(
+                "task_guard_rejected",
+                "plan business operation lock is required when _plan_lock is supplied",
+                context={"reason": "plan_op_lock_missing", "task_id": task_id},
+            )
+        plan_lock = validate_plan_execution_lock(
+            session, _plan_lock, task_id=task_id
+        )
+        locked_op, op_link = validate_plan_business_operation_lock(
+            session, _plan_op_lock, plan_lock=plan_lock, task_id=task_id
+        )
+    elif _plan_op_lock is not None:
+        raise TaskError(
+            "task_guard_rejected",
+            "_plan_op_lock cannot be supplied without _plan_lock",
+            context={"reason": "plan_lock_missing", "task_id": task_id},
+        )
+    else:
+        plan_lock = lock_plan_execution(session, task_id=task_id, now=now)
+        locked_op = None
+        op_link = None
+        if plan_lock is not None:
+            locked_op, op_link = lock_plan_business_operation(
+                session, plan_lock=plan_lock
+            )
     task = load_task_with_locked_auth_source(
         session, task_id=task_id, now=now
     )
@@ -206,7 +280,17 @@ def start_attempt(
         now=now,
         require_lease=True,
     )
-    timestamp = now or _utcnow()
+    timestamp = _to_utc(now) if now is not None else _utcnow()
+    if plan_lock is not None:
+        verify_plan_execution(
+            session,
+            plan_lock=plan_lock,
+            task=task,
+            actor=actor,
+            business_operation=locked_op,
+            business_operation_link=op_link,
+            now=timestamp,
+        )
     _assert_task_budget(session, task, _grant_record(session, task), now=timestamp)
     if expected_revision is not None and task.state_revision != expected_revision:
         raise TaskStateConflict(

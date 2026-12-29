@@ -64,6 +64,11 @@ from app.governance.errors import GovernanceError
 from app.governance.policies import payload_hash
 from app.identity.approver_resolution import resolve_approver
 from app.plans.errors import PlanError
+from app.plans.execution import (
+    lock_plan_business_operation_context,
+    lock_plan_execution,
+    verify_plan_execution,
+)
 from app.plans.keys import canonical_operation_fingerprint
 from app.plans.models import BusinessOperation, BusinessOperationTask, HubRequest
 from app.plans.service import (
@@ -84,6 +89,8 @@ from app.tasks.auth_source import (
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskEvent, TaskLease
 from app.tasks.side_effects import SIDE_EFFECT_NONE
+from app.tasks._service.execution_ops import _start_attempt_impl
+from app.tasks._service.verification_ops import _recheck_execution_impl
 from app.tasks.service import (
     complete_task,
     confirm_stop,
@@ -1346,16 +1353,56 @@ def execute_hub_task(
             403, "adapter_operation_missing", "internal operation metadata missing"
         )
 
-    # Global lock DAG: BusinessOperation -> AuthorizationSource -> Task -> TaskLease
+    # Global lock DAG:
+    # Plan -> Steps -> PlanStepTask -> BusinessOperation -> AuthorizationSource -> Task -> TaskLease
     try:
-        locked_op, _siblings, _parent = lock_business_operation_scope(
-            session,
-            company_id=task_preview.company_id,
-            operation_id=link.operation_id,
-            include_parent=False,
+        plan_lock = lock_plan_execution(
+            session, task_id=task_preview.task_id, now=now
         )
-    except PlanError as exc:
-        raise _translate_plan_error(exc) from exc
+    except (TaskError, GovernanceError) as exc:
+        raise _translate_task_error(exc) from exc
+    if (
+        plan_lock is not None
+        and plan_lock.step.operation_id is not None
+        and link.operation_id != plan_lock.step.operation_id
+    ):
+        raise ApiError(
+            409,
+            "business_operation_conflict",
+            "task business operation does not match bound plan step",
+        )
+
+    plan_op_lock = None
+    if plan_lock is not None:
+        try:
+            plan_op_lock = lock_plan_business_operation_context(
+                session, plan_lock=plan_lock
+            )
+        except (TaskError, GovernanceError) as exc:
+            raise _translate_task_error(exc) from exc
+        if plan_op_lock.operation is None or plan_op_lock.link is None:
+            raise ApiError(
+                409,
+                "business_operation_conflict",
+                "task is missing a locked business operation binding",
+            )
+        locked_op = plan_op_lock.operation
+        if locked_op.id != link.operation_id:
+            raise ApiError(
+                409,
+                "business_operation_conflict",
+                "task business operation does not match bound plan step",
+            )
+    else:
+        try:
+            locked_op, _siblings, _parent = lock_business_operation_scope(
+                session,
+                company_id=task_preview.company_id,
+                operation_id=link.operation_id,
+                include_parent=False,
+            )
+        except PlanError as exc:
+            raise _translate_plan_error(exc) from exc
 
     try:
         task = load_task_with_locked_auth_source(
@@ -1369,7 +1416,7 @@ def execute_hub_task(
         raise ApiError(404, "task_not_found", "task not found")
     if not _actor_can_mutate_task(actor, task):
         raise ApiError(403, "forbidden", "actor cannot access this task")
-    _require_hub_origin_task(session, task)
+    link = _require_hub_origin_task(session, task)
     if expected_revision is not None and task.state_revision != expected_revision:
         raise ApiError(409, "revision_mismatch", "task state_revision mismatch")
     if task.state != "queued":
@@ -1380,6 +1427,25 @@ def execute_hub_task(
         )
 
     actual_payload = dict(task.payload or {})
+    if plan_lock is not None:
+        try:
+            plan_exec = verify_plan_execution(
+                session,
+                plan_lock=plan_lock,
+                task=task,
+                actor=actor.governance,
+                business_operation=locked_op,
+                business_operation_link=link,
+                now=now,
+            )
+        except (TaskError, GovernanceError) as exc:
+            raise _translate_task_error(exc) from exc
+        adapter_payload = dict(plan_exec.business_content)
+        computed_payload_hash = plan_exec.payload_hash
+    else:
+        adapter_payload = actual_payload
+        computed_payload_hash = payload_hash(actual_payload)
+
     if link.call_role in SIDE_EFFECT_CALL_ROLES:
         if (
             locked_op.status != "in_flight"
@@ -1390,7 +1456,7 @@ def execute_hub_task(
                 "business_operation_writer_conflict",
                 "task does not hold the active in-flight business operation writer slot",
             )
-        _cleaned, live_fingerprint = canonical_operation_fingerprint(actual_payload)
+        _cleaned, live_fingerprint = canonical_operation_fingerprint(adapter_payload)
         if live_fingerprint != locked_op.operation_fingerprint:
             raise ApiError(
                 409,
@@ -1425,7 +1491,6 @@ def execute_hub_task(
         else "evidence:hub_adapter_failed"
     )
 
-    computed_payload_hash = payload_hash(actual_payload)
     worker_id = f"hub_inproc_{actor.employee_id}"
     execution_ref = f"exec_hub_{uuid4().hex[:16]}"
     call_id = f"call_hub_{uuid4().hex[:16]}"
@@ -1443,35 +1508,70 @@ def execute_hub_task(
         )
         lease_worker_id = claim.lease.worker_id
         lease_fencing_token = claim.lease.fencing_token
-        task = start_attempt(
-            session,
-            task_id=task.task_id,
-            actor=actor.governance,
-            worker_id=lease_worker_id,
-            fencing_token=lease_fencing_token,
-            execution_ref=execution_ref,
-            expected_revision=current_revision,
-            now=now,
-        )
-        current_revision = task.state_revision
-        with scoped_connector_registry(registry):
-            recheck_execution(
+        if plan_lock is not None:
+            task = _start_attempt_impl(
                 session,
                 task_id=task.task_id,
                 actor=actor.governance,
-                capability=capability_id,
-                call_id=call_id,
-                payload_hash_value=computed_payload_hash,
-                resource_scope=task.resource_scope,
-                tool_contract_id=cap_row.tool_contract_id,
-                tool_contract_version=cap_row.tool_contract_version,
-                tool_contract_hash=cap_row.tool_contract_hash,
-                channel="web" if task.confirmation_ref else None,
                 worker_id=lease_worker_id,
                 fencing_token=lease_fencing_token,
+                execution_ref=execution_ref,
+                expected_revision=current_revision,
+                now=now,
+                _plan_lock=plan_lock,
+                _plan_op_lock=plan_op_lock,
+            )
+            current_revision = task.state_revision
+            with scoped_connector_registry(registry):
+                _recheck_execution_impl(
+                    session,
+                    task_id=task.task_id,
+                    actor=actor.governance,
+                    capability=capability_id,
+                    call_id=call_id,
+                    payload_hash_value=computed_payload_hash,
+                    resource_scope=task.resource_scope,
+                    tool_contract_id=cap_row.tool_contract_id,
+                    tool_contract_version=cap_row.tool_contract_version,
+                    tool_contract_hash=cap_row.tool_contract_hash,
+                    channel="web" if task.confirmation_ref else None,
+                    worker_id=lease_worker_id,
+                    fencing_token=lease_fencing_token,
+                    expected_revision=current_revision,
+                    now=now,
+                    _plan_lock=plan_lock,
+                    _plan_op_lock=plan_op_lock,
+                )
+        else:
+            task = start_attempt(
+                session,
+                task_id=task.task_id,
+                actor=actor.governance,
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                execution_ref=execution_ref,
                 expected_revision=current_revision,
                 now=now,
             )
+            current_revision = task.state_revision
+            with scoped_connector_registry(registry):
+                recheck_execution(
+                    session,
+                    task_id=task.task_id,
+                    actor=actor.governance,
+                    capability=capability_id,
+                    call_id=call_id,
+                    payload_hash_value=computed_payload_hash,
+                    resource_scope=task.resource_scope,
+                    tool_contract_id=cap_row.tool_contract_id,
+                    tool_contract_version=cap_row.tool_contract_version,
+                    tool_contract_hash=cap_row.tool_contract_hash,
+                    channel="web" if task.confirmation_ref else None,
+                    worker_id=lease_worker_id,
+                    fencing_token=lease_fencing_token,
+                    expected_revision=current_revision,
+                    now=now,
+                )
         task = mark_running(
             session,
             task_id=task.task_id,
@@ -1503,7 +1603,7 @@ def execute_hub_task(
         principal_id=actor.governance.principal_id,
         task_id=task.task_id,
         operation=cap_row.internal_operation,
-        payload=actual_payload,
+        payload=adapter_payload,
         call_id=call_id,
         request_id=req_id,
         operation_key=locked_op.operation_key,

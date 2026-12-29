@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.governance.errors import GovernanceError
@@ -17,6 +18,17 @@ from app.governance.managed_guard import (
 from app.governance.pep import EnforcementResult, enforce_tool_call
 from app.governance.principal import GovernancePrincipal
 from app.governance.tool_contract import tool_contract_hash_matches
+from app.plans.execution import (
+    assert_plan_call_id_unused,
+    lock_plan_business_operation,
+    lock_plan_execution,
+    record_plan_budget_call,
+    translate_plan_ledger_error,
+    validate_plan_business_operation_lock,
+    validate_plan_call_id,
+    validate_plan_execution_lock,
+    verify_plan_execution,
+)
 from app.tasks import verification
 from app.tasks.auth_source import load_task_with_locked_auth_source
 from app.tasks.contracts import resolve_task_contract
@@ -43,6 +55,7 @@ from app.tasks._service.core import (
     _require_task_authority,
     _rfc3339,
     _run_transition,
+    _to_utc,
     _utcnow,
 )
 from app.tasks._service.execution_ops import record_dispatch_failure
@@ -416,7 +429,81 @@ def recheck_execution(
     confirmation is consumed at most once, in the same transaction as the
     successful enforcement.
     """
+    return _recheck_execution_impl(
+        session,
+        task_id=task_id,
+        actor=actor,
+        capability=capability,
+        call_id=call_id,
+        payload_hash_value=payload_hash_value,
+        resource_scope=resource_scope,
+        tool_contract_version=tool_contract_version,
+        tool_contract_id=tool_contract_id,
+        tool_contract_hash=tool_contract_hash,
+        channel=channel,
+        confirmation_id=confirmation_id,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        expected_revision=expected_revision,
+        now=now,
+    )
+
+
+def _recheck_execution_impl(
+    session: Session,
+    *,
+    task_id: str,
+    actor: GovernancePrincipal,
+    capability: str,
+    call_id: str,
+    payload_hash_value: str | None = None,
+    resource_scope: Mapping[str, Any] | None = None,
+    tool_contract_version: str | None = None,
+    tool_contract_id: str | None = None,
+    tool_contract_hash: str | None = None,
+    channel: str | None = None,
+    confirmation_id: str | None = None,
+    worker_id: str | None = None,
+    fencing_token: int | None = None,
+    expected_revision: int | None = None,
+    now: datetime | None = None,
+    _plan_lock: Any = None,
+    _plan_op_lock: Any = None,
+) -> EnforcementResult:
+    """Re-check the live task, grant, RBAC and gates immediately before a call.
+
+    Terminal and ``unknown`` tasks refuse any active grant (S-09/F34).  A bound
+    confirmation is consumed at most once, in the same transaction as the
+    successful enforcement.
+    """
     _require_actor(actor)
+    if _plan_lock is not None:
+        if _plan_op_lock is None:
+            raise TaskError(
+                "task_guard_rejected",
+                "plan business operation lock is required when _plan_lock is supplied",
+                context={"reason": "plan_op_lock_missing", "task_id": task_id},
+            )
+        plan_lock = validate_plan_execution_lock(
+            session, _plan_lock, task_id=task_id
+        )
+        locked_op, op_link = validate_plan_business_operation_lock(
+            session, _plan_op_lock, plan_lock=plan_lock, task_id=task_id
+        )
+    elif _plan_op_lock is not None:
+        raise TaskError(
+            "task_guard_rejected",
+            "_plan_op_lock cannot be supplied without _plan_lock",
+            context={"reason": "plan_lock_missing", "task_id": task_id},
+        )
+    else:
+        plan_lock = lock_plan_execution(session, task_id=task_id, now=now)
+        locked_op = None
+        op_link = None
+        if plan_lock is not None:
+            locked_op, op_link = lock_plan_business_operation(
+                session, plan_lock=plan_lock
+            )
     task = load_task_with_locked_auth_source(
         session, task_id=task_id, now=now
     )
@@ -539,6 +626,106 @@ def recheck_execution(
     bound_confirmation = confirmation_id or (
         (task.confirmation_ref or {}).get("confirmation_id")
     )
+    if plan_lock is not None:
+        plan_timestamp = _to_utc(now) if now is not None else _utcnow()
+        verify_plan_execution(
+            session,
+            plan_lock=plan_lock,
+            task=task,
+            actor=actor,
+            business_operation=locked_op,
+            business_operation_link=op_link,
+            capability=capability,
+            payload_hash_value=payload_hash_value,
+            resource_scope=resource_scope,
+            tool_contract_id=tool_contract_id,
+            tool_contract_version=tool_contract_version,
+            tool_contract_hash=tool_contract_hash,
+            now=plan_timestamp,
+        )
+        attempt = _current_attempt(session, task)
+        if (
+            attempt is None
+            or attempt.attempt_number < 1
+            or attempt.attempt_number != task.attempt
+        ):
+            raise TaskError(
+                "task_attempt_missing",
+                "plan-bound execution recheck requires an active attempt",
+                context={"task_id": task.task_id, "attempt": task.attempt},
+            )
+        validate_plan_call_id(call_id)
+        assert_plan_call_id_unused(session, call_id=call_id)
+        try:
+            with session.begin_nested():
+                result = enforce_tool_call(
+                    session,
+                    grant_id=grant.grant_id,
+                    principal=actor,
+                    task_id=task.task_id,
+                    task_revision=int(grant.task_revision),
+                    task_idempotency_key=task.idempotency_key,
+                    capability=capability,
+                    call_id=call_id,
+                    resource_scope=resource_scope or task.resource_scope,
+                    payload_hash=payload_hash_value or task.payload_hash,
+                    tool_contract_version=resolved_contract_version,
+                    tool_contract_id=effective_contract_id,
+                    tool_contract_hash=effective_contract_hash,
+                    execution_mode=task.execution_mode,
+                    evidence_verifier=TaskEvidenceVerifier(
+                        session, task_id=task.task_id
+                    ),
+                    now=plan_timestamp,
+                )
+                if attempt.call_id is None:
+                    attempt.call_id = call_id
+                attempt_key = str(attempt.attempt_number)
+                current_result = dict(task.result or {})
+                call_ids_map = dict(current_result.get("attempt_call_ids") or {})
+                existing_ids = list(call_ids_map.get(attempt_key) or [])
+                if call_id not in existing_ids:
+                    existing_ids.append(call_id)
+                call_ids_map[attempt_key] = existing_ids
+                current_result["attempt_call_ids"] = call_ids_map
+                task.result = current_result
+                session.flush()
+                if bound_confirmation:
+                    consume_confirmation(
+                        session,
+                        task_id=task.task_id,
+                        actor=actor,
+                        confirmation_id=bound_confirmation,
+                        call_id=call_id,
+                        payload_hash_value=payload_hash_value or task.payload_hash,
+                        channel=channel,
+                        allow_managed_service=True,
+                        now=plan_timestamp,
+                    )
+                record_plan_budget_call(
+                    session,
+                    plan=plan_lock.plan,
+                    step=plan_lock.step,
+                    task=task,
+                    call_id=call_id,
+                    attempt=int(attempt.attempt_number),
+                    now=plan_timestamp,
+                )
+        except GovernanceError as exc:
+            raise TaskError(
+                exc.reason_code,
+                f"execution recheck denied: {exc.reason_code}",
+                context=exc.context,
+            ) from exc
+        except (IntegrityError, DBAPIError) as exc:
+            translated = translate_plan_ledger_error(
+                exc, call_id=call_id, plan=plan_lock.plan, step=plan_lock.step
+            )
+            if translated is not None:
+                raise translated from exc
+            raise
+        return result
+
     try:
         result = enforce_tool_call(
             session,
