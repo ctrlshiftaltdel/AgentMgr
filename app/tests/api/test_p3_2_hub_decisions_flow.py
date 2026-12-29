@@ -1599,3 +1599,353 @@ def test_clarification_post_requires_reauth_after_five_minutes(
     ]
     assert len(rejected_reauth) == 1
     assert "reauth-check-secret-42" not in json.dumps([ev.details or {} for ev in audits])
+
+
+def test_old_confirmation_id_rejected_in_awaiting_approval_and_terminal_states(
+    engine: Engine, session: Session
+) -> None:
+    world = _seed(session, policy_version="1.0.0")
+    clock = _FakeClock()
+    now_dt = clock.dt()
+    req_p = resolve_employee_principal(session, employee_id=world["req_emp"].id)
+    app_p = resolve_employee_principal(session, employee_id=world["app_emp"].id)
+
+    task = submit_task(
+        session,
+        requester=req_p,
+        owner=req_p,
+        executor=req_p,
+        assignee=req_p,
+        approver=app_p,
+        idempotency_key="idem_old_cid_appr_1",
+        goal=task_goal(summary="P3-2 旧确认号进审批页回归"),
+        resource_scope=gov_scope(
+            "connector",
+            resource_ids=(),
+            connector_ids=("conn_internal_ops",),
+            classifications=("internal",),
+        ),
+        requested_capabilities=["internal.action.execute@1.0.0"],
+        policy_set_id=world["policy"].policy_set_id,
+        execution_mode="governed_resource_access",
+        payload={
+            "tool": "internal_execute",
+            "operation": "execute",
+            "arguments": {"target": "old-cid-approval"},
+        },
+        sla={"confirmation_channel": "web", "decision_auth_source": "oidc"},
+        now=now_dt,
+    )
+    assert task.state == "awaiting_confirmation"
+    conf = session.scalar(
+        select(TaskConfirmation)
+        .where(TaskConfirmation.task_id == task.task_id)
+        .order_by(TaskConfirmation.id)
+    )
+    assert conf is not None
+    session.commit()
+
+    app = _hub_app(engine, clock)
+    with closing(TestClient(app, base_url=HUB_BASE, follow_redirects=False)) as confirm_client:
+        _login(
+            confirm_client,
+            code="code_req",
+            task_id=task.task_id,
+            confirmation_id=conf.confirmation_id,
+        )
+        confirm_page = confirm_client.get(
+            f"/decisions/tasks/{task.task_id}",
+            params={"confirmation_id": conf.confirmation_id},
+        )
+        assert confirm_page.status_code == 200
+        csrf_confirm = _extract_input(confirm_page.text, "csrf_token", form_action="/confirm")
+        rev_confirm = _extract_input(confirm_page.text, "expected_revision", form_action="/confirm")
+        hash_confirm = _extract_input(confirm_page.text, "payload_hash", form_action="/confirm")
+        ok_confirm = confirm_client.post(
+            f"/decisions/tasks/{task.task_id}/confirm",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": csrf_confirm,
+                "confirmation_id": conf.confirmation_id,
+                "expected_revision": rev_confirm,
+                "payload_hash": hash_confirm,
+            },
+        )
+        assert ok_confirm.status_code == 303, (
+            ok_confirm.status_code,
+            ok_confirm.headers,
+            ok_confirm.text,
+        )
+        assert ok_confirm.headers["location"] == f"/decisions/tasks/{task.task_id}"
+        assert "confirmation_id=" not in ok_confirm.headers["location"]
+        followed = confirm_client.get(ok_confirm.headers["location"])
+        assert followed.status_code == 200
+        assert "等待独立审批" in followed.text
+
+    session.expire_all()
+    task = session.scalar(select(Task).where(Task.task_id == task.task_id))
+    assert task is not None
+    assert task.state == "awaiting_approval"
+    assert task.workflow_instance_id is not None
+
+    fake_cid = "conf_nonexistent_0001"
+
+    def _callback_with(code: str, *, confirmation_id: str | None) -> Any:
+        params = {"task_id": task.task_id}
+        if confirmation_id is not None:
+            params["confirmation_id"] = confirmation_id
+        with closing(TestClient(app, base_url=HUB_BASE, follow_redirects=False)) as c:
+            start = c.get("/decisions/auth/start", params=params)
+            assert start.status_code == 303
+            state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+            cb = c.get("/decisions/auth/callback", params={"code": code, "state": state})
+            assert DECISION_SESSION_COOKIE_NAME not in c.cookies
+            return cb
+
+    # awaiting_approval: company check stays first; old/fake confirmation_id rejected without session.
+    cb_out = _callback_with("code_out", confirmation_id=conf.confirmation_id)
+    assert cb_out.status_code == 403
+    assert cb_out.headers.get("x-decision-reason") == "company_scope_mismatch"
+
+    cb_app_old = _callback_with("code_app", confirmation_id=conf.confirmation_id)
+    assert cb_app_old.status_code == 403
+    assert cb_app_old.headers.get("x-decision-reason") == "task_confirmation_actor_invalid"
+
+    cb_app_fake = _callback_with("code_app", confirmation_id=fake_cid)
+    assert cb_app_fake.status_code == 403
+    assert cb_app_fake.headers.get("x-decision-reason") == "task_confirmation_actor_invalid"
+
+    cb_req_old = _callback_with("code_req", confirmation_id=conf.confirmation_id)
+    assert cb_req_old.status_code == 403
+    assert cb_req_old.headers.get("x-decision-reason") == "replay_detected"
+
+    # Active sessions hitting awaiting_approval with confirmation_id get 409 and NO approval form/CSRF.
+    with (
+        TestClient(app, base_url=HUB_BASE, follow_redirects=False) as app_client,
+        closing(TestClient(app, base_url=HUB_BASE, follow_redirects=False)) as req_client,
+    ):
+        _login(app_client, code="code_app", task_id=task.task_id)
+        app_old = app_client.get(
+            f"/decisions/tasks/{task.task_id}",
+            params={"confirmation_id": conf.confirmation_id},
+        )
+        assert app_old.status_code == 409
+        assert app_old.headers.get("x-decision-reason") == "task_invalid_transition"
+        assert "/approve" not in app_old.text
+        assert 'name="expected_revision"' not in app_old.text
+        assert 'name="payload_hash"' not in app_old.text
+
+        app_fake = app_client.get(
+            f"/decisions/tasks/{task.task_id}",
+            params={"confirmation_id": fake_cid},
+        )
+        assert app_fake.status_code == 409
+        assert app_fake.headers.get("x-decision-reason") == "task_invalid_transition"
+        assert "/approve" not in app_fake.text
+        assert 'name="expected_revision"' not in app_fake.text
+        assert 'name="payload_hash"' not in app_fake.text
+
+        # Bare approval URL keeps original semantics.
+        app_bare = app_client.get(f"/decisions/tasks/{task.task_id}")
+        assert app_bare.status_code == 200
+        assert "/approve" in app_bare.text
+
+        # Terminal state (denied) rejects confirmation_id instead of falling back to bare task notice.
+        task_denied = record_approval(
+            session,
+            task_id=task.task_id,
+            actor=app_p,
+            decision="reject",
+            now=now_dt + timedelta(seconds=2),
+        )
+        assert task_denied.state == "denied"
+        session.commit()
+
+        cb_req_term = _callback_with("code_req", confirmation_id=conf.confirmation_id)
+        assert cb_req_term.status_code == 403
+        assert cb_req_term.headers.get("x-decision-reason") == "replay_detected"
+
+        _login(req_client, code="code_req", task_id=task.task_id)
+        req_term_old = req_client.get(
+            f"/decisions/tasks/{task.task_id}",
+            params={"confirmation_id": conf.confirmation_id},
+        )
+        assert req_term_old.status_code == 409
+        assert req_term_old.headers.get("x-decision-reason") == "replay_detected"
+        assert "当前无需决定" not in req_term_old.text
+
+        req_term_bare = req_client.get(f"/decisions/tasks/{task.task_id}")
+        assert req_term_bare.status_code == 200
+        assert "当前无需决定" in req_term_bare.text
+
+
+def test_clarification_oidc_callback_rejects_answered_expired_cancelled_and_stale_revision(
+    engine: Engine, session: Session
+) -> None:
+    from app.plans.clarifications import (
+        answer_clarification_question,
+        cancel_clarification_question,
+    )
+    from app.plans.models import ClarificationQuestion
+
+    world = _seed(session)
+    clock = _FakeClock()
+    req_p = resolve_employee_principal(session, employee_id=world["req_emp"].id)
+
+    def _new_req_and_question(key: str, *, ttl_seconds: int = 600) -> tuple[HubRequest, Any]:
+        req = register_or_get_request(
+            session,
+            company_id=world["org"].company.id,
+            requester_principal_id=req_p.principal_id,
+            requester_employee_id=world["req_emp"].id,
+            source="hub_rest",
+            idempotency_key=f"idem_clar_cb_{key}",
+            normalized_input={"action": "archive", "invoice": key},
+            now=clock.dt(),
+        ).request
+        q = create_clarification_question(
+            session,
+            actor=req_p,
+            request_id=req.request_id,
+            scope="plan",
+            step_id="archive",
+            prompt=f"请补充备注 {key}",
+            field_schema={
+                "memo": {
+                    "label": "备注",
+                    "type": "string",
+                    "required": True,
+                    "max_length": 40,
+                }
+            },
+            ttl_seconds=ttl_seconds,
+            channel_binding={"channel": "web", "channel_identity_ref": world["req_ref"]},
+            now=clock.dt(),
+        )
+        session.commit()
+        return req, q
+
+    app = _hub_app(engine, clock)
+
+    def _cb_question(question_id: str) -> Any:
+        with closing(TestClient(app, base_url=HUB_BASE, follow_redirects=False)) as c:
+            start = c.get("/decisions/auth/start", params={"question_id": question_id})
+            assert start.status_code == 303
+            state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+            cb = c.get("/decisions/auth/callback", params={"code": "code_req", "state": state})
+            assert DECISION_SESSION_COOKIE_NAME not in c.cookies
+            return cb
+
+    # 1. Fresh question works; once answered, OIDC callback rejects before issuing session.
+    _req_ans, q_ans = _new_req_and_question("answered")
+    with TestClient(app, base_url=HUB_BASE, follow_redirects=False) as client:
+        loc = _login(client, code="code_req", question_id=q_ans.question_id)
+        assert loc == f"/decisions/questions/{q_ans.question_id}"
+        page = client.get(loc)
+        assert page.status_code == 200
+        csrf = _extract_input(page.text, "csrf_token", form_action="/answer")
+        exp_rev = _extract_input(page.text, "expected_revision", form_action="/answer")
+        ok = client.post(
+            f"/decisions/questions/{q_ans.question_id}/answer",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": csrf,
+                "expected_revision": exp_rev,
+                "expected_task_revision": "",
+                "expected_task_payload_hash": "",
+                "answer.memo": "done-memo",
+            },
+        )
+        assert ok.status_code == 303
+
+    cb_ans = _cb_question(q_ans.question_id)
+    assert cb_ans.status_code == 403
+    assert cb_ans.headers.get("x-decision-reason") == "replay_detected"
+
+    # 2. Expired question (TTL elapsed while still pending) rejected before issuing session.
+    _req_exp, q_exp = _new_req_and_question("expired", ttl_seconds=60)
+    clock.advance(61)
+    cb_exp = _cb_question(q_exp.question_id)
+    assert cb_exp.status_code == 403
+    assert cb_exp.headers.get("x-decision-reason") == "clarification_expired"
+
+    # 3. Cancelled question rejected before issuing session.
+    _req_can, q_can = _new_req_and_question("cancelled")
+    cancel_clarification_question(
+        session, question_id=q_can.question_id, actor=req_p, now=clock.dt()
+    )
+    session.commit()
+    cb_can = _cb_question(q_can.question_id)
+    assert cb_can.status_code == 403
+    assert cb_can.headers.get("x-decision-reason") == "clarification_cancelled"
+
+    # 4. Stale plan_revision question rejected, while a new question at current revision succeeds.
+    req_stale, q_bump = _new_req_and_question("stale")
+    res_bump = answer_clarification_question(
+        session,
+        question_id=q_bump.question_id,
+        actor=req_p,
+        answers={"memo": "bump-memo"},
+        channel="web",
+        expected_channel_identity_ref=world["req_ref"],
+        expected_revision=1,
+        now=clock.dt(),
+    )
+    session.commit()
+    assert res_bump.input_revision == 2
+    assert res_bump.plan_revision == 2
+
+    q_stale = ClarificationQuestion(
+        question_id="clarq_stale_cb_rev_0001",
+        company_id=world["org"].company.id,
+        request_id=req_stale.id,
+        requester_principal_id=req_p.principal_id,
+        requester_employee_id=world["req_emp"].id,
+        scope="plan",
+        plan_revision=1,
+        step_id="draft",
+        prompt="旧版本成本中心",
+        field_schema={
+            "cost_center": {
+                "label": "成本中心",
+                "type": "string",
+                "required": True,
+                "max_length": 32,
+            }
+        },
+        allowed_fields=["cost_center"],
+        channel_binding={"channel": "web", "channel_identity_ref": world["req_ref"]},
+        status="pending",
+        issued_at=clock.dt(),
+        expires_at=clock.dt() + timedelta(minutes=10),
+    )
+    session.add(q_stale)
+    session.commit()
+    cb_stale = _cb_question(q_stale.question_id)
+    assert cb_stale.status_code == 403
+    assert cb_stale.headers.get("x-decision-reason") == "clarification_revision_mismatch"
+
+    q_fresh = create_clarification_question(
+        session,
+        actor=req_p,
+        request_id=req_stale.request_id,
+        scope="plan",
+        step_id="draft",
+        prompt="新版本成本中心",
+        field_schema={
+            "cost_center": {
+                "label": "成本中心",
+                "type": "string",
+                "required": True,
+                "max_length": 32,
+            }
+        },
+        ttl_seconds=600,
+        channel_binding={"channel": "web", "channel_identity_ref": world["req_ref"]},
+        now=clock.dt(),
+    )
+    assert q_fresh.plan_revision == 2
+    session.commit()
+    with closing(TestClient(app, base_url=HUB_BASE, follow_redirects=False)) as fresh_client:
+        loc_fresh = _login(fresh_client, code="code_req", question_id=q_fresh.question_id)
+        assert loc_fresh == f"/decisions/questions/{q_fresh.question_id}"

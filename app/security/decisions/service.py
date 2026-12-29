@@ -1586,6 +1586,58 @@ class HubDecisionService:
                     gate="clarification",
                     reason=q_denial,
                 )
+            q_target_id = question.task_id or question.question_id
+            req_row = session.scalar(
+                select(HubRequest)
+                .where(HubRequest.id == question.request_id)
+                .execution_options(populate_existing=True)
+            )
+            if req_row is None or req_row.company_id != question.company_id:
+                return reject_target(
+                    404, "未找到关联请求", "关联的请求记录不存在。",
+                    target_id=q_target_id, gate="clarification", reason="clarification_not_found",
+                )
+            now_dt = self._now_dt()
+            if question.status == "answered":
+                return reject_target(
+                    403, "补充问题已处理", "该补充问题已处理，旧链接不能再用于发起认证会话。",
+                    target_id=q_target_id, gate="clarification", reason="replay_detected",
+                )
+            if question.status == "expired" or (
+                question.status == "pending" and _as_utc(question.expires_at) <= now_dt
+            ):
+                return reject_target(
+                    403, "补充问题已过期", "该补充问题已超过有效期，不再接受认证或提交。",
+                    target_id=q_target_id, gate="clarification", reason="clarification_expired",
+                )
+            if question.status == "cancelled":
+                return reject_target(
+                    403, "补充问题已取消", "该补充问题已取消，不再接受认证或提交。",
+                    target_id=q_target_id, gate="clarification", reason="clarification_cancelled",
+                )
+            if question.status != "pending":
+                return reject_target(
+                    403, "补充问题已失效", "该补充问题当前不可作答，不再接受认证或提交。",
+                    target_id=q_target_id, gate="clarification", reason="clarification_revision_mismatch",
+                )
+            task_row = self._load_task(session, question.task_id or "") if question.scope == "task" else None
+            if question.scope == "task" and task_row is None:
+                return reject_target(
+                    404, "未找到关联任务", "关联的任务不存在。",
+                    target_id=q_target_id, gate="clarification", reason="task_not_found",
+                )
+            if req_row.plan_revision != question.plan_revision or (
+                task_row is not None
+                and (
+                    task_row.state != "awaiting_clarification"
+                    or task_row.state_revision != question.task_state_revision
+                    or task_row.payload_hash != question.task_payload_hash
+                )
+            ):
+                return reject_target(
+                    403, "问题版本已过期", "关联请求或任务的版本状态已发生变化，无法使用旧问题链接。",
+                    target_id=q_target_id, gate="clarification", reason="clarification_revision_mismatch",
+                )
             return hub_decision_question_path(question.question_id), None
 
         task = self._load_task(session, record.task_id)
@@ -1627,17 +1679,25 @@ class HubDecisionService:
                             )
                             if reissue_prev is None or reissue_denial is not None:
                                 denial = reissue_denial or "task_confirmation_not_found"
+            elif record.confirmation_id is not None:
+                denial = hub_confirmation_eligibility(governance, task)
+                if denial is None:
+                    old_conf = self._load_confirmation(
+                        session, task_id=task.task_id, confirmation_id=record.confirmation_id
+                    )
+                    if (
+                        old_conf is not None
+                        and hub_confirmation_binding_denial(old_conf, expected_ref=expected_ref) is not None
+                    ):
+                        denial = "task_confirmation_not_found"
+                    else:
+                        denial = _old_confirmation_reason(old_conf, now_dt)
             elif task.state == "awaiting_approval":
                 denial = (
                     "task_approval_not_found"
                     if task.workflow_instance_id is None
                     else hub_approval_eligibility(governance, task)
                 )
-            elif task.state == "queued" and record.confirmation_id is not None:
-                old_conf = self._load_confirmation(
-                    session, task_id=task.task_id, confirmation_id=record.confirmation_id
-                )
-                denial = _old_confirmation_reason(old_conf, now_dt)
             else:
                 denial = hub_task_access_denial(governance, task)
 
@@ -1880,6 +1940,33 @@ class HubDecisionService:
                 now=now, now_dt=now_dt,
             )
 
+        if confirmation_id is not None:
+            if hub_confirmation_eligibility(governance, task) is not None:
+                reason = "task_invalid_transition"
+            else:
+                old_conf = self._load_confirmation(
+                    session, task_id=task.task_id, confirmation_id=confirmation_id
+                )
+                if (
+                    old_conf is not None
+                    and hub_confirmation_binding_denial(old_conf, expected_ref=expected_ref) is not None
+                ):
+                    reason = "task_confirmation_not_found"
+                else:
+                    reason = _old_confirmation_reason(old_conf, now_dt)
+            return _notice(
+                409,
+                "旧确认链接已拒绝",
+                (
+                    "排队期确认链接不可重用或自动换签，请通过任务入口重新发起确认重签。"
+                    if task.state == "queued"
+                    else "旧确认链接在当前任务状态下不可重用或降级为任务入口，请使用不含 confirmation_id 的任务入口。"
+                ),
+                reason=reason,
+                cookies=refreshed,
+                extra_context=chrome,
+            )
+
         if task.state == "awaiting_approval":
             denial = hub_approval_eligibility(governance, task)
             if denial is None and task.workflow_instance_id is None:
@@ -1921,14 +2008,6 @@ class HubDecisionService:
             )
 
         if task.state == "queued":
-            if confirmation_id:
-                old_conf = self._load_confirmation(session, task_id=task.task_id, confirmation_id=confirmation_id)
-                return _notice(
-                    409, "旧确认链接已拒绝",
-                    "排队期确认链接不可重用或自动换签，请通过任务入口重新发起确认重签。",
-                    reason=_old_confirmation_reason(old_conf, now_dt),
-                    cookies=refreshed, extra_context=chrome,
-                )
             prev_conf, reissue_denial = self._reissue_preview_check(
                 session, task=task, governance=governance, expected_ref=expected_ref, now_dt=now_dt
             )
@@ -2290,7 +2369,7 @@ class HubDecisionService:
                 locked_requests=locked_requests,
                 now_dt=post_now_dt,
             )
-            return hub_decision_task_path(locked_task.task_id, confirmation_id=locked_conf.confirmation_id)
+            return hub_decision_task_path(locked_task.task_id)
 
         return self._run_task_decision_post(
             session,
