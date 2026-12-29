@@ -60,11 +60,12 @@ def test_submit_queues_with_grant_and_records_event_audit_outbox(
             select(OutboxEvent).where(OutboxEvent.aggregate_id == task.task_id)
         )
     )
-    assert {event.event_type for event in outbox} == {
+    outbox_types = {event.event_type for event in outbox}
+    assert outbox_types == {
         "task.created",
-        "task.evaluated",
         "task.queued",
     }
+    assert "task.evaluated" not in outbox_types
     assert all(event.aggregate_type == "task" for event in outbox)
 
     audits = list(

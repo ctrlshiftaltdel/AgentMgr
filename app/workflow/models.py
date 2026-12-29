@@ -174,6 +174,10 @@ class OutboxEvent(TimestampMixin, Base):
     published_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    locked_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         CheckConstraint(
@@ -183,11 +187,24 @@ class OutboxEvent(TimestampMixin, Base):
         CheckConstraint(
             "attempt_count >= 0", name="attempt_count_non_negative"
         ),
+        CheckConstraint(
+            "(locked_by IS NULL AND lease_expires_at IS NULL) OR "
+            "(locked_by IS NOT NULL AND locked_by ~ '[^[:space:]]' "
+            "AND lease_expires_at IS NOT NULL)",
+            name="lease_pair",
+        ),
         # Worker 批量抢占：按 (status, available_at) 过滤。
         Index(
             "ix_outbox_events_status_available_at",
             "status",
             "available_at",
+        ),
+        # Worker 崩溃租约回收：过期 processing 与无租约历史 processing。
+        Index(
+            "ix_outbox_events_processing_lease_expires_at",
+            "lease_expires_at",
+            "updated_at",
+            postgresql_where=text("status = 'processing'"),
         ),
     )
 
@@ -222,6 +239,10 @@ class Notification(TimestampMixin, Base):
         Integer, nullable=False, server_default=text("0")
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    locked_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         CheckConstraint(
@@ -230,5 +251,16 @@ class Notification(TimestampMixin, Base):
         ),
         CheckConstraint(
             "attempt_count >= 0", name="attempt_count_non_negative"
+        ),
+        CheckConstraint(
+            "(locked_by IS NULL AND lease_expires_at IS NULL) OR "
+            "(locked_by IS NOT NULL AND locked_by ~ '[^[:space:]]' "
+            "AND lease_expires_at IS NOT NULL)",
+            name="lease_pair",
+        ),
+        Index(
+            "ix_notifications_lease_expires_at",
+            "lease_expires_at",
+            postgresql_where=text("lease_expires_at IS NOT NULL"),
         ),
     )
