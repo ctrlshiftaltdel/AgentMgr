@@ -9,10 +9,17 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.governance.errors import GovernanceError
+from app.governance.errors import GovernanceError, PolicyError
 from app.governance.grants import revoke_grant
 from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
-from app.governance.policies import payload_hash
+from app.governance.pdp import _parse_rfc3339
+from app.governance.policies import (
+    DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
+    content_hash,
+    get_active,
+    parse_policy_row,
+    payload_hash,
+)
 from app.governance.principal import GovernancePrincipal, resolve_principal
 from app.identity.authorization import employee_has_business_approval_authority
 from app.tasks import verification
@@ -98,6 +105,114 @@ def _has_consumed_confirmation(session: Session, task: Task) -> bool:
         .limit(1)
     )
     return consumed_id is not None
+
+
+def _task_dual_gate_order(session: Session, task: Task) -> str:
+    """Resolve the active policy's dual-gate order for ``task`` (fail closed).
+
+    Missing policy version, retired/revoked policy, or content-hash mismatch
+    all fail closed with ``policy_version_invalid``.
+    """
+    if (
+        task.company_id is None
+        or not task.policy_set_id
+        or not task.policy_version
+    ):
+        raise TaskError(
+            "policy_version_invalid",
+            "task policy version is missing or unresolved",
+            context={"task_id": task.task_id},
+        )
+    try:
+        policy_row = get_active(
+            session,
+            task.policy_set_id,
+            task.policy_version,
+            company_id=task.company_id,
+        )
+    except PolicyError as exc:
+        raise TaskError(
+            exc.reason_code,
+            "task policy version lookup failed",
+            context=exc.context,
+        ) from exc
+    if policy_row is None:
+        raise TaskError(
+            "policy_version_invalid",
+            "task policy version is retired, revoked, or unavailable",
+            context={
+                "task_id": task.task_id,
+                "policy_set_id": task.policy_set_id,
+                "policy_version": task.policy_version,
+            },
+        )
+    if content_hash(policy_row.document) != policy_row.content_hash or (
+        task.policy_content_hash is not None
+        and task.policy_content_hash != policy_row.content_hash
+    ):
+        raise TaskError(
+            "policy_version_invalid",
+            "task policy content hash mismatch",
+            context={"task_id": task.task_id},
+        )
+    try:
+        policy_doc = parse_policy_row(session, policy_row)
+    except PolicyError as exc:
+        raise TaskError(
+            exc.reason_code,
+            "task policy document is invalid",
+            context=exc.context,
+        ) from exc
+    return policy_doc.dual_gate_order
+
+
+def _has_committed_call_intent_for_pending_dispatch(
+    session: Session, task: Task
+) -> bool:
+    """Return True if a pending dispatch already has committed/in-flight call intent.
+
+    Compatible with T65 retry-requeued tasks (``task.attempt >= 1``): prior
+    closed attempts do not count as a committed call intent for the next
+    queued dispatch, whereas an open attempt, a newly opened attempt
+    (``attempt_number > task.attempt``), a recorded next-attempt call id, an
+    in-flight call marker, or a consumed/in-flight current grant all return
+    ``True``.
+    """
+    if _has_open_attempt(session, task):
+        return True
+    next_attempt_id = session.scalar(
+        select(TaskAttempt.id)
+        .where(
+            TaskAttempt.task_id == task.task_id,
+            TaskAttempt.attempt_number > task.attempt,
+        )
+        .limit(1)
+    )
+    if next_attempt_id is not None:
+        return True
+    result_doc = task.result if isinstance(task.result, Mapping) else {}
+    if (
+        result_doc.get("committed_call_id")
+        or result_doc.get("in_flight_call_id")
+        or result_doc.get("dispatch_in_flight")
+    ):
+        return True
+    attempt_calls = result_doc.get("attempt_call_ids")
+    if isinstance(attempt_calls, Mapping) and attempt_calls.get(
+        str(task.attempt + 1)
+    ):
+        return True
+    grant = _grant_record(session, task)
+    if grant is not None:
+        usage = grant.usage if isinstance(grant.usage, Mapping) else {}
+        if (
+            grant.status == "consumed"
+            or grant.consumed_by_call_id is not None
+            or int(usage.get("calls_consumed") or 0) > 0
+            or int(usage.get("concurrent_calls") or 0) > 0
+        ):
+            return True
+    return False
 
 
 def _linked_business_operation(session: Session, task: Task) -> Any | None:
@@ -233,7 +348,7 @@ def _base_context(
     confirmation_valid = False
     confirmation_satisfied = False
     confirmation_unexpired = False
-    confirmation_unconsumed = False
+    confirmation_unconsumed = not _has_consumed_confirmation(session, task)
     confirmation_payload_matches = False
     confirmation_channel_matches = True
     if confirmation_row is not None:
@@ -288,6 +403,28 @@ def _base_context(
         and approval_payload_matches
         and not approval_revoked
     )
+    if (
+        confirmation_valid
+        and confirmation_required
+        and approval_required
+        and confirmation_row is not None
+    ):
+        try:
+            gate_order = _task_dual_gate_order(session, task)
+        except TaskError:
+            # Fail closed (N1): missing/retired/invalid policy invalidates
+            # dual-gate confirmation satisfaction.
+            confirmation_valid = False
+        else:
+            if gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
+                appr_decided = _parse_rfc3339(approval.get("decided_at"))
+                conf_sat = _to_utc(confirmation_row.satisfied_at)
+                if (
+                    appr_decided is None
+                    or conf_sat is None
+                    or conf_sat < appr_decided
+                ):
+                    confirmation_valid = False
 
     decision_task_bound = False
     decision_fresh = False
@@ -528,6 +665,29 @@ def _base_context(
         attempt_finished_pending_verification=attempt_finished_pending_verification,
         no_side_effect_evidence=bool(
             (task.result or {}).get("no_side_effect_evidence", False)
+        ),
+        no_committed_call_intent=not _has_committed_call_intent_for_pending_dispatch(
+            session, task
+        ),
+        no_in_flight_call=(
+            not open_attempt
+            and not bool(
+                result_doc.get("in_flight_call_id")
+                or result_doc.get("dispatch_in_flight")
+            )
+            and not (
+                grant is not None
+                and int((grant.usage or {}).get("concurrent_calls") or 0) > 0
+            )
+        ),
+        not_cancelled=task.state not in {"cancel_requested", "cancelled"},
+        grant_revoked=(
+            (grant is None and task.grant_status in {None, "revoked"})
+            or (
+                grant is not None
+                and grant.status == "revoked"
+                and task.grant_status == "revoked"
+            )
         ),
     )
 
@@ -856,16 +1016,29 @@ class TaskEvidenceVerifier:
             task.owner_principal_id,
         }:
             return False
+        ref_satisfied_at = _parse_rfc3339(ref.get("satisfied_at"))
+        ref_expires_at = _parse_rfc3339(ref.get("expires_at"))
+        row_satisfied_at = _to_utc(row.satisfied_at)
+        row_expires_at = _to_utc(row.expires_at)
+        if (
+            ref_satisfied_at is None
+            or ref_expires_at is None
+            or row_satisfied_at is None
+            or row_expires_at is None
+        ):
+            return False
         return (
             row.status == "satisfied"
             and row.consumed_at is None
             and row.consumed_by_call_id is None
-            and _to_utc(row.expires_at) > now  # type: ignore[operator]
+            and row_expires_at > now
+            and ref_expires_at == row_expires_at
+            and ref_satisfied_at == row_satisfied_at
+            and ref.get("confirmed_by_principal_id") == confirmer
             and row.payload_hash == ref.get("payload_hash")
             and row.payload_hash == payload_hash
             and row.issued_at is not None
-            and row.satisfied_at is not None
-            and (_to_utc(row.satisfied_at) or now) <= now  # type: ignore[operator]
+            and row_satisfied_at <= now
         )
 
     def verify_approval(
@@ -898,10 +1071,20 @@ class TaskEvidenceVerifier:
             return None
         if stored.get("payload_hash") != payload_hash:
             return None
-        expires = datetime.fromisoformat(
-            str(stored.get("expires_at", "")).replace("Z", "+00:00")
-        )
-        if _to_utc(expires) <= now:  # type: ignore[operator]
+        stored_decided_at = _parse_rfc3339(stored.get("decided_at"))
+        ref_decided_at = _parse_rfc3339(ref.get("decided_at"))
+        stored_expires_at = _parse_rfc3339(stored.get("expires_at"))
+        ref_expires_at = _parse_rfc3339(ref.get("expires_at"))
+        if (
+            stored_decided_at is None
+            or ref_decided_at is None
+            or stored_expires_at is None
+            or ref_expires_at is None
+        ):
+            return None
+        if ref_decided_at != stored_decided_at or ref_expires_at != stored_expires_at:
+            return None
+        if stored_expires_at <= now:
             return None
         approver = str(stored.get("approver_principal_id"))
         if approver == requester_principal_id:

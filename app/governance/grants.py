@@ -40,6 +40,7 @@ from app.governance.pdp import (
     DENY_ALL_EVIDENCE,
     ApprovalEvidenceVerifier,
     GovernanceDecision,
+    _parse_rfc3339,
     _task_company_mismatch,
     _verify_approval_evidence,
     validate_approval_ref,
@@ -48,9 +49,11 @@ from app.governance.pdp import (
 )
 from app.governance.policies import (
     CAPABILITY_PATTERN,
+    DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
     EXECUTION_MODES,
+    content_hash,
     get_active,
-    parse_policy_document,
+    parse_policy_row,
     scope_is_subset,
     validate_resource_scope,
 )
@@ -707,7 +710,23 @@ def issue_grant(
         and record.policy_content_hash != policy_row.content_hash
     ):
         raise GovernanceError("policy_version_invalid")
-    policy_doc = parse_policy_document(policy_row.document)
+    policy_doc = parse_policy_row(session, policy_row)
+    if (
+        policy_doc.dual_gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
+        and confirmation_ref is not None
+        and approval_ref is not None
+    ):
+        conf_satisfied_at = _parse_rfc3339(confirmation_ref.get("satisfied_at"))
+        appr_decided_at = _parse_rfc3339(approval_ref.get("decided_at"))
+        if (
+            conf_satisfied_at is None
+            or appr_decided_at is None
+            or conf_satisfied_at < appr_decided_at
+        ):
+            raise GovernanceError(
+                "confirmation_missing",
+                context={"reason": "confirmation_precedes_approval"},
+            )
     for cap in granted_capabilities:
         rule = policy_doc.rule_for(cap)
         if rule is not None and rule.requires_managed_execution:
@@ -1288,6 +1307,74 @@ def _consume_grant(
                 reason_code="approval_missing",
                 actor_id=actor_id,
                 context={"call_id": call_id, "gate": "approval"},
+            )
+    try:
+        policy_row = get_active(
+            session,
+            grant.policy_set_id,
+            grant.policy_version,
+            company_id=grant.company_id,
+        )
+    except GovernanceError as exc:
+        _deny_grant(
+            session,
+            grant=grant,
+            reason_code=exc.reason_code,
+            actor_id=actor_id,
+            context={"call_id": call_id, **exc.context},
+        )
+    if (
+        policy_row is None
+        or policy_row.company_id != grant.company_id
+        or content_hash(policy_row.document) != policy_row.content_hash
+        or (
+            grant.policy_content_hash is not None
+            and grant.policy_content_hash != policy_row.content_hash
+        )
+    ):
+        _deny_grant(
+            session,
+            grant=grant,
+            reason_code="policy_version_invalid",
+            actor_id=actor_id,
+            context={"call_id": call_id, "reason": "policy_not_active"},
+        )
+    try:
+        policy_doc = parse_policy_row(session, policy_row)
+    except GovernanceError as exc:
+        _deny_grant(
+            session,
+            grant=grant,
+            reason_code=exc.reason_code,
+            actor_id=actor_id,
+            context={"call_id": call_id, **exc.context},
+        )
+    if (
+        grant.confirmation_ref is not None
+        and grant.approval_ref is not None
+        and policy_doc.dual_gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
+    ):
+        conf_satisfied_at = _parse_rfc3339(
+            grant.confirmation_ref.get("satisfied_at")
+        )
+        appr_decided_at = _parse_rfc3339(
+            grant.approval_ref.get("decided_at")
+        )
+        if (
+            conf_satisfied_at is None
+            or appr_decided_at is None
+            or conf_satisfied_at < appr_decided_at
+        ):
+            _deny_grant(
+                session,
+                grant=grant,
+                reason_code="confirmation_missing",
+                actor_id=actor_id,
+                context={
+                    "call_id": call_id,
+                    "gate": "confirmation",
+                    "reason": "confirmation_precedes_approval",
+                },
             )
 
     usage = dict(grant.usage)

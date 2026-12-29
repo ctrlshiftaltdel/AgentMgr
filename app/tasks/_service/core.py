@@ -133,7 +133,9 @@ def _boundary_fields(boundary: str | None) -> dict[str, Any]:
     return {"boundary": boundary}
 
 def _rfc3339(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    utc_value = value.astimezone(UTC)
+    spec = "microseconds" if utc_value.microsecond else "seconds"
+    return utc_value.isoformat(timespec=spec).replace("+00:00", "Z")
 
 def _to_utc(value: datetime | None) -> datetime | None:
     if value is None:

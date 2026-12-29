@@ -20,11 +20,14 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
-from sqlalchemy import DateTime, and_, cast, exists, func, or_, select
+from sqlalchemy import DateTime, and_, case, cast, exists, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.audit.service import record_event
 from app.db.models.organization import Employee
+from app.governance.models import GovernancePolicyVersion
+from app.governance.pdp import _parse_rfc3339
+from app.governance.policies import DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
 from app.governance.principal import (
     GovernancePrincipal,
     audit_actor_id,
@@ -39,6 +42,7 @@ from app.tasks.models import (
     TASK_TERMINAL_STATES,
     Task,
     TaskAttempt,
+    TaskConfirmation,
     TaskDependency,
     TaskLease,
 )
@@ -63,6 +67,22 @@ __all__ = [
 #: fair/ageing order.  A larger window is required so an urgent arrival cannot
 #: be hidden behind a burst of older low-priority rows.
 CLAIM_SCAN_LIMIT = 500
+
+#: Strict PostgreSQL-safe RFC 3339 / ISO-8601 regex that validates calendar
+#: dates (including leap years) and PostgreSQL timezone displacement bounds
+#: ([-15:59, +15:59]) before evaluating ``CAST(... AS TIMESTAMPTZ)`` inside a
+#: short-circuiting ``CASE WHEN`` expression.
+_PG_SAFE_TIMESTAMPTZ_REGEX = (
+    r"^(?:"
+    r"(?:000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})"
+    r"-(?:(?:01|03|05|07|08|10|12)-(?:0[1-9]|[12][0-9]|3[01])"
+    r"|(?:04|06|09|11)-(?:0[1-9]|[12][0-9]|30)"
+    r"|02-(?:0[1-9]|1[0-9]|2[0-8]))"
+    r"|(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])"
+    r"|(?:0[48]|[2468][048]|[13579][26])00)-02-29)"
+    r"[Tt ](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?"
+    r"(?:[Zz]|[+-](?:0[0-9]|1[0-5]):[0-5][0-9])$"
+)
 
 
 @dataclass(frozen=True)
@@ -249,7 +269,11 @@ def claim_task(
             Task.decision_type.is_(None),
             Task.decision_type != "managed_execution_required",
             Task.execution_mode == "managed_execution",
-        )
+        ),
+        or_(
+            Task.grant_status.is_(None),
+            Task.grant_status == "active",
+        ),
     )
     # Strict 2-phase lock DAG (AuthorizationSource -> Task -> TaskLease):
     # Phase 1 peeks candidate Task rows unlocked (no row locks taken).
@@ -283,6 +307,64 @@ def claim_task(
             blocker_task.state != "succeeded",
         )
     )
+    has_valid_bound_confirmation = exists(
+        select(1).where(
+            TaskConfirmation.confirmation_id
+            == Task.confirmation_ref["confirmation_id"].astext,
+            TaskConfirmation.task_id == Task.task_id,
+            TaskConfirmation.status == "satisfied",
+            TaskConfirmation.consumed_at.is_(None),
+            TaskConfirmation.consumed_by_call_id.is_(None),
+            TaskConfirmation.expires_at > scan_timestamp,
+        )
+    )
+    decided_at_text = Task.approval_ref["decided_at"].astext
+    safe_decided_at = case(
+        (
+            decided_at_text.op("~")(_PG_SAFE_TIMESTAMPTZ_REGEX),
+            cast(decided_at_text, DateTime(timezone=True)),
+        ),
+        else_=None,
+    )
+    has_valid_dual_gate_order = exists(
+        select(1)
+        .select_from(TaskConfirmation)
+        .join(
+            GovernancePolicyVersion,
+            and_(
+                GovernancePolicyVersion.company_id == Task.company_id,
+                GovernancePolicyVersion.policy_set_id == Task.policy_set_id,
+                GovernancePolicyVersion.version == Task.policy_version,
+                GovernancePolicyVersion.status == "published",
+            ),
+        )
+        .where(
+            TaskConfirmation.confirmation_id
+            == Task.confirmation_ref["confirmation_id"].astext,
+            TaskConfirmation.task_id == Task.task_id,
+            or_(
+                Task.policy_content_hash.is_(None),
+                GovernancePolicyVersion.content_hash
+                == Task.policy_content_hash,
+            ),
+            or_(
+                GovernancePolicyVersion.document["dual_gate_order"].astext
+                == "confirm_then_approve",
+                and_(
+                    GovernancePolicyVersion.document[
+                        "dual_gate_order"
+                    ].astext.is_(None),
+                    func.split_part(GovernancePolicyVersion.version, ".", 1)
+                    == "1",
+                ),
+                and_(
+                    TaskConfirmation.satisfied_at.is_not(None),
+                    safe_decided_at.is_not(None),
+                    TaskConfirmation.satisfied_at >= safe_decided_at,
+                ),
+            ),
+        )
+    )
     cursor: tuple[datetime, int] | None = None
     seen_peeked_ids: set[int] = set()
     peeked_sources: dict[int, dict[str, Any] | None] = {}
@@ -295,6 +377,18 @@ def claim_task(
                 *candidate_query._where_criteria,
                 ~has_live_lease,
                 ~has_unsatisfied_blocker,
+                or_(
+                    Task.confirmation_ref.is_(None),
+                    Task.confirmation_ref["confirmation_id"].astext.is_(None),
+                    has_valid_bound_confirmation,
+                ),
+                or_(
+                    Task.confirmation_ref.is_(None),
+                    Task.confirmation_ref["confirmation_id"].astext.is_(None),
+                    Task.approval_ref.is_(None),
+                    Task.approval_ref["decided_at"].astext.is_(None),
+                    has_valid_dual_gate_order,
+                ),
             )
             if cursor is not None:
                 cursor_created_at, cursor_id = cursor
@@ -466,6 +560,46 @@ def claim_task(
                     now=timestamp,
                 )
             continue
+        if task.grant_status is not None and task.grant_status != "active":
+            continue
+        if isinstance(task.confirmation_ref, dict) and task.confirmation_ref.get(
+            "confirmation_id"
+        ):
+            conf_row = service._confirmation_row(  # noqa: SLF001 - same domain
+                session, task.confirmation_ref.get("confirmation_id")
+            )
+            if (
+                conf_row is None
+                or conf_row.status != "satisfied"
+                or conf_row.consumed_at is not None
+                or conf_row.consumed_by_call_id is not None
+                or _to_utc(conf_row.expires_at) <= timestamp
+            ):
+                continue
+            if isinstance(task.approval_ref, dict) and task.approval_ref.get(
+                "decided_at"
+            ):
+                try:
+                    gate_order = service._task_dual_gate_order(  # noqa: SLF001
+                        session, task
+                    )
+                except TaskError:
+                    continue
+                if gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
+                    appr_decided = _parse_rfc3339(
+                        task.approval_ref.get("decided_at")
+                    )
+                    conf_sat = (
+                        _to_utc(conf_row.satisfied_at)
+                        if conf_row.satisfied_at is not None
+                        else None
+                    )
+                    if (
+                        appr_decided is None
+                        or conf_sat is None
+                        or conf_sat < appr_decided
+                    ):
+                        continue
         admissible.append(task)
     if not admissible:
         session.flush()
@@ -656,6 +790,55 @@ def claim_specific_task(
             "the accountable owner is not active",
             context={"task_id": task.task_id, "owner_account_status": status},
         )
+    if task.grant_status is not None and task.grant_status != "active":
+        raise TaskError(
+            "grant_revoked",
+            "cannot claim a task whose grant is not active",
+            context={"task_id": task.task_id, "grant_status": task.grant_status},
+        )
+    if isinstance(task.confirmation_ref, dict) and task.confirmation_ref.get(
+        "confirmation_id"
+    ):
+        conf_row = service._confirmation_row(  # noqa: SLF001 - same domain
+            session, task.confirmation_ref.get("confirmation_id")
+        )
+        if (
+            conf_row is None
+            or conf_row.status != "satisfied"
+            or conf_row.consumed_at is not None
+            or conf_row.consumed_by_call_id is not None
+            or _to_utc(conf_row.expires_at) <= timestamp
+        ):
+            raise TaskError(
+                "task_confirmation_expired",
+                "cannot claim a task whose confirmation has expired",
+                context={"task_id": task.task_id},
+            )
+        if isinstance(task.approval_ref, dict) and task.approval_ref.get(
+            "decided_at"
+        ):
+            gate_order = service._task_dual_gate_order(  # noqa: SLF001
+                session, task
+            )
+            if gate_order == DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM:
+                appr_decided = _parse_rfc3339(
+                    task.approval_ref.get("decided_at")
+                )
+                conf_sat = (
+                    _to_utc(conf_row.satisfied_at)
+                    if conf_row.satisfied_at is not None
+                    else None
+                )
+                if (
+                    appr_decided is None
+                    or conf_sat is None
+                    or conf_sat < appr_decided
+                ):
+                    raise TaskError(
+                        "confirmation_missing",
+                        "pre-approval confirmation cannot authorize approve_then_confirm claim",
+                        context={"task_id": task.task_id},
+                    )
     task.owner_account_status = status
     if current is not None:
         # Expired, unreleased lease on a still-queued task: release it so the

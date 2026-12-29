@@ -927,7 +927,7 @@ def test_confirm_and_approve_dual_gate_fails_closed_on_under_specified_policy(
     policies.publish(session, policy_version_id=draft_dual.id, principal=admin_gov)
     session.commit()
 
-    needs_conf = pdp.evaluate(
+    needs_gate = pdp.evaluate(
         session,
         emp_gov,
         capability="dual.write@1.0.0",
@@ -944,9 +944,10 @@ def test_confirm_and_approve_dual_gate_fails_closed_on_under_specified_policy(
         tool_contract_hash=cap.tool_contract_hash,
         pre_evaluation=True,
     )
-    assert needs_conf.decision_type == "needs_confirmation"
-    assert needs_conf.constraints["required_confirmation"] is True
-    assert needs_conf.constraints["required_approval"] is True
+    # P3-1: policy v2.0.0 defaults to approve_then_confirm dual-gate order.
+    assert needs_gate.decision_type == "needs_approval"
+    assert needs_gate.constraints["required_confirmation"] is True
+    assert needs_gate.constraints["required_approval"] is True
 
     # Historical suspended capability with confirmation_policy="none" and old
     # hash must NEVER be matched as current contract when presented to PDP.

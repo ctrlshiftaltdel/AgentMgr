@@ -20,7 +20,7 @@ from app.governance.policies import (
     DEFAULT_POLICY_SET_ID,
     EXECUTION_MODES,
     get_active,
-    parse_policy_document,
+    parse_policy_row,
 )
 
 __all__ = [
@@ -149,7 +149,7 @@ def check_no_managed_downgrade(
                 "capability": capability,
             },
         )
-    policy = parse_policy_document(policy_row.document)
+    policy = parse_policy_row(session, policy_row)
     rule = policy.rule_for(capability)
     rule_requires_managed = bool(
         rule is not None and rule.requires_managed_execution

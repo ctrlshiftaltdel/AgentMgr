@@ -590,13 +590,30 @@ def _open_confirmation(
     confirmation: TaskConfirmation | None = None,
     channel_binding: Mapping[str, Any] | None = None,
 ) -> TaskConfirmation:
+    # Expire any stale pending/satisfied confirmations before checking reuse so
+    # an elapsed or pre-approval confirmation is never reused.
+    stale_rows = list(
+        session.scalars(
+            select(TaskConfirmation).where(
+                TaskConfirmation.task_id == task.task_id,
+                TaskConfirmation.status.in_(("pending", "satisfied")),
+                TaskConfirmation.expires_at <= now,
+            )
+        )
+    )
+    for stale in stale_rows:
+        stale.status = "expired"
+    if stale_rows:
+        session.flush()
+
     existing = confirmation
     if existing is None:
         existing = session.scalar(
             select(TaskConfirmation).where(
                 TaskConfirmation.task_id == task.task_id,
-                TaskConfirmation.status.in_(("pending", "satisfied")),
+                TaskConfirmation.status == "pending",
                 TaskConfirmation.payload_hash == task.payload_hash,
+                TaskConfirmation.expires_at > now,
             )
         )
     if existing is not None:

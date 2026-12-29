@@ -21,7 +21,7 @@ from app.governance.principal import (
 from app.tasks import verification
 from app.tasks.contracts import resolve_task_contract
 from app.tasks.errors import OwnerError, TaskError
-from app.tasks.models import Task, TaskLease
+from app.tasks.models import Task, TaskConfirmation, TaskLease
 from app.tasks.state_machine import is_terminal
 from app.tasks._service.context import (
     TaskEvidenceVerifier,
@@ -606,17 +606,20 @@ def revoke_approval(
 ) -> Task:
     """Revoke a recorded approval and re-close the gated task.
 
-    From ``awaiting_approval`` this is T20 (denied); from ``queued`` it is T25
-    (authority withdrawn before dispatch).  An approval that already authorised
-    execution cannot be silently revoked: the caller must stop/reconcile first.
+    From ``awaiting_approval`` this is T20 (denied); from
+    ``awaiting_confirmation`` (e.g. under approve-then-confirm) this is T16
+    (denied, expiring any open confirmations); from ``queued`` it is T25
+    (authority withdrawn before dispatch, revoking grant and releasing leases).
+    An approval that already authorised execution cannot be silently revoked:
+    the caller must stop/reconcile first.
     """
     timestamp = now or _utcnow()
     task = _load_task(session, task_id, for_update=True)
     _require_task_authority(session, actor, task)
-    if task.state not in {"awaiting_approval", "queued"}:
+    if task.state not in {"awaiting_approval", "awaiting_confirmation", "queued"}:
         raise TaskError(
             "task_invalid_transition",
-            "approval revocation requires awaiting_approval or queued",
+            "approval revocation requires awaiting_approval, awaiting_confirmation or queued",
             context={"state": task.state},
         )
     approval = dict(task.approval_ref or {})
@@ -644,17 +647,35 @@ def revoke_approval(
         "no_side_effects": True,
         "side_effects_reconciled": True,
     }
+    if task.state in {"awaiting_confirmation", "queued"}:
+        open_confirmations = list(
+            session.scalars(
+                select(TaskConfirmation)
+                .where(
+                    TaskConfirmation.task_id == task.task_id,
+                    TaskConfirmation.status.in_(("pending", "satisfied")),
+                )
+                .with_for_update()
+            )
+        )
+        for conf_row in open_confirmations:
+            conf_row.status = "expired"
     session.flush()
     ctx = _base_context(session, task, actor, now=timestamp)
     if task.state == "awaiting_approval":
         ctx = replace(ctx, approval_invalid=True)
         event = "approval.rejected"
+    elif task.state == "awaiting_confirmation":
+        ctx = replace(ctx, confirmation_invalid=True)
+        event = "confirmation.rejected"
     else:
         ctx = replace(ctx, decision_invalidated=True)
         event = "governance.denied"
     _invalidate_grant(
         session, task, actor, reason_code="task_terminal", now=timestamp
     )
+    if task.state == "queued":
+        _release_task_leases(session, task.task_id, now=timestamp)
     _run_transition(
         session,
         task,

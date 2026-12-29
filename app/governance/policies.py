@@ -28,6 +28,7 @@ from typing import Any
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.audit.models import AuditEvent
 from app.audit.service import record_event
 from app.governance.errors import (
     ALLOW_REASON_CODES,
@@ -46,6 +47,9 @@ __all__ = [
     "CAPABILITY_PATTERN",
     "DEFAULT_DECISION_TTL_SECONDS",
     "DEFAULT_POLICY_SET_ID",
+    "DUAL_GATE_ORDERS",
+    "DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM",
+    "DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE",
     "POLICY_SCOPE_TYPES",
     "PolicyDocument",
     "PolicyRule",
@@ -57,8 +61,10 @@ __all__ = [
     "get_version",
     "list_versions",
     "parse_policy_document",
+    "parse_policy_row",
     "policy_supports_confirmation_policy",
     "publish",
+    "resolve_dual_gate_order",
     "rollback",
     "rule_satisfies_confirmation_policy",
     "scope_is_subset",
@@ -68,6 +74,18 @@ __all__ = [
 
 DEFAULT_POLICY_SET_ID = "polset_default"
 DEFAULT_DECISION_TTL_SECONDS = 900
+
+#: Dual-gate evaluation orders driven by policy version (Phase 3 / P3-1).
+#: Legacy v1.x policies default to ``confirm_then_approve``; v2.x+ policies
+#: default to ``approve_then_confirm``.
+DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE = "confirm_then_approve"
+DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM = "approve_then_confirm"
+DUAL_GATE_ORDERS: frozenset[str] = frozenset(
+    {
+        DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE,
+        DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
+    }
+)
 
 #: Capability identifiers are always ``name@x.y.z`` (frozen contract).
 CAPABILITY_PATTERN = re.compile(
@@ -297,6 +315,7 @@ class PolicyDocument:
     hard_denies: tuple[PolicyRule, ...] = ()
     rules: tuple[PolicyRule, ...] = ()
     decision_ttl_seconds: int = DEFAULT_DECISION_TTL_SECONDS
+    dual_gate_order: str = DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
     raw: Mapping[str, Any] = field(default_factory=dict)
 
     def hard_deny_for(self, capability: str) -> PolicyRule | None:
@@ -599,7 +618,54 @@ def _parse_rule(raw: Mapping[str, Any], *, default_effect: str = "allow") -> Pol
     )
 
 
-def parse_policy_document(document: Mapping[str, Any]) -> PolicyDocument:
+def resolve_dual_gate_order(
+    version: str | None,
+    *,
+    explicit_order: str | None = None,
+    allow_order_override: bool = False,
+) -> str:
+    """Resolve the dual-gate order from policy version (fail closed).
+
+    * ``v1.x`` (major == 1) enforces ``confirm_then_approve``;
+    * ``v2.x+`` (major >= 2) enforces ``approve_then_confirm``;
+    * missing, non-semver, or ``0.x`` versions fail closed with
+      ``policy_version_invalid``;
+    * an explicit ``dual_gate_order`` that contradicts the major version is
+      rejected unless ``allow_order_override=True`` (reserved strictly for
+      verified rollback versions).
+    """
+    if not isinstance(version, str) or not _SEMVER_PATTERN.fullmatch(version):
+        raise PolicyError("policy_version_invalid", context={"field": "version"})
+    major = int(version.split(".", 1)[0])
+    if major < 1:
+        raise PolicyError("policy_version_invalid", context={"field": "version"})
+    version_default = (
+        DUAL_GATE_ORDER_CONFIRM_THEN_APPROVE
+        if major == 1
+        else DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM
+    )
+    if explicit_order is not None:
+        if not isinstance(explicit_order, str) or explicit_order not in DUAL_GATE_ORDERS:
+            raise PolicyError(
+                "policy_version_invalid", context={"field": "dual_gate_order"}
+            )
+        if not allow_order_override and explicit_order != version_default:
+            raise PolicyError(
+                "policy_version_invalid",
+                context={
+                    "field": "dual_gate_order",
+                    "reason": "dual_gate_order_version_mismatch",
+                },
+            )
+        return explicit_order
+    return version_default
+
+
+def parse_policy_document(
+    document: Mapping[str, Any],
+    *,
+    allow_order_override: bool = False,
+) -> PolicyDocument:
     """Validate a raw policy document and return an immutable view.
 
     Unknown top-level or rule keys are rejected: silently ignoring a field an
@@ -614,6 +680,7 @@ def parse_policy_document(document: Mapping[str, Any]) -> PolicyDocument:
         "hard_denies",
         "rules",
         "decision_ttl_seconds",
+        "dual_gate_order",
         "description",
     }
     unknown = set(document) - allowed_keys
@@ -630,6 +697,11 @@ def parse_policy_document(document: Mapping[str, Any]) -> PolicyDocument:
         raise PolicyError("policy_version_invalid", context={"field": "policy_set_id"})
     if not isinstance(version, str) or not _SEMVER_PATTERN.fullmatch(version):
         raise PolicyError("policy_version_invalid", context={"field": "version"})
+    dual_gate_order = resolve_dual_gate_order(
+        version,
+        explicit_order=document.get("dual_gate_order"),
+        allow_order_override=allow_order_override,
+    )
 
     # Fail closed: a document that says anything other than deny-by-default is
     # not a valid AgentMgr policy.
@@ -678,6 +750,7 @@ def parse_policy_document(document: Mapping[str, Any]) -> PolicyDocument:
         hard_denies=tuple(hard_denies),
         rules=tuple(rules),
         decision_ttl_seconds=decision_ttl_seconds,
+        dual_gate_order=dual_gate_order,
         raw=dict(document),
     )
 
@@ -857,22 +930,14 @@ def _audit(
     )
 
 
-def create_draft(
+def _create_draft_internal(
     session: Session,
     document: Mapping[str, Any],
     *,
     principal: GovernancePrincipal,
     supersedes_id: int | None = None,
+    allow_order_override: bool = False,
 ) -> GovernancePolicyVersion:
-    """Validate ``document`` and persist a new ``draft`` policy version.
-
-    A draft is a management operation: the caller must be a resolved principal
-    holding the existing ``identity/manage/company`` permission.
-
-    ``created_by_employee_id`` and the audit actor are derived from the
-    resolved principal, never from a caller-supplied id: a request body cannot
-    attribute a policy change to somebody else.
-    """
     require_management_permission(principal)
     company_id = principal.company_id
     if company_id is None:
@@ -881,7 +946,9 @@ def create_draft(
             context={"field": "company_id", "reason": "company_scope_missing"},
         )
     actor_id = audit_actor_id(principal)
-    parsed = parse_policy_document(document)
+    parsed = parse_policy_document(
+        document, allow_order_override=allow_order_override
+    )
     existing = session.scalar(
         select(GovernancePolicyVersion.id).where(
             GovernancePolicyVersion.company_id == company_id,
@@ -924,18 +991,192 @@ def create_draft(
     return row
 
 
-def publish(
+def create_draft(
+    session: Session,
+    document: Mapping[str, Any],
+    *,
+    principal: GovernancePrincipal,
+    supersedes_id: int | None = None,
+) -> GovernancePolicyVersion:
+    """Validate ``document`` and persist a new ``draft`` policy version.
+
+    A draft is a management operation: the caller must be a resolved principal
+    holding the existing ``identity/manage/company`` permission.
+
+    ``created_by_employee_id`` and the audit actor are derived from the
+    resolved principal, never from a caller-supplied id: a request body cannot
+    attribute a policy change to somebody else.
+    """
+    return _create_draft_internal(
+        session,
+        document,
+        principal=principal,
+        supersedes_id=supersedes_id,
+        allow_order_override=False,
+    )
+
+
+def _canonical_rollback_body(document: Mapping[str, Any]) -> str:
+    """Canonical hash of a policy document excluding only rollback metadata.
+
+    Rollback legitimately rewrites ``version`` and preserves the target's
+    effective ``dual_gate_order``; every other field (rules, hard_denies,
+    default_effect, policy_set_id, decision_ttl_seconds, description) MUST
+    match the historical rollback target byte-for-byte under JCS.
+    """
+    body = dict(document)
+    body.pop("version", None)
+    body.pop("dual_gate_order", None)
+    return content_hash(body)
+
+
+def _is_verified_rollback_override(
+    session: Session,
+    row: Any,
+    *,
+    explicit_order: str,
+) -> bool:
+    """Verify that a contradictory ``dual_gate_order`` comes from an authorized rollback.
+
+    A policy row may carry a ``dual_gate_order`` that contradicts its semver
+    major ONLY when:
+    1. ``supersedes_id`` is set and ``row.status in ('published', 'retired')``
+       with an intact ``content_hash``;
+    2. an append-only ``AuditEvent`` (``action='governance.policy.rolled_back'``,
+       ``resource_type='governance_policy_version'``,
+       ``resource_id='{policy_set_id}@{version}'``) binds ``(company_id,
+       policy_set_id, version, content_hash)`` to a specific ``target_version``;
+    3. that exact earlier non-draft target row (``target.id < row.id``,
+       ``status in ('published', 'retired')``) has an intact ``content_hash``,
+       matches the audited target hash/id when recorded, carries an effective
+       ``dual_gate_order`` equal to ``explicit_order``, and has an identical
+       canonical policy body (excluding only ``version`` and
+       ``dual_gate_order``).
+    """
+    if getattr(row, "supersedes_id", None) is None:
+        return False
+    status = getattr(row, "status", None)
+    if status not in ("published", "retired"):
+        return False
+    company_id = getattr(row, "company_id", None)
+    policy_set_id = getattr(row, "policy_set_id", None)
+    version = getattr(row, "version", None)
+    row_id = getattr(row, "id", None)
+    row_hash = getattr(row, "content_hash", None)
+    document = getattr(row, "document", None)
+    if (
+        company_id is None
+        or not isinstance(policy_set_id, str)
+        or not policy_set_id
+        or not isinstance(version, str)
+        or not version
+        or row_id is None
+        or not isinstance(row_hash, str)
+        or not isinstance(document, Mapping)
+    ):
+        return False
+    try:
+        if content_hash(document) != row_hash:
+            return False
+        expected_body = _canonical_rollback_body(document)
+    except (TypeError, ValueError):
+        return False
+
+    audit_rows = list(
+        session.scalars(
+            select(AuditEvent)
+            .where(
+                AuditEvent.resource_type == "governance_policy_version",
+                AuditEvent.resource_id == f"{policy_set_id}@{version}",
+                AuditEvent.action == "governance.policy.rolled_back",
+            )
+            .order_by(AuditEvent.id.desc())
+        )
+    )
+    for evt in audit_rows:
+        details = evt.details
+        if not isinstance(details, Mapping):
+            continue
+        if details.get("company_id") != company_id:
+            continue
+        if details.get("policy_set_id") != policy_set_id:
+            continue
+        if details.get("version") != version:
+            continue
+        if details.get("content_hash") != row_hash:
+            continue
+        if details.get("policy_version_id") != row_id:
+            continue
+        target_version = details.get("target_version")
+        if not isinstance(target_version, str) or not target_version:
+            continue
+        target = get_version(
+            session, policy_set_id, target_version, company_id=company_id
+        )
+        if target is None or target.id >= row_id:
+            continue
+        if target.status not in ("published", "retired"):
+            continue
+        if not isinstance(target.document, Mapping):
+            continue
+        try:
+            if content_hash(target.document) != target.content_hash:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if details.get("target_policy_version_id") != target.id:
+            continue
+        if details.get("target_content_hash") != target.content_hash:
+            continue
+        try:
+            if _canonical_rollback_body(target.document) != expected_body:
+                continue
+            target_order = parse_policy_row(session, target).dual_gate_order
+        except (PolicyError, TypeError, ValueError):
+            continue
+        if target_order == explicit_order:
+            return True
+    return False
+
+
+def parse_policy_row(session: Session, row: Any) -> PolicyDocument:
+    """Parse a persisted policy row with centralized rollback-provenance verification.
+
+    Normal policies (no ``dual_gate_order`` override contradicting their semver
+    major) are parsed directly without extra queries.  Contradictory orders are
+    accepted ONLY when :func:`_is_verified_rollback_override` proves an
+    authorized rollback audit record binds the row to an earlier non-draft
+    target version carrying that gate order and canonical body.
+    """
+    document = getattr(row, "document", None)
+    if not isinstance(document, Mapping):
+        raise PolicyError("policy_version_invalid", context={"field": "document"})
+    explicit_order = document.get("dual_gate_order")
+    allow_override = False
+    if isinstance(explicit_order, str) and explicit_order in DUAL_GATE_ORDERS:
+        try:
+            native_order = resolve_dual_gate_order(
+                document.get("version"), explicit_order=None
+            )
+        except PolicyError:
+            native_order = None
+        if native_order is not None and explicit_order != native_order:
+            allow_override = _is_verified_rollback_override(
+                session, row, explicit_order=explicit_order
+            )
+    return parse_policy_document(
+        document, allow_order_override=allow_override
+    )
+
+
+def _publish_internal(
     session: Session,
     policy_version_id: int,
     *,
     principal: GovernancePrincipal,
     now: datetime | None = None,
+    allow_verified_rollback: bool = False,
 ) -> GovernancePolicyVersion:
-    """Publish a draft, retiring the currently published version of the set.
-
-    The audit actor is the resolved principal, never a caller-supplied
-    employee id.
-    """
     require_management_permission(principal)
     company_id = principal.company_id
     if company_id is None:
@@ -973,7 +1214,10 @@ def publish(
             "policy_version_invalid",
             context={"policy_set_id": row.policy_set_id, "version": row.version},
         )
-    parse_policy_document(row.document)
+    if allow_verified_rollback:
+        parse_policy_document(row.document, allow_order_override=True)
+    else:
+        parse_policy_row(session, row)
 
     session.execute(
         update(GovernancePolicyVersion)
@@ -998,6 +1242,27 @@ def publish(
         row=row,
     )
     return row
+
+
+def publish(
+    session: Session,
+    policy_version_id: int,
+    *,
+    principal: GovernancePrincipal,
+    now: datetime | None = None,
+) -> GovernancePolicyVersion:
+    """Publish a draft, retiring the currently published version of the set.
+
+    The audit actor is the resolved principal, never a caller-supplied
+    employee id.
+    """
+    return _publish_internal(
+        session,
+        policy_version_id=policy_version_id,
+        principal=principal,
+        now=now,
+        allow_verified_rollback=False,
+    )
 
 
 def get_version(
@@ -1175,29 +1440,45 @@ def rollback(
             context={"policy_set_id": policy_set_id, "version": version},
         )
 
+    if content_hash(target.document) != target.content_hash:
+        raise PolicyError(
+            "policy_version_invalid",
+            context={"policy_set_id": policy_set_id, "version": target_version},
+        )
     document = dict(target.document)
+    target_order = parse_policy_row(session, target).dual_gate_order
+    # Preserve the target policy's gate order even when rollback allocates
+    # a new semver under a higher major version (e.g. 2.0.0 -> 1.0.0 as 2.0.1).
+    document["dual_gate_order"] = target_order
     document["version"] = version
     if document.get("policy_set_id") != policy_set_id:
         raise PolicyError("policy_version_invalid", context={"field": "policy_set_id"})
 
-    draft = create_draft(
+    draft = _create_draft_internal(
         session,
         document=document,
         principal=principal,
         supersedes_id=(current.id if current is not None else target.id),
+        allow_order_override=True,
     )
-    published = publish(
+    published = _publish_internal(
         session,
         policy_version_id=draft.id,
         principal=principal,
         now=now,
+        allow_verified_rollback=True,
     )
     _audit(
         session,
         actor_id=actor_id,
         action="governance.policy.rolled_back",
         row=published,
-        extra={"target_version": target_version},
+        extra={
+            "target_version": target_version,
+            "policy_version_id": published.id,
+            "target_policy_version_id": target.id,
+            "target_content_hash": target.content_hash,
+        },
     )
     return published
 

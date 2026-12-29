@@ -146,6 +146,7 @@ _EVENT_TYPES: tuple[str, ...] = (
     "clarification.provided",
     "confirmation.recorded",
     "confirmation.rejected",
+    "confirmation.reissue_required",
     "approval.recorded",
     "approval.rejected",
     "worker.leased",
