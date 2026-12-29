@@ -98,7 +98,9 @@ from app.plans.service import (
     register_or_get_request,
     register_or_resolve_business_operation,
 )
-from app.tasks._service.submission import _make_plan_step_ref
+from app.tasks._service.execution_ops import _start_attempt_impl
+from app.tasks._service.submission import _make_plan_step_ref, _submit_task_impl
+from app.tasks._service.verification_ops import _recheck_execution_impl
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation
 from app.tasks.service import (
@@ -436,7 +438,7 @@ def _submit_plan_task(
     else:
         effective_auth_source = dict(auth_source)
 
-    task = submit_task(
+    task = _submit_task_impl(
         session,
         requester=requester,
         idempotency_key=f"idem_{uuid.uuid4().hex[:20]}",
@@ -1168,9 +1170,34 @@ def test_plan_op_lock_context_and_reverse_lock_refusal(
     assert fresh_op is not None and fresh_op.id == op.id
     assert fresh_link is not None and fresh_link.task_id == task.task_id
 
+    # Public entrypoints must not expose internal lock kwargs.
+    with pytest.raises(TypeError):
+        start_attempt(
+            session,
+            task_id=task.task_id,
+            actor=requester,
+            worker_id="w_rev",
+            fencing_token=1,
+            execution_ref="exec_rev_pub",
+            now=t0,
+            _plan_lock=plan_lock,  # type: ignore[call-arg]
+        )
+    with pytest.raises(TypeError):
+        recheck_execution(
+            session,
+            task_id=task.task_id,
+            actor=requester,
+            capability="expense.read@1.0.0",
+            call_id="call_rev_pub",
+            worker_id="w_rev",
+            fencing_token=1,
+            now=t0,
+            _plan_lock=plan_lock,  # type: ignore[call-arg]
+        )
+
     # Passing _plan_lock without _plan_op_lock must fail closed (forbid reverse bizop lock).
     with pytest.raises(TaskError) as exc_start_missing_op:
-        start_attempt(
+        _start_attempt_impl(
             session,
             task_id=task.task_id,
             actor=requester,
@@ -1184,7 +1211,7 @@ def test_plan_op_lock_context_and_reverse_lock_refusal(
     assert exc_start_missing_op.value.context.get("reason") == "plan_op_lock_missing"
 
     with pytest.raises(TaskError) as exc_recheck_missing_op:
-        recheck_execution(
+        _recheck_execution_impl(
             session,
             task_id=task.task_id,
             actor=requester,
@@ -1200,7 +1227,7 @@ def test_plan_op_lock_context_and_reverse_lock_refusal(
 
     # Passing _plan_op_lock without _plan_lock must also fail closed.
     with pytest.raises(TaskError) as exc_missing_plan:
-        start_attempt(
+        _start_attempt_impl(
             session,
             task_id=task.task_id,
             actor=requester,
@@ -2049,7 +2076,7 @@ def test_execute_hub_task_plan_lock_order_and_business_content_extraction(
     )
     envelope = plan_task_payload(plan, step)
     with scoped_connector_registry(registry):
-        task = submit_task(
+        task = _submit_task_impl(
             session,
             requester=requester,
             idempotency_key=f"idem_{uuid.uuid4().hex[:20]}",
@@ -2226,7 +2253,7 @@ def test_execute_hub_task_rejects_tampered_plan_envelope(session: Session) -> No
     )
     envelope = plan_task_payload(plan, step)
     with scoped_connector_registry(registry):
-        task = submit_task(
+        task = _submit_task_impl(
             session,
             requester=requester,
             idempotency_key=f"idem_{uuid.uuid4().hex[:20]}",

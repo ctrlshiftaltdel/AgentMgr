@@ -77,7 +77,7 @@ from app.plans.service import (
     register_or_resolve_business_operation,
 )
 from app.security.decisions.config import hub_decision_channel_type
-from app.tasks._service.submission import _make_plan_step_ref
+from app.tasks._service.submission import _make_plan_step_ref, _submit_task_impl
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskLease
 from app.tasks.service import (
@@ -1305,9 +1305,36 @@ def test_submission_preserves_legacy_plan_context_and_encapsulates_plan_step_ref
         assert legacy_task.payload["plan_context"] == {"note": "legacy"}
         assert session.scalar(select(PlanStepTask.id)) is None
 
+        # Public submit_task must not accept internal _plan_step_ref kwarg.
+        with pytest.raises(TypeError):
+            submit_task(
+                session,
+                requester=w["actor"].governance,
+                idempotency_key=f"idem_{uuid.uuid4().hex[:24]}",
+                goal=_goal(),
+                owner=w["actor"].governance,
+                executor=w["actor"].governance,
+                approver=w["approver"],
+                sla={"confirmation_channel": "web", "decision_auth_source": "hub"},
+                execution_mode="governed_resource_access",
+                dispatch_mode="background",
+                resource_scope=dict(w["step"].resource_scope),
+                requested_capabilities=(w["capability_ref"],),
+                policy_set_id=w["policy"].policy_set_id,
+                policy_version=w["policy"].version,
+                payload=envelope,
+                auth_source=w["actor"].auth_source.to_task_binding(),
+                request_record_id=w["request"].id,
+                business_operation_id=w["operation"].id,
+                business_content=w["business_content"],
+                call_role="primary_write",
+                now=w["now"],
+                _plan_step_ref=(w["plan"].id, w["step"].id),  # type: ignore[call-arg]
+            )
+
         # Direct raw tuple passed as _plan_step_ref is refused without creating Task/binding.
         with pytest.raises(TaskError) as direct_exc:
-            submit_task(
+            _submit_task_impl(
                 session,
                 requester=w["actor"].governance,
                 idempotency_key=f"idem_{uuid.uuid4().hex[:24]}",
@@ -1363,7 +1390,7 @@ def test_submission_preserves_legacy_plan_context_and_encapsulates_plan_step_ref
 
         # Even on the internal plan path, extra metadata (incl. EXCLUDED_FINGERPRINT_KEYS) is refused.
         with pytest.raises(TaskError) as extra_exc:
-            submit_task(
+            _submit_task_impl(
                 session,
                 idempotency_key=f"idem_{uuid.uuid4().hex[:24]}",
                 payload={**envelope, "plan_revision": 99},
@@ -1377,7 +1404,7 @@ def test_submission_preserves_legacy_plan_context_and_encapsulates_plan_step_ref
             "plan_context": {**envelope["plan_context"], "input_revision": 99},
         }
         with pytest.raises(TaskError) as tamper_exc:
-            submit_task(
+            _submit_task_impl(
                 session,
                 idempotency_key=f"idem_{uuid.uuid4().hex[:24]}",
                 payload=tampered,
@@ -1387,7 +1414,7 @@ def test_submission_preserves_legacy_plan_context_and_encapsulates_plan_step_ref
 
         # Plan path cannot downgrade to advisory or skip web/hub public decision SLA.
         with pytest.raises(TaskError) as mode_exc:
-            submit_task(
+            _submit_task_impl(
                 session,
                 idempotency_key=f"idem_{uuid.uuid4().hex[:24]}",
                 payload=envelope,
@@ -1396,7 +1423,7 @@ def test_submission_preserves_legacy_plan_context_and_encapsulates_plan_step_ref
         assert mode_exc.value.reason_code == "unsupported_execution_mode"
 
         with pytest.raises(TaskError) as sla_exc:
-            submit_task(
+            _submit_task_impl(
                 session,
                 idempotency_key=f"idem_{uuid.uuid4().hex[:24]}",
                 payload=envelope,

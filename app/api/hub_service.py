@@ -89,6 +89,8 @@ from app.tasks.auth_source import (
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskEvent, TaskLease
 from app.tasks.side_effects import SIDE_EFFECT_NONE
+from app.tasks._service.execution_ops import _start_attempt_impl
+from app.tasks._service.verification_ops import _recheck_execution_impl
 from app.tasks.service import (
     complete_task,
     confirm_stop,
@@ -1506,39 +1508,70 @@ def execute_hub_task(
         )
         lease_worker_id = claim.lease.worker_id
         lease_fencing_token = claim.lease.fencing_token
-        task = start_attempt(
-            session,
-            task_id=task.task_id,
-            actor=actor.governance,
-            worker_id=lease_worker_id,
-            fencing_token=lease_fencing_token,
-            execution_ref=execution_ref,
-            expected_revision=current_revision,
-            now=now,
-            _plan_lock=plan_lock,
-            _plan_op_lock=plan_op_lock,
-        )
-        current_revision = task.state_revision
-        with scoped_connector_registry(registry):
-            recheck_execution(
+        if plan_lock is not None:
+            task = _start_attempt_impl(
                 session,
                 task_id=task.task_id,
                 actor=actor.governance,
-                capability=capability_id,
-                call_id=call_id,
-                payload_hash_value=computed_payload_hash,
-                resource_scope=task.resource_scope,
-                tool_contract_id=cap_row.tool_contract_id,
-                tool_contract_version=cap_row.tool_contract_version,
-                tool_contract_hash=cap_row.tool_contract_hash,
-                channel="web" if task.confirmation_ref else None,
                 worker_id=lease_worker_id,
                 fencing_token=lease_fencing_token,
+                execution_ref=execution_ref,
                 expected_revision=current_revision,
                 now=now,
                 _plan_lock=plan_lock,
                 _plan_op_lock=plan_op_lock,
             )
+            current_revision = task.state_revision
+            with scoped_connector_registry(registry):
+                _recheck_execution_impl(
+                    session,
+                    task_id=task.task_id,
+                    actor=actor.governance,
+                    capability=capability_id,
+                    call_id=call_id,
+                    payload_hash_value=computed_payload_hash,
+                    resource_scope=task.resource_scope,
+                    tool_contract_id=cap_row.tool_contract_id,
+                    tool_contract_version=cap_row.tool_contract_version,
+                    tool_contract_hash=cap_row.tool_contract_hash,
+                    channel="web" if task.confirmation_ref else None,
+                    worker_id=lease_worker_id,
+                    fencing_token=lease_fencing_token,
+                    expected_revision=current_revision,
+                    now=now,
+                    _plan_lock=plan_lock,
+                    _plan_op_lock=plan_op_lock,
+                )
+        else:
+            task = start_attempt(
+                session,
+                task_id=task.task_id,
+                actor=actor.governance,
+                worker_id=lease_worker_id,
+                fencing_token=lease_fencing_token,
+                execution_ref=execution_ref,
+                expected_revision=current_revision,
+                now=now,
+            )
+            current_revision = task.state_revision
+            with scoped_connector_registry(registry):
+                recheck_execution(
+                    session,
+                    task_id=task.task_id,
+                    actor=actor.governance,
+                    capability=capability_id,
+                    call_id=call_id,
+                    payload_hash_value=computed_payload_hash,
+                    resource_scope=task.resource_scope,
+                    tool_contract_id=cap_row.tool_contract_id,
+                    tool_contract_version=cap_row.tool_contract_version,
+                    tool_contract_hash=cap_row.tool_contract_hash,
+                    channel="web" if task.confirmation_ref else None,
+                    worker_id=lease_worker_id,
+                    fencing_token=lease_fencing_token,
+                    expected_revision=current_revision,
+                    now=now,
+                )
         task = mark_running(
             session,
             task_id=task.task_id,

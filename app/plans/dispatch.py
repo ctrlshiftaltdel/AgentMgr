@@ -67,6 +67,7 @@ from app.plans.service import (
 from app.tasks import verification
 from app.tasks._service.submission import (
     _make_plan_step_ref,
+    _submit_task_impl,
     _validate_step_completion_condition,
 )
 from app.tasks.auth_source import (
@@ -79,7 +80,6 @@ from app.tasks.auth_source import (
 )
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskLease
-from app.tasks.service import submit_task
 from app.tasks.side_effects import (
     SIDE_EFFECT_NONE,
     SIDE_EFFECT_PRESENT,
@@ -1438,7 +1438,7 @@ def dispatch_step_task(
             )
 
         with scoped_connector_registry(effective_registry):
-            task = submit_task(
+            task = _submit_task_impl(
                 session,
                 requester=requester,
                 idempotency_key=task_idem_key,

@@ -422,6 +422,51 @@ def recheck_execution(
     fencing_token: int | None = None,
     expected_revision: int | None = None,
     now: datetime | None = None,
+) -> EnforcementResult:
+    """Re-check the live task, grant, RBAC and gates immediately before a call.
+
+    Terminal and ``unknown`` tasks refuse any active grant (S-09/F34).  A bound
+    confirmation is consumed at most once, in the same transaction as the
+    successful enforcement.
+    """
+    return _recheck_execution_impl(
+        session,
+        task_id=task_id,
+        actor=actor,
+        capability=capability,
+        call_id=call_id,
+        payload_hash_value=payload_hash_value,
+        resource_scope=resource_scope,
+        tool_contract_version=tool_contract_version,
+        tool_contract_id=tool_contract_id,
+        tool_contract_hash=tool_contract_hash,
+        channel=channel,
+        confirmation_id=confirmation_id,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        expected_revision=expected_revision,
+        now=now,
+    )
+
+
+def _recheck_execution_impl(
+    session: Session,
+    *,
+    task_id: str,
+    actor: GovernancePrincipal,
+    capability: str,
+    call_id: str,
+    payload_hash_value: str | None = None,
+    resource_scope: Mapping[str, Any] | None = None,
+    tool_contract_version: str | None = None,
+    tool_contract_id: str | None = None,
+    tool_contract_hash: str | None = None,
+    channel: str | None = None,
+    confirmation_id: str | None = None,
+    worker_id: str | None = None,
+    fencing_token: int | None = None,
+    expected_revision: int | None = None,
+    now: datetime | None = None,
     _plan_lock: Any = None,
     _plan_op_lock: Any = None,
 ) -> EnforcementResult:

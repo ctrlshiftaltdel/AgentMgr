@@ -182,6 +182,44 @@ def start_attempt(
     expected_revision: int | None = None,
     boundary: str | None = None,
     now: datetime | None = None,
+) -> Task:
+    """``queued -> dispatched`` (T23): the boundary accepted the submission.
+
+    This is the **only** place ``attempt`` increments.  A lease with a current
+    fencing token is mandatory, and the mode determines which execution handle
+    must be bound (``rtask_*`` for Managed, ``exec_*`` otherwise).
+
+    ``boundary`` is an optional pass-through into the task event payload and
+    audit details (e.g. ``b2_pep``); omitting it keeps the previous behaviour.
+    """
+    return _start_attempt_impl(
+        session,
+        task_id=task_id,
+        actor=actor,
+        worker_id=worker_id,
+        fencing_token=fencing_token,
+        runtime_ref=runtime_ref,
+        execution_ref=execution_ref,
+        idempotency_key=idempotency_key,
+        expected_revision=expected_revision,
+        boundary=boundary,
+        now=now,
+    )
+
+
+def _start_attempt_impl(
+    session: Session,
+    *,
+    task_id: str,
+    actor: GovernancePrincipal,
+    worker_id: str | None = None,
+    fencing_token: int | None = None,
+    runtime_ref: str | None = None,
+    execution_ref: str | None = None,
+    idempotency_key: str | None = None,
+    expected_revision: int | None = None,
+    boundary: str | None = None,
+    now: datetime | None = None,
     _plan_lock: Any = None,
     _plan_op_lock: Any = None,
 ) -> Task:
