@@ -1393,3 +1393,87 @@ def test_round2_legacy_governance_blocks_hub_domain_and_populate_existing_guards
     finally:
         stale_sess.close()
         writer_sess.close()
+
+
+def test_p3_2_strict_form_rejects_duplicate_and_extra_parameters(
+    engine: Engine, session: Session
+) -> None:
+    world = _seed_world(session)
+    clock = _FakeClock()
+    verifier = _PluggableTestVerifier({"code_req": "oidc-sub-req-a"}, clock=clock)
+    decision_service = HubDecisionService(
+        settings=_test_settings(), verifier=verifier, clock=clock
+    )
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    sec_cfg = load_entry_security_config(
+        "hub",
+        env={
+            "AJAIMGR_HUB_ALLOWED_HOSTS": "hub.example.test",
+            "AJAIMGR_HUB_ALLOWED_ORIGINS": HUB_ORIGIN,
+        },
+    )
+    app = create_hub_app(
+        session_factory=factory,
+        security_config=sec_cfg,
+        decision_service=decision_service,
+    )
+    task, conf = _submit_hub_task(
+        session, world, key="strict_form", now=datetime.fromtimestamp(clock(), tz=UTC)
+    )
+
+    with TestClient(app, base_url=HUB_BASE, follow_redirects=False) as client:
+        _login_human(
+            client,
+            task_id=task.task_id,
+            code="code_req",
+            confirmation_id=conf.confirmation_id,
+        )
+        page = client.get(
+            f"/decisions/tasks/{task.task_id}",
+            params={"confirmation_id": conf.confirmation_id},
+        )
+        assert page.status_code == 200
+        csrf = _extract_input(page.text, "csrf_token", form_action="/confirm")
+        rev = _extract_input(page.text, "expected_revision", form_action="/confirm")
+        phash = _extract_input(page.text, "payload_hash", form_action="/confirm")
+
+        extra = client.post(
+            f"/decisions/tasks/{task.task_id}/confirm",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": csrf,
+                "confirmation_id": conf.confirmation_id,
+                "expected_revision": rev,
+                "payload_hash": phash,
+                "unexpected": "1",
+            },
+        )
+        assert extra.status_code == 400
+        assert extra.headers.get("x-decision-reason") == "form_extra_parameter"
+
+        dup = client.post(
+            f"/decisions/tasks/{task.task_id}/confirm",
+            headers={
+                "Origin": HUB_ORIGIN,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            content=(
+                f"csrf_token={csrf}&confirmation_id={conf.confirmation_id}"
+                f"&expected_revision={rev}&payload_hash={phash}&payload_hash={phash}"
+            ),
+        )
+        assert dup.status_code == 400
+        assert dup.headers.get("x-decision-reason") == "form_duplicate_parameter"
+
+        query_on_post = client.post(
+            f"/decisions/tasks/{task.task_id}/confirm?inject=1",
+            headers={"Origin": HUB_ORIGIN},
+            data={
+                "csrf_token": csrf,
+                "confirmation_id": conf.confirmation_id,
+                "expected_revision": rev,
+                "payload_hash": phash,
+            },
+        )
+        assert query_on_post.status_code == 400
+        assert query_on_post.headers.get("x-decision-reason") == "form_parameters_invalid"

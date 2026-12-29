@@ -33,6 +33,7 @@ __all__ = [
     "hub_company_scope_denial",
     "hub_confirmation_binding_denial",
     "hub_confirmation_eligibility",
+    "hub_question_channel_binding_denial",
     "hub_task_access_denial",
     "parse_hub_channel_identity_ref",
     "resolve_hub_human_binding",
@@ -237,4 +238,24 @@ def hub_confirmation_binding_denial(
     ref = binding.get("channel_identity_ref")
     if parse_hub_channel_identity_ref(ref) is None or ref != expected_ref:
         return REASON_CONFIRMATION_IDENTITY_MISMATCH
+    return None
+
+
+def hub_question_channel_binding_denial(
+    channel_binding: object,
+    *,
+    expected_ref: str,
+) -> str | None:
+    """Verify an optional question channel binding matches this Hub human identity."""
+    if channel_binding is None:
+        return None
+    if not isinstance(channel_binding, dict):
+        return "clarification_channel_mismatch"
+    if set(channel_binding) != {"channel", "channel_identity_ref"}:
+        return "clarification_channel_mismatch"
+    if channel_binding.get("channel") != "web":
+        return "clarification_channel_mismatch"
+    ref = channel_binding.get("channel_identity_ref")
+    if parse_hub_channel_identity_ref(ref) is None or ref != expected_ref:
+        return "clarification_channel_mismatch"
     return None

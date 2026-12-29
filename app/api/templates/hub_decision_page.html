@@ -1,7 +1,7 @@
 {% extends "hub_decision_base.html" %}
 {% block content %}
 <div class="card">
-  <h1>{% if action == "confirm" %}任务确认（独立受信决策）{% else %}任务独立审批（独立受信决策）{% endif %}</h1>
+  <h1>{% if action == "confirm" %}任务确认（独立受信决策）{% elif action == "reissue" %}重签短时确认（自然过期）{% else %}任务独立审批（独立受信决策）{% endif %}</h1>
   <p class="muted">当前步骤：<strong>{{ step_label }}</strong></p>
   <p class="muted">已认证决策主体：<strong>{{ verified_label }}</strong>（<code>{{ verified_ref }}</code>）· 重认证窗口剩余约 {{ reauth_remaining_seconds }} 秒</p>
   {% if expired_warning %}<div class="err">{{ expired_warning }}</div>{% endif %}
@@ -43,12 +43,28 @@
 <div class="card">
   <h2>提交一次性决定</h2>
   {% if action == "confirm" %}
-  <form method="post" action="/decisions/tasks/{{ task_id }}/confirm">
+  <form method="post" action="/decisions/tasks/{{ task_id }}/confirm" style="margin-bottom:12px">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="confirmation_id" value="{{ confirmation_id }}">
     <input type="hidden" name="expected_revision" value="{{ state_revision }}">
     <input type="hidden" name="payload_hash" value="{{ payload_hash }}">
     <button class="btn" type="submit">确认由我本人发起并继续</button>
+  </form>
+  {% if reject_csrf_token %}
+  <form method="post" action="/decisions/tasks/{{ task_id }}/reject-confirm">
+    <input type="hidden" name="csrf_token" value="{{ reject_csrf_token }}">
+    <input type="hidden" name="confirmation_id" value="{{ confirmation_id }}">
+    <input type="hidden" name="expected_revision" value="{{ state_revision }}">
+    <input type="hidden" name="payload_hash" value="{{ payload_hash }}">
+    <button class="btn danger" type="submit">明确拒绝该确认并终止任务（T16）</button>
+  </form>
+  {% endif %}
+  {% elif action == "reissue" %}
+  <form method="post" action="/decisions/tasks/{{ task_id }}/reissue">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="expected_revision" value="{{ state_revision }}">
+    <input type="hidden" name="payload_hash" value="{{ payload_hash }}">
+    <button class="btn" type="submit">生成全新短时确认链接</button>
   </form>
   {% else %}
   <form method="post" action="/decisions/tasks/{{ task_id }}/approve">

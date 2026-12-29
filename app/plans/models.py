@@ -447,7 +447,7 @@ class ClarificationQuestion(Base):
     field_schema: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     allowed_fields: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
     channel_binding: Mapped[dict[str, Any] | None] = mapped_column(
-        JSONB, nullable=True
+        JSONB(none_as_null=True), nullable=True
     )
     status: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("'pending'")
@@ -465,7 +465,7 @@ class ClarificationQuestion(Base):
         DateTime(timezone=True), nullable=True
     )
     answer_summary: Mapped[dict[str, Any] | None] = mapped_column(
-        JSONB, nullable=True
+        JSONB(none_as_null=True), nullable=True
     )
     answer_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     result_input_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)

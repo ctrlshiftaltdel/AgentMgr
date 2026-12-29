@@ -11,6 +11,8 @@ __all__ = [
     "DECISION_LOGOUT_PATH",
     "DECISION_PREFIX",
     "hub_decision_auth_start_path",
+    "hub_decision_question_auth_start_path",
+    "hub_decision_question_path",
     "hub_decision_task_path",
 ]
 
@@ -21,6 +23,13 @@ DECISION_LOGOUT_PATH = "/decisions/logout"
 
 _TASK_ID_RE = re.compile(r"^task_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 _CONFIRMATION_ID_RE = re.compile(r"^conf_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
+_QUESTION_ID_RE = re.compile(r"^clarq_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
+
+
+def _validate_question_id(question_id: str) -> str:
+    if not isinstance(question_id, str) or not _QUESTION_ID_RE.fullmatch(question_id):
+        raise ValueError("invalid question_id")
+    return question_id
 
 
 def _validate_task_id(task_id: str) -> str:
@@ -65,6 +74,25 @@ def hub_decision_auth_start_path(
     params: dict[str, str] = {"task_id": tid}
     if cid is not None:
         params["confirmation_id"] = cid
+    if reauth:
+        params["reauth"] = "1"
+    return f"{DECISION_AUTH_START_PATH}?{urlencode(params)}"
+
+
+def hub_decision_question_path(question_id: str) -> str:
+    """Return a relative ``/decisions/questions/<question_id>`` path."""
+    qid = _validate_question_id(question_id)
+    return f"{DECISION_PREFIX}/questions/{qid}"
+
+
+def hub_decision_question_auth_start_path(
+    question_id: str,
+    *,
+    reauth: bool = False,
+) -> str:
+    """Return a relative ``/decisions/auth/start`` path bound to ``question_id``."""
+    qid = _validate_question_id(question_id)
+    params: dict[str, str] = {"question_id": qid}
     if reauth:
         params["reauth"] = "1"
     return f"{DECISION_AUTH_START_PATH}?{urlencode(params)}"
