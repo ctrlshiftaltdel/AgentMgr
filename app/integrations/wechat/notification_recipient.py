@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models.organization import Employee
+from app.identity.authorization import employee_has_business_approval_authority
 from app.identity.models import EmployeeChannelBinding
 from app.integrations.wechat.notification_content import (
     GATE_APPROVAL_REQUIRED,
@@ -79,8 +80,14 @@ def resolve_recipient(
     event_type: str,
     task_id: str,
     company_id: int,
+    channel_type: str = _WEIXIN_CHANNEL_TYPE,
 ) -> ResolvedRecipient:
-    """Resolve one gate event to a bound, active WeChat recipient."""
+    """Resolve one gate event to a bound, active recipient on ``channel_type``.
+
+    Defaults to ``"weixin"`` to preserve existing WeChat semantics; non-WeChat
+    callers pass their own ``channel_type`` so a WeChat binding is never handed
+    to another channel.
+    """
     task = session.scalar(select(Task).where(Task.task_id == task_id))
     if task is None:
         raise RecipientResolutionError(RECIPIENT_UNRESOLVED_CODE)
@@ -93,7 +100,34 @@ def resolve_recipient(
     if employee is None:
         raise RecipientResolutionError(RECIPIENT_UNRESOLVED_CODE)
 
-    if employee.status != "active" or employee.company_id != company_id:
+    if (
+        employee.status != "active"
+        or employee.company_id != company_id
+        or task.company_id != company_id
+    ):
+        raise RecipientResolutionError(
+            BINDING_UNAVAILABLE_CODE, employee_id=employee.id
+        )
+
+    if event_type == GATE_APPROVAL_REQUIRED:
+        capability = (
+            task.requested_capabilities[0]
+            if isinstance(task.requested_capabilities, list)
+            and task.requested_capabilities
+            and isinstance(task.requested_capabilities[0], str)
+            else None
+        )
+        if not employee_has_business_approval_authority(
+            session,
+            employee.id,
+            capability=capability,
+            company_id=company_id,
+        ):
+            raise RecipientResolutionError(
+                BINDING_UNAVAILABLE_CODE, employee_id=employee.id
+            )
+
+    if not isinstance(channel_type, str) or not channel_type.strip():
         raise RecipientResolutionError(
             BINDING_UNAVAILABLE_CODE, employee_id=employee.id
         )
@@ -102,7 +136,7 @@ def resolve_recipient(
         session.scalars(
             select(EmployeeChannelBinding).where(
                 EmployeeChannelBinding.employee_id == employee.id,
-                EmployeeChannelBinding.channel_type == _WEIXIN_CHANNEL_TYPE,
+                EmployeeChannelBinding.channel_type == channel_type,
                 EmployeeChannelBinding.status == "active",
                 EmployeeChannelBinding.verified_at.is_not(None),
             )
