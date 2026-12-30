@@ -22,11 +22,14 @@ Hard boundary:
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
+
+if TYPE_CHECKING:
+    from app.analyzer import Analyzer
 
 from app.api.errors import AuthError, ForbiddenError
 from app.api.hub_auth import (
@@ -70,6 +73,35 @@ class SubmitHubRequestBody(BaseModel):
     operation_key: str | None = Field(default=None, max_length=255)
     natural_id: str | None = Field(default=None, max_length=255)
     plan: dict[str, Any] | None = Field(default=None)
+
+    text: str | None = Field(default=None, min_length=1, max_length=2000)
+    fields: dict[str, Any] | None = Field(default=None)
+
+    @model_validator(mode="after")
+    def _text_is_exclusive_with_structured(self) -> "SubmitHubRequestBody":
+        structured_in_use: list[str] = []
+        if self.text is not None:
+            if self.payload:
+                structured_in_use.append("payload")
+            for key in (
+                "summary",
+                "hub_tool_name",
+                "tool_contract_id",
+                "tool_contract_version",
+                "operation_key",
+                "natural_id",
+                "plan",
+            ):
+                if getattr(self, key) is not None:
+                    structured_in_use.append(key)
+            if structured_in_use:
+                raise ValueError(
+                    "text is mutually exclusive with structured fields: "
+                    + ", ".join(structured_in_use)
+                )
+        elif self.fields is not None:
+            raise ValueError("fields requires text")
+        return self
 
 
 class ProvideHubRequestInputBody(BaseModel):
@@ -149,6 +181,7 @@ def build_hub_v1_router(
     *,
     session_factory: Callable[[], Session] = SessionLocal,
     registry: ConnectorRegistry | None = None,
+    analyzer: Analyzer | None = None,
 ) -> APIRouter:
     """Create the ``/api/v1`` router for the independent Hub."""
 
@@ -195,9 +228,10 @@ def build_hub_v1_router(
             result = submit_request(
                 session,
                 actor=actor,
-                body=body.model_dump(exclude_none=True),
+                body=_submit_body_dict(body),
                 source="hub_api",
                 registry=registry,
+                analyzer=analyzer,
             )
             session.commit()
             return result
@@ -341,3 +375,10 @@ def build_hub_v1_router(
             session.close()
 
     return router
+
+
+def _submit_body_dict(body: SubmitHubRequestBody) -> dict[str, Any]:
+    body_dict = body.model_dump(exclude_none=True)
+    if body_dict.get("text") is not None and not body_dict.get("payload"):
+        body_dict.pop("payload", None)
+    return body_dict

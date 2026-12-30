@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -43,6 +43,9 @@ from app.api.hub_v1 import build_hub_v1_router
 from app.db.session import SessionLocal
 from app.dispatch.registry import ConnectorRegistry
 from app.security.decisions.service import HubDecisionService
+
+if TYPE_CHECKING:
+    from app.analyzer import Analyzer
 
 __all__ = ["create_hub_app"]
 
@@ -125,6 +128,7 @@ def create_hub_app(
     security_config: EntrySecurityConfig | None = None,
     decision_service: HubDecisionService | None = None,
     registry: ConnectorRegistry | None = None,
+    analyzer: Analyzer | None = None,
 ) -> FastAPI:
     """Build and return the independent Hub ASGI application."""
 
@@ -132,6 +136,7 @@ def create_hub_app(
     mcp_server = build_hub_mcp_server(
         session_factory=session_factory,
         registry=registry,
+        analyzer=analyzer,
     )
     mcp_raw_app = mcp_server.streamable_http_app(
         streamable_http_path="/",
@@ -230,6 +235,7 @@ def create_hub_app(
         build_hub_v1_router(
             session_factory=session_factory,
             registry=registry,
+            analyzer=analyzer,
         )
     )
     app.include_router(

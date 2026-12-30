@@ -17,13 +17,16 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+if TYPE_CHECKING:
+    from app.analyzer import Analyzer
 
 from app.api.errors import ApiError
 from app.api.hub_auth import (
@@ -422,6 +425,7 @@ def build_hub_mcp_server(
     *,
     session_factory: Callable[[], Session] = SessionLocal,
     registry: ConnectorRegistry | None = None,
+    analyzer: Analyzer | None = None,
 ) -> MCPServer:
     """Build a fresh independent Hub ``MCPServer`` instance."""
 
@@ -498,6 +502,8 @@ def build_hub_mcp_server(
         operation_key: Annotated[str | None, Field(default=None, max_length=255)] = None,
         natural_id: Annotated[str | None, Field(default=None, max_length=255)] = None,
         plan: Annotated[dict[str, Any] | None, Field(default=None)] = None,
+        text: Annotated[str | None, Field(default=None, min_length=1, max_length=2000)] = None,
+        fields: Annotated[dict[str, Any] | None, Field(default=None)] = None,
     ) -> dict[str, Any]:
         """Submit a structured single-step action or a static-DAG plan proposal."""
         session = session_factory()
@@ -505,26 +511,53 @@ def build_hub_mcp_server(
             actor = get_hub_actor_from_mcp_context(ctx, session, required_scopes=())
             body: dict[str, Any] = {
                 "idempotency_key": idempotency_key,
-                "payload": payload,
             }
-            for key, value in (
-                ("hub_tool_name", hub_tool_name),
-                ("tool_contract_id", tool_contract_id),
-                ("tool_contract_version", tool_contract_version),
-                ("summary", summary),
-                ("operation_key", operation_key),
-                ("natural_id", natural_id),
-            ):
-                if value is not None:
-                    body[key] = value
-            if plan is not None:
-                body["plan"] = plan
+            if text is not None:
+                structured_in_use: list[str] = []
+                if payload:
+                    structured_in_use.append("payload")
+                for key, value in (
+                    ("summary", summary),
+                    ("hub_tool_name", hub_tool_name),
+                    ("tool_contract_id", tool_contract_id),
+                    ("tool_contract_version", tool_contract_version),
+                    ("operation_key", operation_key),
+                    ("natural_id", natural_id),
+                    ("plan", plan),
+                ):
+                    if value is not None:
+                        structured_in_use.append(key)
+                if structured_in_use:
+                    raise ToolError(
+                        "validation_error: text is mutually exclusive with "
+                        + ", ".join(structured_in_use)
+                    )
+                body["text"] = text
+                if fields is not None:
+                    body["fields"] = fields
+            elif fields is not None:
+                raise ToolError("validation_error: fields requires text")
+            else:
+                body["payload"] = payload
+                for key, value in (
+                    ("hub_tool_name", hub_tool_name),
+                    ("tool_contract_id", tool_contract_id),
+                    ("tool_contract_version", tool_contract_version),
+                    ("summary", summary),
+                    ("operation_key", operation_key),
+                    ("natural_id", natural_id),
+                ):
+                    if value is not None:
+                        body[key] = value
+                if plan is not None:
+                    body["plan"] = plan
             result = core_submit_request(
                 session,
                 actor=actor,
                 body=body,
                 source="hub_mcp",
                 registry=registry,
+                analyzer=analyzer,
             )
             session.commit()
             return result
