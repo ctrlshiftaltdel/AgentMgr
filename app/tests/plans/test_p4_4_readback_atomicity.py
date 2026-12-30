@@ -13,7 +13,7 @@ import json
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -41,9 +41,9 @@ from app.tasks.connectors.nextcloud_handoff import (
     execute_handoff_readback,
     execute_handoff_write,
 )
-from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskLease
+from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskEvent, TaskLease
 from app.tasks.errors import TaskError
-from app.tasks.service import confirm_task
+from app.tasks.service import confirm_task, record_attempt_result, request_cancel
 from app.tests.conftest import (
     alembic_config,
     reset_business_state,
@@ -52,6 +52,7 @@ from app.tests.conftest import (
 from app.tests.plans.p4_4_invoice_support import (
     INVOICE_ARCHIVE_DIR,
     answer_invoice_clarification,
+    cancel_invoice_request,
     get_invoice_request,
     open_ambiguity_question,
     setup_invoice_world,
@@ -439,6 +440,7 @@ def _prepare_bound_write(session: Session) -> dict[str, Any]:
     assert write_task.state == "queued"
     return {
         "world": world,
+        "ctx": ctx,
         "view": view,
         "handoff_id": handoff_id,
         "step_rows": step_rows,
@@ -557,6 +559,96 @@ def _assert_failed_readback_is_clean(
     assert _step_output(session, handoff.step_row_id) is None
     write_task = _task(session, bundle["write_task_id"])
     assert write_task.state == "succeeded"
+
+
+@dataclass(frozen=True)
+class _StaleReadback:
+    task_id: str
+    worker_id: str
+    fencing_token: int
+    lease_expires_at: datetime
+
+
+def _prepare_written_bundle(session: Session) -> tuple[dict[str, Any], _Verifier]:
+    bundle = _prepare_bound_write(session)
+    verifier = _Verifier()
+    write_result, _ = _execute_write(bundle, verifier=verifier)
+    assert write_result.kind == "terminal"
+    session.commit()
+    return bundle, verifier
+
+
+def _stale_cleanup_failure_readback(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    bundle: dict[str, Any],
+    verifier: _Verifier,
+) -> _StaleReadback:
+    real_lock = handoffs.lock_handoff
+    cleanup_error = RuntimeError("synthetic failed readback cleanup")
+
+    def _lock_fails_on_settle(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("phase") == "settle":
+            raise OperationalError(
+                "SELECT 1", {}, Exception("synthetic settle lock_timeout")
+            )
+        return real_lock(*args, **kwargs)
+
+    def _cleanup_fails(*args: Any, **kwargs: Any) -> Any:
+        raise cleanup_error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handoffs, "lock_handoff", _lock_fails_on_settle)
+        patch.setattr(
+            nextcloud_handoff,
+            "_record_failed_handoff_readback",
+            _cleanup_fails,
+        )
+        with pytest.raises(RuntimeError) as exc_info:
+            _execute_readback(
+                bundle,
+                verifier=verifier,
+                call_id=nc.new_call_id(),
+            )
+    assert exc_info.value is cleanup_error
+    assert isinstance(exc_info.value.__cause__, OperationalError)
+
+    session.rollback()
+    handoff = _handoff(session, bundle["handoff_id"])
+    task_id = handoff.readback_task_id
+    assert task_id is not None
+    stale = _task(session, task_id)
+    assert stale.state == "running"
+    assert stale.stop_confirmed is False
+    assert "readback_file" not in (stale.result or {})
+    assert _step_output(session, handoff.step_row_id) is None
+    assert _active_lease_count(session, task_id) == 1
+    assert (
+        session.scalar(
+            select(func.count(TaskAttempt.id)).where(
+                TaskAttempt.task_id == task_id,
+                TaskAttempt.ended_at.is_(None),
+            )
+        )
+        == 1
+    )
+    lease = session.scalar(
+        select(TaskLease)
+        .where(
+            TaskLease.task_id == task_id,
+            TaskLease.released_at.is_(None),
+        )
+        .order_by(TaskLease.id.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    assert lease is not None
+    return _StaleReadback(
+        task_id=task_id,
+        worker_id=str(lease.worker_id),
+        fencing_token=int(lease.fencing_token),
+        lease_expires_at=lease.lease_expires_at,
+    )
 
 
 @pytest.mark.parametrize(
@@ -1006,3 +1098,296 @@ def test_archive_readback_cleanup_failure_recovers_open_attempt_before_replace(
     output = _step_output(session, completed_handoff.step_row_id)
     assert output is not None
     assert output.values_json == {"file_id": retry_verifier.file_id}
+
+
+def test_cancelled_archive_readback_cleanup_failure_waits_for_expiry_and_fences(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cancel_requested must lose to unknown only after lease expiry, then reconcile."""
+    bundle, verifier = _prepare_written_bundle(session)
+    stale = _stale_cleanup_failure_readback(
+        session,
+        monkeypatch,
+        bundle,
+        verifier,
+    )
+
+    cancel_now = bundle["timestamp"] + timedelta(seconds=1)
+    request_cancel(
+        session,
+        task_id=stale.task_id,
+        actor=bundle["world"]["requester_p"],
+        now=cancel_now,
+    )
+    session.commit()
+    assert _task(session, stale.task_id).state == "cancel_requested"
+    assert _active_lease_count(session, stale.task_id) == 1
+
+    # A live lease must still reject replacement without mutating the stale task.
+    rejected_verifier = _Verifier(store=verifier.store.mirrored())
+    with pytest.raises(TaskError) as unexpired:
+        _execute_readback(
+            bundle,
+            verifier=rejected_verifier,
+            now=cancel_now + timedelta(seconds=1),
+        )
+    assert unexpired.value.reason_code == "task_idempotency_conflict"
+    session.rollback()
+    assert _task(session, stale.task_id).state == "cancel_requested"
+    assert _active_lease_count(session, stale.task_id) == 1
+    assert _handoff(session, bundle["handoff_id"]).readback_task_id == stale.task_id
+    assert _step_output(
+        session,
+        _handoff(session, bundle["handoff_id"]).step_row_id,
+    ) is None
+
+    recovery_now = stale.lease_expires_at + timedelta(seconds=1)
+    retry_verifier = _Verifier(store=verifier.store.mirrored())
+    retry_result, retry_calls = _execute_readback(
+        bundle,
+        verifier=retry_verifier,
+        now=recovery_now,
+    )
+    assert retry_calls == 1
+    assert retry_result.kind == "completed"
+    session.commit()
+
+    completed_handoff = _handoff(session, bundle["handoff_id"])
+    assert completed_handoff.status == "COMPLETED"
+    assert completed_handoff.readback_task_id != stale.task_id
+    recovered = _task(session, stale.task_id)
+    assert recovered.state == "failed"
+    assert recovered.stop_confirmed is True
+    assert (recovered.result or {}).get("archive_output") is True
+    assert (recovered.result or {}).get("reconcile_outcome") == "failed"
+    assert (recovered.result or {}).get("side_effect_conclusion") == "NONE"
+    assert "readback_file" not in (recovered.result or {})
+    assert _active_lease_count(session, stale.task_id) == 0
+    assert (
+        session.scalar(
+            select(func.count(TaskAttempt.id)).where(
+                TaskAttempt.task_id == stale.task_id,
+                TaskAttempt.ended_at.is_(None),
+            )
+        )
+        == 0
+    )
+
+    transitions = [
+        (event.event_type, event.from_state, event.to_state)
+        for event in session.scalars(
+            select(TaskEvent)
+            .where(TaskEvent.task_id == stale.task_id)
+            .order_by(TaskEvent.sequence.asc())
+        )
+    ]
+    assert transitions[-2:] == [
+        ("execution.lost", "cancel_requested", "unknown"),
+        ("reconcile.failed", "unknown", "failed"),
+    ]
+
+    leases = list(
+        session.scalars(
+            select(TaskLease)
+            .where(TaskLease.task_id == stale.task_id)
+            .order_by(TaskLease.id.asc())
+        )
+    )
+    assert leases[0].fencing_token == stale.fencing_token
+    assert leases[-1].fencing_token > stale.fencing_token
+    assert all(lease.released_at is not None for lease in leases)
+
+    # The old worker generation is fenced out after recovery.
+    with pytest.raises(TaskError) as stale_token:
+        record_attempt_result(
+            session,
+            task_id=stale.task_id,
+            actor=system_recovery_principal(bundle["world"]["org"].company.id),
+            outcome="lost",
+            worker_id=stale.worker_id,
+            fencing_token=stale.fencing_token,
+            now=recovery_now + timedelta(seconds=1),
+        )
+    assert stale_token.value.reason_code == "task_fencing_token_stale"
+    session.rollback()
+    assert _task(session, stale.task_id).state == "failed"
+    assert _task(session, completed_handoff.readback_task_id).state == "succeeded"
+    output = _step_output(session, completed_handoff.step_row_id)
+    assert output is not None
+    assert output.values_json == {"file_id": retry_verifier.file_id}
+
+
+@pytest.mark.parametrize("target_state", ["dispatched", "running", "unknown"])
+def test_archive_readback_recovery_closes_every_other_unreconciled_state(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    target_state: str,
+) -> None:
+    """Every unreconciled archive readback state can be fenced and replaced."""
+    bundle, verifier = _prepare_written_bundle(session)
+    if target_state == "dispatched":
+        class _CrashAfterDispatch(RuntimeError):
+            pass
+
+        # Exercise a worker stalled in the real dispatched state: claim and
+        # start-attempt are committed with authorization and binding, while
+        # the running transition never occurs before the transport crashes.
+        def _stall_before_running(
+            db: Session,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            del args
+            return db.scalar(
+                select(Task)
+                .where(Task.task_id == kwargs["task_id"])
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+
+        def _crash_before_readback(*args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            raise _CrashAfterDispatch("synthetic crash after dispatch")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(nc, "mark_running", _stall_before_running)
+            patch.setattr(verifier, "readback_transport", _crash_before_readback)
+            with pytest.raises(_CrashAfterDispatch):
+                _execute_readback(
+                    bundle,
+                    verifier=verifier,
+                    call_id=nc.new_call_id(),
+                )
+        session.rollback()
+        handoff = _handoff(session, bundle["handoff_id"])
+        task_id = handoff.readback_task_id
+        assert task_id is not None
+        stale_task = _task(session, task_id)
+        assert stale_task.state == "dispatched"
+        assert (stale_task.result or {}).get("archive_output") is True
+        lease = session.scalar(
+            select(TaskLease)
+            .where(
+                TaskLease.task_id == task_id,
+                TaskLease.released_at.is_(None),
+            )
+            .order_by(TaskLease.id.desc())
+            .limit(1)
+            .execution_options(populate_existing=True)
+        )
+        assert lease is not None
+        stale = _StaleReadback(
+            task_id=task_id,
+            worker_id=str(lease.worker_id),
+            fencing_token=int(lease.fencing_token),
+            lease_expires_at=lease.lease_expires_at,
+        )
+    else:
+        stale = _stale_cleanup_failure_readback(
+            session,
+            monkeypatch,
+            bundle,
+            verifier,
+        )
+        if target_state == "unknown":
+            record_attempt_result(
+                session,
+                task_id=stale.task_id,
+                actor=bundle["world"]["requester_p"],
+                outcome="lost",
+                evidence_refs=("evidence:worker_lease_expired_lost",),
+                worker_id=stale.worker_id,
+                fencing_token=stale.fencing_token,
+                now=bundle["timestamp"] + timedelta(seconds=1),
+            )
+            session.commit()
+    assert _task(session, stale.task_id).state == target_state
+
+    recovery_now = stale.lease_expires_at + timedelta(seconds=1)
+    retry_verifier = _Verifier(store=verifier.store.mirrored())
+    retry_result, retry_calls = _execute_readback(
+        bundle,
+        verifier=retry_verifier,
+        now=recovery_now,
+    )
+    assert retry_calls == 1
+    assert retry_result.kind == "completed"
+    session.commit()
+
+    completed_handoff = _handoff(session, bundle["handoff_id"])
+    assert completed_handoff.status == "COMPLETED"
+    assert completed_handoff.readback_task_id != stale.task_id
+    recovered = _task(session, stale.task_id)
+    assert recovered.state == "failed"
+    assert "readback_file" not in (recovered.result or {})
+    assert _active_lease_count(session, stale.task_id) == 0
+    assert (
+        session.scalar(
+            select(func.count(TaskAttempt.id)).where(
+                TaskAttempt.task_id == stale.task_id,
+                TaskAttempt.ended_at.is_(None),
+            )
+        )
+        == 0
+    )
+    transitions = [
+        (event.event_type, event.from_state, event.to_state)
+        for event in session.scalars(
+            select(TaskEvent)
+            .where(TaskEvent.task_id == stale.task_id)
+            .order_by(TaskEvent.sequence.asc())
+        )
+    ]
+    assert transitions[-1] == ("reconcile.failed", "unknown", "failed")
+    if target_state == "unknown":
+        assert ("execution.lost", "running", "unknown") in transitions
+    else:
+        assert ("execution.lost", target_state, "unknown") in transitions
+    output = _step_output(session, completed_handoff.step_row_id)
+    assert output is not None
+    assert output.values_json == {"file_id": retry_verifier.file_id}
+
+
+def test_whole_request_cancel_blocks_archive_readback_replacement(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whole-plan cancellation must keep the expired readback unrecoverable."""
+    bundle, verifier = _prepare_written_bundle(session)
+    stale = _stale_cleanup_failure_readback(
+        session,
+        monkeypatch,
+        bundle,
+        verifier,
+    )
+    cancel_now = bundle["timestamp"] + timedelta(seconds=1)
+    cancelled = cancel_invoice_request(
+        session,
+        bundle["world"],
+        bundle["ctx"],
+        now=cancel_now,
+    )
+    session.commit()
+    assert cancelled["cancelled"] is True
+    assert _task(session, stale.task_id).state == "running"
+    before_task_ids = set(session.scalars(select(Task.task_id)))
+
+    recovery_now = stale.lease_expires_at + timedelta(seconds=1)
+    retry_verifier = _Verifier(store=verifier.store.mirrored())
+    with pytest.raises(TaskError) as blocked:
+        _execute_readback(
+            bundle,
+            verifier=retry_verifier,
+            now=recovery_now,
+        )
+    assert blocked.value.reason_code == "task_terminal_state_immutable"
+    assert blocked.value.context.get("reason") == "request_cancelled"
+
+    session.rollback()
+    assert set(session.scalars(select(Task.task_id))) == before_task_ids
+    handoff = _handoff(session, bundle["handoff_id"])
+    assert handoff.status == "BOUND"
+    assert handoff.readback_task_id == stale.task_id
+    assert _task(session, stale.task_id).state == "running"
+    assert _step_output(session, handoff.step_row_id) is None

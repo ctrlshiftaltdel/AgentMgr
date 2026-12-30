@@ -163,6 +163,10 @@ _EVIDENCE_HANDOFF_CLOSED = "evidence:handoff_closed_before_exec"
 _EVIDENCE_ARCHIVE_READBACK_RECOVERY = "evidence:archive_readback_no_external_write"
 _EVIDENCE_ARCHIVE_READBACK_LOST = "evidence:archive_readback_lease_expired_lost"
 _ARCHIVE_READBACK_RESULT_KEY = "archive_output"
+_ARCHIVE_READBACK_LOST_STATES = frozenset(
+    {"dispatched", "running", "cancel_requested"}
+)
+_ARCHIVE_READBACK_RECOVERY_STATES = _ARCHIVE_READBACK_LOST_STATES | {"unknown"}
 
 _HANDOFF_ID_RE = re.compile(r"^hof_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 _SHA256_PREFIXED_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
@@ -3454,7 +3458,7 @@ def _recover_archive_readback_task(
                 "prior_readback_task_id": prior_task.task_id,
             },
         )
-    if prior_task.state not in {"dispatched", "running", "unknown"}:
+    if prior_task.state not in _ARCHIVE_READBACK_RECOVERY_STATES:
         raise TaskError(
             "task_idempotency_conflict",
             "prior archive readback task is not in a recoverable state",
@@ -3538,7 +3542,17 @@ def _recover_archive_readback_task(
             "prior archive readback task disappeared during recovery",
             context={"task_id": prior_task.task_id},
         )
-    if current.state in {"dispatched", "running"}:
+    if current.state not in _ARCHIVE_READBACK_RECOVERY_STATES:
+        raise TaskError(
+            "task_idempotency_conflict",
+            "prior archive readback task changed to an unrecoverable state",
+            context={
+                "handoff_id": handoff.handoff_id,
+                "prior_readback_task_id": prior_task.task_id,
+                "state": current.state,
+            },
+        )
+    if current.state in _ARCHIVE_READBACK_LOST_STATES:
         record_attempt_result(
             session,
             task_id=current.task_id,
