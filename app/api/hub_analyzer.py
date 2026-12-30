@@ -54,6 +54,7 @@ from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
 from app.api.hub_auth import HubActor
+from app.governance.policies import payload_hash
 from app.plans.models import HubRequest
 
 __all__ = ["submit_with_analyzer"]
@@ -104,6 +105,22 @@ _ANALYZER_ORIGIN = "hub.analyzer"
 
 def _text_digest(text: str) -> str:
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def _fields_digest(fields: Mapping[str, Any] | None) -> str | None:
+    """Canonical (RFC 8785 JCS) digest of analyzer fields.
+
+    Python equality collapses bool/int (True == 1), so replay decisions
+    must compare the project canonical hash, which serializes true and 1
+    differently.  Returns None when the value cannot be canonicalized;
+    callers treat that as a conflict (fail closed).
+    """
+    if fields is None:
+        return None
+    try:
+        return payload_hash(dict(fields))
+    except (TypeError, ValueError):
+        return None
 
 
 def _dedupe_lock_key(
@@ -256,11 +273,14 @@ def _replay_or_conflict(
     stored_fields = (
         dict(stored_payload) if isinstance(stored_payload, Mapping) else None
     )
+    stored_digest = _fields_digest(stored_fields)
+    incoming_digest = _fields_digest(fields)
     if (
         not isinstance(provenance, Mapping)
         or provenance.get("origin") != _ANALYZER_ORIGIN
         or provenance.get("text_sha256") != text_digest
-        or stored_fields != fields
+        or stored_digest is None
+        or stored_digest != incoming_digest
     ):
         raise ApiError(
             409,
@@ -385,14 +405,21 @@ def _project_capabilities(
         if not action_id or action_id in seen or contract is None:
             continue
         required_fields, allowed_fields = contract
-        seen.add(action_id)
-        capabilities.append(
-            Capability(
+        try:
+            capability = Capability(
                 action_id=action_id,
                 required_fields=required_fields,
                 allowed_fields=allowed_fields,
             )
-        )
+        except ValueError:
+            # A published declaration whose field contract violates the
+            # analyzer projection bounds (too many or unsafe field names)
+            # must degrade that single capability instead of failing the
+            # whole submit.  Skip it without marking the action seen or
+            # available; the RBAC/scope/company checks above are unchanged.
+            continue
+        seen.add(action_id)
+        capabilities.append(capability)
         action_ids.append(action_id)
     return capabilities, action_ids
 

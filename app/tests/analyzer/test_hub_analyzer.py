@@ -27,6 +27,7 @@ from app.api.errors import ApiError
 from app.api.hub_auth import HubActor, authenticate_hub_token
 from app.api.hub_service import submit_hub_request, submit_request
 from app.db.models.organization import Company, Department, Employee
+from app.dispatch.assembly import assemble_builtin_adapters
 from app.dispatch.catalog import (
     publish_capability,
     publish_service,
@@ -35,6 +36,8 @@ from app.dispatch.catalog import (
     verify_capability,
     verify_service,
 )
+from app.dispatch.contracts import InProcessAdapterSpec
+from app.dispatch.registry import ConnectorRegistry, scoped_connector_registry
 from app.expense.hub_adapter import (
     INTERNAL_REIMBURSEMENT_ADAPTER_ID,
     INTERNAL_REIMBURSEMENT_ADAPTER_VERSION,
@@ -731,3 +734,243 @@ def test_structured_body_with_analyzer_skips_model(
     assert result["replayed"] is False
     assert result["task_id"]
     assert az.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Abnormal published catalog entries must degrade to needs_input, never 500
+
+
+def _probe_adapter_spec() -> InProcessAdapterSpec:
+    return InProcessAdapterSpec(
+        adapter_id=f"internal.analyzer_probe_{uuid.uuid4().hex[:6]}",
+        version="1.0.0",
+        operations=frozenset({"probe.read"}),
+    )
+
+
+def _registry_with(spec: InProcessAdapterSpec) -> ConnectorRegistry:
+    registry = ConnectorRegistry()
+    assemble_builtin_adapters(registry)
+    registry.register(spec)
+    return registry
+
+
+def _seed_probe_org(session: Session) -> dict[str, Any]:
+    """A minimal company without the valid claim.read capability."""
+    co = Company(name="Analyzer Probe Co", status="active")
+    session.add(co)
+    session.flush()
+    dept = Department(company_id=co.id, name="Probe Ops")
+    session.add(dept)
+    session.flush()
+    admin = Employee(
+        company_id=co.id, department_id=dept.id, employee_no="PRB-ADM", status="active"
+    )
+    requester = Employee(
+        company_id=co.id, department_id=dept.id, employee_no="PRB-REQ", status="active"
+    )
+    session.add_all([admin, requester])
+    session.flush()
+    sysadmin_role = session.scalar(select(Role).where(Role.name == "sysadmin"))
+    emp_role = session.scalar(select(Role).where(Role.name == "employee"))
+    assert sysadmin_role is not None and emp_role is not None
+    session.add_all([
+        EmployeeRole(employee_id=admin.id, role_id=sysadmin_role.id),
+        EmployeeRole(employee_id=requester.id, role_id=emp_role.id),
+    ])
+    session.flush()
+    return {"co": co, "admin": admin, "requester": requester}
+
+
+def _seed_probe_capability(
+    session: Session,
+    org: dict[str, Any],
+    spec: InProcessAdapterSpec,
+    *,
+    tool_contract_id: str,
+    properties: dict[str, Any],
+) -> None:
+    """Publish one internal capability whose schema fields bypass the
+    deterministic internal-operation whitelist (probe.read is not listed in
+    the hub service whitelist), so the analyzer projection sees them raw."""
+    admin = org["admin"]
+    co = org["co"]
+    svc = register_service(
+        session,
+        {
+            "service_key": f"analyzer_probe_{uuid.uuid4().hex[:6]}",
+            "name": "Analyzer Probe Service",
+            "transport_protocol": "internal_in_process",
+            "driver_kind": "internal_in_process",
+            "internal_adapter_id": spec.adapter_id,
+            "internal_adapter_version": spec.version,
+            "auth_mode": "none",
+        },
+        actor_id=admin.id,
+    )
+    svc = verify_service(session, svc.id, actor_id=admin.id)
+    svc = publish_service(
+        session,
+        svc.id,
+        approver_employee_id=admin.id,
+        company_ids=[co.id],
+        expected_contract_hash=svc.contract_hash,
+    )
+    decl = capability_declaration(
+        internal_operation="probe.read",
+        risk={"level": "low", "side_effects": ["read_only"]},
+        confirmation_policy="none",
+        required_permissions=[],
+    )
+    decl.pop("request_template", None)
+    decl["input_schema"] = {
+        "type": "object",
+        "properties": properties,
+        "required": [],
+        "additionalProperties": False,
+    }
+    cap = register_capability(
+        session,
+        service_id=svc.id,
+        tool_contract_id=tool_contract_id,
+        tool_contract_version="1.0.0",
+        declaration=decl,
+        actor_id=admin.id,
+    )
+    cap = verify_capability(session, cap.id, actor_id=admin.id)
+    publish_capability(
+        session,
+        cap.id,
+        approver_employee_id=admin.id,
+        company_ids=[co.id],
+        expected_contract_hash=cap.tool_contract_hash,
+    )
+
+
+def test_overwide_catalog_fields_degrade_to_needs_input(
+    session: Session, world: dict[str, Any]
+) -> None:
+    """A published declaration with more field names than the analyzer
+    projection allows must be skipped (not crash the submit): with no other
+    capability the caller gets needs_input and the model is never called."""
+    spec = _probe_adapter_spec()
+    registry = _registry_with(spec)
+    org = _seed_probe_org(session)
+    with scoped_connector_registry(registry):
+        _seed_probe_capability(
+            session,
+            org,
+            spec,
+            tool_contract_id="analyzer.wide_probe",
+            properties={
+                f"probe_field_{index:02d}": {"type": "string"}
+                for index in range(33)
+            },
+        )
+        session.commit()
+        actor = _actor(session, org, org["requester"])
+        az = _ScriptedAnalyzer(RoutingProposal(action_id="analyzer.wide_probe"))
+        result = submit_request(
+            session,
+            actor=actor,
+            body=_text_body("k-wide"),
+            source="hub_api",
+            analyzer=az,
+        )
+        session.commit()
+    assert result["status"] == "needs_input"
+    assert result["reason_code"] == "no_available_capabilities"
+    assert result["available_actions"] == []
+    assert _request_count(session) == 0
+    assert az.calls == []
+
+
+def test_unsafe_catalog_field_names_skipped_without_breaking_valid(
+    session: Session, world: dict[str, Any]
+) -> None:
+    """An unsafe field name in a published declaration skips only that
+    capability; the valid capability stays visible and routable, and the
+    abnormal action id never appears in available_actions."""
+    spec = _probe_adapter_spec()
+    registry = _registry_with(spec)
+    with scoped_connector_registry(registry):
+        _seed_probe_capability(
+            session,
+            world,
+            spec,
+            tool_contract_id="analyzer.bad_probe",
+            properties={"claim id": {"type": "string"}, "ok_field": {"type": "string"}},
+        )
+        session.commit()
+        actor = _actor(session, world, world["requester"])
+        az = _ScriptedAnalyzer(RoutingProposal(action_id="analyzer.bad_probe"))
+        blocked = submit_request(
+            session,
+            actor=actor,
+            body=_text_body("k-badname"),
+            source="hub_api",
+            analyzer=az,
+        )
+        assert blocked["status"] == "needs_input"
+        assert blocked["reason_code"] == "unknown_or_ambiguous_action"
+        assert blocked["available_actions"] == ["analyzer.read_item"]
+        assert _request_count(session) == 0
+        good = _ScriptedAnalyzer(RoutingProposal(action_id="analyzer.read_item"))
+        ok = submit_request(
+            session,
+            actor=actor,
+            body=_text_body("k-goodname"),
+            source="hub_api",
+            analyzer=good,
+        )
+        session.commit()
+    assert ok["replayed"] is False
+    assert ok["task_id"]
+    assert [c.action_id for c in good.calls[0]["capabilities"]] == [
+        "analyzer.read_item"
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Replay comparison uses the project canonical hash (bool != numeric)
+
+
+def test_replay_distinguishes_bool_from_numeric_fields(
+    session: Session, world: dict[str, Any], engine: Any
+) -> None:
+    actor = _actor(session, world, world["requester"])
+    az = _analyzer()
+    body = _text_body("k-boolnum")
+    body["fields"] = {"claim_id": 1}
+    first = submit_request(
+        session, actor=actor, body=body, source="hub_api", analyzer=az
+    )
+    session.commit()
+    assert first["replayed"] is False
+
+    with Session(engine) as sess2:
+        actor2 = _actor(sess2, world, world["requester"])
+        same = _text_body("k-boolnum")
+        same["fields"] = {"claim_id": 1}
+        replayed = submit_request(
+            sess2, actor=actor2, body=same, source="hub_api", analyzer=az
+        )
+        sess2.commit()
+    assert replayed["replayed"] is True
+    assert replayed["request_id"] == first["request_id"]
+
+    # Python equality collapses True == 1; the canonical (RFC 8785) hash
+    # serializes true and 1 differently, so this must be a 409 conflict.
+    with Session(engine) as sess3:
+        actor3 = _actor(sess3, world, world["requester"])
+        boolean = _text_body("k-boolnum")
+        boolean["fields"] = {"claim_id": True}
+        with pytest.raises(ApiError) as excinfo:
+            submit_request(
+                sess3, actor=actor3, body=boolean, source="hub_api", analyzer=az
+            )
+        sess3.rollback()
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.code == "request_idempotency_conflict"
+    # All three attempts resolved from the stored row; the model ran once.
+    assert len(az.calls) == 1
