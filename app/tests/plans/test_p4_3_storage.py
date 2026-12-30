@@ -244,7 +244,7 @@ def _attach_task_and_call(
         record_completeness="complete",
         payload_hash=ph,
         state=state,
-        attempt=1 if state == "succeeded" else 0,
+        attempt=1 if state in {"running", "succeeded", "failed", "timed_out"} else 0,
         created_at=ts,
         completed_at=ts if state == "succeeded" else None,
     )
