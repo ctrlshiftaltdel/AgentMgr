@@ -41,7 +41,7 @@ from app.governance.nextcloud_policy import (
     publish_initial_policy,
 )
 from app.governance.policies import payload_hash
-from app.governance.principal import resolve_employee_principal
+from app.governance.principal import resolve_employee_principal, system_recovery_principal
 from app.identity.models import EmployeeChannelBinding
 from app.plans.handoffs import (
     _B2_BOUNDARY,
@@ -86,7 +86,7 @@ from app.tasks.connectors.nextcloud import (
     build_write_call_plan,
 )
 from app.tasks.errors import TaskError
-from app.tasks.models import Task, TaskConfirmation, TaskLease
+from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskLease
 from app.tasks.service import (
     complete_task,
     confirm_task,
@@ -1740,3 +1740,343 @@ def test_concurrent_bind_write_different_task_rejects_mismatch_single_binding(
     finally:
         reset_business_state(engine)
         seed_permission_catalog_if_schema_present(engine)
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 1 adversarial review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_bind_write_rejects_pre_existing_write_task_and_test_double_evidence(
+    session: Session,
+) -> None:
+    w = _setup_world(session, with_readback=False)
+    actor = w["actor"]
+    t_hof = _T0 + timedelta(seconds=10)
+    handoff = create_handoff(
+        session,
+        actor=actor,
+        plan_id=w["plan"].plan_id,
+        revision=w["plan"].revision,
+        step_id=w["write_step"].step_id,
+        preview_step_id=w["preview_step"].step_id,
+        object_version="v1",
+        now=t_hof,
+    )
+
+    # Pre-existing standalone write task created before handoff/preview.
+    w_args = {**B2_ARGS, "confirm": True, "plan_state": PLAN_STATE}
+    early_task, _ = _submit_b2_write_task(
+        session, actor=actor, arguments=w_args, now=_T0
+    )
+
+    handoff, p_task, _p_call = _complete_preview_phase(
+        session, w, handoff, plan_state=PLAN_STATE, now=t_hof + timedelta(seconds=5)
+    )
+
+    # Pre-existing write task must be rejected by bind_write.
+    with pytest.raises(TaskError) as exc_early:
+        bind_write(
+            session, actor=actor, handoff=handoff, task=early_task, now=t_hof + timedelta(seconds=10)
+        )
+    assert exc_early.value.reason_code == "task_guard_rejected"
+
+    # Verify evidence:test_double: prefix is rejected in _verify_succeeded_b2_call.
+    p_attempt = session.scalar(
+        select(TaskAttempt).where(TaskAttempt.task_id == p_task.task_id)
+    )
+    assert p_attempt is not None
+    p_attempt.evidence_refs = ["evidence:test_double:fake"]
+    p_task.result = {
+        **dict(p_task.result or {}),
+        "verification": {
+            **dict((p_task.result or {}).get("verification") or {}),
+            "evidence_refs": ["evidence:test_double:fake"],
+        },
+    }
+    session.flush()
+    with pytest.raises(TaskError) as exc_td:
+        finish_preview(
+            session,
+            actor=actor,
+            handoff=handoff,
+            task=p_task,
+            plan_state=PLAN_STATE,
+            now=t_hof + timedelta(seconds=6),
+        )
+    assert exc_td.value.reason_code == "evidence_missing"
+
+
+def test_readback_retry_after_transient_failure_completes_handoff(
+    session: Session,
+) -> None:
+    w = _setup_world(session, with_readback=True)
+    actor = w["actor"]
+    handoff = create_handoff(
+        session,
+        actor=actor,
+        plan_id=w["plan"].plan_id,
+        revision=w["plan"].revision,
+        step_id=w["write_step"].step_id,
+        preview_step_id=w["preview_step"].step_id,
+        readback_step_id=w["readback_step"].step_id,
+        object_version="v1",
+        now=_T0,
+    )
+    handoff, _p_task, _p_call = _complete_preview_phase(
+        session, w, handoff, plan_state=PLAN_STATE, now=_T0
+    )
+    w_args = {**B2_ARGS, "confirm": True, "plan_state": PLAN_STATE}
+    w_task, w_plan = _submit_b2_write_task(
+        session, actor=actor, arguments=w_args, now=_T0 + timedelta(seconds=5)
+    )
+    handoff = bind_write(
+        session, actor=actor, handoff=handoff, task=w_task, now=_T0 + timedelta(seconds=5)
+    )
+    w_task = _confirm_write_task(
+        session, actor=actor, task=w_task, now=_T0 + timedelta(seconds=10)
+    )
+    w_call = _call_id()
+    handoff = authorize_call(
+        session,
+        actor=actor,
+        handoff=handoff,
+        phase="write",
+        task=w_task,
+        call_id=w_call,
+        tool_name=TOOL_NAME,
+        arguments=w_args,
+        now=_T0 + timedelta(seconds=10),
+    )
+    w_task = _execute_and_complete(
+        session,
+        actor=actor,
+        plan=w["plan"],
+        step=w["write_step"],
+        task=w_task,
+        call_id=w_call,
+        capability=WRITE_CAP,
+        evidence_ref=w_plan.evidence_ref,
+        result_ref=w_plan.result_ref,
+        criterion_id=B2_WRITE_CRITERION_ID,
+        channel="web",
+        now=_T0 + timedelta(seconds=10),
+    )
+    handoff = settle_call(
+        session,
+        actor=actor,
+        handoff=handoff,
+        phase="write",
+        task=w_task,
+        call_id=w_call,
+        now=_T0 + timedelta(seconds=15),
+    )
+    assert handoff.status == "BOUND"
+
+    # First readback attempt fails transiently (failed + lease released).
+    t_rb1 = _T0 + timedelta(seconds=20)
+    rb1_call = _call_id()
+    rb1_task = _submit_b2_read_task(
+        session,
+        actor=actor,
+        capability=READBACK_CAP,
+        tool_name=READBACK_TOOL,
+        arguments=RB_ARGS,
+        call_id=rb1_call,
+        now=t_rb1,
+    )
+    handoff = attach_read(
+        session, actor=actor, handoff=handoff, phase="readback", task=rb1_task, call_id=rb1_call, now=t_rb1
+    )
+    handoff = authorize_call(
+        session,
+        actor=actor,
+        handoff=handoff,
+        phase="readback",
+        task=rb1_task,
+        call_id=rb1_call,
+        tool_name=READBACK_TOOL,
+        arguments=RB_ARGS,
+        now=t_rb1,
+    )
+    rb1_worker = "b2pep-" + uuid.uuid4().hex[:12]
+    rb1_claim = worker.claim_specific_task(
+        session, task_id=rb1_task.task_id, worker_id=rb1_worker, execution_mode=B2_EXECUTION_MODE, now=t_rb1
+    )
+    rb1_ft = int(rb1_claim.lease.fencing_token)
+    rb1_task = start_attempt(
+        session,
+        task_id=rb1_task.task_id,
+        actor=actor,
+        worker_id=rb1_worker,
+        fencing_token=rb1_ft,
+        execution_ref="exec_" + rb1_call[len("call_") :],
+        expected_revision=rb1_task.state_revision,
+        boundary=B2_BOUNDARY,
+        now=t_rb1,
+    )
+    rb1_task = mark_running(
+        session,
+        task_id=rb1_task.task_id,
+        actor=actor,
+        worker_id=rb1_worker,
+        fencing_token=rb1_ft,
+        evidence_ref=f"evidence:nextcloud:start:{rb1_call}",
+        expected_revision=rb1_task.state_revision,
+        boundary=B2_BOUNDARY,
+        now=t_rb1,
+    )
+    recheck_execution(
+        session,
+        task_id=rb1_task.task_id,
+        actor=actor,
+        capability=READBACK_CAP,
+        call_id=rb1_call,
+        payload_hash_value=rb1_task.payload_hash,
+        worker_id=rb1_worker,
+        fencing_token=rb1_ft,
+        expected_revision=rb1_task.state_revision,
+        now=t_rb1,
+    )
+
+    # While rb1 is still running, attaching a second readback must be rejected.
+    t_rb2 = _T0 + timedelta(seconds=30)
+    rb2_call = _call_id()
+    rb2_task = _submit_b2_read_task(
+        session,
+        actor=actor,
+        capability=READBACK_CAP,
+        tool_name=READBACK_TOOL,
+        arguments=RB_ARGS,
+        call_id=rb2_call,
+        now=t_rb2,
+    )
+    with pytest.raises(TaskError) as exc_active:
+        attach_read(
+            session, actor=actor, handoff=handoff, phase="readback", task=rb2_task, call_id=rb2_call, now=t_rb2
+        )
+    assert exc_active.value.reason_code == "task_idempotency_conflict"
+
+    # Record rb1 failure and release lease -> rb2 retry now attaches, supersedes rb1 binding, and completes.
+    rb1_task = record_attempt_result(
+        session,
+        task_id=rb1_task.task_id,
+        actor=actor,
+        outcome="failed",
+        worker_id=rb1_worker,
+        fencing_token=rb1_ft,
+        evidence_refs=(f"evidence:nextcloud:stop:{rb1_call}",),
+        stop_confirmed=True,
+        error_code="upstream_connection_error",
+        reason="upstream_connection_error",
+        expected_revision=rb1_task.state_revision,
+        boundary=B2_BOUNDARY,
+        now=t_rb1 + timedelta(seconds=5),
+    )
+    worker.release_lease(
+        session,
+        task_id=rb1_task.task_id,
+        worker_id=rb1_worker,
+        fencing_token=rb1_ft,
+        expected_revision=rb1_task.state_revision,
+        now=t_rb1 + timedelta(seconds=5),
+    )
+
+    handoff = attach_read(
+        session, actor=actor, handoff=handoff, phase="readback", task=rb2_task, call_id=rb2_call, now=t_rb2
+    )
+    assert handoff.readback_task_id == rb2_task.task_id
+    assert handoff.readback_call_id == rb2_call
+    handoff = authorize_call(
+        session,
+        actor=actor,
+        handoff=handoff,
+        phase="readback",
+        task=rb2_task,
+        call_id=rb2_call,
+        tool_name=READBACK_TOOL,
+        arguments=RB_ARGS,
+        now=t_rb2,
+    )
+    rb2_task = _execute_and_complete(
+        session,
+        actor=actor,
+        plan=w["plan"],
+        step=w["readback_step"],
+        task=rb2_task,
+        call_id=rb2_call,
+        capability=READBACK_CAP,
+        evidence_ref=f"evidence:nextcloud:{rb2_call}",
+        result_ref="result_" + rb2_call[len("call_") :],
+        criterion_id=B2_CRITERION_ID,
+        now=t_rb2,
+    )
+    handoff = settle_call(
+        session, actor=actor, handoff=handoff, phase="readback", task=rb2_task, call_id=rb2_call, now=t_rb2
+    )
+    assert handoff.status == "COMPLETED"
+
+
+def test_close_handoff_system_recovery_expiry_and_timed_out_guard(
+    session: Session,
+) -> None:
+    w = _setup_world(session, with_readback=False)
+    actor = w["actor"]
+    recovery = system_recovery_principal(w["org"].company.id)
+
+    handoff = create_handoff(
+        session,
+        actor=actor,
+        plan_id=w["plan"].plan_id,
+        revision=w["plan"].revision,
+        step_id=w["write_step"].step_id,
+        preview_step_id=w["preview_step"].step_id,
+        object_version="v1",
+        ttl_seconds=60,
+        now=_T0,
+    )
+    handoff, _p_task, _p_call = _complete_preview_phase(
+        session, w, handoff, plan_state=PLAN_STATE, now=_T0
+    )
+    w_args = {**B2_ARGS, "confirm": True, "plan_state": PLAN_STATE}
+    w_task, _ = _submit_b2_write_task(
+        session, actor=actor, arguments=w_args, now=_T0 + timedelta(seconds=5)
+    )
+    handoff = bind_write(
+        session, actor=actor, handoff=handoff, task=w_task, now=_T0 + timedelta(seconds=5)
+    )
+
+    # system_recovery cannot cancel (expired=False) or expire before preview_expires_at.
+    with pytest.raises(TaskError) as exc_cancel:
+        close_handoff(
+            session,
+            actor=recovery,
+            handoff_id=handoff.handoff_id,
+            expired=False,
+            now=_T0 + timedelta(minutes=10),
+        )
+    assert exc_cancel.value.reason_code == "task_unauthorized_actor"
+
+    with pytest.raises(TaskError) as exc_early:
+        close_handoff(
+            session,
+            actor=recovery,
+            handoff_id=handoff.handoff_id,
+            expired=True,
+            now=_T0 + timedelta(seconds=30),
+        )
+    assert exc_early.value.reason_code == "task_unauthorized_actor"
+
+    # Once genuinely past preview_expires_at, system_recovery cleanly expires unexecuted BOUND handoff.
+    closed = close_handoff(
+        session,
+        actor=recovery,
+        handoff_id=handoff.handoff_id,
+        expired=True,
+        now=_T0 + timedelta(minutes=10),
+    )
+    assert closed.status == "EXPIRED"
+    session.refresh(w_task)
+    assert w_task.state == "cancelled"
+    op = session.get(BusinessOperation, w["op"].id)
+    assert op is not None and op.status == "failed_no_side_effects"

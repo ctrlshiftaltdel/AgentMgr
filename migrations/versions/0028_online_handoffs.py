@@ -328,6 +328,8 @@ DECLARE
     task_row record;
     binding_row record;
     write_state text;
+    prior_readback_state text;
+    preview_completed_at timestamptz;
 BEGIN
     IF OLD.status IN ('COMPLETED', 'EXPIRED', 'CANCELLED') THEN
         RAISE EXCEPTION
@@ -377,8 +379,6 @@ BEGIN
             'payload_hash',
             'bound_at',
             'write_call_id',
-            'readback_task_id',
-            'readback_call_id',
             'completed_at',
             'closed_at',
             'close_reason'
@@ -395,6 +395,43 @@ BEGIN
                 USING ERRCODE = 'restrict_violation';
         END IF;
     END LOOP;
+
+    IF OLD.readback_task_id IS NOT NULL
+       AND (NEW.readback_task_id IS DISTINCT FROM OLD.readback_task_id
+            OR NEW.readback_call_id IS DISTINCT FROM OLD.readback_call_id) THEN
+        IF OLD.status IS DISTINCT FROM 'BOUND'
+           OR NEW.status IS DISTINCT FROM 'BOUND'
+           OR NEW.readback_task_id IS NULL
+           OR NEW.readback_call_id IS NULL
+           OR NEW.readback_task_id IS NOT DISTINCT FROM OLD.readback_task_id
+           OR NEW.readback_call_id IS NOT DISTINCT FROM OLD.readback_call_id THEN
+            RAISE EXCEPTION
+                'online_handoffs readback binding can only be replaced by a new task and call_id while BOUND'
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+        SELECT t.state
+        INTO prior_readback_state
+        FROM public.tasks AS t
+        WHERE t.task_id = OLD.readback_task_id;
+        IF NOT FOUND
+           OR prior_readback_state NOT IN ('failed', 'timed_out', 'cancelled')
+           OR EXISTS (
+               SELECT 1
+               FROM public.task_leases AS l
+               WHERE l.task_id = OLD.readback_task_id
+                 AND l.released_at IS NULL
+           )
+           OR EXISTS (
+               SELECT 1
+               FROM public.task_attempts AS a
+               WHERE a.task_id = OLD.readback_task_id
+                 AND a.ended_at IS NULL
+           ) THEN
+            RAISE EXCEPTION
+                'online_handoffs readback retry requires prior readback task to be terminally failed, timed_out, or cancelled with no active lease or open attempt'
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+    END IF;
 
     IF NEW.status IS DISTINCT FROM OLD.status THEN
         IF NOT (
@@ -529,6 +566,7 @@ BEGIN
             t.payload_hash,
             t.state,
             t.attempt,
+            t.created_at,
             t.completed_at
         INTO task_row
         FROM public.tasks AS t
@@ -544,6 +582,20 @@ BEGIN
             RAISE EXCEPTION
                 'online_handoffs write task provenance or payload_hash mismatch'
                 USING ERRCODE = 'restrict_violation';
+        END IF;
+
+        IF OLD.task_id IS NULL THEN
+            SELECT pt.completed_at
+            INTO preview_completed_at
+            FROM public.tasks AS pt
+            WHERE pt.task_id = NEW.preview_task_id;
+            IF task_row.created_at < NEW.created_at
+               OR (preview_completed_at IS NOT NULL
+                   AND task_row.created_at < preview_completed_at) THEN
+                RAISE EXCEPTION
+                    'online_handoffs write task cannot predate handoff creation or preview completion'
+                    USING ERRCODE = 'restrict_violation';
+            END IF;
         END IF;
 
         SELECT
@@ -587,7 +639,8 @@ BEGIN
     END IF;
 
     IF NEW.readback_task_id IS NOT NULL
-       AND (OLD.readback_task_id IS NULL OR NEW.status = 'COMPLETED') THEN
+       AND (OLD.readback_task_id IS DISTINCT FROM NEW.readback_task_id
+            OR NEW.status = 'COMPLETED') THEN
         SELECT
             t.company_id,
             t.requester_principal_id,
@@ -668,7 +721,9 @@ BEGIN
                 'cancel_requested',
                 'succeeded',
                 'partial_success',
-                'unknown'
+                'unknown',
+                'timed_out',
+                'needs_human'
             ) THEN
                 RAISE EXCEPTION
                     'online_handoffs cannot close as % while write task state is %',

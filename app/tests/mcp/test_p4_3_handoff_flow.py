@@ -1191,3 +1191,133 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
 
     _assert_header_not_forwarded(fake)
     await adapter.aclose()
+
+
+class TransientReadbackUpstream(PreviewPlanUpstream):
+    """Fail the first ``files_list`` readback call, then succeed on retry."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.readback_calls = 0
+        super().__init__(**kwargs)
+
+    def _tools_call(self, request, response_headers):
+        params = request.get("params") or {}
+        if params.get("name") == "files_list":
+            self.readback_calls += 1
+            if self.readback_calls == 1:
+                result = {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "synthetic transient readback error"}],
+                }
+                return self._result_response(request.get("id"), result, response_headers)
+        return super()._tools_call(request, response_headers)
+
+
+@pytest.mark.anyio
+async def test_handoff_readback_transient_failure_can_retry_and_complete(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = TransientReadbackUpstream(preview_plan_state=None)
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    biz_args = {"path": "/synthetic-readback-retry"}
+    readback_args = {"path": "/synthetic-readback-retry"}
+    bundle = _create_plan_and_handoff(
+        engine,
+        write_world,
+        tool_name="files_mkdir",
+        write_contract_id="nextcloud.files.create",
+        business_args=biz_args,
+        readback_args=readback_args,
+    )
+
+    async with open_b2_session(app, headers=_handoff_headers(bundle.handoff_id)) as session:
+        prev = await session.call_tool("files_mkdir", biz_args)
+        assert prev.is_error is False, _tool_text(prev)
+        hof = _handoff_row(engine, bundle.handoff_id)
+        write_args = {**biz_args, "confirm": True}
+        gate = _tool_json(await session.call_tool("files_mkdir", write_args))
+        _confirm_on_trusted_page(
+            engine,
+            hof.task_id,
+            gate["confirmation_id"],
+            employee_id=write_world.employee_id,
+        )
+        write_res = await session.call_tool("files_mkdir", write_args)
+        assert write_res.is_error is False, _tool_text(write_res)
+        assert _handoff_row(engine, bundle.handoff_id).status == "BOUND"
+
+        # First readback fails transiently; handoff stays BOUND.
+        rb1 = await session.call_tool("files_list", readback_args)
+        assert rb1.is_error is True
+        hof_mid = _handoff_row(engine, bundle.handoff_id)
+        assert hof_mid.status == "BOUND"
+        first_rb_task_id = hof_mid.readback_task_id
+        first_rb_call_id = hof_mid.readback_call_id
+        assert first_rb_task_id is not None and first_rb_call_id is not None
+
+        # Second readback retries cleanly and transitions BOUND -> COMPLETED.
+        rb2 = await session.call_tool("files_list", readback_args)
+        assert rb2.is_error is False, _tool_text(rb2)
+
+    hof_done = _handoff_row(engine, bundle.handoff_id)
+    assert hof_done.status == "COMPLETED"
+    assert hof_done.readback_task_id != first_rb_task_id
+    assert hof_done.readback_call_id != first_rb_call_id
+    assert hof_done.completed_at is not None
+    _assert_header_not_forwarded(fake)
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_handoff_write_settle_failure_still_commits_outcome_and_releases_lease(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = PreviewPlanUpstream(preview_plan_state=None)
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    biz_args = {"path": "/synthetic-settle-error-isolation"}
+    write_args = {**biz_args, "confirm": True}
+    bundle = _create_plan_and_handoff(
+        engine,
+        write_world,
+        tool_name="files_mkdir",
+        write_contract_id="nextcloud.files.create",
+        business_args=biz_args,
+        readback_args=None,
+    )
+
+    async with open_b2_session(app, headers=_handoff_headers(bundle.handoff_id)) as session:
+        prev = await session.call_tool("files_mkdir", biz_args)
+        assert prev.is_error is False, _tool_text(prev)
+        hof = _handoff_row(engine, bundle.handoff_id)
+        gate = _tool_json(await session.call_tool("files_mkdir", write_args))
+        _confirm_on_trusted_page(
+            engine,
+            hof.task_id,
+            gate["confirmation_id"],
+            employee_id=write_world.employee_id,
+        )
+
+        # Inject a settlement-layer TaskError after upstream write succeeds.
+        def _boom(*args: Any, **kwargs: Any) -> Any:
+            raise TaskError("task_guard_rejected", "synthetic settle failure")
+
+        monkeypatch.setattr(handoffs, "settle_call", _boom)
+        res = await session.call_tool("files_mkdir", write_args)
+        assert res.is_error is True
+
+    # Even though settle_call failed, the upstream outcome and lease release must be committed.
+    task_after = _task(engine, hof.task_id)
+    assert task_after.state == "succeeded"
+    with Session(engine) as db:
+        leases = list(
+            db.scalars(select(TaskLease).where(TaskLease.task_id == hof.task_id))
+        )
+        assert leases and all(lease.released_at is not None for lease in leases)
+    # Handoff stays BOUND so late settle_call can finish it without re-running the write.
+    assert _handoff_row(engine, bundle.handoff_id).status == "BOUND"
+    _assert_header_not_forwarded(fake)
+    await adapter.aclose()

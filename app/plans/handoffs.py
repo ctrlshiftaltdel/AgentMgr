@@ -67,6 +67,7 @@ from app.governance.principal import (
     GovernancePrincipal,
     is_system_recovery_principal,
     principal_ref,
+    resolve_employee_principal,
 )
 from app.governance.tool_contract import tool_contract_hash_matches
 from app.identity.models import EmployeeChannelBinding, HubToken
@@ -145,7 +146,7 @@ _B2_VERIFIER_ID = "ver_nextcloud_b2"
 _B2_VERIFIER_VERSION = "1.0.0"
 _B2_READ_CRITERION_ID = "crit_nextcloud_read"
 _B2_WRITE_CRITERION_ID = "crit_nextcloud_write"
-_TEST_DOUBLE_EVIDENCE_PREFIX = "test_double:"
+_TEST_DOUBLE_EVIDENCE_PREFIX = "evidence:test_double:"
 _EVIDENCE_HANDOFF_CLOSED = "evidence:handoff_closed_before_exec"
 
 _HANDOFF_ID_RE = re.compile(r"^hof_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
@@ -210,6 +211,8 @@ _UNCLOSEABLE_TASK_STATES = frozenset(
         "succeeded",
         "partial_success",
         "unknown",
+        "timed_out",
+        "needs_human",
     }
 )
 _COMMITTED_RESULT_MARKERS = (
@@ -1428,7 +1431,7 @@ def _verify_preview_consistency(
     *,
     handoff: OnlineHandoff,
     plan_state: str | None,
-) -> None:
+) -> datetime:
     if (
         not handoff.preview_task_id
         or not handoff.preview_call_id
@@ -1448,6 +1451,7 @@ def _verify_preview_consistency(
                 Task.requester_principal_id,
                 Task.state,
                 Task.payload,
+                Task.completed_at,
             )
             .where(Task.task_id == handoff.preview_task_id)
             .execution_options(populate_existing=True)
@@ -1457,6 +1461,7 @@ def _verify_preview_consistency(
         or preview_row.company_id != handoff.company_id
         or preview_row.requester_principal_id != handoff.requester_principal_id
         or preview_row.state != "succeeded"
+        or preview_row.completed_at is None
         or not isinstance(preview_row.payload, Mapping)
         or not isinstance(preview_row.payload.get("arguments"), Mapping)
     ):
@@ -1477,6 +1482,7 @@ def _verify_preview_consistency(
             "write plan_state or arguments do not match governed preview hash",
             context={"handoff_id": handoff.handoff_id},
         )
+    return _to_utc(preview_row.completed_at)
 
 
 # ---------------------------------------------------------------------------
@@ -1708,6 +1714,7 @@ def _ensure_step_task_binding(
     step: PlanStep,
     task_id: str,
     timestamp: datetime,
+    replaces_binding_id: int | None = None,
 ) -> PlanStepTask:
     existing_for_task = session.scalar(
         select(PlanStepTask)
@@ -1754,6 +1761,7 @@ def _ensure_step_task_binding(
         task_id=task_id,
         call_role=step.call_role,
         binding_status="active",
+        replaces_binding_id=replaces_binding_id,
         bound_at=timestamp,
         created_at=timestamp,
         updated_at=timestamp,
@@ -2089,25 +2097,22 @@ def _assert_task_closeable(
     if not is_write_task:
         return
 
-    if task.state == "failed":
-        latest = max(attempts, key=lambda a: a.attempt_number, default=None)
+    if task.attempt >= 1:
         if (
             not task.stop_confirmed
-            or latest is None
-            or latest.side_effect_conclusion != SIDE_EFFECT_NONE
+            or not attempts
+            or any(att.side_effect_conclusion != SIDE_EFFECT_NONE for att in attempts)
         ):
             raise TaskError(
                 "task_active_attempt_unreconciled",
-                "failed write task lacks stop and NONE side-effect evidence",
-                context={"task_id": task.task_id},
+                "attempted write task lacks stop and NONE side-effect evidence",
+                context={"task_id": task.task_id, "state": task.state},
             )
-    elif task.state == "queued" and task.attempt >= 1:
-        if not task.stop_confirmed or any(
-            att.side_effect_conclusion != SIDE_EFFECT_NONE for att in attempts
-        ):
+    elif task.state == "failed":
+        if not task.stop_confirmed:
             raise TaskError(
                 "task_active_attempt_unreconciled",
-                "requeued write task lacks NONE side-effect evidence",
+                "failed write task lacks stop confirmation",
                 context={"task_id": task.task_id},
             )
 
@@ -2558,14 +2563,78 @@ def attach_read(
         existing_tid, existing_cid = locked.readback_task_id, locked.readback_call_id
         target_step = readback_step
 
+    prior_readback_binding: PlanStepTask | None = None
     if existing_tid is not None or existing_cid is not None:
-        if existing_tid != task.task_id or existing_cid != call_id:
+        if existing_tid == task.task_id and existing_cid == call_id:
+            return locked
+        if phase != "readback" or existing_tid is None or existing_cid is None:
             raise TaskError(
                 "task_idempotency_conflict",
                 f"{phase} task or call_id is already bound to a different record",
                 context={"handoff_id": locked.handoff_id, "phase": phase},
             )
-        return locked
+        if existing_tid == task.task_id or existing_cid == call_id:
+            raise TaskError(
+                "task_idempotency_conflict",
+                "readback retry requires both a new task_id and a new call_id",
+                context={"handoff_id": locked.handoff_id, "phase": phase},
+            )
+        prior_task = session.scalar(
+            select(Task)
+            .where(Task.task_id == existing_tid)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        has_live_lease = (
+            session.scalar(
+                select(TaskLease.id)
+                .where(
+                    TaskLease.task_id == existing_tid,
+                    TaskLease.released_at.is_(None),
+                )
+                .limit(1)
+            )
+            is not None
+        )
+        has_open_attempt = (
+            session.scalar(
+                select(TaskAttempt.id)
+                .where(
+                    TaskAttempt.task_id == existing_tid,
+                    TaskAttempt.ended_at.is_(None),
+                )
+                .limit(1)
+            )
+            is not None
+        )
+        if (
+            prior_task is None
+            or prior_task.state not in {"failed", "timed_out", "cancelled"}
+            or has_live_lease
+            or has_open_attempt
+        ):
+            raise TaskError(
+                "task_idempotency_conflict",
+                "prior readback task is still active or succeeded; cannot retry",
+                context={
+                    "handoff_id": locked.handoff_id,
+                    "prior_readback_task_id": existing_tid,
+                },
+            )
+        prior_readback_binding = session.scalar(
+            select(PlanStepTask)
+            .where(
+                PlanStepTask.step_row_id == target_step.id,
+                PlanStepTask.binding_status == "active",
+            )
+            .execution_options(populate_existing=True)
+        )
+        if prior_readback_binding is None or prior_readback_binding.task_id != existing_tid:
+            raise TaskError(
+                "task_idempotency_conflict",
+                "active readback step binding does not match prior readback task",
+                context={"handoff_id": locked.handoff_id, "step_id": target_step.step_id},
+            )
 
     _assert_task_not_in_other_handoff(
         session, task_id=task.task_id, handoff_id=locked.handoff_id
@@ -2590,12 +2659,21 @@ def attach_read(
     assert_plan_call_id_unused(session, call_id=call_id)
 
     with session.begin_nested():
+        replaces_id: int | None = None
+        if prior_readback_binding is not None:
+            prior_readback_binding.binding_status = "superseded"
+            prior_readback_binding.deactivation_reason = "readback_retry"
+            prior_readback_binding.deactivated_at = timestamp
+            prior_readback_binding.updated_at = timestamp
+            session.flush()
+            replaces_id = prior_readback_binding.id
         _ensure_step_task_binding(
             session,
             plan=plan,
             step=target_step,
             task_id=task.task_id,
             timestamp=timestamp,
+            replaces_binding_id=replaces_id,
         )
         try:
             claim_operation_writer(
@@ -2756,7 +2834,9 @@ def bind_write(
         step=write_step,
         operation=operation,
     )
-    _verify_preview_consistency(session, handoff=locked, plan_state=plan_state)
+    preview_completed_at = _verify_preview_consistency(
+        session, handoff=locked, plan_state=plan_state
+    )
 
     if locked.status == "BOUND":
         # Strict idempotent replay: only exact same task + payload_hash + active binding.
@@ -2813,6 +2893,56 @@ def bind_write(
             "task_invalid_transition",
             "B2 write task must be in an unexecuted advanceable state to bind",
             context={"task_id": task.task_id, "state": task.state},
+        )
+    # Reject pre-existing standalone write tasks or gates created before handoff/preview.
+    if (
+        _to_utc(task.created_at) < _to_utc(locked.created_at)
+        or _to_utc(task.created_at) < preview_completed_at
+    ):
+        raise TaskError(
+            "task_guard_rejected",
+            "pre-existing write task cannot be bound to a newer online handoff",
+            context={"handoff_id": locked.handoff_id, "task_id": task.task_id},
+        )
+    if task.grant_id:
+        bound_grant = session.scalar(
+            select(ExecutionGrant)
+            .where(ExecutionGrant.grant_id == task.grant_id)
+            .execution_options(populate_existing=True)
+        )
+        if bound_grant is not None and _to_utc(bound_grant.created_at) < preview_completed_at:
+            raise TaskError(
+                "task_guard_rejected",
+                "write task execution grant predates handoff preview completion",
+                context={"handoff_id": locked.handoff_id, "task_id": task.task_id},
+            )
+    approval_ref = task.approval_ref if isinstance(task.approval_ref, Mapping) else {}
+    decided_raw = approval_ref.get("decided_at")
+    if isinstance(decided_raw, str):
+        try:
+            decided_at = _to_utc(datetime.fromisoformat(decided_raw.replace("Z", "+00:00")))
+        except ValueError:
+            decided_at = None
+        if decided_at is not None and decided_at < preview_completed_at:
+            raise TaskError(
+                "task_guard_rejected",
+                "write task approval predates handoff preview completion",
+                context={"handoff_id": locked.handoff_id, "task_id": task.task_id},
+            )
+    early_conf = session.scalar(
+        select(TaskConfirmation.id)
+        .where(
+            TaskConfirmation.task_id == task.task_id,
+            TaskConfirmation.satisfied_at.is_not(None),
+            TaskConfirmation.satisfied_at < preview_completed_at,
+        )
+        .limit(1)
+    )
+    if early_conf is not None:
+        raise TaskError(
+            "task_guard_rejected",
+            "write task confirmation predates handoff preview completion",
+            context={"handoff_id": locked.handoff_id, "task_id": task.task_id},
         )
     _assert_task_not_in_other_handoff(
         session, task_id=task.task_id, handoff_id=locked.handoff_id
@@ -3509,8 +3639,14 @@ def close_handoff(
     timestamp = _utcnow(now)
 
     locked, plan, write_step, preview_step, readback_step, bindings, operation, _sibs = (
-        _lock_handoff_graph(session, actor=actor, handoff_id=handoff_id)
+        _lock_handoff_graph(
+            session,
+            actor=actor,
+            handoff_id=handoff_id,
+            allow_system_recovery=expired,
+        )
     )
+    is_recovery = is_system_recovery_principal(actor, company_id=plan.company_id)
     if locked.status == "COMPLETED":
         raise TaskError(
             "task_terminal_state_immutable",
@@ -3525,6 +3661,21 @@ def close_handoff(
             "online handoff is already closed with a different terminal status",
             context={"handoff_id": locked.handoff_id, "status": locked.status},
         )
+    if is_recovery:
+        is_genuinely_expired = (
+            (locked.status == "PENDING" and timestamp >= _to_utc(locked.expires_at))
+            or (
+                locked.status == "BOUND"
+                and locked.preview_expires_at is not None
+                and timestamp >= _to_utc(locked.preview_expires_at)
+            )
+        )
+        if not expired or not is_genuinely_expired:
+            raise TaskError(
+                "task_unauthorized_actor",
+                "system recovery principal may only close genuinely expired handoffs",
+                context={"handoff_id": locked.handoff_id, "status": locked.status},
+            )
     if locked.write_call_id is not None:
         raise TaskError(
             "task_active_attempt_unreconciled",
@@ -3557,6 +3708,21 @@ def close_handoff(
             operation=operation,
         )
 
+    task_actor = actor
+    if is_recovery and any(
+        tasks_by_id.get(tid) is not None
+        and tasks_by_id[tid].state in _FREEZABLE_TASK_STATES
+        for tid in task_ids
+    ):
+        try:
+            task_actor = resolve_employee_principal(session, locked.employee_id)
+        except GovernanceError as exc:
+            raise TaskError(
+                "task_unauthorized_actor",
+                "cannot resolve active handoff owner to cancel unexecuted tasks during expiry cleanup",
+                context={"handoff_id": locked.handoff_id, "reason": exc.reason_code},
+            ) from exc
+
     step_row_ids = {write_step.id, preview_step.id}
     if readback_step is not None:
         step_row_ids.add(readback_step.id)
@@ -3579,7 +3745,7 @@ def close_handoff(
                             session,
                             grant_id=grant.grant_id,
                             reason_code="task_cancelled",
-                            principal=actor,
+                            principal=task_actor,
                             now=timestamp,
                         )
                     except GovernanceError as exc:
@@ -3635,7 +3801,7 @@ def close_handoff(
             t = request_cancel(
                 session,
                 task_id=t.task_id,
-                actor=actor,
+                actor=task_actor,
                 cancel_id=f"handoff_close:{locked.handoff_id}",
                 now=timestamp,
             )
@@ -3643,7 +3809,7 @@ def close_handoff(
                 confirm_stop(
                     session,
                     task_id=t.task_id,
-                    actor=actor,
+                    actor=task_actor,
                     evidence_refs=(_EVIDENCE_HANDOFF_CLOSED,),
                     stop_confirmed=True,
                     side_effects_reconciled=True,

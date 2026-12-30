@@ -899,34 +899,62 @@ async def execute_handoff_write(
         )
 
     settle_now = now or datetime.now(UTC)
+    settle_error: Exception | None = None
+    result: nc.ConnectorOutcome | None = None
+    lock_failed = False
     with factory() as session:
-        handoff = handoffs.lock_handoff(
-            session,
-            actor=actor,
-            handoff_id=handoff_id,
-            phase="settle",
-            now=settle_now,
-        )
-        result, task = nc._record_tool_outcome_in_session(  # noqa: SLF001
-            session,
+        try:
+            handoff = handoffs.lock_handoff(
+                session,
+                actor=actor,
+                handoff_id=handoff_id,
+                phase="settle",
+                now=settle_now,
+            )
+        except (TaskError, GovernanceError) as exc:
+            session.rollback()
+            settle_error = exc
+            lock_failed = True
+        if not lock_failed:
+            result, task = nc._record_tool_outcome_in_session(  # noqa: SLF001
+                session,
+                prepared,
+                actor=actor,
+                config=config,
+                arguments=effective_plan.arguments,
+                outcome=outcome,
+                upstream_version=upstream_version,
+                now=settle_now,
+            )
+            try:
+                with session.begin_nested():
+                    handoffs.settle_call(
+                        session,
+                        actor=actor,
+                        handoff=handoff,
+                        phase="write",
+                        task=task,
+                        call_id=prepared.call_id,
+                        now=settle_now,
+                    )
+            except (TaskError, GovernanceError) as exc:
+                settle_error = exc
+            session.commit()
+
+    if lock_failed:
+        nc._record_tool_outcome(  # noqa: SLF001
+            factory,
             prepared,
             actor=actor,
             config=config,
             arguments=effective_plan.arguments,
             outcome=outcome,
             upstream_version=upstream_version,
-            now=settle_now,
+            now=now,
         )
-        handoffs.settle_call(
-            session,
-            actor=actor,
-            handoff=handoff,
-            phase="write",
-            task=task,
-            call_id=prepared.call_id,
-            now=settle_now,
-        )
-        session.commit()
+    if settle_error is not None:
+        raise settle_error
+    assert result is not None
     return nc.WriteCallOutcome(
         kind="terminal",
         connector=result,
@@ -991,32 +1019,60 @@ async def execute_handoff_readback(
         )
 
     settle_now = now or datetime.now(UTC)
+    settle_error: Exception | None = None
+    result: nc.ConnectorOutcome | None = None
+    lock_failed = False
     with factory() as session:
-        handoff = handoffs.lock_handoff(
-            session,
-            actor=actor,
-            handoff_id=handoff_id,
-            phase="settle",
-            now=settle_now,
-        )
-        result, task = nc._record_tool_outcome_in_session(  # noqa: SLF001
-            session,
+        try:
+            handoff = handoffs.lock_handoff(
+                session,
+                actor=actor,
+                handoff_id=handoff_id,
+                phase="settle",
+                now=settle_now,
+            )
+        except (TaskError, GovernanceError) as exc:
+            session.rollback()
+            settle_error = exc
+            lock_failed = True
+        if not lock_failed:
+            result, task = nc._record_tool_outcome_in_session(  # noqa: SLF001
+                session,
+                prepared,
+                actor=actor,
+                config=config,
+                arguments=arguments,
+                outcome=outcome,
+                upstream_version=upstream_version,
+                now=settle_now,
+            )
+            try:
+                with session.begin_nested():
+                    handoffs.settle_call(
+                        session,
+                        actor=actor,
+                        handoff=handoff,
+                        phase="readback",
+                        task=task,
+                        call_id=prepared.call_id,
+                        now=settle_now,
+                    )
+            except (TaskError, GovernanceError) as exc:
+                settle_error = exc
+            session.commit()
+
+    if lock_failed:
+        nc._record_tool_outcome(  # noqa: SLF001
+            factory,
             prepared,
             actor=actor,
             config=config,
             arguments=arguments,
             outcome=outcome,
             upstream_version=upstream_version,
-            now=settle_now,
+            now=now,
         )
-        handoffs.settle_call(
-            session,
-            actor=actor,
-            handoff=handoff,
-            phase="readback",
-            task=task,
-            call_id=prepared.call_id,
-            now=settle_now,
-        )
-        session.commit()
+    if settle_error is not None:
+        raise settle_error
+    assert result is not None
     return result

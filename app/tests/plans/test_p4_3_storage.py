@@ -7,7 +7,7 @@ import dataclasses
 import hashlib
 import uuid
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -217,9 +217,11 @@ def _attach_task_and_call(
     *,
     task_payload_hash: str | None = None,
     state: str = "draft",
+    created_at: datetime | None = None,
+    replaces_binding_id: int | None = None,
 ) -> tuple[Task, PlanBudgetLedger]:
     w = ctx["world"]
-    now = w["now"]
+    ts = created_at or w["now"]
     plan = ctx["plan"]
     org = w["org"]
     actor = w["actor"]
@@ -243,7 +245,8 @@ def _attach_task_and_call(
         payload_hash=ph,
         state=state,
         attempt=1 if state == "succeeded" else 0,
-        completed_at=now if state == "succeeded" else None,
+        created_at=ts,
+        completed_at=ts if state == "succeeded" else None,
     )
     session.add(task)
     session.flush()
@@ -259,9 +262,10 @@ def _attach_task_and_call(
             task_id=task_id,
             call_role=step.call_role,
             binding_status="active",
-            bound_at=now,
-            created_at=now,
-            updated_at=now,
+            replaces_binding_id=replaces_binding_id,
+            bound_at=ts,
+            created_at=ts,
+            updated_at=ts,
         )
     )
     session.flush()
@@ -278,7 +282,7 @@ def _attach_task_and_call(
         call_role=step.call_role,
         attempt=1,
         cost_units=Decimal("1"),
-        recorded_at=now,
+        recorded_at=ts,
     )
     session.add(ledger)
     session.flush()
@@ -362,7 +366,11 @@ def test_online_handoff_full_lifecycle_with_readback(session: Session) -> None:
     # 4. Bind write task and original B2 payload_hash -> BOUND.
     write_payload_hash = _sha256("b2-write-payload")
     write_task, write_ledger = _attach_task_and_call(
-        session, ctx, steps["step_write"], task_payload_hash=write_payload_hash
+        session,
+        ctx,
+        steps["step_write"],
+        task_payload_hash=write_payload_hash,
+        created_at=now + timedelta(seconds=25),
     )
     hof.status = "BOUND"
     hof.task_id = write_task.task_id
@@ -720,9 +728,10 @@ def _make_task_and_binding_without_ledger(
     *,
     task_payload_hash: str | None = None,
     state: str = "draft",
+    created_at: datetime | None = None,
 ) -> tuple[Task, str]:
     w = ctx["world"]
-    now = w["now"]
+    ts = created_at or w["now"]
     plan = ctx["plan"]
     org = w["org"]
     actor = w["actor"]
@@ -746,7 +755,8 @@ def _make_task_and_binding_without_ledger(
         payload_hash=ph,
         state=state,
         attempt=1 if state == "succeeded" else 0,
-        completed_at=now if state == "succeeded" else None,
+        created_at=ts,
+        completed_at=ts if state == "succeeded" else None,
     )
     session.add(task)
     session.flush()
@@ -762,9 +772,9 @@ def _make_task_and_binding_without_ledger(
             task_id=task_id,
             call_role=step.call_role,
             binding_status="active",
-            bound_at=now,
-            created_at=now,
-            updated_at=now,
+            bound_at=ts,
+            created_at=ts,
+            updated_at=ts,
         )
     )
     session.flush()
@@ -1018,4 +1028,156 @@ def test_online_handoff_cannot_close_after_write_call_id(session: Session) -> No
                 )
             ),
         )
+    session.commit()
+
+
+def test_online_handoff_readback_retry_and_pre_preview_and_close_guards(
+    session: Session,
+) -> None:
+    ctx = _make_plan_ctx(session, with_readback=True)
+    now = ctx["world"]["now"]
+    steps = ctx["steps"]
+
+    hof = OnlineHandoff(**_handoff_kwargs(ctx, with_readback=True))
+    session.add(hof)
+    session.flush()
+
+    prev_task, prev_ledger = _attach_task_and_call(
+        session,
+        ctx,
+        steps["step_preview"],
+        state="succeeded",
+        created_at=now + timedelta(seconds=15),
+    )
+    hof.preview_task_id = prev_task.task_id
+    hof.preview_call_id = prev_ledger.call_id
+    hof.preview_hash = _sha256("preview-guards")
+    hof.preview_expires_at = now + timedelta(minutes=10)
+    hof.evidence_refs = ["evidence:nc:preview:guards"]
+    session.flush()
+
+    # 1. Pre-preview write task (created_at < preview_completed_at) is rejected.
+    stale_ph = _sha256("stale-write")
+    stale_write_task, _stale_ledger = _attach_task_and_call(
+        session,
+        ctx,
+        steps["step_write"],
+        task_payload_hash=stale_ph,
+        created_at=now + timedelta(seconds=5),
+    )
+    _assert_rejected(
+        session,
+        lambda: session.execute(
+            update(OnlineHandoff)
+            .where(OnlineHandoff.id == hof.id)
+            .values(
+                status="BOUND",
+                task_id=stale_write_task.task_id,
+                payload_hash=stale_ph,
+                bound_at=now + timedelta(seconds=20),
+            )
+        ),
+    )
+
+    # Supersede stale binding and create a fresh post-preview write task.
+    stale_binding = session.scalar(
+        select(PlanStepTask).where(PlanStepTask.task_id == stale_write_task.task_id)
+    )
+    assert stale_binding is not None
+    stale_binding.binding_status = "superseded"
+    stale_binding.deactivation_reason = "replaced"
+    stale_binding.deactivated_at = now + timedelta(seconds=21)
+    session.flush()
+
+    write_ph = _sha256("fresh-write")
+    write_task, write_ledger = _attach_task_and_call(
+        session,
+        ctx,
+        steps["step_write"],
+        task_payload_hash=write_ph,
+        created_at=now + timedelta(seconds=22),
+        replaces_binding_id=stale_binding.id,
+    )
+    hof.status = "BOUND"
+    hof.task_id = write_task.task_id
+    hof.payload_hash = write_ph
+    hof.bound_at = now + timedelta(seconds=25)
+    session.flush()
+
+    # 2. Closing BOUND handoff when write_task is timed_out or needs_human is rejected.
+    for blocked_state in ("timed_out", "needs_human"):
+        write_task.state = blocked_state
+        session.flush()
+        _assert_rejected(
+            session,
+            lambda: session.execute(
+                update(OnlineHandoff)
+                .where(OnlineHandoff.id == hof.id)
+                .values(
+                    status="CANCELLED",
+                    closed_at=now + timedelta(seconds=26),
+                    close_reason="should_fail",
+                )
+            ),
+        )
+
+    write_task.state = "succeeded"
+    write_task.attempt = 1
+    write_task.completed_at = now + timedelta(seconds=28)
+    hof.write_call_id = write_ledger.call_id
+    session.flush()
+
+    # 3. Readback retry: rejected while prior readback is running, allowed once failed/timed_out.
+    rb_task_1, rb_ledger_1 = _attach_task_and_call(
+        session,
+        ctx,
+        steps["step_read"],
+        state="running",
+        created_at=now + timedelta(seconds=30),
+    )
+    hof.readback_task_id = rb_task_1.task_id
+    hof.readback_call_id = rb_ledger_1.call_id
+    session.flush()
+
+    rb_binding_1 = session.scalar(
+        select(PlanStepTask).where(PlanStepTask.task_id == rb_task_1.task_id)
+    )
+    assert rb_binding_1 is not None
+    rb_binding_1.binding_status = "superseded"
+    rb_binding_1.deactivation_reason = "readback_retry"
+    rb_binding_1.deactivated_at = now + timedelta(seconds=32)
+    session.flush()
+
+    rb_task_2, rb_ledger_2 = _attach_task_and_call(
+        session,
+        ctx,
+        steps["step_read"],
+        state="succeeded",
+        created_at=now + timedelta(seconds=33),
+        replaces_binding_id=rb_binding_1.id,
+    )
+    _assert_rejected(
+        session,
+        lambda: session.execute(
+            update(OnlineHandoff)
+            .where(OnlineHandoff.id == hof.id)
+            .values(
+                readback_task_id=rb_task_2.task_id,
+                readback_call_id=rb_ledger_2.call_id,
+            )
+        ),
+    )
+
+    rb_task_1.state = "timed_out"
+    session.flush()
+
+    hof.readback_task_id = rb_task_2.task_id
+    hof.readback_call_id = rb_ledger_2.call_id
+    hof.updated_at = now + timedelta(seconds=35)
+    session.flush()
+
+    hof.status = "COMPLETED"
+    hof.completed_at = now + timedelta(seconds=36)
+    hof.evidence_refs = ["evidence:nc:preview:guards", "evidence:nc:readback:retry"]
+    hof.updated_at = now + timedelta(seconds=36)
     session.commit()
