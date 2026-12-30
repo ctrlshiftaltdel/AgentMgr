@@ -693,6 +693,7 @@ def submit_hub_request(
     source: str = "hub_api",
     registry: ConnectorRegistry | None = None,
     now: datetime | None = None,
+    normalized_extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Submit a single-step request through 3-layer dedup and existing task governance."""
 
@@ -781,6 +782,13 @@ def submit_hub_request(
         "operation_key": operation_key,
         "natural_id": natural_id,
     }
+    if normalized_extra:
+        # Analyzer-originated provenance (P5-1).  Part of the hashed input by
+        # design: same-key replays resolve without re-consulting the model.
+        _validate_no_forbidden_payload_keys(
+            normalized_extra, path="normalized_extra"
+        )
+        normalized_input.update(dict(normalized_extra))
     business_content: dict[str, Any] = dict(clean_payload)
     current_time = _utcnow(now)
 
@@ -1963,6 +1971,7 @@ def execute_hub_task(
 # ---------------------------------------------------------------------------
 
 
+
 def submit_request(
     session: Session,
     *,
@@ -1971,8 +1980,44 @@ def submit_request(
     source: str,
     registry: ConnectorRegistry | None = None,
     now: datetime | None = None,
+    analyzer: Any | None = None,
 ) -> dict[str, Any]:
-    """Unified P4-4 submit (legacy single-step format or `plan` proposal)."""
+    """Unified P4-4 submit (single-step, plan proposal, or optional NL text).
+
+    With ``analyzer`` injected, a body carrying ``text``/``fields`` routes
+    through the P5-1 analyzer path (model proposes only the action id; the
+    request is always executed by the deterministic structured channel).
+    Without it, the body format and behavior are unchanged from P4-4.
+    """
+    analyzer_body_keys = {"text", "fields"}
+    has_analyzer_input = isinstance(body, Mapping) and analyzer_body_keys.intersection(
+        body.keys()
+    )
+    if (
+        analyzer is None
+        and isinstance(body, Mapping)
+        and "text" in body
+    ):
+        # Analyzer not configured: keep the P4-4 hard boundary but give an
+        # explicit structured-submission instruction instead of a bare error.
+        raise ApiError(
+            422,
+            "free_text_rejected",
+            "natural-language input is disabled on this deployment; submit a "
+            "structured request with hub_tool_name and payload instead",
+        )
+    if analyzer is not None and has_analyzer_input:
+        from app.api.hub_analyzer import submit_with_analyzer
+
+        return submit_with_analyzer(
+            session,
+            actor=actor,
+            body=body,
+            source=source,
+            registry=registry,
+            analyzer=analyzer,
+            now=now,
+        )
     from app.api.hub_requests import submit_request as _core_submit_request
 
     return _core_submit_request(
@@ -1983,8 +2028,6 @@ def submit_request(
         registry=registry,
         now=now,
     )
-
-
 def get_request(
     session: Session,
     *,
