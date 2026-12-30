@@ -69,6 +69,7 @@ from app.governance.principal import (
     is_system_recovery_principal,
     principal_ref,
     resolve_employee_principal,
+    system_recovery_principal,
 )
 from app.governance.tool_contract import tool_contract_hash_matches
 from app.identity.models import EmployeeChannelBinding, HubToken
@@ -105,7 +106,10 @@ from app.tasks.service import (
     _live_approval_ref,
     _live_confirmation_ref,
     _task_dual_gate_order,
+    acquire_recovery_lease,
     confirm_stop,
+    reconcile_task,
+    record_attempt_result,
     request_cancel,
 )
 from app.tasks.side_effects import SIDE_EFFECT_NONE
@@ -156,6 +160,9 @@ _B2_READ_CRITERION_ID = "crit_nextcloud_read"
 _B2_WRITE_CRITERION_ID = "crit_nextcloud_write"
 _TEST_DOUBLE_EVIDENCE_PREFIX = "evidence:test_double:"
 _EVIDENCE_HANDOFF_CLOSED = "evidence:handoff_closed_before_exec"
+_EVIDENCE_ARCHIVE_READBACK_RECOVERY = "evidence:archive_readback_no_external_write"
+_EVIDENCE_ARCHIVE_READBACK_LOST = "evidence:archive_readback_lease_expired_lost"
+_ARCHIVE_READBACK_RESULT_KEY = "archive_output"
 
 _HANDOFF_ID_RE = re.compile(r"^hof_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
 _SHA256_PREFIXED_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
@@ -3415,6 +3422,178 @@ def lock_handoff(
     return handoff
 
 
+def _archive_readback_marked(task: Task) -> bool:
+    result = task.result if isinstance(task.result, Mapping) else {}
+    return result.get(_ARCHIVE_READBACK_RESULT_KEY) is True
+
+
+def _recover_archive_readback_task(
+    session: Session,
+    *,
+    handoff: OnlineHandoff,
+    write_step: PlanStep,
+    prior_task: Task,
+    now: datetime,
+) -> Task:
+    """Close an abandoned archive readback attempt under a recovery lease.
+
+    Archive readback has no external write side effect.  It is safe to settle
+    an expired/lost attempt as failed only when both the governed archive write
+    step and the flag persisted at preparation are present.  Legacy B2
+    readbacks never carry that flag and keep their existing contract.
+    """
+    if (
+        not _archive_readback_marked(prior_task)
+        or not _is_archive_output_step(write_step)
+    ):
+        raise TaskError(
+            "task_idempotency_conflict",
+            "prior readback task is not eligible for archive recovery",
+            context={
+                "handoff_id": handoff.handoff_id,
+                "prior_readback_task_id": prior_task.task_id,
+            },
+        )
+    if prior_task.state not in {"dispatched", "running", "unknown"}:
+        raise TaskError(
+            "task_idempotency_conflict",
+            "prior archive readback task is not in a recoverable state",
+            context={
+                "handoff_id": handoff.handoff_id,
+                "prior_readback_task_id": prior_task.task_id,
+                "state": prior_task.state,
+            },
+        )
+    if prior_task.attempt < 1:
+        raise TaskError(
+            "task_active_attempt_unreconciled",
+            "archive readback recovery requires an opened attempt",
+            context={"task_id": prior_task.task_id},
+        )
+
+    # Task is already locked by attach_read.  Lock its lease and attempt only
+    # after the full Plan -> Step -> BusinessOperation -> AuthSource -> Task
+    # chain held by _lock_handoff_graph.
+    current_lease = session.scalar(
+        select(TaskLease)
+        .where(
+            TaskLease.task_id == prior_task.task_id,
+            TaskLease.released_at.is_(None),
+        )
+        .order_by(TaskLease.id.desc())
+        .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if current_lease is not None and _to_utc(current_lease.lease_expires_at) > now:
+        raise TaskError(
+            "task_idempotency_conflict",
+            "prior readback task still holds a live lease",
+            context={
+                "handoff_id": handoff.handoff_id,
+                "prior_readback_task_id": prior_task.task_id,
+            },
+        )
+    open_attempts = list(
+        session.scalars(
+            select(TaskAttempt)
+            .where(
+                TaskAttempt.task_id == prior_task.task_id,
+                TaskAttempt.ended_at.is_(None),
+            )
+            .order_by(TaskAttempt.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    if (
+        len(open_attempts) != 1
+        or open_attempts[0].attempt_number != prior_task.attempt
+    ):
+        raise TaskError(
+            "task_active_attempt_unreconciled",
+            "archive readback recovery requires the current open attempt",
+            context={
+                "task_id": prior_task.task_id,
+                "attempt": prior_task.attempt,
+            },
+        )
+
+    recovery_actor = system_recovery_principal(handoff.company_id)
+    recovery_lease = acquire_recovery_lease(
+        session,
+        task_id=prior_task.task_id,
+        actor=recovery_actor,
+        now=now,
+    )
+    current = session.scalar(
+        select(Task)
+        .where(Task.task_id == prior_task.task_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if current is None:
+        raise TaskError(
+            "task_not_found",
+            "prior archive readback task disappeared during recovery",
+            context={"task_id": prior_task.task_id},
+        )
+    if current.state in {"dispatched", "running"}:
+        record_attempt_result(
+            session,
+            task_id=current.task_id,
+            actor=recovery_actor,
+            outcome="lost",
+            evidence_refs=(_EVIDENCE_ARCHIVE_READBACK_LOST,),
+            worker_id=recovery_lease.worker_id,
+            fencing_token=recovery_lease.fencing_token,
+            now=now,
+        )
+        current = session.scalar(
+            select(Task)
+            .where(Task.task_id == prior_task.task_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if current is None:
+            raise TaskError(
+                "task_not_found",
+                "prior archive readback task disappeared during reconciliation",
+                context={"task_id": prior_task.task_id},
+            )
+
+    attempt = open_attempts[0]
+    reconciled = reconcile_task(
+        session,
+        task_id=current.task_id,
+        actor=recovery_actor,
+        outcome="failed",
+        evidence_refs=(_EVIDENCE_ARCHIVE_READBACK_RECOVERY,),
+        stop_confirmed=True,
+        side_effect_conclusion=SIDE_EFFECT_NONE,
+        side_effect_evidence_refs=(_EVIDENCE_ARCHIVE_READBACK_RECOVERY,),
+        call_id=attempt.call_id,
+        attempt_number=attempt.attempt_number,
+        operation_key=write_step.operation_key,
+        operation_fingerprint=write_step.operation_fingerprint,
+        worker_id=recovery_lease.worker_id,
+        fencing_token=recovery_lease.fencing_token,
+        now=now,
+    )
+    # Import lazily to keep the plans -> tasks.service dependency acyclic.
+    from app.tasks import worker as task_worker
+
+    task_worker.release_lease(
+        session,
+        task_id=reconciled.task_id,
+        worker_id=recovery_lease.worker_id,
+        fencing_token=recovery_lease.fencing_token,
+        expected_revision=reconciled.state_revision,
+        now=now,
+    )
+    return reconciled
+
+
 def attach_read(
     session: Session,
     *,
@@ -3497,8 +3676,9 @@ def attach_read(
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        has_live_lease = (
-            session.scalar(
+        has_unreleased_lease = (
+            prior_task is not None
+            and session.scalar(
                 select(TaskLease.id)
                 .where(
                     TaskLease.task_id == existing_tid,
@@ -3509,7 +3689,8 @@ def attach_read(
             is not None
         )
         has_open_attempt = (
-            session.scalar(
+            prior_task is not None
+            and session.scalar(
                 select(TaskAttempt.id)
                 .where(
                     TaskAttempt.task_id == existing_tid,
@@ -3519,10 +3700,51 @@ def attach_read(
             )
             is not None
         )
+        prior_clean = (
+            prior_task is not None
+            and prior_task.state in {"failed", "timed_out", "cancelled"}
+            and not has_unreleased_lease
+            and not has_open_attempt
+        )
+        if (
+            not prior_clean
+            and prior_task is not None
+            and _is_archive_output_step(write_step)
+            and _archive_readback_marked(prior_task)
+        ):
+            prior_task = _recover_archive_readback_task(
+                session,
+                handoff=locked,
+                write_step=write_step,
+                prior_task=prior_task,
+                now=timestamp,
+            )
+            has_unreleased_lease = (
+                session.scalar(
+                    select(TaskLease.id)
+                    .where(
+                        TaskLease.task_id == existing_tid,
+                        TaskLease.released_at.is_(None),
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+            has_open_attempt = (
+                session.scalar(
+                    select(TaskAttempt.id)
+                    .where(
+                        TaskAttempt.task_id == existing_tid,
+                        TaskAttempt.ended_at.is_(None),
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
         if (
             prior_task is None
             or prior_task.state not in {"failed", "timed_out", "cancelled"}
-            or has_live_lease
+            or has_unreleased_lease
             or has_open_attempt
         ):
             raise TaskError(

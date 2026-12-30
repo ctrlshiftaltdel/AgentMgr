@@ -118,6 +118,17 @@ class ArchiveUploadEvidence:
     source: str
 
 
+@dataclass(frozen=True)
+class _PreparedRead:
+    """Prepared read call plus whether it settles an archive StepOutput."""
+
+    call: nc.PreparedReadCall
+    archive_output: bool
+
+
+_ARCHIVE_READBACK_RESULT_KEY = "archive_output"
+
+
 class ArchiveReadbackVerifier(Protocol):
     """Versioned server-side interface for strong archive read-back evidence.
 
@@ -852,13 +863,17 @@ def _prepare_handoff_read(
     upstream_version: str | None,
     archive_verification: ArchiveReadbackVerifier | None,
     now: datetime,
-) -> nc.PreparedReadCall:
+) -> _PreparedRead:
     handoff = handoffs.lock_handoff(
         session,
         actor=actor,
         handoff_id=handoff_id,
         phase=phase,
         now=now,
+    )
+    archive_output = (
+        phase == "readback"
+        and _archive_output_step(session, handoff=handoff) is not None
     )
     if phase == "readback":
         _require_archive_verifier(
@@ -877,6 +892,11 @@ def _prepare_handoff_read(
         upstream_version=upstream_version,
         now=now,
     )
+    if archive_output:
+        task.result = {
+            **dict(task.result or {}),
+            _ARCHIVE_READBACK_RESULT_KEY: True,
+        }
     handoffs.attach_read(
         session,
         actor=actor,
@@ -900,16 +920,19 @@ def _prepare_handoff_read(
     plan_lock, plan_op_lock = _acquire_plan_locks(
         session, task_id=task.task_id, now=now
     )
-    return nc._dispatch_read_task(  # noqa: SLF001 - connector internal helper
-        session,
-        task=task,
-        actor=actor,
-        capability=capability,
-        tool_name=tool_name,
-        call_id=call_id,
-        now=now,
-        plan_lock=plan_lock,
-        plan_op_lock=plan_op_lock,
+    return _PreparedRead(
+        call=nc._dispatch_read_task(  # noqa: SLF001 - connector internal helper
+            session,
+            task=task,
+            actor=actor,
+            capability=capability,
+            tool_name=tool_name,
+            call_id=call_id,
+            now=now,
+            plan_lock=plan_lock,
+            plan_op_lock=plan_op_lock,
+        ),
+        archive_output=archive_output,
     )
 
 
@@ -1115,10 +1138,10 @@ async def _prepare_read_or_fail(
     upstream_version: str | None,
     archive_verification: ArchiveReadbackVerifier | None,
     timestamp: datetime,
-) -> nc.PreparedReadCall:
+) -> _PreparedRead:
     rejection: nc.ConnectorRejected | None = None
     protocol_error: Exception | None = None
-    prepared: nc.PreparedReadCall | None = None
+    prepared: _PreparedRead | None = None
     with factory() as session:
         try:
             prepared = _prepare_handoff_read(
@@ -1303,7 +1326,7 @@ async def execute_handoff_preview(
     """Run a plan-bound B2 preview, finish preview and atomically bind the write task."""
     factory = session_factory or SessionLocal
     prep_now = now or datetime.now(UTC)
-    prepared = await _prepare_read_or_fail(
+    prepared_state = await _prepare_read_or_fail(
         factory,
         handoff_id=handoff_id,
         phase="preview",
@@ -1317,6 +1340,7 @@ async def execute_handoff_preview(
         archive_verification=None,
         timestamp=prep_now,
     )
+    prepared = prepared_state.call
     forwarded = await _forward_read_call(
         factory,
         prepared,
@@ -1845,7 +1869,7 @@ async def execute_handoff_readback(
     """Run a plan-bound readback verification call and atomically settle evidence."""
     factory = session_factory or SessionLocal
     prep_now = now or datetime.now(UTC)
-    prepared = await _prepare_read_or_fail(
+    prepared_state = await _prepare_read_or_fail(
         factory,
         handoff_id=handoff_id,
         phase="readback",
@@ -1859,6 +1883,8 @@ async def execute_handoff_readback(
         archive_verification=archive_verification,
         timestamp=prep_now,
     )
+    prepared = prepared_state.call
+    archive_output = prepared_state.archive_output
     forwarded = await _forward_read_call(
         factory,
         prepared,
@@ -1888,7 +1914,6 @@ async def execute_handoff_readback(
     settle_error: Exception | None = None
     result: nc.ConnectorOutcome | None = None
     lock_failed = False
-    archive_output = False
     with factory() as session:
         try:
             handoff = handoffs.lock_handoff(
@@ -1904,7 +1929,6 @@ async def execute_handoff_readback(
             lock_failed = True
 
         if not lock_failed:
-            archive_output = _archive_output_step(session, handoff=handoff) is not None
             if archive_output:
                 try:
                     verified = _verify_archive_handoff_readback(
@@ -1989,7 +2013,11 @@ async def execute_handoff_readback(
                 if not lock_failed:
                     session.commit()
 
-    if lock_failed:
+    if lock_failed and not archive_output:
+        # Legacy B2 readbacks keep their pre-P4-4 contract: a lock failure may
+        # still commit the completed read task.  Archive-output readbacks must
+        # never take this path because the handoff and StepOutput remain
+        # uncommitted.
         nc._record_tool_outcome(  # noqa: SLF001
             factory,
             prepared,
@@ -2002,7 +2030,7 @@ async def execute_handoff_readback(
         )
 
     if settle_error is not None:
-        if archive_output and not lock_failed:
+        if archive_output:
             try:
                 _record_failed_handoff_readback(
                     factory,
@@ -2013,11 +2041,12 @@ async def execute_handoff_readback(
                     upstream_version=upstream_version,
                     now=settle_now,
                 )
-            except Exception:
-                # The original atomicity failure remains authoritative.  If the
-                # database connection itself is unavailable, the fixed-lease expiry
-                # and recovery worker will finalize the still-open attempt.
-                pass
+            except Exception as cleanup_error:
+                # Never swallow a failed cleanup.  The next archive readback
+                # attempt recovers the stale task through attach_read once the
+                # old lease is no longer live, with a strictly higher fencing
+                # token and a clean failed attempt.
+                raise cleanup_error from settle_error
         raise settle_error
     assert result is not None
     return result

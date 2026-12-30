@@ -13,19 +13,22 @@ import json
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, timedelta
 from typing import Any
 
 import pytest
 from alembic import command
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.dispatch.registry import scoped_connector_registry
+from app.governance.principal import system_recovery_principal
 from app.integrations.nextcloud import ToolCallOutcome
 from app.plans import handoffs
 from app.plans.models import OnlineHandoff, PlanStep, StepOutput
+from app.tasks import worker
 from app.tasks.connectors import nextcloud as nc
 from app.tasks.connectors import nextcloud_handoff
 from app.tasks.connectors.nextcloud import B2ConnectorConfig
@@ -506,6 +509,7 @@ def _execute_readback(
     *,
     verifier: Any,
     call_id: str | None = None,
+    now: Any | None = None,
 ) -> tuple[Any, int]:
     calls = 0
 
@@ -527,7 +531,7 @@ def _execute_readback(
             upstream_version="1.4.0",
             archive_verification=verifier,
             session_factory=bundle["factory"],
-            now=bundle["timestamp"],
+            now=now or bundle["timestamp"],
         )
 
     with scoped_connector_registry(bundle["world"]["finance_registry"]):
@@ -806,3 +810,199 @@ def test_readback_failure_is_atomic_and_independent_retry_succeeds(
     assert output is not None
     assert output.values_json == {"file_id": retry_verifier.file_id}
     assert _task(session, handoff_before.task_id).state == "succeeded"
+
+
+def test_archive_readback_settle_lock_failure_never_commits_success(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settle lock failure must cleanly fail an archive readback, not succeed it."""
+    bundle = _prepare_bound_write(session)
+    verifier = _Verifier()
+    write_result, _ = _execute_write(bundle, verifier=verifier)
+    assert write_result.kind == "terminal"
+    session.commit()
+
+    old_readback_call = nc.new_call_id()
+    real_lock = handoffs.lock_handoff
+
+    def _lock_fails_on_settle(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("phase") == "settle":
+            raise OperationalError(
+                "SELECT 1", {}, Exception("synthetic settle lock_timeout")
+            )
+        return real_lock(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handoffs, "lock_handoff", _lock_fails_on_settle)
+        with pytest.raises(OperationalError):
+            _execute_readback(
+                bundle,
+                verifier=verifier,
+                call_id=old_readback_call,
+            )
+
+    handoff_after_failure = _handoff(session, bundle["handoff_id"])
+    failed_task_id = handoff_after_failure.readback_task_id
+    assert failed_task_id is not None
+    _assert_failed_readback_is_clean(
+        session,
+        bundle,
+        failed_task_id=failed_task_id,
+    )
+    failed_task = _task(session, failed_task_id)
+    assert (failed_task.result or {}).get("archive_output") is True
+    assert _step_output(session, handoff_after_failure.step_row_id) is None
+
+    retry_verifier = _Verifier(store=verifier.store.mirrored())
+    retry_result, retry_calls = _execute_readback(
+        bundle,
+        verifier=retry_verifier,
+    )
+    assert retry_calls == 1
+    assert retry_result.kind == "completed"
+
+    session.commit()
+    handoff_after_retry = _handoff(session, bundle["handoff_id"])
+    assert handoff_after_retry.status == "COMPLETED"
+    assert handoff_after_retry.readback_task_id != failed_task_id
+    assert _task(session, failed_task_id).state == "failed"
+    output = _step_output(session, handoff_after_retry.step_row_id)
+    assert output is not None
+    assert output.values_json == {"file_id": retry_verifier.file_id}
+
+
+def test_archive_readback_cleanup_failure_recovers_open_attempt_before_replace(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed cleanup must surface, survive lease expiry, and recover by fencing."""
+    bundle = _prepare_bound_write(session)
+    verifier = _Verifier()
+    write_result, _ = _execute_write(bundle, verifier=verifier)
+    assert write_result.kind == "terminal"
+    session.commit()
+
+    old_readback_call = nc.new_call_id()
+    real_lock = handoffs.lock_handoff
+    cleanup_error = RuntimeError("synthetic failed readback cleanup")
+
+    def _lock_fails_on_settle(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("phase") == "settle":
+            raise OperationalError(
+                "SELECT 1", {}, Exception("synthetic settle lock_timeout")
+            )
+        return real_lock(*args, **kwargs)
+
+    def _cleanup_fails(*args: Any, **kwargs: Any) -> Any:
+        raise cleanup_error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handoffs, "lock_handoff", _lock_fails_on_settle)
+        patch.setattr(
+            nextcloud_handoff,
+            "_record_failed_handoff_readback",
+            _cleanup_fails,
+        )
+        with pytest.raises(RuntimeError) as exc_info:
+            _execute_readback(
+                bundle,
+                verifier=verifier,
+                call_id=old_readback_call,
+            )
+    assert exc_info.value is cleanup_error
+    assert isinstance(exc_info.value.__cause__, OperationalError)
+
+    session.rollback()
+    stale_handoff = _handoff(session, bundle["handoff_id"])
+    stale_task_id = stale_handoff.readback_task_id
+    assert stale_task_id is not None
+    stale_task = _task(session, stale_task_id)
+    assert stale_task.state == "running"
+    assert stale_task.stop_confirmed is False
+    assert _active_lease_count(session, stale_task_id) == 1
+    stale_attempt = session.scalar(
+        select(TaskAttempt)
+        .where(TaskAttempt.task_id == stale_task_id)
+        .order_by(TaskAttempt.attempt_number.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    assert stale_attempt is not None
+    assert stale_attempt.attempt_number == stale_task.attempt == 1
+    assert stale_attempt.ended_at is None
+    assert "readback_file" not in (stale_task.result or {})
+    assert stale_handoff.status == "BOUND"
+    assert _step_output(session, stale_handoff.step_row_id) is None
+
+    open_lease = session.scalar(
+        select(TaskLease)
+        .where(
+            TaskLease.task_id == stale_task_id,
+            TaskLease.released_at.is_(None),
+        )
+        .order_by(TaskLease.id.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    assert open_lease is not None
+    recovery_now = open_lease.lease_expires_at + timedelta(seconds=1)
+    recovery_actor = system_recovery_principal(
+        bundle["world"]["org"].company.id
+    )
+    recoveries = worker.recover_expired_leases(
+        session,
+        actor=recovery_actor,
+        now=recovery_now,
+    )
+    session.commit()
+    assert any(
+        recovery.task_id == stale_task_id
+        and recovery.action == "entered_unknown"
+        for recovery in recoveries
+    )
+
+    recovered_task = _task(session, stale_task_id)
+    assert recovered_task.state == "unknown"
+    assert _active_lease_count(session, stale_task_id) == 0
+    open_attempts = list(
+        session.scalars(
+            select(TaskAttempt).where(
+                TaskAttempt.task_id == stale_task_id,
+                TaskAttempt.ended_at.is_(None),
+            )
+        )
+    )
+    assert len(open_attempts) == 1
+    assert open_attempts[0].attempt_number == 1
+    assert "readback_file" not in (recovered_task.result or {})
+    assert _step_output(session, stale_handoff.step_row_id) is None
+
+    retry_verifier = _Verifier(store=verifier.store.mirrored())
+    retry_result, retry_calls = _execute_readback(
+        bundle,
+        verifier=retry_verifier,
+        now=recovery_now,
+    )
+    assert retry_calls == 1
+    assert retry_result.kind == "completed"
+
+    session.commit()
+    completed_handoff = _handoff(session, bundle["handoff_id"])
+    assert completed_handoff.status == "COMPLETED"
+    assert completed_handoff.readback_task_id != stale_task_id
+    recovered_task = _task(session, stale_task_id)
+    assert recovered_task.state == "failed"
+    assert _active_lease_count(session, stale_task_id) == 0
+    assert (
+        session.scalar(
+            select(func.count(TaskAttempt.id)).where(
+                TaskAttempt.task_id == stale_task_id,
+                TaskAttempt.ended_at.is_(None),
+            )
+        )
+        == 0
+    )
+    output = _step_output(session, completed_handoff.step_row_id)
+    assert output is not None
+    assert output.values_json == {"file_id": retry_verifier.file_id}
