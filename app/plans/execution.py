@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import event, func, select, text
+from sqlalchemy import event, func, or_, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, SessionTransaction
@@ -30,7 +30,8 @@ from app.dispatch.catalog.models import (
     DispatchService,
     DispatchServiceCompany,
 )
-from app.governance.policies import payload_hash
+from app.governance.errors import PolicyError
+from app.governance.policies import payload_hash, validate_resource_scope
 from app.governance.principal import GovernancePrincipal
 from app.governance.tool_contract import tool_contract_hash_matches
 from app.plans.errors import PlanError
@@ -1192,6 +1193,424 @@ def _verify_live_catalog(
         )
 
 
+def _canonical_resource_scope_hash(
+    raw_scope: Any,
+    *,
+    task_id: str,
+    plan_id: str,
+    step_id: str,
+    label: str,
+) -> str:
+    """Validate and canonically hash a resource scope across P4-1 and B2 shapes.
+
+    B2 omits empty ``resource_ids`` / ``exclude_resource_ids`` and preserves
+    config order in ``data_classifications``, while P4-1 stores explicit empty
+    lists with sorted arrays.  Both must validate as concrete scopes and match
+    identically once normalized through :func:`validate_resource_scope`.
+    """
+    if not isinstance(raw_scope, Mapping):
+        raise TaskError(
+            "resource_scope_denied",
+            f"{label} resource_scope must be a mapping",
+            context={"task_id": task_id, "plan_id": plan_id, "step_id": step_id},
+        )
+    try:
+        normalized = validate_resource_scope(raw_scope, require_concrete=True)
+    except PolicyError as exc:
+        raise TaskError(
+            "resource_scope_denied",
+            f"{label} resource_scope is invalid: {exc.reason_code}",
+            context={
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "step_id": step_id,
+                "reason": exc.reason_code,
+            },
+        ) from exc
+    canonical = {
+        "scope_type": normalized["scope_type"],
+        "resource_ids": sorted(normalized["resource_ids"]),
+        "connector_ids": sorted(normalized["connector_ids"]),
+        "exclude_resource_ids": sorted(normalized["exclude_resource_ids"]),
+        "data_classifications": sorted(normalized["data_classifications"]),
+    }
+    return payload_hash(canonical)
+
+
+def _resolve_online_handoff(
+    session: Session,
+    *,
+    plan: Plan,
+    step: PlanStep,
+    task: Task,
+) -> tuple[Any, str] | None:
+    """Return ``(handoff, slot_phase)`` when ``task`` belongs to an OnlineHandoff.
+
+    Fails closed if multiple handoffs bind the task, if the task matches
+    ambiguous or mismatched slots, if another handoff owns the step, or if a
+    bare task carries spoofed B2/handoff markers without a persisted binding.
+    """
+    from app.plans.models import OnlineHandoff
+
+    task_handoffs = list(
+        session.scalars(
+            select(OnlineHandoff)
+            .where(
+                or_(
+                    OnlineHandoff.task_id == task.task_id,
+                    OnlineHandoff.preview_task_id == task.task_id,
+                    OnlineHandoff.readback_task_id == task.task_id,
+                )
+            )
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    if len(task_handoffs) > 1:
+        raise TaskError(
+            "grant_scope_mismatch",
+            "task is bound to multiple online handoffs",
+            context={
+                "task_id": task.task_id,
+                "plan_id": plan.plan_id,
+                "step_id": step.step_id,
+            },
+        )
+    if len(task_handoffs) == 1:
+        handoff = task_handoffs[0]
+        if (
+            handoff.company_id != plan.company_id
+            or handoff.request_id != plan.request_id
+            or handoff.plan_row_id != plan.id
+            or handoff.plan_id != plan.plan_id
+            or handoff.revision != plan.revision
+            or handoff.requester_principal_id != plan.requester_principal_id
+            or handoff.employee_id != plan.requester_employee_id
+        ):
+            raise TaskError(
+                "grant_scope_mismatch",
+                "online handoff identity does not match bound plan",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                    "handoff_id": handoff.handoff_id,
+                },
+            )
+        matched_slots: list[tuple[str, int | None, str]] = []
+        if handoff.preview_task_id == task.task_id:
+            matched_slots.append(("preview", handoff.preview_step_row_id, "preview"))
+        if handoff.task_id == task.task_id:
+            matched_slots.append(("write", handoff.step_row_id, "primary_write"))
+        if handoff.readback_task_id == task.task_id:
+            matched_slots.append(
+                ("readback", handoff.readback_step_row_id, "verify_readback")
+            )
+        if len(matched_slots) != 1:
+            raise TaskError(
+                "grant_scope_mismatch",
+                "task matches ambiguous online handoff slots",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                    "handoff_id": handoff.handoff_id,
+                },
+            )
+        slot_phase, expected_step_row_id, expected_call_role = matched_slots[0]
+        if (
+            expected_step_row_id is None
+            or step.id != expected_step_row_id
+            or step.call_role != expected_call_role
+            or (slot_phase == "write" and step.step_id != handoff.step_id)
+        ):
+            raise TaskError(
+                "grant_scope_mismatch",
+                "online handoff slot does not match bound plan step",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                    "handoff_id": handoff.handoff_id,
+                    "phase": slot_phase,
+                },
+            )
+        return handoff, slot_phase
+
+    step_handoff_id = session.scalar(
+        select(OnlineHandoff.handoff_id)
+        .where(
+            or_(
+                OnlineHandoff.step_row_id == step.id,
+                OnlineHandoff.preview_step_row_id == step.id,
+                OnlineHandoff.readback_step_row_id == step.id,
+            )
+        )
+        .limit(1)
+    )
+    if step_handoff_id is not None:
+        raise TaskError(
+            "grant_scope_mismatch",
+            "task is not bound to the plan step online handoff",
+            context={
+                "task_id": task.task_id,
+                "plan_id": plan.plan_id,
+                "step_id": step.step_id,
+                "handoff_id": step_handoff_id,
+            },
+        )
+    task_result = task.result if isinstance(task.result, Mapping) else {}
+    if (
+        task_result.get("handoff_id") is not None
+        or task_result.get("online_handoff") is not None
+        or task_result.get("boundary") == "b2_pep"
+    ):
+        raise TaskError(
+            "grant_scope_mismatch",
+            "online handoff metadata present without a bound OnlineHandoff record",
+            context={
+                "task_id": task.task_id,
+                "plan_id": plan.plan_id,
+                "step_id": step.step_id,
+            },
+        )
+    return None
+
+
+def _verify_online_handoff_payload(
+    *,
+    task: Task,
+    plan: Plan,
+    step: PlanStep,
+    handoff: Any,
+    slot_phase: str,
+    expected_capability: str,
+    expected_scope_hash: str,
+    payload_hash_value: str | None,
+) -> str:
+    """Recompute and verify the raw B2 task payload and hash without altering it."""
+    raw_payload = task.payload
+    if not isinstance(raw_payload, Mapping):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "online handoff task payload must be a mapping",
+            context={
+                "task_id": task.task_id,
+                "plan_id": plan.plan_id,
+                "step_id": step.step_id,
+            },
+        )
+    try:
+        expected_payload_hash = payload_hash(dict(raw_payload))
+    except (TypeError, ValueError) as exc:
+        raise TaskError(
+            "payload_hash_mismatch",
+            "online handoff task payload is not canonically serializable",
+            context={
+                "task_id": task.task_id,
+                "plan_id": plan.plan_id,
+                "step_id": step.step_id,
+            },
+        ) from exc
+    if (
+        task.payload_hash != expected_payload_hash
+        or (
+            payload_hash_value is not None
+            and payload_hash_value != expected_payload_hash
+        )
+    ):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "online handoff task payload hash mismatch",
+            context={
+                "task_id": task.task_id,
+                "plan_id": plan.plan_id,
+                "step_id": step.step_id,
+            },
+        )
+    raw_args = raw_payload.get("arguments")
+    if (
+        raw_payload.get("tool_name") != step.action_id
+        or raw_payload.get("capability") != expected_capability
+        or not isinstance(raw_args, Mapping)
+    ):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "online handoff task payload does not match bound plan step",
+            context={
+                "task_id": task.task_id,
+                "plan_id": plan.plan_id,
+                "step_id": step.step_id,
+                "phase": slot_phase,
+            },
+        )
+    if slot_phase == "write":
+        if (
+            raw_payload.get("tool_name") != handoff.tool_name
+            or raw_payload.get("confirm") is not True
+            or raw_args.get("confirm") is not True
+            or not handoff.payload_hash
+            or handoff.payload_hash != expected_payload_hash
+        ):
+            raise TaskError(
+                "payload_hash_mismatch",
+                "online handoff write payload does not match bound handoff",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                    "handoff_id": handoff.handoff_id,
+                },
+            )
+        if "resource_scope" in raw_payload:
+            payload_scope_hash = _canonical_resource_scope_hash(
+                raw_payload["resource_scope"],
+                task_id=task.task_id,
+                plan_id=plan.plan_id,
+                step_id=step.step_id,
+                label="task payload",
+            )
+            if payload_scope_hash != expected_scope_hash:
+                raise TaskError(
+                    "resource_scope_denied",
+                    "online handoff payload resource_scope does not match bound plan step",
+                    context={
+                        "task_id": task.task_id,
+                        "plan_id": plan.plan_id,
+                        "step_id": step.step_id,
+                    },
+                )
+    else:
+        if slot_phase == "preview" and raw_payload.get("tool_name") != handoff.tool_name:
+            raise TaskError(
+                "payload_hash_mismatch",
+                "online handoff preview tool_name does not match bound handoff",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                    "handoff_id": handoff.handoff_id,
+                },
+            )
+        if raw_args.get("confirm") is True:
+            raise TaskError(
+                "payload_hash_mismatch",
+                "read or preview online handoff call must not set confirm=true",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                    "phase": slot_phase,
+                },
+            )
+    return expected_payload_hash
+
+
+def _verify_business_operation_and_writer(
+    *,
+    plan: Plan,
+    step: PlanStep,
+    task: Task,
+    business_operation: BusinessOperation | None,
+    business_operation_link: BusinessOperationTask | None,
+    business_content: Mapping[str, Any],
+) -> None:
+    """Verify business operation linkage, active writer slot, and fingerprint."""
+    if step.operation_id is not None:
+        if (
+            business_operation is None
+            or business_operation_link is None
+            or business_operation.id != step.operation_id
+            or business_operation_link.operation_id != step.operation_id
+        ):
+            raise TaskError(
+                "grant_scope_mismatch",
+                "task is missing the bound plan step business operation",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                },
+            )
+        if (
+            business_operation.company_id != plan.company_id
+            or business_operation.service_id != step.service_id
+            or business_operation.operation_key != step.operation_key
+            or business_operation.operation_fingerprint != step.operation_fingerprint
+            or business_operation_link.company_id != plan.company_id
+            or business_operation_link.call_role != step.call_role
+            or (
+                business_operation_link.request_id is not None
+                and business_operation_link.request_id != plan.request_id
+            )
+        ):
+            raise TaskError(
+                "grant_scope_mismatch",
+                "business operation binding does not match plan step",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                },
+            )
+    elif business_operation is not None or business_operation_link is not None:
+        if (
+            business_operation is None
+            or business_operation_link is None
+            or business_operation_link.operation_id != business_operation.id
+            or business_operation.company_id != plan.company_id
+            or business_operation.service_id != step.service_id
+            or business_operation_link.company_id != plan.company_id
+            or business_operation_link.call_role != step.call_role
+            or (
+                business_operation_link.request_id is not None
+                and business_operation_link.request_id != plan.request_id
+            )
+        ):
+            raise TaskError(
+                "grant_scope_mismatch",
+                "task business operation link is inconsistent with plan step",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                },
+            )
+
+    if business_operation is not None and step.call_role in SIDE_EFFECT_CALL_ROLES:
+        if (
+            business_operation.status != "in_flight"
+            or business_operation.active_writer_task_id != task.task_id
+        ):
+            raise TaskError(
+                "grant_scope_mismatch",
+                "task does not hold the active in-flight business operation writer slot",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                    "operation_status": business_operation.status,
+                },
+            )
+        try:
+            _cleaned, live_fp = canonical_operation_fingerprint(business_content)
+        except PlanError as exc:
+            raise TaskError(
+                "payload_hash_mismatch",
+                str(exc),
+                context={"reason": exc.reason_code, **exc.context},
+            ) from exc
+        if live_fp != business_operation.operation_fingerprint:
+            raise TaskError(
+                "payload_hash_mismatch",
+                "business_content fingerprint does not match locked business operation",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                },
+            )
+
+
 def verify_plan_execution(
     session: Session,
     *,
@@ -1323,11 +1742,24 @@ def verify_plan_execution(
         )
     _verify_live_catalog(session, plan=plan, step=step)
 
-    # Resource scope checks.
-    expected_scope_hash = payload_hash(dict(step.resource_scope))
+    # Resource scope checks (minimal semantic compatibility between P4-1
+    # normalized scopes and B2 scopes that omit empty arrays / preserve order).
+    expected_scope_hash = _canonical_resource_scope_hash(
+        step.resource_scope,
+        task_id=task.task_id,
+        plan_id=plan.plan_id,
+        step_id=step.step_id,
+        label="plan step",
+    )
     if (
-        not isinstance(task.resource_scope, Mapping)
-        or payload_hash(dict(task.resource_scope)) != expected_scope_hash
+        _canonical_resource_scope_hash(
+            task.resource_scope,
+            task_id=task.task_id,
+            plan_id=plan.plan_id,
+            step_id=step.step_id,
+            label="task",
+        )
+        != expected_scope_hash
     ):
         raise TaskError(
             "resource_scope_denied",
@@ -1338,9 +1770,16 @@ def verify_plan_execution(
                 "step_id": step.step_id,
             },
         )
-    if resource_scope is not None and (
-        not isinstance(resource_scope, Mapping)
-        or payload_hash(dict(resource_scope)) != expected_scope_hash
+    if (
+        resource_scope is not None
+        and _canonical_resource_scope_hash(
+            resource_scope,
+            task_id=task.task_id,
+            plan_id=plan.plan_id,
+            step_id=step.step_id,
+            label="requested",
+        )
+        != expected_scope_hash
     ):
         raise TaskError(
             "resource_scope_denied",
@@ -1352,7 +1791,102 @@ def verify_plan_execution(
             },
         )
 
-    # Final envelope payload and full-envelope payload_hash checks.
+    # OnlineHandoff branch (P4-3 / #202): keep B2's raw payload/hash intact
+    # while requiring an authorized handoff context, exact slot/business
+    # binding, writer eligibility, fresh raw payload hash, and remaining budget.
+    online_match = _resolve_online_handoff(
+        session, plan=plan, step=step, task=task
+    )
+    if online_match is not None:
+        handoff, slot_phase = online_match
+        if task.dispatch_mode != "online":
+            raise TaskError(
+                "execution_mode_mismatch",
+                "online handoff task must use online dispatch_mode",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                    "dispatch_mode": task.dispatch_mode,
+                },
+            )
+        if actor is None:
+            raise TaskError(
+                "task_unauthorized_actor",
+                "actor is required to verify online handoff execution",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                },
+            )
+        if (
+            slot_phase == "write"
+            and (step.operation_id is None or step.operation_id != handoff.operation_id)
+        ) or (
+            slot_phase == "preview"
+            and step.operation_id is not None
+            and step.operation_id != handoff.operation_id
+        ):
+            raise TaskError(
+                "grant_scope_mismatch",
+                "online handoff operation does not match plan step",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                    "handoff_id": handoff.handoff_id,
+                },
+            )
+
+        from app.plans.handoffs import verify_online_execution
+
+        raw_business_args = verify_online_execution(
+            session,
+            actor=actor,
+            plan=plan,
+            step=step,
+            task=task,
+            payload_hash_value=payload_hash_value,
+            now=now,
+        )
+        if not isinstance(raw_business_args, Mapping):
+            raise TaskError(
+                "payload_hash_mismatch",
+                "verify_online_execution returned an invalid business arguments mapping",
+                context={
+                    "task_id": task.task_id,
+                    "plan_id": plan.plan_id,
+                    "step_id": step.step_id,
+                },
+            )
+        business_content = copy.deepcopy(dict(raw_business_args))
+        expected_payload_hash = _verify_online_handoff_payload(
+            task=task,
+            plan=plan,
+            step=step,
+            handoff=handoff,
+            slot_phase=slot_phase,
+            expected_capability=expected_capability,
+            expected_scope_hash=expected_scope_hash,
+            payload_hash_value=payload_hash_value,
+        )
+        _verify_business_operation_and_writer(
+            plan=plan,
+            step=step,
+            task=task,
+            business_operation=business_operation,
+            business_operation_link=business_operation_link,
+            business_content=business_content,
+        )
+        assert_plan_ready(session, plan=plan, step=step, now=now)
+        return VerifiedPlanExecution(
+            plan_lock=validated,
+            business_content=business_content,
+            payload_hash=expected_payload_hash,
+        )
+
+    # Final envelope payload and full-envelope payload_hash checks (non-handoff).
     raw_payload = task.payload
     if (
         not isinstance(raw_payload, Mapping)
@@ -1435,101 +1969,14 @@ def verify_plan_execution(
         )
     business_content = copy.deepcopy(dict(raw_payload["business_content"]))
 
-    # Business operation & active writer slot checks.
-    if step.operation_id is not None:
-        if (
-            business_operation is None
-            or business_operation_link is None
-            or business_operation.id != step.operation_id
-            or business_operation_link.operation_id != step.operation_id
-        ):
-            raise TaskError(
-                "grant_scope_mismatch",
-                "task is missing the bound plan step business operation",
-                context={
-                    "task_id": task.task_id,
-                    "plan_id": plan.plan_id,
-                    "step_id": step.step_id,
-                },
-            )
-        if (
-            business_operation.company_id != plan.company_id
-            or business_operation.service_id != step.service_id
-            or business_operation.operation_key != step.operation_key
-            or business_operation.operation_fingerprint != step.operation_fingerprint
-            or business_operation_link.company_id != plan.company_id
-            or business_operation_link.call_role != step.call_role
-            or (
-                business_operation_link.request_id is not None
-                and business_operation_link.request_id != plan.request_id
-            )
-        ):
-            raise TaskError(
-                "grant_scope_mismatch",
-                "business operation binding does not match plan step",
-                context={
-                    "task_id": task.task_id,
-                    "plan_id": plan.plan_id,
-                    "step_id": step.step_id,
-                },
-            )
-    elif business_operation is not None or business_operation_link is not None:
-        if (
-            business_operation is None
-            or business_operation_link is None
-            or business_operation_link.operation_id != business_operation.id
-            or business_operation.company_id != plan.company_id
-            or business_operation.service_id != step.service_id
-            or business_operation_link.company_id != plan.company_id
-            or business_operation_link.call_role != step.call_role
-            or (
-                business_operation_link.request_id is not None
-                and business_operation_link.request_id != plan.request_id
-            )
-        ):
-            raise TaskError(
-                "grant_scope_mismatch",
-                "task business operation link is inconsistent with plan step",
-                context={
-                    "task_id": task.task_id,
-                    "plan_id": plan.plan_id,
-                    "step_id": step.step_id,
-                },
-            )
-
-    if business_operation is not None and step.call_role in SIDE_EFFECT_CALL_ROLES:
-        if (
-            business_operation.status != "in_flight"
-            or business_operation.active_writer_task_id != task.task_id
-        ):
-            raise TaskError(
-                "grant_scope_mismatch",
-                "task does not hold the active in-flight business operation writer slot",
-                context={
-                    "task_id": task.task_id,
-                    "plan_id": plan.plan_id,
-                    "step_id": step.step_id,
-                    "operation_status": business_operation.status,
-                },
-            )
-        try:
-            _cleaned, live_fp = canonical_operation_fingerprint(business_content)
-        except PlanError as exc:
-            raise TaskError(
-                "payload_hash_mismatch",
-                str(exc),
-                context={"reason": exc.reason_code, **exc.context},
-            ) from exc
-        if live_fp != business_operation.operation_fingerprint:
-            raise TaskError(
-                "payload_hash_mismatch",
-                "business_content fingerprint does not match locked business operation",
-                context={
-                    "task_id": task.task_id,
-                    "plan_id": plan.plan_id,
-                    "step_id": step.step_id,
-                },
-            )
+    _verify_business_operation_and_writer(
+        plan=plan,
+        step=step,
+        task=task,
+        business_operation=business_operation,
+        business_operation_link=business_operation_link,
+        business_content=business_content,
+    )
 
     assert_plan_ready(session, plan=plan, step=step, now=now)
     return VerifiedPlanExecution(
