@@ -596,7 +596,10 @@ def test_dag_strict_typing_and_forbidden_fields() -> None:
 def test_migration_0026_single_head_and_no_app_imports() -> None:
     cfg = alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0028_online_handoffs"]
+    assert scripts.get_heads() == ["0029_step_outputs_invoice"]
+    rev_0029 = scripts.get_revision("0029_step_outputs_invoice")
+    assert rev_0029 is not None
+    assert rev_0029.down_revision == "0028_online_handoffs"
     rev_0028 = scripts.get_revision("0028_online_handoffs")
     assert rev_0028 is not None
     assert rev_0028.down_revision == "0027_step_outputs"
@@ -619,6 +622,21 @@ def test_migration_0026_single_head_and_no_app_imports() -> None:
             imported.append(node.module)
     offenders = [name for name in imported if name == "app" or name.startswith("app.")]
     assert offenders == []
+
+    mig_0029_path: Path = (
+        REPO_ROOT / "migrations" / "versions" / "0029_step_outputs_invoice.py"
+    )
+    tree_0029 = ast.parse(mig_0029_path.read_text(encoding="utf-8"))
+    imported_0029: list[str] = []
+    for node in ast.walk(tree_0029):
+        if isinstance(node, ast.Import):
+            imported_0029.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_0029.append(node.module)
+    offenders_0029 = [
+        name for name in imported_0029 if name == "app" or name.startswith("app.")
+    ]
+    assert offenders_0029 == []
 
 
 def test_migration_0026_matches_orm_metadata(test_db_url: str) -> None:

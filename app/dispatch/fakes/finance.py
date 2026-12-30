@@ -84,7 +84,9 @@ _MAX_DRAFT_AMOUNT = Decimal("1000000.00")
 _CREATE_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"invoice_ref", "invoice_file_id", "amount", "currency", "payee", "memo"}
 )
-_READ_ALLOWED_KEYS: frozenset[str] = frozenset({"draft_id", "operation_key"})
+_READ_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"draft_id", "operation_key", "invoice_ref"}
+)
 
 
 class FakeFinanceScenario(str, Enum):
@@ -117,6 +119,7 @@ class FakeFinanceDraft:
     memo: str
     status: str = "draft_created"
     content_fingerprint: str = ""
+    invoice_file_id: str | None = None
 
     def to_output(self) -> dict[str, Any]:
         return {
@@ -124,6 +127,7 @@ class FakeFinanceDraft:
             "draft_no": self.draft_no,
             "operation_key": self.operation_key,
             "invoice_ref": self.invoice_ref,
+            "invoice_file_id": self.invoice_file_id,
             "amount": self.amount,
             "currency": self.currency,
             "payee": self.payee,
@@ -508,6 +512,7 @@ class FakeFinanceAdapter:
                 employee_id=context.employee_id,
                 operation_key=op_key,
                 invoice_ref=invoice_ref,
+                invoice_file_id=invoice_file_id,
                 amount=str(amount),
                 currency=currency,
                 payee=payee,
@@ -613,6 +618,25 @@ class FakeFinanceAdapter:
             draft = self._drafts_by_op.get((context.company_id, explicit_op_key))
         elif fallback_op_key is not None:
             draft = self._drafts_by_op.get((context.company_id, fallback_op_key))
+        elif isinstance(payload.get("invoice_ref"), str) and payload["invoice_ref"].strip():
+            invoice_ref = payload["invoice_ref"].strip()
+            matches = [
+                candidate
+                for candidate in self._drafts_by_op.values()
+                if candidate.company_id == context.company_id
+                and candidate.invoice_ref == invoice_ref
+            ]
+            if len(matches) > 1:
+                raise FakeFinanceError(
+                    "lookup_conflict",
+                    "invoice_ref matches multiple voucher drafts",
+                    outcome_category=ConnectorOutcomeCategory.FAILED,
+                    side_effect_disposition=SideEffectDisposition.NONE,
+                    evidence_refs=(
+                        _double_evidence_ref("voucher_draft.read", f"conflict_{context.call_id}"),
+                    ),
+                )
+            draft = matches[0] if matches else None
         else:
             raise FakeFinanceError(
                 "invalid_input",

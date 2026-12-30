@@ -66,6 +66,7 @@ HUB_APPLICATION_TOOLS: frozenset[str] = frozenset(
     {
         "hub.requests.submit",
         "hub.requests.get",
+        "hub.requests.provide_input",
         "hub.requests.cancel",
         "hub.tasks.list",
         "hub.tasks.get",
@@ -435,16 +436,17 @@ def build_hub_mcp_server(
     )
 
     from app.api.hub_service import (
-        cancel_hub_request,
+        cancel_request as core_cancel_request,
+        get_request as core_get_request,
+        provide_input as core_provide_input,
+        submit_request as core_submit_request,
         cancel_hub_task,
         execute_hub_task,
-        get_hub_request,
         get_hub_task,
         get_hub_task_result,
         list_hub_services,
         list_hub_tasks,
         search_hub_capabilities,
-        submit_hub_request,
     )
 
     def list_services(ctx: Context) -> dict[str, Any]:
@@ -495,22 +497,32 @@ def build_hub_mcp_server(
         summary: Annotated[str | None, Field(default=None, max_length=500)] = None,
         operation_key: Annotated[str | None, Field(default=None, max_length=255)] = None,
         natural_id: Annotated[str | None, Field(default=None, max_length=255)] = None,
+        plan: Annotated[dict[str, Any] | None, Field(default=None)] = None,
     ) -> dict[str, Any]:
-        """Submit a governed single-step request via 3-layer deduplication."""
+        """Submit a structured single-step action or a static-DAG plan proposal."""
         session = session_factory()
         try:
             actor = get_hub_actor_from_mcp_context(ctx, session, required_scopes=())
-            result = submit_hub_request(
+            body: dict[str, Any] = {
+                "idempotency_key": idempotency_key,
+                "payload": payload,
+            }
+            for key, value in (
+                ("hub_tool_name", hub_tool_name),
+                ("tool_contract_id", tool_contract_id),
+                ("tool_contract_version", tool_contract_version),
+                ("summary", summary),
+                ("operation_key", operation_key),
+                ("natural_id", natural_id),
+            ):
+                if value is not None:
+                    body[key] = value
+            if plan is not None:
+                body["plan"] = plan
+            result = core_submit_request(
                 session,
                 actor=actor,
-                idempotency_key=idempotency_key,
-                payload=payload,
-                hub_tool_name=hub_tool_name,
-                tool_contract_id=tool_contract_id,
-                tool_contract_version=tool_contract_version,
-                summary=summary,
-                operation_key=operation_key,
-                natural_id=natural_id,
+                body=body,
                 source="hub_mcp",
                 registry=registry,
             )
@@ -529,15 +541,50 @@ def build_hub_mcp_server(
         ctx: Context,
         request_id: Annotated[str, Field(min_length=1, max_length=128)],
     ) -> dict[str, Any]:
-        """Get a company-scoped Hub request and its linked tasks."""
+        """Get a company-scoped Hub request, linked tasks, and plan progress."""
         session = session_factory()
         try:
             actor = get_hub_actor_from_mcp_context(
                 ctx, session, required_scopes=("hub.read",)
             )
-            return get_hub_request(session, actor=actor, request_id=request_id)
+            return core_get_request(session, actor=actor, request_id=request_id)
         except ApiError as exc:
             raise ToolError(f"{exc.code}: {exc.message}") from exc
+        finally:
+            session.close()
+
+    def provide_request_input(
+        ctx: Context,
+        request_id: Annotated[str, Field(min_length=1, max_length=128)],
+        question_id: Annotated[str, Field(min_length=1, max_length=128)],
+        plan_revision: Annotated[int, Field(ge=1)],
+        answers: Annotated[dict[str, Any], Field(default_factory=dict)],
+    ) -> dict[str, Any]:
+        """Answer a pending ClarificationQuestion (task-level T11 and plan-level routing happen inside the request core; never bypasses approval or confirmation)."""
+        session = session_factory()
+        try:
+            actor = get_hub_actor_from_mcp_context(
+                ctx, session, required_scopes=("hub.write",)
+            )
+            result = core_provide_input(
+                session,
+                actor=actor,
+                request_id=request_id,
+                body={
+                    "question_id": question_id,
+                    "plan_revision": plan_revision,
+                    "answers": answers,
+                },
+                registry=registry,
+            )
+            session.commit()
+            return result
+        except ApiError as exc:
+            session.rollback()
+            raise ToolError(f"{exc.code}: {exc.message}") from exc
+        except Exception:
+            session.rollback()
+            raise
         finally:
             session.close()
 
@@ -545,13 +592,13 @@ def build_hub_mcp_server(
         ctx: Context,
         request_id: Annotated[str, Field(min_length=1, max_length=128)],
     ) -> dict[str, Any]:
-        """Cancel a Hub request and its linked task."""
+        """Cancel a Hub request; stops pending scheduling, revokes unused authorizations and todos, and reports side effects (archived steps are never redone)."""
         session = session_factory()
         try:
             actor = get_hub_actor_from_mcp_context(
                 ctx, session, required_scopes=("hub.write",)
             )
-            result = cancel_hub_request(session, actor=actor, request_id=request_id)
+            result = core_cancel_request(session, actor=actor, request_id=request_id)
             session.commit()
             return result
         except ApiError as exc:
@@ -692,21 +739,40 @@ def build_hub_mcp_server(
         submit_request,
         name="hub.requests.submit",
         description=(
-            "Submit a single-step request via 3-layer deduplication and governed "
-            "task lifecycle (human decisions occur exclusively on /decisions/)."
+            "Submit a structured single-step action or a static-DAG plan "
+            "proposal via 3-layer deduplication and governed lifecycle "
+            "(free-form text is rejected; human decisions occur exclusively "
+            "on /decisions/)."
         ),
     )
     _register_strict(
         server,
         get_request,
         name="hub.requests.get",
-        description="Get a company-scoped Hub request and its linked task state.",
+        description=(
+            "Get a company-scoped Hub request with linked task states, plan "
+            "progress, and pending clarification questions."
+        ),
+    )
+    _register_strict(
+        server,
+        provide_request_input,
+        name="hub.requests.provide_input",
+        description=(
+            "Answer a pending ClarificationQuestion for a request (plan-level "
+            "supplemental input and task-level T11 advancement are routed by "
+            "the request core; this never skips approval or confirmation)."
+        ),
     )
     _register_strict(
         server,
         cancel_request,
         name="hub.requests.cancel",
-        description="Cancel a Hub request and its linked task.",
+        description=(
+            "Cancel a Hub request: stop pending scheduling, revoke unused "
+            "authorizations and todos, and report side effects (archived "
+            "steps are never redone)."
+        ),
     )
     _register_strict(
         server,

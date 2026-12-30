@@ -34,6 +34,10 @@ from app.dispatch.contracts import (
     TEST_DOUBLE_EVIDENCE_PREFIX,
     EvidenceProvenance,
 )
+from app.dispatch.fakes.finance import (
+    FAKE_FINANCE_ADAPTER_ID,
+    FAKE_FINANCE_ADAPTER_VERSION,
+)
 from app.expense.models import CostCenter, ExpenseCategory, ExpenseClaim, ExpenseLine
 from app.expense.money import quantize, sum_amounts, to_decimal
 from app.governance.policies import (
@@ -42,10 +46,23 @@ from app.governance.policies import (
     payload_hash,
 )
 from app.governance.principal import principal_ref
+from app.plans.handoffs import (
+    ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1,
+    ARCHIVE_VERIFICATION_CONTRACT_V1,
+    validate_archive_handoff_proof,
+)
+from app.plans.models import OnlineHandoff
 from app.tasks.errors import TaskError
+from app.tasks.models import Task, TaskAttempt
 
 __all__ = [
     "STEP_OUTPUT_SCHEMA_VERSION",
+    "NEXTCLOUD_ARCHIVE_ADAPTER_ID",
+    "NEXTCLOUD_ARCHIVE_ADAPTER_VERSION",
+    "NEXTCLOUD_ARCHIVE_VERIFIER_ID",
+    "NEXTCLOUD_ARCHIVE_VERIFIER_VERSION",
+    "NEXTCLOUD_ARCHIVE_WRITE_IDENTITY",
+    "NEXTCLOUD_ARCHIVE_WRITE_OPERATION",
     "ContractIdentity",
     "OutputFieldPolicy",
     "OutputReference",
@@ -54,10 +71,13 @@ __all__ = [
     "assert_safe_output_field_name",
     "check_schema_compatibility",
     "compute_step_output_hash",
+    "derive_producer_output_fields",
     "extract_output_references",
     "get_output_source_policy",
     "get_output_transfer_rule",
     "is_output_ref_object",
+    "nextcloud_archive_service_declaration",
+    "nextcloud_archive_write_capability_declaration",
     "validate_classification_allowed",
     "validate_value_against_schema",
 ]
@@ -87,6 +107,24 @@ _REIMB_ALLOWED_LINE_KEYS: frozenset[str] = frozenset(
         "tax_amount",
     }
 )
+
+# --- P4-4 Nextcloud archive output source (Issue #204) ------------------------
+
+NEXTCLOUD_ARCHIVE_ADAPTER_ID = "internal.nextcloud_archive"
+NEXTCLOUD_ARCHIVE_ADAPTER_VERSION = "1.0.0"
+NEXTCLOUD_ARCHIVE_WRITE_OPERATION = "archive.files_create"
+NEXTCLOUD_ARCHIVE_VERIFIER_ID = "ver_nextcloud_b2"
+NEXTCLOUD_ARCHIVE_VERIFIER_VERSION = "1.0.0"
+_NEXTCLOUD_ARCHIVE_TOOL_CONTRACT_ID = "nextcloud.files.create"
+_NEXTCLOUD_ARCHIVE_TOOL_CONTRACT_VERSION = "1.4.0"
+_NEXTCLOUD_WRITE_RESULT_REF_PATTERN = re.compile(
+    r"^result_(?P<digest>[0-9a-f]{32})-(?P<attempt>[1-9][0-9]*)$"
+)
+_NEXTCLOUD_WRITE_EVIDENCE_REF_PATTERN = re.compile(
+    r"^evidence:nextcloud:write:(?P<digest>[0-9a-f]{32})-(?P<attempt>[1-9][0-9]*)$"
+)
+_NEXTCLOUD_FILE_ID_SCHEMA: dict[str, Any] = {"type": "string"}
+_ARCHIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
 
 _CROSS_STEP_REF_KEYS: frozenset[str] = frozenset(
     {"source_step", "output_field", "$ref", "step_output", "from_step", "output_ref"}
@@ -207,6 +245,25 @@ _PLAN_CONTEXT_KEYS: frozenset[str] = frozenset(
         "service_key",
         "tool_contract_hash",
         "resource_scope",
+    }
+)
+
+# Mirror of the online-handoff B2 write payload contract (handoffs
+# _WRITE_PAYLOAD_KEYS): production archive write tasks are dispatched with
+# this envelope, verified end to end by the handoff chain before output
+# issuance re-reads them.
+_B2_WRITE_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "tool_name",
+        "capability",
+        "confirm",
+        "plan_state",
+        "arguments",
+        "goal",
+        "resource_scope",
+        "requested_capabilities",
+        "execution_mode",
+        "attempt",
     }
 )
 
@@ -359,16 +416,25 @@ class OutputSourcePolicy:
         )
     )
     verify_result_ref: Callable[[str, Mapping[str, Any], str], None] | None = None
+    evidence_ref_matcher: Callable[[str], bool] | None = None
 
     def __post_init__(self) -> None:
-        if not self.allowed_evidence_refs or any(
+        if self.evidence_ref_matcher is not None and not callable(
+            self.evidence_ref_matcher
+        ):
+            raise ValueError("evidence_ref_matcher must be callable")
+        invalid_static_refs = any(
             not isinstance(ref, str)
             or not EVIDENCE_REF_PATTERN.fullmatch(ref)
             or ref.lower().startswith(TEST_DOUBLE_EVIDENCE_PREFIX)
             for ref in self.allowed_evidence_refs
-        ):
+        )
+        if (
+            not self.allowed_evidence_refs and self.evidence_ref_matcher is None
+        ) or invalid_static_refs:
             raise ValueError(
-                "allowed_evidence_refs must contain valid non-test_double refs"
+                "allowed_evidence_refs must contain valid non-test_double refs "
+                "unless a callable evidence_ref_matcher is configured"
             )
         if (
             not self.allowed_provenances
@@ -1431,6 +1497,273 @@ def _extract_reimbursement_claim_facts(
     return {name: verified[name] for name in requested_fields}
 
 
+def _is_nextcloud_write_evidence_ref(ref: str) -> bool:
+    """Accept only governed B2 write evidence refs for the archive source.
+
+    Matches the dynamic evidence:nextcloud:write:digest32-attempt refs minted
+    by the B2 write call plan; start/stop, read-back, and test-double evidence
+    refs never match.
+    """
+    return isinstance(ref, str) and (
+        _NEXTCLOUD_WRITE_EVIDENCE_REF_PATTERN.fullmatch(ref) is not None
+    )
+
+
+def _verify_nextcloud_file_id_binding(
+    result_ref: str,
+    values_json: Mapping[str, Any],
+    step_id: str,
+) -> None:
+    '''Validate the immutable file_id snapshot against the write binding.'''
+    if not isinstance(result_ref, str):
+        raise TaskError(
+            "evidence_missing",
+            "archive result_ref must be a string",
+            context={"reason": "result_ref_invalid", "step_id": step_id},
+        )
+    if _NEXTCLOUD_WRITE_RESULT_REF_PATTERN.fullmatch(result_ref) is None:
+        raise TaskError(
+            "evidence_missing",
+            "archive result_ref does not identify a verified write digest",
+            context={"reason": "result_ref_invalid", "step_id": step_id},
+        )
+    if not isinstance(values_json, Mapping) or set(values_json.keys()) != {
+        "file_id"
+    }:
+        raise TaskError(
+            "policy_denied",
+            "Nextcloud archive StepOutput values must contain only file_id",
+            context={"reason": "step_output_keys_mismatch", "step_id": step_id},
+        )
+    file_id = values_json.get("file_id")
+    if not isinstance(file_id, str) or _ARCHIVE_FILE_ID_RE.fullmatch(file_id) is None:
+        raise TaskError(
+            "payload_hash_mismatch",
+            "StepOutput file_id is not a verified archive identity",
+            context={
+                "reason": "step_output_file_id_invalid",
+                "step_id": step_id,
+            },
+        )
+
+
+def _extract_nextcloud_archive_file_facts(
+    session: Session,
+    plan: Any,
+    step: Any,
+    task: Any,
+    result_ref: str,
+    requested_fields: tuple[str, ...],
+) -> dict[str, Any]:
+    '''Verify archive read-back facts from DB rows only (P4-4 / Issue #204).
+
+    The file_id comes from the explicit versioned synthetic-verifier proof of
+    the handoff read-back task, compared against the server-locked write
+    intent and pre-write upload evidence.  It is never derived from the write
+    digest, and the read-back fact is never accepted as self-authoritative.
+    The write digest only binds this task to its governed write call.  The
+    verifier never reads raw adapter output and performs no I/O.
+    '''
+    if tuple(requested_fields) != ("file_id",):
+        raise TaskError(
+            "policy_denied",
+            "only file_id may be verified for the Nextcloud archive source",
+            context={
+                "reason": "output_field_not_authorized",
+                "step_id": step.step_id,
+            },
+        )
+    if not isinstance(result_ref, str):
+        raise TaskError(
+            "evidence_missing",
+            "archive result_ref must be a string",
+            context={"reason": "result_ref_invalid", "step_id": step.step_id},
+        )
+    match = _NEXTCLOUD_WRITE_RESULT_REF_PATTERN.fullmatch(result_ref)
+    if match is None:
+        raise TaskError(
+            "evidence_missing",
+            "archive result_ref does not identify a verified write digest",
+            context={"reason": "result_ref_invalid", "step_id": step.step_id},
+        )
+    digest = match.group("digest")
+    attempt = int(match.group("attempt"))
+    if task.attempt != attempt:
+        raise TaskError(
+            "payload_hash_mismatch",
+            "result_ref attempt does not match the succeeded attempt",
+            context={
+                "reason": "result_ref_attempt_mismatch",
+                "step_id": step.step_id,
+            },
+        )
+
+    raw_payload = task.payload
+    if (
+        not isinstance(raw_payload, Mapping)
+        or set(raw_payload.keys()) != _B2_WRITE_PAYLOAD_KEYS
+        or raw_payload.get("confirm") is not True
+        or raw_payload.get("attempt") != task.attempt
+    ):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "task payload does not match the handoff write envelope",
+            context={"reason": "task_payload_invalid", "step_id": step.step_id},
+        )
+    expected_cap = f"{step.tool_contract_id}@{step.tool_contract_version}"
+    raw_args = raw_payload.get("arguments")
+    business_args = (
+        {
+            key: value
+            for key, value in raw_args.items()
+            if key not in {"confirm", "plan_state"}
+        }
+        if isinstance(raw_args, Mapping) and all(isinstance(k, str) for k in raw_args)
+        else None
+    )
+    if (
+        raw_payload.get("tool_name") != step.action_id
+        or raw_payload.get("capability") != expected_cap
+        or business_args is None
+        or payload_hash(dict(business_args))
+        != payload_hash(dict(step.argument_template))
+    ):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "write task business arguments do not match the plan step",
+            context={"reason": "task_payload_invalid", "step_id": step.step_id},
+        )
+    if task.payload_hash != payload_hash(dict(raw_payload)):
+        raise TaskError(
+            "payload_hash_mismatch",
+            "task payload_hash does not match task payload",
+            context={
+                "reason": "task_payload_hash_mismatch",
+                "step_id": step.step_id,
+            },
+        )
+
+    raw_result = task.result if isinstance(task.result, Mapping) else {}
+    evidence_match = None
+    raw_refs = raw_result.get("evidence_refs")
+    if isinstance(raw_refs, list):
+        for raw_ref in raw_refs:
+            if not isinstance(raw_ref, str):
+                continue
+            candidate = _NEXTCLOUD_WRITE_EVIDENCE_REF_PATTERN.fullmatch(raw_ref)
+            if candidate is not None:
+                evidence_match = candidate
+                break
+    if (
+        evidence_match is None
+        or evidence_match.group("digest") != digest
+        or int(evidence_match.group("attempt")) != attempt
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "write evidence_ref does not bind the verified result_ref digest",
+            context={"reason": "result_ref_invalid", "step_id": step.step_id},
+        )
+
+    handoff = session.scalars(
+        select(OnlineHandoff)
+        .where(
+            OnlineHandoff.company_id == plan.company_id,
+            OnlineHandoff.plan_id == plan.plan_id,
+            OnlineHandoff.revision == plan.revision,
+            OnlineHandoff.step_row_id == step.id,
+            OnlineHandoff.status == "COMPLETED",
+            OnlineHandoff.task_id == task.task_id,
+            OnlineHandoff.readback_task_id.is_not(None),
+            OnlineHandoff.readback_call_id.is_not(None),
+            OnlineHandoff.readback_step_row_id.is_not(None),
+        )
+        .limit(1)
+    ).first()
+    if handoff is None:
+        raise TaskError(
+            "evidence_missing",
+            "archive read-back handoff is not attached, verified, and settled",
+            context={"reason": "readback_not_verified", "step_id": step.step_id},
+        )
+
+    if (
+        handoff.company_id != plan.company_id
+        or handoff.requester_principal_id != plan.requester_principal_id
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive handoff is outside the plan organization or requester",
+            context={"reason": "readback_not_verified", "step_id": step.step_id},
+        )
+    readback_task = session.scalar(
+        select(Task).where(Task.task_id == handoff.readback_task_id)
+    )
+    if (
+        readback_task is None
+        or readback_task.company_id != plan.company_id
+        or readback_task.requester_principal_id != plan.requester_principal_id
+        or readback_task.state != "succeeded"
+        or readback_task.attempt < 1
+        or not isinstance(readback_task.result, Mapping)
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "verified read-back task is missing or not succeeded",
+            context={"reason": "readback_not_verified", "step_id": step.step_id},
+        )
+    readback_result = readback_task.result
+    readback_verification = readback_result.get("verification")
+    if (
+        readback_result.get("outcome") != "passed"
+        or readback_result.get("all_criteria_passed") is not True
+        or readback_result.get("is_test_double") is not False
+        or not isinstance(readback_verification, Mapping)
+        or readback_verification.get("result") != "passed"
+        or readback_verification.get("verifier_id")
+        != NEXTCLOUD_ARCHIVE_VERIFIER_ID
+        or readback_verification.get("verifier_version")
+        != NEXTCLOUD_ARCHIVE_VERIFIER_VERSION
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "read-back task lacks verified B2 read-back evidence",
+            context={"reason": "readback_not_verified", "step_id": step.step_id},
+        )
+    readback_attempt = session.scalar(
+        select(TaskAttempt)
+        .where(
+            TaskAttempt.task_id == readback_task.task_id,
+            TaskAttempt.attempt_number == readback_task.attempt,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if (
+        readback_attempt is None
+        or readback_attempt.state != "succeeded"
+        or readback_attempt.ended_at is None
+        or not readback_attempt.stop_confirmed
+        or (
+            readback_attempt.call_id is not None
+            and readback_attempt.call_id != handoff.readback_call_id
+        )
+        or readback_attempt.result_ref != readback_result.get("result_ref")
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "verified read-back attempt does not bind the handoff read-back call",
+            context={"reason": "readback_not_verified", "step_id": step.step_id},
+        )
+    file_id = validate_archive_handoff_proof(session, handoff=handoff)
+    if _ARCHIVE_FILE_ID_RE.fullmatch(file_id) is None:
+        raise TaskError(
+            "evidence_missing",
+            "read-back file identity is not a valid upstream identifier",
+            context={"reason": "readback_file_id_invalid", "step_id": step.step_id},
+        )
+
+    return {"file_id": file_id}
+
 # ---------------------------------------------------------------------------
 # Explicit trusted policy tables (first real path: internal.reimbursement@1.0.0)
 # ---------------------------------------------------------------------------
@@ -1450,6 +1783,26 @@ _REIMB_READ = ContractIdentity(
     tool_contract_version="1.0.0",
 )
 _POSITIVE_INT_SCHEMA: dict[str, Any] = {"type": "integer", "minimum": 1}
+
+_NEXTCLOUD_ARCHIVE_WRITE = ContractIdentity(
+    adapter_id=NEXTCLOUD_ARCHIVE_ADAPTER_ID,
+    adapter_version=NEXTCLOUD_ARCHIVE_ADAPTER_VERSION,
+    internal_operation=NEXTCLOUD_ARCHIVE_WRITE_OPERATION,
+    tool_contract_id=_NEXTCLOUD_ARCHIVE_TOOL_CONTRACT_ID,
+    tool_contract_version=_NEXTCLOUD_ARCHIVE_TOOL_CONTRACT_VERSION,
+)
+NEXTCLOUD_ARCHIVE_WRITE_IDENTITY = _NEXTCLOUD_ARCHIVE_WRITE
+
+# Deliberately absent from the registry: the finance voucher-draft test double
+# emits TEST_DOUBLE provenance evidence, which can never anchor a StepOutput
+# snapshot or a transfer edge; its draft read-back must use business keys.
+_FINANCE_VOUCHER_DRAFT_CREATE = ContractIdentity(
+    adapter_id=FAKE_FINANCE_ADAPTER_ID,
+    adapter_version=FAKE_FINANCE_ADAPTER_VERSION,
+    internal_operation="voucher_draft.create",
+    tool_contract_id="finance.voucher_draft.create",
+    tool_contract_version="1.0.0",
+)
 
 _OUTPUT_SOURCE_POLICIES: Mapping[ContractIdentity, OutputSourcePolicy] = (
     MappingProxyType(
@@ -1473,7 +1826,27 @@ _OUTPUT_SOURCE_POLICIES: Mapping[ContractIdentity, OutputSourcePolicy] = (
                     {EvidenceProvenance.INTERNAL_PRODUCTION.value}
                 ),
                 verify_result_ref=_verify_reimbursement_result_ref_binding,
-            )
+            ),
+            _NEXTCLOUD_ARCHIVE_WRITE: OutputSourcePolicy(
+                identity=_NEXTCLOUD_ARCHIVE_WRITE,
+                verifier_id=NEXTCLOUD_ARCHIVE_VERIFIER_ID,
+                verifier_version=NEXTCLOUD_ARCHIVE_VERIFIER_VERSION,
+                allowed_evidence_refs=frozenset(),
+                evidence_ref_matcher=_is_nextcloud_write_evidence_ref,
+                fields={
+                    "file_id": OutputFieldPolicy(
+                        field_name="file_id",
+                        classification="internal",
+                        schema=dict(_NEXTCLOUD_FILE_ID_SCHEMA),
+                    )
+                },
+                extract_facts=_extract_nextcloud_archive_file_facts,
+                allowed_call_roles=frozenset({"primary_write"}),
+                allowed_provenances=frozenset(
+                    {EvidenceProvenance.REAL_UPSTREAM.value}
+                ),
+                verify_result_ref=_verify_nextcloud_file_id_binding,
+            ),
         }
     )
 )
@@ -1491,7 +1864,20 @@ _OUTPUT_TRANSFER_RULES: Mapping[
                 classification="internal",
                 schema=_POSITIVE_INT_SCHEMA,
             )
-        )
+        ),
+        (
+            _NEXTCLOUD_ARCHIVE_WRITE,
+            "file_id",
+            _FINANCE_VOUCHER_DRAFT_CREATE,
+            "invoice_file_id",
+        ): OutputTransferRule(
+            source=_NEXTCLOUD_ARCHIVE_WRITE,
+            source_field="file_id",
+            target=_FINANCE_VOUCHER_DRAFT_CREATE,
+            target_field="invoice_file_id",
+            classification="internal",
+            schema=dict(_NEXTCLOUD_FILE_ID_SCHEMA),
+        ),
     }
 )
 
@@ -1512,3 +1898,99 @@ def get_output_transfer_rule(
 ) -> OutputTransferRule | None:
     """Return the trusted cross-step transfer rule, or ``None``."""
     return _OUTPUT_TRANSFER_RULES.get((source, source_field, target, target_field))
+
+
+def nextcloud_archive_service_declaration(service_key: str) -> dict[str, Any]:
+    """Service declaration overrides for the in-process archive output source.
+
+    Seed the dispatch service with exactly this identity so the published
+    contract resolves to the registered Nextcloud archive write policy.
+    """
+    if not isinstance(service_key, str) or not service_key.strip():
+        raise TaskError(
+            "required_input_missing",
+            "service_key must be a non-empty string",
+            context={"field": "service_key"},
+        )
+    return {
+        "service_key": service_key,
+        "name": "Nextcloud Archive Source",
+        "transport_protocol": "internal_in_process",
+        "driver_kind": "internal_in_process",
+        "internal_adapter_id": NEXTCLOUD_ARCHIVE_ADAPTER_ID,
+        "internal_adapter_version": NEXTCLOUD_ARCHIVE_ADAPTER_VERSION,
+        "auth_mode": "none",
+    }
+
+
+def nextcloud_archive_write_capability_declaration() -> dict[str, Any]:
+    """Capability declaration overrides for the archive write (file_id producer).
+
+    Merge into the catalog capability declaration so the published contract
+    declares exactly the file_id output the server policy authorizes.  The
+    connector registry used at publish and gate time must also declare the
+    archive operations for the adapter identity above.
+    """
+    return {
+        "internal_operation": NEXTCLOUD_ARCHIVE_WRITE_OPERATION,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "invoice_file": {"type": "string"},
+                "confirm": {"type": "boolean"},
+                "plan_state": {"type": "string"},
+            },
+            "required": ["path", "invoice_file"],
+            "additionalProperties": False,
+        },
+        "output_schema": {
+            "type": "object",
+            "properties": {
+                "file_id": dict(_NEXTCLOUD_FILE_ID_SCHEMA),
+            },
+            "required": ["file_id"],
+        },
+        "hooks": {
+            "idempotency": {
+                "strategy": "key_fields",
+                "fields": ["path", "invoice_file"],
+            },
+            "reconciliation": {"strategy": "record_lookup"},
+            "verification": {
+                "strategy": "synthetic_independent_verifier",
+                "contract": ARCHIVE_VERIFICATION_CONTRACT_V1,
+                "source": ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1,
+            },
+        },
+        "risk": {"level": "medium", "side_effects": ["write"]},
+    }
+
+
+def derive_producer_output_fields(
+    argument_templates: Mapping[str, Any],
+) -> dict[str, tuple[str, ...]]:
+    """Derive producer allowed_output_fields from downstream references.
+
+    Scans every step argument template for strict source_step/output_field
+    references and maps each referenced source step to the sorted tuple of
+    consumed output fields.  Pure server-side helper for plan expansion;
+    clients never declare outputs themselves.
+    """
+    if not isinstance(argument_templates, Mapping):
+        raise TaskError(
+            "required_input_missing",
+            "argument_templates must be a mapping",
+            context={"field": "argument_templates"},
+        )
+    produced: dict[str, set[str]] = {}
+    for step_id, template in argument_templates.items():
+        if not isinstance(template, Mapping):
+            continue
+        for ref in extract_output_references(dict(template)):
+            if ref.source_step != step_id and ref.source_step in argument_templates:
+                produced.setdefault(ref.source_step, set()).add(ref.output_field)
+    return {
+        step_id: tuple(sorted(fields))
+        for step_id, fields in sorted(produced.items())
+    }

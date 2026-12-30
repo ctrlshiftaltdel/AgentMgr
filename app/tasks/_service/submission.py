@@ -527,15 +527,47 @@ def _validate_plan_step_submission(
             "business operation does not match plan step operation_id",
             context={"reason": "plan_operation_mismatch"},
         )
-    if step_row.operation_key is not None and (
-        locked_operation.operation_key != step_row.operation_key
-        or locked_operation.operation_fingerprint != step_row.operation_fingerprint
-    ):
-        raise TaskError(
-            "task_idempotency_conflict",
-            "business operation does not match plan step operation key/fingerprint",
-            context={"reason": "plan_operation_key_mismatch"},
+    if (
+        step_row.operation_key is not None
+        and not (
+            step_row.operation_id is None
+            and step_row.call_role == "verify_readback"
         )
+        and (
+            locked_operation.operation_key != step_row.operation_key
+            or locked_operation.operation_fingerprint
+            != step_row.operation_fingerprint
+        )
+    ):
+        from app.plans.dag import extract_step_input_refs
+        from app.plans.service import SIDE_EFFECT_CALL_ROLES
+
+        # A deferred step row freezes the digest of its declared inputs
+        # (template with the unresolved reference declarations), while its
+        # registered business operation carries the digest of the resolved
+        # envelope that is actually dispatched.  For those steps pin the key
+        # equality and recompute the template digest to bind the frozen row;
+        # the resolved-content binding is enforced by the envelope checks
+        # below.  Every other step keeps the exact fingerprint equality.
+        deferred_step = bool(
+            step_row.call_role in SIDE_EFFECT_CALL_ROLES
+            and extract_step_input_refs(step_row.argument_template or {})
+        )
+        template_fp = None
+        if deferred_step:
+            _cleaned_template, template_fp = canonical_operation_fingerprint(
+                dict(step_row.argument_template)
+            )
+        if not (
+            deferred_step
+            and locked_operation.operation_key == step_row.operation_key
+            and template_fp == step_row.operation_fingerprint
+        ):
+            raise TaskError(
+                "task_idempotency_conflict",
+                "business operation does not match plan step operation key/fingerprint",
+                context={"reason": "plan_operation_key_mismatch"},
+            )
     expected_capability = f"{step_row.tool_contract_id}@{step_row.tool_contract_version}"
     if capabilities != (expected_capability,):
         raise TaskError(

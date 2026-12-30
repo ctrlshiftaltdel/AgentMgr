@@ -48,8 +48,10 @@ from app.governance.principal import (
     GovernancePrincipal,
     resolve_principal,
 )
+from app.plans.coordinator import register_deferred_plan_step_operation
 from app.plans.errors import PlanError
 from app.plans.execution import _resolve_plan_step_envelope, assert_plan_ready
+from app.plans.dag import extract_step_input_refs
 from app.plans.keys import canonical_operation_fingerprint
 from app.plans.models import (
     BusinessOperation,
@@ -64,6 +66,7 @@ from app.plans.service import (
     lock_business_operation_scope,
     release_operation_writer,
 )
+from app.governance.policies import payload_hash
 from app.tasks import verification
 from app.tasks._service.submission import (
     _make_plan_step_ref,
@@ -693,6 +696,161 @@ def _assert_replaceable_binding(
     return expired_open_leases
 
 
+def _resolve_readback_operation_id(
+    session: Session,
+    *,
+    plan: Plan,
+    step: PlanStep,
+) -> int:
+    """Resolve and LOCK the business-key operation a read-only step dispatches under.
+
+    A background verify_readback step has no operation row of its own: its
+    template digest is not a business identity.  Authorization comes from the
+    primary_write sibling it reads back, identified by the frozen natural
+    business key of that sibling.  The sibling must match uniquely, the
+    creating request's principal must match the plan, the operation row is
+    locked FOR UPDATE, and every readback query argument must be bound to the
+    locked operation's canonical business content so a client-proposed read
+    argument can never point at another business object.
+    """
+    depends_on = set(step.depends_on or ())
+    siblings = session.scalars(
+        select(PlanStep).where(
+            PlanStep.plan_row_id == plan.id,
+            PlanStep.company_id == plan.company_id,
+            PlanStep.request_id == plan.request_id,
+            PlanStep.plan_id == plan.plan_id,
+            PlanStep.revision == plan.revision,
+            PlanStep.call_role == "primary_write",
+            PlanStep.service_key == step.service_key,
+            PlanStep.step_id.in_(depends_on),
+        )
+    ).all()
+    if len(siblings) != 1:
+        raise TaskError(
+            "task_dependency_blocked",
+            "readback step must depend on exactly one same-service write sibling",
+            context={
+                "reason": "readback_write_sibling_ambiguous"
+                if len(siblings) > 1
+                else "readback_write_sibling_missing",
+                "step_id": step.step_id,
+                "sibling_count": len(siblings),
+            },
+        )
+    sibling = siblings[0]
+    if not sibling.operation_key or sibling.service_id != step.service_id:
+        raise TaskError(
+            "task_dependency_blocked",
+            "readback step has no primary_write sibling to authorize against",
+            context={
+                "reason": "readback_write_sibling_missing",
+                "step_id": step.step_id,
+            },
+        )
+
+    from app.plans.service import lock_business_operation_scope
+
+    candidate_id = session.scalar(
+        select(BusinessOperation.id).where(
+            BusinessOperation.company_id == plan.company_id,
+            BusinessOperation.operation_key == sibling.operation_key,
+        )
+    )
+    if candidate_id is None:
+        raise TaskError(
+            "task_dependency_blocked",
+            "readback sibling business operation is not registered yet",
+            context={
+                "reason": "readback_operation_not_registered",
+                "step_id": step.step_id,
+                "operation_key": sibling.operation_key,
+            },
+        )
+    locked_operation, _siblings, _parent = lock_business_operation_scope(
+        session,
+        company_id=plan.company_id,
+        operation_id=int(candidate_id),
+        include_parent=True,
+    )
+    if locked_operation.service_id != step.service_id:
+        raise TaskError(
+            "task_dependency_blocked",
+            "readback sibling operation belongs to a different service",
+            context={
+                "reason": "readback_operation_service_mismatch",
+                "step_id": step.step_id,
+                "operation_key": locked_operation.operation_key,
+            },
+        )
+    creator_request_id = locked_operation.first_request_id
+    if creator_request_id is not None:
+        creator = session.scalar(
+            select(HubRequest).where(HubRequest.id == creator_request_id)
+        )
+        if (
+            creator is None
+            or creator.company_id != plan.company_id
+            or creator.requester_principal_id != plan.requester_principal_id
+        ):
+            raise TaskError(
+                "task_dependency_blocked",
+                "readback sibling operation belongs to a different principal",
+                context={
+                    "reason": "readback_operation_principal_mismatch",
+                    "step_id": step.step_id,
+                    "operation_key": locked_operation.operation_key,
+                },
+            )
+    elif step.operation_id is not None:
+        raise TaskError(
+            "task_dependency_blocked",
+            "readback sibling operation is missing its creating request binding",
+            context={
+                "reason": "readback_operation_creator_missing",
+                "step_id": step.step_id,
+            },
+        )
+    canonical = locked_operation.canonical_content
+    if not isinstance(canonical, Mapping):
+        raise TaskError(
+            "task_dependency_blocked",
+            "readback sibling operation has no canonical business content",
+            context={
+                "reason": "readback_operation_content_missing",
+                "step_id": step.step_id,
+            },
+        )
+    for query_field, query_value in dict(step.argument_template or {}).items():
+        if (
+            query_field not in canonical
+            or payload_hash({"v": canonical[query_field]})
+            != payload_hash({"v": query_value})
+        ):
+            raise TaskError(
+                "task_dependency_blocked",
+                "readback query argument is not bound to the sibling business key",
+                context={
+                    "reason": "readback_query_not_bound",
+                    "step_id": step.step_id,
+                    "field": query_field,
+                },
+            )
+    if (
+        step.operation_id is not None
+        and int(step.operation_id) != int(locked_operation.id)
+    ):
+        raise TaskError(
+            "task_dependency_blocked",
+            "readback step operation binding does not match its write sibling",
+            context={
+                "reason": "readback_operation_binding_mismatch",
+                "step_id": step.step_id,
+            },
+        )
+    return int(locked_operation.id)
+
+
 def dispatch_step_task(
     session: Session,
     *,
@@ -927,12 +1085,20 @@ def dispatch_step_task(
                 )
                 .execution_options(populate_existing=True)
             )
+        # Steps whose frozen argument_template carries unresolved cross-step
+        # output references cannot have an operation registered at plan
+        # submission (the template digest would not match the dispatched
+        # content).  Their operation is registered at dispatch time, in the
+        # BusinessOperation position of the lock order, from the resolved
+        # envelope content; see register_deferred_plan_step_operation.
+        deferred_candidate = effective_op_id is None
         if effective_op_id is None:
-            raise TaskError(
-                "required_input_missing",
-                "plan step dispatch requires an existing registered business operation",
-                context={"reason": "plan_operation_missing"},
-            )
+            if step_op_key is None:
+                raise TaskError(
+                    "required_input_missing",
+                    "plan step dispatch requires an existing registered business operation",
+                    context={"reason": "plan_operation_missing"},
+                )
 
     # 2. Lock HubRequest (FOR KEY SHARE) BEFORE Plan (matches coordinator.py).
     # Compatible with FOR NO KEY UPDATE from hub_service._sync_linked_requests
@@ -1066,6 +1232,37 @@ def dispatch_step_task(
             },
         )
 
+    # Deferred registration is only legitimate for a side-effect step whose
+    # frozen template declares cross-step StepOutput references: those refs
+    # resolve to verified upstream outputs at exactly this point.  Any other
+    # step without a registered operation still fails hard.
+    deferred_registration = deferred_candidate and (
+        step.call_role in SIDE_EFFECT_CALL_ROLES
+        and bool(extract_step_input_refs(step.argument_template or {}))
+    )
+    if deferred_candidate and not deferred_registration:
+        if step.call_role != "verify_readback":
+            raise TaskError(
+                "required_input_missing",
+                "plan step dispatch requires an existing registered business operation",
+                context={"reason": "plan_operation_missing"},
+            )
+        # Background plan readbacks are not blanket-exempt from operation
+        # authorization: they dispatch under the SAME business-key operation
+        # as their primary_write sibling, so every company/service/key scope
+        # check below applies to the read-only call as well.  Foreground B2
+        # reads keep their own single-step authorization path untouched.
+        effective_op_id = _resolve_readback_operation_id(
+            session, plan=plan, step=step
+        )
+    if deferred_registration:
+        effective_op_id = register_deferred_plan_step_operation(
+            session,
+            plan=plan,
+            step=step,
+            now=timestamp,
+        )
+
     # 5. Lock BusinessOperation scope (advisory lock + ORDER BY id FOR UPDATE).
     try:
         locked_operation, siblings, _parent = lock_business_operation_scope(
@@ -1104,9 +1301,34 @@ def dispatch_step_task(
             "operation_key does not match registered business operation",
             context={"reason": "plan_operation_key_mismatch"},
         )
-    if step.operation_key is not None and (
+    if deferred_registration and step.operation_key is not None:
+        # A deferred step row freezes the digest of its declared inputs
+        # (template with the unresolved reference declarations), while its
+        # registered business operation carries the digest of the resolved
+        # envelope that is actually dispatched.  Pin both sides explicitly:
+        # recompute the template digest to bind the frozen step row, and let
+        # the side-effect fingerprint check below bind the operation to the
+        # resolved content.  Neither binding is skipped.
+        try:
+            _cleaned_template, template_fp = canonical_operation_fingerprint(
+                dict(step.argument_template)
+            )
+        except PlanError as exc:
+            raise _translate_plan_error(exc) from exc
+        if (
+            locked_operation.operation_key != step.operation_key
+            or template_fp != step.operation_fingerprint
+        ):
+            raise TaskError(
+                "task_idempotency_conflict",
+                "business operation does not match plan step operation key",
+                context={"reason": "plan_operation_key_mismatch"},
+            )
+    elif step.operation_key is not None and (
         locked_operation.operation_key != step.operation_key
         or locked_operation.operation_fingerprint != step.operation_fingerprint
+    ) and not (
+        step.operation_id is None and step.call_role == "verify_readback"
     ):
         raise TaskError(
             "task_idempotency_conflict",
