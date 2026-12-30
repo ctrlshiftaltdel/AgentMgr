@@ -1452,3 +1452,439 @@ __all__ = [
     "STEP_OUTPUT_DATA_CLASSIFICATIONS",
     "StepOutput",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 · P4-3 (Issue #202): two-phase online resource authorization handoff.
+# Matches migration ``0028_online_handoffs`` column-for-column,
+# constraint-for-constraint, and index-for-index.
+# ---------------------------------------------------------------------------
+
+ONLINE_HANDOFF_ID_PREFIX = "hof_"
+ONLINE_HANDOFF_STATUSES: frozenset[str] = frozenset(
+    {"PENDING", "BOUND", "COMPLETED", "EXPIRED", "CANCELLED"}
+)
+ONLINE_HANDOFF_TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {"COMPLETED", "EXPIRED", "CANCELLED"}
+)
+
+_HANDOFF_ID_PATTERN = r"^hof_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$"
+_TOOL_NAME_PATTERN = r"^[a-z][a-z0-9_.-]{0,127}$"
+_ONLINE_HANDOFF_STATUSES_SQL = (
+    "'PENDING', 'BOUND', 'COMPLETED', 'EXPIRED', 'CANCELLED'"
+)
+
+
+class OnlineHandoff(Base):
+    """Two-phase online resource authorization handoff (P4-3 / Issue #202).
+
+    Records only digests and references (never raw ``plan_state``, upstream
+    responses, or credentials):
+
+    1. ``PENDING`` captures the frozen ``intent_hash`` and pre-binding
+       ``expires_at``; ``preview_task_id`` and ``preview_call_id`` may start
+       NULL, bind when preview is submitted, and ``preview_hash`` /
+       ``preview_expires_at`` fill when preview returns.
+    2. ``BOUND`` atomically binds the unique B2 write ``task_id``, original B2
+       ``payload_hash``, and ``bound_at``; ``write_call_id`` and optional
+       readback task/call ids attach while ``BOUND``.
+    3. ``COMPLETED`` / ``EXPIRED`` / ``CANCELLED`` are immutable terminal
+       states.  Closing on ``EXPIRED`` / ``CANCELLED`` only when genuinely
+       free of in-flight calls and side effects is enforced by the app layer.
+
+    At most one open (``PENDING`` or ``BOUND``) handoff may exist per write
+    step (``step_row_id``).  Row-level DB triggers forbid deletion, enforce
+    identity/organization/revision/role/operation provenance, unique task and
+    call bindings, write-once fields, append-only ``evidence_refs``, and
+    irreversible status transitions.  The three ``*_call_id`` foreign keys and
+    the ledger exact-match trigger are ``DEFERRABLE INITIALLY DEFERRED`` so
+    ``attach_read`` / ``authorize_call`` can pre-record call ids before PEP
+    writes ``plan_budget_ledger`` in the same transaction; commit fails if any
+    ledger row is missing or mismatched.
+    """
+
+    __tablename__ = "online_handoffs"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    handoff_id: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'PENDING'")
+    )
+    company_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "companies.id",
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_company_id_companies",
+        ),
+        nullable=False,
+    )
+    request_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    plan_row_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    step_row_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    preview_step_row_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "plan_steps.id",
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_preview_step_row_id",
+        ),
+        nullable=False,
+    )
+    readback_step_row_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "plan_steps.id",
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_readback_step_row_id",
+        ),
+        nullable=True,
+    )
+    employee_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employees.id",
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_employee_id_employees",
+        ),
+        nullable=False,
+    )
+    operation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    plan_id: Mapped[str] = mapped_column(Text, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    step_id: Mapped[str] = mapped_column(Text, nullable=False)
+    requester_principal_id: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_name: Mapped[str] = mapped_column(Text, nullable=False)
+    object_version: Mapped[str] = mapped_column(Text, nullable=False)
+    intent_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    preview_task_id: Mapped[str | None] = mapped_column(
+        Text,
+        ForeignKey(
+            "tasks.task_id",
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_preview_task_id_tasks",
+        ),
+        nullable=True,
+    )
+    preview_call_id: Mapped[str | None] = mapped_column(
+        Text,
+        ForeignKey(
+            "plan_budget_ledger.call_id",
+            ondelete="RESTRICT",
+            deferrable=True,
+            initially="DEFERRED",
+            name="fk_online_handoffs_preview_call_id_ledger",
+        ),
+        nullable=True,
+    )
+    preview_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    preview_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    task_id: Mapped[str | None] = mapped_column(
+        Text,
+        ForeignKey(
+            "tasks.task_id",
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_task_id_tasks",
+        ),
+        nullable=True,
+    )
+    payload_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    bound_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    write_call_id: Mapped[str | None] = mapped_column(
+        Text,
+        ForeignKey(
+            "plan_budget_ledger.call_id",
+            ondelete="RESTRICT",
+            deferrable=True,
+            initially="DEFERRED",
+            name="fk_online_handoffs_write_call_id_ledger",
+        ),
+        nullable=True,
+    )
+    readback_task_id: Mapped[str | None] = mapped_column(
+        Text,
+        ForeignKey(
+            "tasks.task_id",
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_readback_task_id_tasks",
+        ),
+        nullable=True,
+    )
+    readback_call_id: Mapped[str | None] = mapped_column(
+        Text,
+        ForeignKey(
+            "plan_budget_ledger.call_id",
+            ondelete="RESTRICT",
+            deferrable=True,
+            initially="DEFERRED",
+            name="fk_online_handoffs_readback_call_id_ledger",
+        ),
+        nullable=True,
+    )
+    evidence_refs: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    close_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["request_id", "company_id"],
+            ["requests.id", "requests.company_id"],
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_request_company",
+        ),
+        ForeignKeyConstraint(
+            ["plan_row_id", "company_id", "request_id", "plan_id", "revision"],
+            [
+                "plans.id",
+                "plans.company_id",
+                "plans.request_id",
+                "plans.plan_id",
+                "plans.revision",
+            ],
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_plan_identity",
+        ),
+        ForeignKeyConstraint(
+            ["step_row_id", "company_id", "request_id", "plan_id", "revision", "step_id"],
+            [
+                "plan_steps.id",
+                "plan_steps.company_id",
+                "plan_steps.request_id",
+                "plan_steps.plan_id",
+                "plan_steps.revision",
+                "plan_steps.step_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_write_step_identity",
+        ),
+        ForeignKeyConstraint(
+            ["operation_id", "company_id"],
+            ["business_operations.id", "business_operations.company_id"],
+            ondelete="RESTRICT",
+            name="fk_online_handoffs_operation_company",
+        ),
+        UniqueConstraint("handoff_id", name="uq_online_handoffs_handoff_id"),
+        UniqueConstraint(
+            "preview_task_id", name="uq_online_handoffs_preview_task_id"
+        ),
+        UniqueConstraint(
+            "preview_call_id", name="uq_online_handoffs_preview_call_id"
+        ),
+        UniqueConstraint("task_id", name="uq_online_handoffs_task_id"),
+        UniqueConstraint("write_call_id", name="uq_online_handoffs_write_call_id"),
+        UniqueConstraint(
+            "readback_task_id", name="uq_online_handoffs_readback_task_id"
+        ),
+        UniqueConstraint(
+            "readback_call_id", name="uq_online_handoffs_readback_call_id"
+        ),
+        CheckConstraint(
+            f"handoff_id ~ '{_HANDOFF_ID_PATTERN}'",
+            name="handoff_id_format",
+        ),
+        CheckConstraint(
+            f"status IN ({_ONLINE_HANDOFF_STATUSES_SQL})",
+            name="status_allowed",
+        ),
+        CheckConstraint(f"plan_id ~ '{_PLAN_ID_PATTERN}'", name="plan_id_format"),
+        CheckConstraint("revision >= 1", name="revision_positive"),
+        CheckConstraint(f"step_id ~ '{_STEP_ID_PATTERN}'", name="step_id_format"),
+        CheckConstraint(
+            f"requester_principal_id ~ '{_PRINCIPAL_PERSON_PATTERN}'",
+            name="requester_principal_format",
+        ),
+        CheckConstraint(
+            f"tool_name ~ '{_TOOL_NAME_PATTERN}'",
+            name="tool_name_format",
+        ),
+        CheckConstraint(
+            "length(trim(object_version)) > 0 AND length(object_version) <= 255",
+            name="object_version_bounds",
+        ),
+        CheckConstraint(
+            f"intent_hash ~ '{_SHA256_PREFIXED}'",
+            name="intent_hash_format",
+        ),
+        CheckConstraint(
+            f"preview_call_id IS NULL OR preview_call_id ~ '{_CALL_ID_PATTERN}'",
+            name="preview_call_id_format",
+        ),
+        CheckConstraint(
+            f"preview_hash IS NULL OR preview_hash ~ '{_SHA256_PREFIXED}'",
+            name="preview_hash_format",
+        ),
+        CheckConstraint(
+            f"payload_hash IS NULL OR payload_hash ~ '{_SHA256_PREFIXED}'",
+            name="payload_hash_format",
+        ),
+        CheckConstraint(
+            f"write_call_id IS NULL OR write_call_id ~ '{_CALL_ID_PATTERN}'",
+            name="write_call_id_format",
+        ),
+        CheckConstraint(
+            f"readback_call_id IS NULL OR readback_call_id ~ '{_CALL_ID_PATTERN}'",
+            name="readback_call_id_format",
+        ),
+        CheckConstraint(
+            "close_reason IS NULL OR "
+            "(length(trim(close_reason)) > 0 AND length(close_reason) <= 500)",
+            name="close_reason_bounds",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(evidence_refs) = 'array' "
+            "AND jsonb_array_length(evidence_refs) <= 100",
+            name="evidence_refs_array",
+        ),
+        CheckConstraint(
+            "preview_step_row_id <> step_row_id "
+            "AND (readback_step_row_id IS NULL OR "
+            "(readback_step_row_id <> step_row_id "
+            "AND readback_step_row_id <> preview_step_row_id))",
+            name="distinct_steps",
+        ),
+        CheckConstraint(
+            "(preview_task_id IS NULL OR task_id IS NULL OR preview_task_id <> task_id) "
+            "AND (preview_task_id IS NULL OR readback_task_id IS NULL "
+            "OR preview_task_id <> readback_task_id) "
+            "AND (task_id IS NULL OR readback_task_id IS NULL "
+            "OR task_id <> readback_task_id)",
+            name="distinct_tasks",
+        ),
+        CheckConstraint(
+            "(preview_call_id IS NULL OR write_call_id IS NULL "
+            "OR preview_call_id <> write_call_id) "
+            "AND (preview_call_id IS NULL OR readback_call_id IS NULL "
+            "OR preview_call_id <> readback_call_id) "
+            "AND (write_call_id IS NULL OR readback_call_id IS NULL "
+            "OR write_call_id <> readback_call_id)",
+            name="distinct_calls",
+        ),
+        CheckConstraint("expires_at > created_at", name="expires_after_created"),
+        CheckConstraint(
+            "preview_expires_at IS NULL OR preview_expires_at > created_at",
+            name="preview_expires_after_created",
+        ),
+        CheckConstraint(
+            "bound_at IS NULL OR bound_at >= created_at",
+            name="bound_after_created",
+        ),
+        CheckConstraint(
+            "completed_at IS NULL OR (bound_at IS NOT NULL AND completed_at >= bound_at)",
+            name="completed_after_bound",
+        ),
+        CheckConstraint(
+            "closed_at IS NULL OR completed_at IS NULL OR closed_at >= completed_at",
+            name="closed_after_completed",
+        ),
+        CheckConstraint(
+            "closed_at IS NULL OR closed_at >= created_at",
+            name="closed_after_created",
+        ),
+        CheckConstraint(
+            "(preview_call_id IS NULL OR preview_task_id IS NOT NULL) "
+            "AND ((preview_hash IS NULL) = (preview_expires_at IS NULL)) "
+            "AND (preview_hash IS NULL OR "
+            "(preview_task_id IS NOT NULL AND preview_call_id IS NOT NULL))",
+            name="preview_binding_coherence",
+        ),
+        CheckConstraint(
+            "((task_id IS NULL) = (payload_hash IS NULL)) "
+            "AND ((task_id IS NULL) = (bound_at IS NULL)) "
+            "AND (write_call_id IS NULL OR task_id IS NOT NULL)",
+            name="write_binding_coherence",
+        ),
+        CheckConstraint(
+            "(readback_task_id IS NULL OR "
+            "(readback_step_row_id IS NOT NULL AND task_id IS NOT NULL)) "
+            "AND (readback_call_id IS NULL OR readback_task_id IS NOT NULL)",
+            name="readback_binding_coherence",
+        ),
+        CheckConstraint(
+            "status <> 'PENDING' OR ("
+            "task_id IS NULL AND payload_hash IS NULL AND bound_at IS NULL "
+            "AND write_call_id IS NULL AND readback_task_id IS NULL "
+            "AND readback_call_id IS NULL AND completed_at IS NULL "
+            "AND closed_at IS NULL AND close_reason IS NULL)",
+            name="pending_state_fields",
+        ),
+        CheckConstraint(
+            "status <> 'BOUND' OR ("
+            "preview_task_id IS NOT NULL AND preview_call_id IS NOT NULL "
+            "AND preview_hash IS NOT NULL AND preview_expires_at IS NOT NULL "
+            "AND task_id IS NOT NULL AND payload_hash IS NOT NULL "
+            "AND bound_at IS NOT NULL AND completed_at IS NULL "
+            "AND closed_at IS NULL AND close_reason IS NULL)",
+            name="bound_state_fields",
+        ),
+        CheckConstraint(
+            "status <> 'COMPLETED' OR ("
+            "preview_task_id IS NOT NULL AND preview_call_id IS NOT NULL "
+            "AND preview_hash IS NOT NULL AND preview_expires_at IS NOT NULL "
+            "AND task_id IS NOT NULL AND payload_hash IS NOT NULL "
+            "AND bound_at IS NOT NULL AND write_call_id IS NOT NULL "
+            "AND (readback_step_row_id IS NULL OR "
+            "(readback_task_id IS NOT NULL AND readback_call_id IS NOT NULL)) "
+            "AND completed_at IS NOT NULL "
+            "AND (closed_at IS NULL OR closed_at >= completed_at) "
+            "AND close_reason IS NULL "
+            "AND jsonb_array_length(evidence_refs) >= 1)",
+            name="completed_state_fields",
+        ),
+        CheckConstraint(
+            "status NOT IN ('EXPIRED', 'CANCELLED') OR ("
+            "completed_at IS NULL AND closed_at IS NOT NULL "
+            "AND close_reason IS NOT NULL AND length(trim(close_reason)) > 0)",
+            name="closed_state_fields",
+        ),
+        Index(
+            "uq_online_handoffs_one_open_per_step",
+            "step_row_id",
+            unique=True,
+            postgresql_where=text("status IN ('PENDING', 'BOUND')"),
+        ),
+        Index("ix_online_handoffs_company_status", "company_id", "status"),
+        Index("ix_online_handoffs_company_request", "company_id", "request_id"),
+        Index("ix_online_handoffs_plan_row_id", "plan_row_id"),
+        Index("ix_online_handoffs_employee_status", "employee_id", "status"),
+        Index("ix_online_handoffs_operation_id", "operation_id"),
+        Index("ix_online_handoffs_preview_step_row_id", "preview_step_row_id"),
+        Index(
+            "ix_online_handoffs_readback_step_row_id",
+            "readback_step_row_id",
+            postgresql_where=text("readback_step_row_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_online_handoffs_expires_at",
+            "expires_at",
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+    )
+
+
+__all__ = [
+    *__all__,
+    "ONLINE_HANDOFF_ID_PREFIX",
+    "ONLINE_HANDOFF_STATUSES",
+    "ONLINE_HANDOFF_TERMINAL_STATUSES",
+    "OnlineHandoff",
+]

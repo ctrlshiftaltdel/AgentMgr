@@ -100,6 +100,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -256,6 +257,11 @@ CODE_IDENTITY_UNVERIFIED = "identity_unverified"
 CODE_RATE_LIMITED = "rate_limited"
 CODE_SERVICE_UNAVAILABLE = "service_unavailable"
 CODE_UNAUTHORIZED = "unauthorized"
+CODE_INVALID_HANDOFF_ID = "invalid_handoff_id"
+
+#: Optional single-value header binding a B2 ``tools/call`` to an OnlineHandoff.
+HANDOFF_ID_HEADER = b"x-agentmgr-handoff-id"
+_HANDOFF_ID_RE = re.compile(r"^hof_[0-9a-f]{32}$")
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -707,6 +713,28 @@ class _RequestState:
     pending: _PendingSession | None = None
     session_bound: bool = False
     response_override: "_ResponseOverride | None" = None
+    handoff_id: str | None = None
+
+
+def _parse_handoff_id_header(raw_headers: Sequence[tuple[bytes, bytes]]) -> str | None:
+    """Extract and strictly validate optional single-value ``X-AgentMgr-Handoff-Id``."""
+    values = [
+        value
+        for name, value in raw_headers
+        if isinstance(name, (bytes, bytearray))
+        and name.lower() == HANDOFF_ID_HEADER
+    ]
+    if not values:
+        return None
+    if len(values) > 1:
+        raise ValueError("duplicate handoff id header")
+    try:
+        decoded = bytes(values[0]).decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError("invalid handoff id header encoding") from None
+    if not _HANDOFF_ID_RE.fullmatch(decoded):
+        raise ValueError("invalid handoff id header format")
+    return decoded
 
 
 @dataclass(frozen=True)
@@ -1417,6 +1445,19 @@ class NextcloudGateway:
         self._auth_guard.reset((source_keys[1],))
         state.actor = actor
 
+        try:
+            state.handoff_id = _parse_handoff_id_header(scope.get("headers") or ())
+        except ValueError:
+            await _respond(
+                scope,
+                receive,
+                send,
+                _ResponseOverride(
+                    400, CODE_INVALID_HANDOFF_ID, "invalid handoff id header"
+                ),
+            )
+            return
+
         session_id = headers.get("mcp-session-id")
         if session_id is None:
             pending: _PendingSession | None = None
@@ -1927,18 +1968,54 @@ class NextcloudGateway:
                 forwarded_for=forwarded_for,
             )
 
+        handoff_id = state.handoff_id
+        if handoff_id is not None and not is_read and not confirm_call:
+            if catalog_capability.capability not in entry.allowed_capabilities:
+                capability = catalog_capability.capability
+                raise deny(CODE_CAPABILITY_NOT_GRANTED, "capability is not granted")
+
         if is_read or not confirm_call:
             try:
-                result = await connector.execute_read_call(
-                    actor=governance_actor,
-                    capability=capability,
-                    tool_name=name,
-                    arguments=args,
-                    call_id=call_id,
-                    config=connector_config,
-                    forward=forward_read if is_read else forward_write,
-                    upstream_version=entry.upstream_version,
-                )
+                if handoff_id is not None:
+                    from app.tasks.connectors import nextcloud_handoff
+
+                    if is_read:
+                        result = await nextcloud_handoff.execute_handoff_readback(
+                            handoff_id=handoff_id,
+                            actor=governance_actor,
+                            capability=capability,
+                            tool_name=name,
+                            arguments=args,
+                            call_id=call_id,
+                            config=connector_config,
+                            forward=forward_read,
+                            upstream_version=entry.upstream_version,
+                        )
+                    else:
+                        result = await nextcloud_handoff.execute_handoff_preview(
+                            handoff_id=handoff_id,
+                            actor=governance_actor,
+                            capability=capability,
+                            write_capability=catalog_capability.capability,
+                            tool_name=name,
+                            arguments=args,
+                            call_id=call_id,
+                            config=connector_config,
+                            forward=forward_write,
+                            upstream_version=entry.upstream_version,
+                            base_url=_trusted_page_base_url(),
+                        )
+                else:
+                    result = await connector.execute_read_call(
+                        actor=governance_actor,
+                        capability=capability,
+                        tool_name=name,
+                        arguments=args,
+                        call_id=call_id,
+                        config=connector_config,
+                        forward=forward_read if is_read else forward_write,
+                        upstream_version=entry.upstream_version,
+                    )
             except connector.ConnectorRejected as exc:
                 raise _tool_error(exc.code, exc.message) from None
             except NextcloudConfigError:
@@ -1959,16 +2036,31 @@ class NextcloudGateway:
         # 6. Governed write confirm call (Issue #113): gated, then forwarded
         #    once after recheck_execution consumed the bound confirmation.
         try:
-            outcome = await connector.execute_write_call(
-                actor=governance_actor,
-                capability=capability,
-                tool_name=name,
-                arguments=args,
-                config=connector_config,
-                forward=forward_write,
-                upstream_version=entry.upstream_version,
-                base_url=_trusted_page_base_url(),
-            )
+            if handoff_id is not None:
+                from app.tasks.connectors import nextcloud_handoff
+
+                outcome = await nextcloud_handoff.execute_handoff_write(
+                    handoff_id=handoff_id,
+                    actor=governance_actor,
+                    capability=capability,
+                    tool_name=name,
+                    arguments=args,
+                    config=connector_config,
+                    forward=forward_write,
+                    upstream_version=entry.upstream_version,
+                    base_url=_trusted_page_base_url(),
+                )
+            else:
+                outcome = await connector.execute_write_call(
+                    actor=governance_actor,
+                    capability=capability,
+                    tool_name=name,
+                    arguments=args,
+                    config=connector_config,
+                    forward=forward_write,
+                    upstream_version=entry.upstream_version,
+                    base_url=_trusted_page_base_url(),
+                )
         except connector.ConnectorRejected as exc:
             raise _tool_error(exc.code, exc.message) from None
         except NextcloudConfigError:

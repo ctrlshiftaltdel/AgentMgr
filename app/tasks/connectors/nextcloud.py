@@ -76,7 +76,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -113,8 +113,11 @@ from app.integrations.nextcloud import (
     NextcloudUpstreamError,
     ToolCallOutcome,
 )
+from app.plans.models import OnlineHandoff, PlanStepTask
 from app.security.approval.links import trusted_decision_path
 from app.tasks import worker
+from app.tasks._service.execution_ops import _start_attempt_impl
+from app.tasks._service.verification_ops import _recheck_execution_impl
 from app.tasks.errors import TaskError
 from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskConfirmation, TaskEvent
 from app.tasks.service import (
@@ -552,7 +555,7 @@ def _matched_rule(
     return rule
 
 
-def prepare_read_call(
+def _create_read_task(
     session: Session,
     *,
     actor: GovernancePrincipal,
@@ -563,13 +566,8 @@ def prepare_read_call(
     config: B2ConnectorConfig,
     upstream_version: str | None = None,
     now: datetime | None = None,
-) -> PreparedReadCall:
-    """Create, gate, claim, dispatch and recheck one governed read task.
-
-    Runs in the caller's transaction; the caller commits before forwarding.
-    The task budget is taken explicitly from the matched published
-    ``polset_nextcloud`` rule (never from a client-supplied value).
-    """
+) -> Task:
+    """Create and PDP-gate one governed read/preview task (must be queued)."""
     policy = _active_policy(session, company_id=actor.company_id)
     rule = _matched_rule(policy, capability, config)
     max_calls = int(rule.max_calls)
@@ -649,6 +647,22 @@ def prepare_read_call(
         "capability": capability,
     }
     session.flush()
+    return task
+
+
+def _dispatch_read_task(
+    session: Session,
+    *,
+    task: Task,
+    actor: GovernancePrincipal,
+    capability: str,
+    tool_name: str,
+    call_id: str,
+    now: datetime | None = None,
+    plan_lock: Any = None,
+    plan_op_lock: Any = None,
+) -> PreparedReadCall:
+    """Claim, dispatch, mark running and PEP-recheck one queued read task."""
     worker_id = "b2pep-" + uuid.uuid4().hex[:12]
     claim = worker.claim_specific_task(
         session,
@@ -659,17 +673,32 @@ def prepare_read_call(
     )
     fencing_token = int(claim.lease.fencing_token)
     execution_ref = "exec_" + call_id[len("call_") :]
-    task = start_attempt(
-        session,
-        task_id=task.task_id,
-        actor=actor,
-        worker_id=worker_id,
-        fencing_token=fencing_token,
-        execution_ref=execution_ref,
-        expected_revision=task.state_revision,
-        boundary=B2_BOUNDARY,
-        now=now,
-    )
+    if plan_lock is not None:
+        task = _start_attempt_impl(
+            session,
+            task_id=task.task_id,
+            actor=actor,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+            execution_ref=execution_ref,
+            expected_revision=task.state_revision,
+            boundary=B2_BOUNDARY,
+            now=now,
+            _plan_lock=plan_lock,
+            _plan_op_lock=plan_op_lock,
+        )
+    else:
+        task = start_attempt(
+            session,
+            task_id=task.task_id,
+            actor=actor,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+            execution_ref=execution_ref,
+            expected_revision=task.state_revision,
+            boundary=B2_BOUNDARY,
+            now=now,
+        )
     task = mark_running(
         session,
         task_id=task.task_id,
@@ -681,18 +710,34 @@ def prepare_read_call(
         boundary=B2_BOUNDARY,
         now=now,
     )
-    recheck = recheck_execution(
-        session,
-        task_id=task.task_id,
-        actor=actor,
-        capability=capability,
-        call_id=call_id,
-        payload_hash_value=task.payload_hash,
-        worker_id=worker_id,
-        fencing_token=fencing_token,
-        expected_revision=task.state_revision,
-        now=now,
-    )
+    if plan_lock is not None:
+        recheck = _recheck_execution_impl(
+            session,
+            task_id=task.task_id,
+            actor=actor,
+            capability=capability,
+            call_id=call_id,
+            payload_hash_value=task.payload_hash,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+            expected_revision=task.state_revision,
+            now=now,
+            _plan_lock=plan_lock,
+            _plan_op_lock=plan_op_lock,
+        )
+    else:
+        recheck = recheck_execution(
+            session,
+            task_id=task.task_id,
+            actor=actor,
+            capability=capability,
+            call_id=call_id,
+            payload_hash_value=task.payload_hash,
+            worker_id=worker_id,
+            fencing_token=fencing_token,
+            expected_revision=task.state_revision,
+            now=now,
+        )
     return PreparedReadCall(
         task_id=task.task_id,
         decision_id=str(task.decision_id),
@@ -706,6 +751,46 @@ def prepare_read_call(
         policy_set_id=str(task.policy_set_id or NEXTCLOUD_POLICY_SET_ID),
         policy_version=recheck.policy_version or task.policy_version,
         state_revision=task.state_revision,
+    )
+
+
+def prepare_read_call(
+    session: Session,
+    *,
+    actor: GovernancePrincipal,
+    capability: str,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    call_id: str,
+    config: B2ConnectorConfig,
+    upstream_version: str | None = None,
+    now: datetime | None = None,
+) -> PreparedReadCall:
+    """Create, gate, claim, dispatch and recheck one governed read task.
+
+    Runs in the caller's transaction; the caller commits before forwarding.
+    The task budget is taken explicitly from the matched published
+    ``polset_nextcloud`` rule (never from a client-supplied value).
+    """
+    task = _create_read_task(
+        session,
+        actor=actor,
+        capability=capability,
+        tool_name=tool_name,
+        arguments=arguments,
+        call_id=call_id,
+        config=config,
+        upstream_version=upstream_version,
+        now=now,
+    )
+    return _dispatch_read_task(
+        session,
+        task=task,
+        actor=actor,
+        capability=capability,
+        tool_name=tool_name,
+        call_id=call_id,
+        now=now,
     )
 
 
@@ -926,8 +1011,8 @@ def _record_upstream_error(
     )
 
 
-def _record_tool_outcome(
-    factory: Callable[[], Session],
+def _record_tool_outcome_in_session(
+    session: Session,
     prepared: PreparedReadCall,
     *,
     actor: GovernancePrincipal,
@@ -936,8 +1021,8 @@ def _record_tool_outcome(
     outcome: ToolCallOutcome,
     upstream_version: str | None,
     now: datetime | None = None,
-) -> ConnectorOutcome:
-    """Record the upstream result: success completes; business errors fail."""
+) -> tuple[ConnectorOutcome, Task]:
+    """Record the upstream result inside ``session`` (caller owns commit/locks)."""
     evidence_ref = prepared.evidence_ref or _evidence_ref(prepared.call_id)
     result_ref = prepared.result_ref or _result_ref(prepared.call_id)
     content_bytes = len(
@@ -961,105 +1046,130 @@ def _record_tool_outcome(
         else:
             error_code = "upstream_tool_error"
             kind = "tool_error"
-    with factory() as session:
-        if is_tool_error:
-            updated = record_attempt_result(
-                session,
-                task_id=prepared.task_id,
-                actor=actor,
-                outcome="failed",
-                worker_id=prepared.worker_id,
-                fencing_token=prepared.fencing_token,
-                evidence_refs=(_stop_evidence_ref(prepared.call_id),),
-                stop_confirmed=True,
-                error_code=error_code,
-                reason=error_code,
-                expected_revision=prepared.state_revision,
-                boundary=B2_BOUNDARY,
-                now=now,
-            )
-        else:
-            updated = record_attempt_result(
-                session,
-                task_id=prepared.task_id,
-                actor=actor,
-                outcome="completed",
-                worker_id=prepared.worker_id,
-                fencing_token=prepared.fencing_token,
-                result_ref=result_ref,
-                evidence_refs=(evidence_ref,),
-                expected_revision=prepared.state_revision,
-                boundary=B2_BOUNDARY,
-                now=now,
-            )
-            updated = complete_task(
-                session,
-                task_id=prepared.task_id,
-                actor=actor,
-                result_ref=result_ref,
-                evidence_refs=(evidence_ref,),
-                worker_id=prepared.worker_id,
-                fencing_token=prepared.fencing_token,
-                expected_revision=updated.state_revision,
-                evidence=[
-                    EvidenceRecord(
-                        criterion_id=prepared.criterion_id,
-                        verifier_id=B2_VERIFIER_ID,
-                        verifier_version=B2_VERIFIER_VERSION,
-                        evidence_ref=evidence_ref,
-                        observed="passed",
-                        source="connector",
-                    )
-                ],
-                now=now,
-            )
-        worker.release_lease(
+    if is_tool_error:
+        updated = record_attempt_result(
             session,
             task_id=prepared.task_id,
+            actor=actor,
+            outcome="failed",
+            worker_id=prepared.worker_id,
+            fencing_token=prepared.fencing_token,
+            evidence_refs=(_stop_evidence_ref(prepared.call_id),),
+            stop_confirmed=True,
+            error_code=error_code,
+            reason=error_code,
+            expected_revision=prepared.state_revision,
+            boundary=B2_BOUNDARY,
+            now=now,
+        )
+    else:
+        updated = record_attempt_result(
+            session,
+            task_id=prepared.task_id,
+            actor=actor,
+            outcome="completed",
+            worker_id=prepared.worker_id,
+            fencing_token=prepared.fencing_token,
+            result_ref=result_ref,
+            evidence_refs=(evidence_ref,),
+            expected_revision=prepared.state_revision,
+            boundary=B2_BOUNDARY,
+            now=now,
+        )
+        updated = complete_task(
+            session,
+            task_id=prepared.task_id,
+            actor=actor,
+            result_ref=result_ref,
+            evidence_refs=(evidence_ref,),
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
             expected_revision=updated.state_revision,
+            evidence=[
+                EvidenceRecord(
+                    criterion_id=prepared.criterion_id,
+                    verifier_id=B2_VERIFIER_ID,
+                    verifier_version=B2_VERIFIER_VERSION,
+                    evidence_ref=evidence_ref,
+                    observed="passed",
+                    source="connector",
+                )
+            ],
             now=now,
         )
-        _record_audit(
-            session,
+    worker.release_lease(
+        session,
+        task_id=prepared.task_id,
+        worker_id=prepared.worker_id,
+        fencing_token=prepared.fencing_token,
+        expected_revision=updated.state_revision,
+        now=now,
+    )
+    _record_audit(
+        session,
+        actor=actor,
+        action=AUDIT_CALL,
+        call_id=prepared.call_id,
+        details=_audit_details(
+            config=config,
             actor=actor,
-            action=AUDIT_CALL,
             call_id=prepared.call_id,
-            details=_audit_details(
-                config=config,
-                actor=actor,
-                call_id=prepared.call_id,
-                tool_name=prepared.tool_name,
-                capability=prepared.capability,
-                outcome_code=error_code or "ok",
-                task_id=prepared.task_id,
-                decision_id=prepared.decision_id,
-                grant_id=prepared.grant_id,
-                policy_version=prepared.policy_version,
-                confirmation_id=prepared.confirmation_id,
-                approval_id=prepared.approval_id,
-                consumed_grant_keys=_consume_keys(prepared.tool_name, arguments),
-                arguments_hash=_arguments_hash(arguments),
-                response_bytes=content_bytes,
-                content_blocks=len(outcome.content),
-                upstream_version=upstream_version,
-            ),
+            tool_name=prepared.tool_name,
+            capability=prepared.capability,
+            outcome_code=error_code or "ok",
+            task_id=prepared.task_id,
+            decision_id=prepared.decision_id,
+            grant_id=prepared.grant_id,
+            policy_version=prepared.policy_version,
+            confirmation_id=prepared.confirmation_id,
+            approval_id=prepared.approval_id,
+            consumed_grant_keys=_consume_keys(prepared.tool_name, arguments),
+            arguments_hash=_arguments_hash(arguments),
+            response_bytes=content_bytes,
+            content_blocks=len(outcome.content),
+            upstream_version=upstream_version,
+        ),
+    )
+    return (
+        ConnectorOutcome(
+            kind=kind,
+            error_code=error_code,
+            outcome=outcome,
+            task_id=prepared.task_id,
+            task_state=str(updated.state or ""),
+            call_id=prepared.call_id,
+            decision_id=prepared.decision_id,
+            grant_id=prepared.grant_id,
+        ),
+        updated,
+    )
+
+
+def _record_tool_outcome(
+    factory: Callable[[], Session],
+    prepared: PreparedReadCall,
+    *,
+    actor: GovernancePrincipal,
+    config: B2ConnectorConfig,
+    arguments: Mapping[str, Any],
+    outcome: ToolCallOutcome,
+    upstream_version: str | None,
+    now: datetime | None = None,
+) -> ConnectorOutcome:
+    """Record the upstream result: success completes; business errors fail."""
+    with factory() as session:
+        result, _task = _record_tool_outcome_in_session(
+            session,
+            prepared,
+            actor=actor,
+            config=config,
+            arguments=arguments,
+            outcome=outcome,
+            upstream_version=upstream_version,
+            now=now,
         )
         session.commit()
-        task_state = session.scalar(
-            select(Task.state).where(Task.task_id == prepared.task_id)
-        )
-    return ConnectorOutcome(
-        kind=kind,
-        error_code=error_code,
-        outcome=outcome,
-        task_id=prepared.task_id,
-        task_state=str(task_state or ""),
-        call_id=prepared.call_id,
-        decision_id=prepared.decision_id,
-        grant_id=prepared.grant_id,
-    )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1201,6 +1311,40 @@ _B2_ADVANCEABLE_STATES = frozenset(
     {"awaiting_confirmation", "awaiting_approval", "queued"}
 )
 _B2_IN_FLIGHT_STATES = frozenset({"dispatched", "running", "verifying"})
+_B2_PROTECTED_PLAN_STATES = (
+    _B2_ADVANCEABLE_STATES
+    | _B2_IN_FLIGHT_STATES
+    | frozenset({"unknown", "needs_human", "cancel_requested"})
+)
+
+
+def _is_plan_bound_task(session: Session, task_id: str) -> bool:
+    """Whether ``task_id`` is bound to a plan/online-handoff step."""
+    return (
+        session.scalar(
+            select(PlanStepTask.id)
+            .where(PlanStepTask.task_id == task_id)
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _has_bound_online_handoff(session: Session, task_ids: list[str]) -> bool:
+    """Whether any of ``task_ids`` has an ``OnlineHandoff`` still in ``BOUND``."""
+    if not task_ids:
+        return False
+    return (
+        session.scalar(
+            select(OnlineHandoff.id)
+            .where(
+                OnlineHandoff.task_id.in_(task_ids),
+                OnlineHandoff.status == "BOUND",
+            )
+            .limit(1)
+        )
+        is not None
+    )
 
 
 def _latest_call_task(
@@ -1210,7 +1354,11 @@ def _latest_call_task(
 
     Only tasks created by this connector count (``_is_b2_write_task``): a B1
     task whose client-chosen ``client_task_ref`` happens to collide must never
-    be treated as this call's governed attempt (Issue #113 N5).
+    be treated as this call's governed attempt (Issue #113 N5).  If any
+    matching B2 write task is linked to a ``BOUND`` :class:`OnlineHandoff`
+    (even when the task itself is terminal or shadowed by a newer standalone
+    task), a standalone headerless call must be refused with
+    ``handoff_task_bound`` (P4-3 / #202).
     """
     rows = session.scalars(
         select(Task)
@@ -1220,9 +1368,23 @@ def _latest_call_task(
         )
         .order_by(Task.id.desc())
     )
-    for task in rows:
-        if _is_b2_write_task(task):
-            return task
+    b2_tasks = [task for task in rows if _is_b2_write_task(task)]
+    if not b2_tasks:
+        return None
+    if _has_bound_online_handoff(session, [task.task_id for task in b2_tasks]):
+        raise ConnectorRejected(
+            "handoff_task_bound",
+            message="this call is bound to an online handoff task",
+        )
+    for task in b2_tasks:
+        if _is_plan_bound_task(session, task.task_id):
+            if task.state in _B2_PROTECTED_PLAN_STATES:
+                raise ConnectorRejected(
+                    "handoff_task_bound",
+                    message="this call is bound to an online handoff task",
+                )
+            continue
+        return task
     return None
 
 
@@ -1268,7 +1430,69 @@ def _plan_for_task(
     )
 
 
-def open_write_task(
+def _validate_reused_write_task(
+    session: Session,
+    *,
+    task: Task,
+    actor: GovernancePrincipal,
+    plan: WriteCallPlan,
+    config: B2ConnectorConfig,
+) -> tuple[Task, WriteCallPlan, bool]:
+    """Re-verify a standalone task returned idempotently by ``submit_task``.
+
+    Never mutates ``task.result`` and rejects any plan-bound task.
+    """
+    with session.no_autoflush:
+        fresh = session.scalar(
+            select(Task)
+            .where(Task.task_id == task.task_id)
+            .execution_options(populate_existing=True)
+        )
+        is_plan_bound = (
+            fresh is not None and _is_plan_bound_task(session, fresh.task_id)
+        )
+    if fresh is None:
+        raise ConnectorRejected(
+            "task_create_conflict",
+            message="the governed call could not be recorded; retry",
+        )
+    if is_plan_bound:
+        raise ConnectorRejected(
+            "handoff_task_bound",
+            message="this call is bound to an online handoff task",
+        )
+    if (
+        fresh.company_id != actor.company_id
+        or fresh.requester_principal_id != actor.principal_id
+        or not _is_b2_write_task(fresh)
+    ):
+        raise ConnectorRejected(
+            "task_create_conflict",
+            message="the governed call conflicted with an existing task",
+        )
+    reused_plan = _plan_for_task(fresh, config=config)
+    if (
+        reused_plan.payload_hash != fresh.payload_hash
+        or reused_plan.client_task_ref != plan.client_task_ref
+    ):
+        raise ConnectorRejected(
+            "payload_hash_mismatch",
+            message="the call payload does not match the governed task",
+        )
+    if fresh.state in _B2_IN_FLIGHT_STATES:
+        raise ConnectorRejected(
+            "task_in_flight",
+            message="an attempt of this call is already executing; retry later",
+        )
+    if fresh.state not in _B2_ADVANCEABLE_STATES:
+        raise ConnectorRejected(
+            "task_create_conflict",
+            message="the governed call could not be recorded; retry",
+        )
+    return fresh, reused_plan, False
+
+
+def _open_write_task_impl(
     session: Session,
     *,
     actor: GovernancePrincipal,
@@ -1276,85 +1500,58 @@ def open_write_task(
     config: B2ConnectorConfig,
     now: datetime | None = None,
     base_url: str | None = None,
+    reuse_existing: bool = True,
 ) -> tuple[Task, WriteCallPlan, bool]:
-    """Return the governed write task to act on for ``plan`` and its plan.
-
-    Lifecycle rules (Issue #113 M1: a terminal attempt never blocks the same
-    call again, and nothing is ever forwarded without a fresh, unconsumed,
-    web-bound decision matching the exact payload hash):
-
-    * the **most recent** task of this requester's identical call (same
-      ``client_task_ref``, i.e. same tool/arguments/capability/scope) is
-      **reused** while it can still advance (``awaiting_confirmation`` /
-      ``awaiting_approval`` / ``queued``);
-    * an in-flight attempt (``dispatched`` / ``running`` / ``verifying``)
-      refuses the duplicate call (``task_in_flight``) instead of opening a
-      second task;
-    * any **terminal** state (``succeeded`` / ``failed`` / ``denied`` /
-      ``cancelled`` / ``timed_out`` / ``partial_success``) opens a **fresh**
-      governed task with a new unique idempotency key and runs the full gates
-      again -- except a ``failed`` task that recorded ``plan_changed``, whose
-      recorded new plan is reopened instead;
-    * on creation the task runs through ``submit_task`` / the PDP against the
-      published ``polset_nextcloud`` policy only: the matched rule's explicit
-      budget and gates decide what happens (no gate -> queued, confirmation ->
-      bound confirmation + ``awaiting_confirmation``, approval -> resolved
-      independent approver + ``awaiting_approval``, deny -> ``denied``).
-
-    The returned plan always reproduces the returned task's payload hash
-    (rebuild from the stored payload when the latest task is not attempt 1).
-    A concurrent identical first call loses the unique-key race gracefully:
-    the constraint violation is caught and the winner's advanceable task is
-    returned (never an unhandled error).
-    """
+    """Open (or, when ``reuse_existing`` is true, reuse) a governed write task."""
     timestamp = now or datetime.now(UTC)
-    latest = _latest_call_task(session, actor=actor, plan=plan)
-    if latest is not None:
-        effective = _plan_for_task(latest, config=config)
-        if effective.payload_hash != latest.payload_hash:
-            raise ConnectorRejected(
-                "payload_hash_mismatch",
-                message="the call payload does not match the governed task",
-            )
-        if latest.state in _B2_ADVANCEABLE_STATES:
-            return latest, effective, False
-        if latest.state in _B2_IN_FLIGHT_STATES:
-            raise ConnectorRejected(
-                "task_in_flight",
-                message="an attempt of this call is already executing; retry later",
-            )
-        if latest.state == "failed" and bool(
-            (latest.result or {}).get("plan_changed")
-        ):
-            # The upstream answered this confirm call with a fresh plan: the
-            # stale plan can never be applied, so the retry surfaces the
-            # recorded new plan's gate (never a re-confirmation of stale data).
-            reopened = _reopen_for_new_plan(
-                session,
-                actor=actor,
-                plan=effective,
-                new_plan_state=(latest.result or {}).get("new_plan_state"),
-                config=config,
-                base_url=base_url,
-                now=timestamp,
-            )
-            if reopened is not None:
-                new_task, _new_gate, new_plan = reopened
-                return new_task, new_plan, True
-            raise ConnectorRejected(
-                PLAN_CHANGED_CODE,
-                message="the upstream plan changed; this call was not applied",
-            )
-        if latest.state == "denied":
-            # Make the recorded refusal visible once more (idempotent) before
-            # the fresh attempt opens its own gates.
-            _enqueue_gate_rejected(
-                session,
-                task=latest,
-                reason_code=_denied_code(session, latest),
-                base_url=base_url,
-            )
-        # Any other terminal state: fall through to a fresh attempt.
+    if reuse_existing:
+        latest = _latest_call_task(session, actor=actor, plan=plan)
+        if latest is not None:
+            effective = _plan_for_task(latest, config=config)
+            if effective.payload_hash != latest.payload_hash:
+                raise ConnectorRejected(
+                    "payload_hash_mismatch",
+                    message="the call payload does not match the governed task",
+                )
+            if latest.state in _B2_ADVANCEABLE_STATES:
+                return latest, effective, False
+            if latest.state in _B2_IN_FLIGHT_STATES:
+                raise ConnectorRejected(
+                    "task_in_flight",
+                    message="an attempt of this call is already executing; retry later",
+                )
+            if latest.state == "failed" and bool(
+                (latest.result or {}).get("plan_changed")
+            ):
+                # The upstream answered this confirm call with a fresh plan: the
+                # stale plan can never be applied, so the retry surfaces the
+                # recorded new plan's gate (never a re-confirmation of stale data).
+                reopened = _reopen_for_new_plan(
+                    session,
+                    actor=actor,
+                    plan=effective,
+                    new_plan_state=(latest.result or {}).get("new_plan_state"),
+                    config=config,
+                    base_url=base_url,
+                    now=timestamp,
+                )
+                if reopened is not None:
+                    new_task, _new_gate, new_plan = reopened
+                    return new_task, new_plan, True
+                raise ConnectorRejected(
+                    PLAN_CHANGED_CODE,
+                    message="the upstream plan changed; this call was not applied",
+                )
+            if latest.state == "denied":
+                # Make the recorded refusal visible once more (idempotent) before
+                # the fresh attempt opens its own gates.
+                _enqueue_gate_rejected(
+                    session,
+                    task=latest,
+                    reason_code=_denied_code(session, latest),
+                    base_url=base_url,
+                )
+            # Any other terminal state: fall through to a fresh attempt.
 
     attempt = _call_attempt_count(session, actor=actor, plan=plan) + 1
     for _remaining in (2, 1, 0):
@@ -1395,39 +1592,82 @@ def open_write_task(
         # name the web channel (app/tasks/service.py::_base_context; 契约 §6.1).
         sla = {"confirmation_channel": "web"} if rule.required_confirmation else {}
         try:
-            with session.begin_nested():
-                task = submit_task(
-                    session,
-                    requester=actor,
-                    idempotency_key=effective.idempotency_key,
-                    goal=effective.goal,
-                    owner=actor,
-                    executor=actor,
-                    assignee=actor,
-                    approver=approver,
-                    summary=effective.goal["summary"],
-                    priority="normal",
-                    sla=sla,
-                    execution_mode=B2_EXECUTION_MODE,
-                    dispatch_mode="online",
-                    resource_scope=effective.resource_scope,
-                    requested_capabilities=(effective.capability,),
-                    policy_set_id=NEXTCLOUD_POLICY_SET_ID,
-                    payload=effective.execution_payload,
-                    max_attempts=1,
-                    retry_budget=0,
-                    retry_safe=False,
-                    max_calls=int(rule.max_calls),
-                    max_runtime_seconds=int(rule.max_runtime_seconds or 300),
-                    client_task_ref=effective.client_task_ref,
-                    correlation_id=effective.correlation_id,
-                    now=timestamp,
+            created_tasks: list[Task] = []
+            pre_pending = tuple(
+                obj for obj in session.new if isinstance(obj, Task)
+            )
+
+            def _on_pending_to_persistent(
+                _session: Session, instance: object
+            ) -> None:
+                if isinstance(instance, Task) and not any(
+                    obj is instance for obj in pre_pending
+                ):
+                    created_tasks.append(instance)
+
+            event.listen(
+                session, "pending_to_persistent", _on_pending_to_persistent
+            )
+            try:
+                with session.begin_nested():
+                    task = submit_task(
+                        session,
+                        requester=actor,
+                        idempotency_key=effective.idempotency_key,
+                        goal=effective.goal,
+                        owner=actor,
+                        executor=actor,
+                        assignee=actor,
+                        approver=approver,
+                        summary=effective.goal["summary"],
+                        priority="normal",
+                        sla=sla,
+                        execution_mode=B2_EXECUTION_MODE,
+                        dispatch_mode="online",
+                        resource_scope=effective.resource_scope,
+                        requested_capabilities=(effective.capability,),
+                        policy_set_id=NEXTCLOUD_POLICY_SET_ID,
+                        payload=effective.execution_payload,
+                        max_attempts=1,
+                        retry_budget=0,
+                        retry_safe=False,
+                        max_calls=int(rule.max_calls),
+                        max_runtime_seconds=int(rule.max_runtime_seconds or 300),
+                        client_task_ref=effective.client_task_ref,
+                        correlation_id=effective.correlation_id,
+                        now=timestamp,
+                    )
+                    was_created = any(obj is task for obj in created_tasks)
+                    if not was_created:
+                        if not reuse_existing:
+                            raise ConnectorRejected(
+                                "task_create_conflict",
+                                message="handoff binding requires a newly created task",
+                            )
+                        return _validate_reused_write_task(
+                            session,
+                            task=task,
+                            actor=actor,
+                            plan=plan,
+                            config=config,
+                        )
+            finally:
+                event.remove(
+                    session, "pending_to_persistent", _on_pending_to_persistent
                 )
         except IntegrityError:
-            # Concurrent identical first call: the winner's task now exists.
-            winner = _latest_call_task(session, actor=actor, plan=plan)
-            if winner is not None and winner.state in _B2_ADVANCEABLE_STATES:
-                return winner, _plan_for_task(winner, config=config), False
+            # Concurrent identical first call: on the standalone path return
+            # the winner's advanceable task; handoff binding never reuses one.
+            if reuse_existing:
+                winner = _latest_call_task(session, actor=actor, plan=plan)
+                if winner is not None and winner.state in _B2_ADVANCEABLE_STATES:
+                    return _validate_reused_write_task(
+                        session,
+                        task=winner,
+                        actor=actor,
+                        plan=plan,
+                        config=config,
+                    )
             if _remaining:
                 attempt = _call_attempt_count(
                     session, actor=actor, plan=plan
@@ -1451,6 +1691,56 @@ def open_write_task(
     raise ConnectorRejected(
         "task_create_conflict",
         message="the governed call could not be recorded; retry",
+    )
+
+
+def open_write_task(
+    session: Session,
+    *,
+    actor: GovernancePrincipal,
+    plan: WriteCallPlan,
+    config: B2ConnectorConfig,
+    now: datetime | None = None,
+    base_url: str | None = None,
+) -> tuple[Task, WriteCallPlan, bool]:
+    """Return the governed write task to act on for ``plan`` and its plan.
+
+    Lifecycle rules (Issue #113 M1: a terminal attempt never blocks the same
+    call again, and nothing is ever forwarded without a fresh, unconsumed,
+    web-bound decision matching the exact payload hash):
+
+    * the **most recent** task of this requester's identical call (same
+      ``client_task_ref``, i.e. same tool/arguments/capability/scope) is
+      **reused** while it can still advance (``awaiting_confirmation`` /
+      ``awaiting_approval`` / ``queued``);
+    * an in-flight attempt (``dispatched`` / ``running`` / ``verifying``)
+      refuses the duplicate call (``task_in_flight``) instead of opening a
+      second task;
+    * any **terminal** state (``succeeded`` / ``failed`` / ``denied`` /
+      ``cancelled`` / ``timed_out`` / ``partial_success``) opens a **fresh**
+      governed task with a new unique idempotency key and runs the full gates
+      again -- except a ``failed`` task that recorded ``plan_changed``, whose
+      recorded new plan is reopened instead;
+    * on creation the task runs through ``submit_task`` / the PDP against the
+      published ``polset_nextcloud`` policy only: the matched rule's explicit
+      budget and gates decide what happens (no gate -> queued, confirmation ->
+      bound confirmation + ``awaiting_confirmation``, approval -> resolved
+      independent approver + ``awaiting_approval``, deny -> ``denied``).
+
+    The returned plan always reproduces the returned task's payload hash
+    (rebuild from the stored payload when the latest task is not attempt 1).
+    A concurrent identical first call loses the unique-key race gracefully:
+    the constraint violation is caught and the winner's advanceable task is
+    returned (never an unhandled error).
+    """
+    return _open_write_task_impl(
+        session,
+        actor=actor,
+        plan=plan,
+        config=config,
+        now=now,
+        base_url=base_url,
+        reuse_existing=True,
     )
 
 
@@ -1550,7 +1840,9 @@ def _previous_terminal_attempt(
         .order_by(Task.id.desc())
     )
     for predecessor in rows:
-        if _is_b2_write_task(predecessor):
+        if _is_b2_write_task(predecessor) and not _is_plan_bound_task(
+            session, predecessor.task_id
+        ):
             return predecessor.task_id, predecessor.state
     return None
 
@@ -2173,6 +2465,8 @@ def _withdraw_queued_task(
                 select(Task).where(Task.task_id == task_id).with_for_update()
             )
             if task is None or task.state != "queued":
+                return
+            if _is_plan_bound_task(session, task_id):
                 return
             deny_task(
                 session,
