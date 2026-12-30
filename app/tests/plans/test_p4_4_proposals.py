@@ -24,15 +24,39 @@ from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
 from app.api.hub_requests import get_request, provide_input, submit_request
-from app.plans.models import PlanStep
+from app.dispatch.catalog import (
+    publish_capability,
+    publish_service,
+    register_capability,
+    register_service,
+    remove_capability,
+    suspend_service,
+    verify_capability,
+    verify_service,
+)
+from app.dispatch.registry import scoped_connector_registry
+from app.plans.clarifications import get_clarification_question
+from app.plans.dispatch import dispatch_step_task
+from app.plans.keys import derive_operation_key
+from app.plans.models import BusinessOperation, PlanStep
+from app.plans.output_policy import NEXTCLOUD_ARCHIVE_WRITE_OPERATION
+from app.plans.proposals import NormalizedProposalStep, expand_plan_proposal
+from app.tasks.errors import TaskError
 from app.tests.conftest import (
     alembic_config,
     reset_business_state,
     seed_permission_catalog_if_schema_present,
 )
+from app.tests.dispatch.helpers import (
+    FakeResolver,
+    capability_declaration,
+    service_declaration,
+)
+from app.tests.governance.helpers import make_org
 from app.tests.plans.p4_4_invoice_support import (
     FINANCE_CREATE_ACTION,
     FINANCE_READ_ACTION,
+    FINANCE_SERVICE_KEY,
     INVOICE_ARCHIVE_DIR,
     INVOICE_PAYEE,
     NC_READ_ACTION,
@@ -50,14 +74,7 @@ from app.tests.plans.p4_4_invoice_support import (
     run_archive_online_handoff,
     setup_invoice_world,
     submit_invoice_request,
-    FINANCE_SERVICE_KEY,
 )
-from app.plans.output_policy import NEXTCLOUD_ARCHIVE_WRITE_OPERATION
-from app.plans.keys import derive_operation_key
-from app.plans.models import BusinessOperation
-from app.plans.dispatch import dispatch_step_task
-from app.dispatch.registry import scoped_connector_registry
-from app.tasks.errors import TaskError
 
 
 @pytest.fixture(scope="module")
@@ -95,6 +112,451 @@ def _step_rows(session: Session, ctx: dict) -> dict[str, PlanStep]:
         .order_by(PlanStep.step_order.asc())
     ).all()
     return {row.step_id: row for row in rows}
+
+
+def _publish_mcp_service(
+    session: Session,
+    *,
+    approver_id: int,
+    company_id: int,
+    service_key: str,
+):
+    resolver = FakeResolver()
+    service = register_service(
+        session,
+        service_declaration(
+            service_key=service_key,
+            transport_protocol="mcp_streamable_http",
+            driver_kind="mcp_streamable_http",
+        ),
+        actor_id=approver_id,
+    )
+    service = verify_service(
+        session, service.id, actor_id=approver_id, resolver=resolver
+    )
+    return publish_service(
+        session,
+        service.id,
+        approver_employee_id=approver_id,
+        company_ids=[company_id],
+        expected_contract_hash=service.contract_hash,
+    )
+
+
+def _publish_mcp_capability(
+    session: Session,
+    *,
+    service,
+    approver_id: int,
+    company_id: int,
+    contract_id: str,
+    version: str,
+    hub_name: str,
+    publish: bool = True,
+):
+    capability = register_capability(
+        session,
+        service_id=service.id,
+        tool_contract_id=contract_id,
+        tool_contract_version=version,
+        declaration=capability_declaration(
+            tool_mapping={
+                "hub_tool_name": hub_name,
+                "upstream_tool_name": "remote_read",
+                "mapping_version": "1.0.0",
+            }
+        ),
+        actor_id=approver_id,
+    )
+    capability = verify_capability(
+        session, capability.id, actor_id=approver_id
+    )
+    if publish:
+        capability = publish_capability(
+            session,
+            capability.id,
+            approver_employee_id=approver_id,
+            company_ids=[company_id],
+            expected_contract_hash=capability.tool_contract_hash,
+        )
+    return capability
+
+
+def test_published_action_resolution_filters_unpublished_and_other_company_versions(
+    session: Session,
+) -> None:
+    world = setup_invoice_world(session, finance_published=False)
+    org = world["org"]
+    service = _publish_mcp_service(
+        session,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        service_key="p44_catalog_versions",
+    )
+    unpublished_v2 = _publish_mcp_capability(
+        session,
+        service=service,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        contract_id="catalog.choose",
+        version="2.0.0",
+        hub_name="catalog.choose.v2",
+        publish=False,
+    )
+    published_v1 = _publish_mcp_capability(
+        session,
+        service=service,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        contract_id="catalog.choose",
+        version="1.0.0",
+        hub_name="catalog.choose.v1",
+    )
+    other_org = make_org(session)
+    other_service = _publish_mcp_service(
+        session,
+        approver_id=other_org.admin.id,
+        company_id=other_org.company.id,
+        service_key="p44_catalog_other_company",
+    )
+    _publish_mcp_capability(
+        session,
+        service=other_service,
+        approver_id=other_org.admin.id,
+        company_id=other_org.company.id,
+        contract_id="catalog.choose",
+        version="3.0.0",
+        hub_name="catalog.choose.other",
+    )
+
+    expansion = expand_plan_proposal(
+        session,
+        company_id=org.company.id,
+        steps=[
+            NormalizedProposalStep(
+                step_id="step_choose",
+                action_id="catalog.choose",
+                depends_on=(),
+                arguments={"claim_id": "synthetic-claim"},
+            )
+        ],
+    )
+
+    assert expansion.findings == ()
+    assert len(expansion.resolutions) == 1
+    assert expansion.resolutions[0]["capability_name"] == "catalog.choose@1.0.0"
+    assert expansion.resolutions[0]["service_key"] == "p44_catalog_versions"
+    assert expansion.specs[0].tool_contract_hash == published_v1.tool_contract_hash
+    assert unpublished_v2.lifecycle_status == "VERIFIED"
+
+
+def test_action_resolution_prefers_exact_hub_alias_over_contract_id(
+    session: Session,
+) -> None:
+    world = setup_invoice_world(session, finance_published=False)
+    org = world["org"]
+    contract_service = _publish_mcp_service(
+        session,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        service_key="aa_contract_named_service",
+    )
+    _publish_mcp_capability(
+        session,
+        service=contract_service,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        contract_id="shared.fetch",
+        version="1.0.0",
+        hub_name="contracts.alias_target.side",
+    )
+    alias_service = _publish_mcp_service(
+        session,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        service_key="zz_alias_named_service",
+    )
+    _publish_mcp_capability(
+        session,
+        service=alias_service,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        contract_id="contracts.alias_target",
+        version="1.0.0",
+        hub_name="shared.fetch",
+    )
+
+    expansion = expand_plan_proposal(
+        session,
+        company_id=org.company.id,
+        steps=[
+            NormalizedProposalStep(
+                step_id="step_alias",
+                action_id="shared.fetch",
+                depends_on=(),
+                arguments={"claim_id": "synthetic-claim"},
+            )
+        ],
+    )
+
+    assert expansion.findings == ()
+    assert len(expansion.resolutions) == 1
+    assert expansion.resolutions[0]["service_key"] == "zz_alias_named_service"
+    assert expansion.resolutions[0]["capability_name"] == "contracts.alias_target@1.0.0"
+
+
+def test_multiple_published_versions_are_rejected_as_ambiguous(
+    session: Session,
+) -> None:
+    world = setup_invoice_world(session, finance_published=False)
+    org = world["org"]
+    service = _publish_mcp_service(
+        session,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        service_key="p44_ambiguous_versions",
+    )
+    for version in ("1.0.0", "2.0.0"):
+        _publish_mcp_capability(
+            session,
+            service=service,
+            approver_id=org.admin.id,
+            company_id=org.company.id,
+            contract_id="contracts.ambiguous",
+            version=version,
+            hub_name=f"contracts.ambiguous.v{version[0]}",
+        )
+
+    step = NormalizedProposalStep(
+        step_id="step_ambiguous",
+        action_id="contracts.ambiguous",
+        depends_on=(),
+        arguments={"claim_id": "synthetic-claim"},
+    )
+    expansion = expand_plan_proposal(
+        session,
+        company_id=org.company.id,
+        steps=[step],
+    )
+
+    assert not expansion.resolutions
+    assert len(expansion.findings) == 1
+    finding = expansion.findings[0]
+    assert finding["step_id"] == "step_ambiguous"
+    assert finding["reason_code"] == "capability_ambiguous"
+    assert "contracts.ambiguous@1.0.0" in finding["detail"]
+    assert "contracts.ambiguous@2.0.0" in finding["detail"]
+
+    with pytest.raises(ApiError) as excinfo:
+        submit_request(
+            session,
+            actor=world["actor"],
+            body={
+                "idempotency_key": "idem-p44-ambiguous-version",
+                "plan": {
+                    "proposed_steps": [
+                        {
+                            "step_id": "step_ambiguous",
+                            "action_id": "contracts.ambiguous",
+                            "depends_on": [],
+                            "arguments": {"claim_id": "synthetic-claim"},
+                        }
+                    ]
+                },
+            },
+            source="hub_api",
+            registry=world["finance_registry"],
+            now=world["now"],
+        )
+    assert excinfo.value.status_code == 422
+    assert excinfo.value.code == "plan_precheck_failed"
+
+
+def test_retired_or_suspended_catalog_versions_are_not_candidates(
+    session: Session,
+) -> None:
+    world = setup_invoice_world(session, finance_published=False)
+    org = world["org"]
+    service = _publish_mcp_service(
+        session,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        service_key="p44_retired_version_service",
+    )
+    published_v1 = _publish_mcp_capability(
+        session,
+        service=service,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        contract_id="contracts.retired",
+        version="1.0.0",
+        hub_name="contracts.retired.v1",
+    )
+    retired_v2 = _publish_mcp_capability(
+        session,
+        service=service,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        contract_id="contracts.retired",
+        version="2.0.0",
+        hub_name="contracts.retired.v2",
+    )
+    remove_capability(session, retired_v2.id, actor_id=org.admin.id)
+
+    suspended_service = _publish_mcp_service(
+        session,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        service_key="p44_suspended_version_service",
+    )
+    _publish_mcp_capability(
+        session,
+        service=suspended_service,
+        approver_id=org.admin.id,
+        company_id=org.company.id,
+        contract_id="contracts.retired",
+        version="3.0.0",
+        hub_name="contracts.retired.v3",
+    )
+    suspend_service(
+        session, suspended_service.id, actor_id=org.admin.id, reason="manual"
+    )
+
+    expansion = expand_plan_proposal(
+        session,
+        company_id=org.company.id,
+        steps=[
+            NormalizedProposalStep(
+                step_id="step_retired",
+                action_id="contracts.retired",
+                depends_on=(),
+                arguments={"claim_id": "synthetic-claim"},
+            )
+        ],
+    )
+
+    assert expansion.findings == ()
+    assert len(expansion.resolutions) == 1
+    assert expansion.resolutions[0]["capability_name"] == "contracts.retired@1.0.0"
+    assert expansion.specs[0].tool_contract_hash == published_v1.tool_contract_hash
+
+
+def test_plan_clarification_reactivation_uses_injected_registry(
+    session: Session,
+) -> None:
+    world = setup_invoice_world(session, finance_published=False)
+    view = submit_request(
+        session,
+        actor=world["actor"],
+        body={
+            "idempotency_key": "idem-p44-registry-fill",
+            "plan": invoice_plan_body(
+                invoice_ref="INV-P44-REGISTRY-FILL",
+                amount="18.00",
+                with_finance=False,
+            ),
+        },
+        source="hub_api",
+        registry=world["finance_registry"],
+        now=world["now"],
+    )
+    assert view["status"] == "awaiting_input"
+    ctx = {"request_id": view["request_id"], "view": view, "files": []}
+    question = open_ambiguity_question(session, world, ctx)
+
+    envelope = provide_input(
+        session,
+        actor=world["actor"],
+        request_id=ctx["request_id"],
+        answers={"invoice_file": ctx["files"][0]},
+        question_id=question.question_id,
+        expected_revision=question.plan_revision,
+        registry=world["finance_registry"],
+        now=world["now"],
+    )
+
+    assert envelope["status"] == "in_progress"
+    assert envelope["next"] == "get_request"
+    session.commit()
+    refreshed = get_request(
+        session,
+        actor=world["actor"],
+        request_id=ctx["request_id"],
+        now=world["now"],
+    )
+    assert refreshed["status"] == "in_progress"
+
+
+def test_continue_subset_reactivation_uses_injected_registry(
+    session: Session,
+) -> None:
+    world = setup_invoice_world(session, finance_published=True)
+    view = submit_request(
+        session,
+        actor=world["actor"],
+        body={
+            "idempotency_key": "idem-p44-registry-subset",
+            "plan": {
+                "proposed_steps": [
+                    {
+                        "step_id": "step_draft",
+                        "action_id": FINANCE_CREATE_ACTION,
+                        "depends_on": [],
+                        "arguments": {
+                            "invoice_ref": "INV-P44-REGISTRY-SUBSET",
+                            "amount": "21.00",
+                            "currency": "CNY",
+                            "payee": INVOICE_PAYEE,
+                            "memo": "registry injection",
+                        },
+                    },
+                    {
+                        "step_id": "step_unavailable",
+                        "action_id": "catalog.not_published",
+                        "depends_on": [],
+                        "arguments": {},
+                    },
+                ]
+            },
+        },
+        source="hub_api",
+        registry=world["finance_registry"],
+        now=world["now"],
+    )
+    assert view["status"] == "awaiting_input"
+    pending = [
+        entry
+        for entry in view["pending_clarifications"]
+        if entry["scope"] == "plan" and entry["status"] == "pending"
+    ]
+    assert len(pending) == 1
+    question = get_clarification_question(
+        session, question_id=pending[0]["question_id"]
+    )
+    assert question is not None
+
+    activated = provide_input(
+        session,
+        actor=world["actor"],
+        request_id=view["request_id"],
+        answers={"decision": "continue_subset"},
+        question_id=question.question_id,
+        expected_revision=question.plan_revision,
+        registry=world["finance_registry"],
+        now=world["now"],
+    )
+
+    assert activated["status"] == "in_progress"
+    assert activated["next"] == "get_request"
+    assert [entry["step_id"] for entry in activated["steps"]] == ["step_draft"]
+    session.commit()
+    refreshed = get_request(
+        session,
+        actor=world["actor"],
+        request_id=view["request_id"],
+        now=world["now"],
+    )
+    assert refreshed["status"] == "in_progress"
 
 
 def test_fully_executable_plan_activates_at_submit_with_shared_operation(
@@ -643,7 +1105,7 @@ def test_cross_request_amount_change_conflicts_on_same_invoice_key(
             session, world, ctx2, chosen_file="invoice_stable_doc.pdf"
         )
     assert excinfo.value.status_code == 409
-    assert excinfo.value.code in {"plan_conflict", "business_operation_conflict"}, (
+    assert excinfo.value.code == "business_operation_conflict", (
         "same invoice key with a different amount must conflict at activation"
     )
     session.rollback()

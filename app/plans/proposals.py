@@ -343,26 +343,66 @@ def resolve_call_role(action_id: str, internal_operation: str | None) -> str:
 def _published_capability_rows(
     session: Session, *, company_id: int
 ) -> list[tuple[DispatchService, DispatchCapability]]:
-    rows = session.execute(
-        select(DispatchService, DispatchCapability)
-        .join(
-            DispatchServiceCompany,
-            DispatchServiceCompany.service_id == DispatchService.id,
-        )
-        .join(
-            DispatchCapability,
-            DispatchCapability.service_id == DispatchService.id,
-        )
-        .join(
-            DispatchCapabilityCompany,
-            DispatchCapabilityCompany.capability_id == DispatchCapability.id,
-        )
-        .where(
-            DispatchServiceCompany.company_id == company_id,
-            DispatchCapabilityCompany.company_id == company_id,
-        )
-    ).all()
-    return [(svc, cap) for svc, cap in rows if cap.tool_contract_hash]
+    return list(
+        session.execute(
+            select(DispatchService, DispatchCapability)
+            .join(
+                DispatchServiceCompany,
+                DispatchServiceCompany.service_id == DispatchService.id,
+            )
+            .join(
+                DispatchCapability,
+                DispatchCapability.service_id == DispatchService.id,
+            )
+            .join(
+                DispatchCapabilityCompany,
+                DispatchCapabilityCompany.capability_id == DispatchCapability.id,
+            )
+            .where(
+                DispatchServiceCompany.company_id == company_id,
+                DispatchCapabilityCompany.company_id == company_id,
+                DispatchService.lifecycle_status == "PUBLISHED",
+                DispatchCapability.lifecycle_status == "PUBLISHED",
+                DispatchCapability.tool_contract_hash.is_not(None),
+            )
+            .order_by(
+                DispatchService.service_key,
+                DispatchCapability.tool_contract_id,
+                DispatchCapability.tool_contract_version,
+                DispatchCapability.id,
+            )
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+
+
+def _resolve_published_action(
+    rows: Sequence[tuple[DispatchService, DispatchCapability]],
+    action_id: str,
+) -> tuple[
+    tuple[DispatchService, DispatchCapability] | None,
+    list[tuple[DispatchService, DispatchCapability]],
+]:
+    """Resolve one action deterministically or report an explicit ambiguity.
+
+    Exact hub-tool aliases take precedence over raw contract ids.  Within the
+    winning namespace every published candidate counts: choosing the first
+    version would make plan expansion depend on row order and silently bind a
+    different contract version.
+    """
+
+    alias_matches = [
+        (svc, cap) for svc, cap in rows if cap.hub_tool_name == action_id
+    ]
+    if alias_matches:
+        candidates = alias_matches
+    else:
+        candidates = [
+            (svc, cap) for svc, cap in rows if cap.tool_contract_id == action_id
+        ]
+    if len(candidates) == 1:
+        return candidates[0], []
+    return None, candidates
 
 
 def _sanitize_identifier(value: str, *, prefix: str) -> str:
@@ -554,14 +594,13 @@ def expand_plan_proposal(
     findings: list[dict[str, str]] = []
 
     resolved: dict[str, tuple[DispatchService, DispatchCapability]] = {}
+    ambiguous: dict[str, list[tuple[DispatchService, DispatchCapability]]] = {}
     for step in steps:
-        for svc_row, cap_row in rows:
-            hub_name = cap_row.hub_tool_name or cap_row.tool_contract_id
-            if action_id_matches(
-                step.action_id, hub_name, cap_row.tool_contract_id
-            ):
-                resolved[step.step_id] = (svc_row, cap_row)
-                break
+        match, candidates = _resolve_published_action(rows, step.action_id)
+        if match is not None:
+            resolved[step.step_id] = match
+        elif candidates:
+            ambiguous[step.step_id] = candidates
 
     # Online-handoff pairing (P4-3 triplet contract): a preview step whose
     # published capability is 'X.preview' shares the family action 'X' and
@@ -612,6 +651,21 @@ def expand_plan_proposal(
         preview_pairing[step.step_id] = (base_contract, mirrored, sibling.step_id)
 
     for step in steps:
+        ambiguous_candidates = ambiguous.get(step.step_id)
+        if ambiguous_candidates:
+            findings.append(
+                {
+                    "step_id": step.step_id,
+                    "reason_code": "capability_ambiguous",
+                    "detail": "action matches multiple published capabilities: "
+                    + ", ".join(
+                        f"{svc_row.service_key}:"
+                        f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
+                        for svc_row, cap_row in ambiguous_candidates
+                    ),
+                }
+            )
+            continue
         match = resolved.get(step.step_id)
         if match is None:
             findings.append(
@@ -685,9 +739,19 @@ def expand_plan_proposal(
             key_svc_row, key_cap_row = svc_row, cap_row
             key_arguments = argument_template
         business_domain = str(key_svc_row.service_key)
-        action = str(key_cap_row.internal_operation)
+        # External connector capabilities carry no in-process operation; the
+        # stable hub alias (or contract id) is their canonical action.
+        action = str(
+            key_cap_row.internal_operation
+            or key_cap_row.hub_tool_name
+            or key_cap_row.tool_contract_id
+        )
         _cleaned, fingerprint = canonical_operation_fingerprint(argument_template)
-        key_action = str(key_cap_row.internal_operation)
+        key_action = str(
+            key_cap_row.internal_operation
+            or key_cap_row.hub_tool_name
+            or key_cap_row.tool_contract_id
+        )
         natural_fields = _TRUSTED_NATURAL_ID_FIELDS.get(key_action, ())
         natural_id = next(
             (

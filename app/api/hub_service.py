@@ -2007,6 +2007,7 @@ def provide_input(
     request_id: str,
     body: Mapping[str, Any],
     now: datetime | None = None,
+    registry: ConnectorRegistry | None = None,
 ) -> dict[str, Any]:
     """Unified clarification answer (plan-level routing or task-level T11)."""
     from app.api.hub_requests import provide_input as _core_provide_input
@@ -2022,6 +2023,7 @@ def provide_input(
         expected_task_payload_hash=None,
         coerce_strings=False,
         now=now,
+        registry=registry,
     )
 
 

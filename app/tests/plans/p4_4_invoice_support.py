@@ -23,7 +23,7 @@ piece is missing, the tests fail against the real implementation.
 
 from __future__ import annotations
 
-import hashlib
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -60,33 +60,27 @@ from app.dispatch.registry import (
 )
 from app.governance.nextcloud_policy import (
     NEXTCLOUD_CONNECTOR_ID,
-    NEXTCLOUD_POLICY_SET_ID,
     publish_initial_policy,
 )
 from app.governance.policies import DEFAULT_POLICY_SET_ID
-from app.governance.principal import GovernancePrincipal, resolve_employee_principal
+from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeChannelBinding
+from app.integrations.nextcloud import ToolCallOutcome
 from app.plans.clarifications import (
     get_clarification_question,
 )
 from app.plans.dispatch import dispatch_step_task
-from app.plans.models import HubRequest, Plan, PlanBudgetLedger, PlanStep
-from app.plans.execution import (
-    lock_plan_business_operation_context,
-    lock_plan_execution,
-    verify_plan_execution,
+from app.plans.models import (
+    HubRequest,
+    OnlineHandoff,
+    Plan,
+    PlanBudgetLedger,
+    PlanStep,
+    StepOutput,
 )
 from app.plans.handoffs import (
-    attach_read,
-    authorize_call,
-    bind_write,
     create_handoff,
-    finish_preview,
-    lock_handoff,
-    record_archive_readback_fact,
-    record_verified_write_execution_facts,
     RemoteReadbackOutcome,
-    settle_call,
 )
 from app.plans.output_policy import (
     NEXTCLOUD_ARCHIVE_ADAPTER_ID,
@@ -95,26 +89,20 @@ from app.plans.output_policy import (
     nextcloud_archive_service_declaration,
     nextcloud_archive_write_capability_declaration,
 )
-from app.plans.outputs import issue_step_output
 from app.security.decisions.identity import hub_channel_identity_ref_for_binding
-from app.tasks._service.execution_ops import _start_attempt_impl
-from app.tasks._service.verification_ops import _recheck_execution_impl
 from app.tasks.connectors.nextcloud import (
-    B2_BOUNDARY,
-    B2_EXECUTION_MODE,
     B2ConnectorConfig,
     build_write_call_plan,
 )
-from app.tasks.models import TaskConfirmation
-from app.tasks.service import (
-    complete_task,
-    confirm_task,
-    mark_running,
-    record_attempt_result,
-    submit_task,
+from app.tasks.connectors.nextcloud_handoff import (
+    execute_handoff_preview,
+    execute_handoff_readback,
+    execute_handoff_write,
 )
-from app.tasks.verification import EvidenceRecord
-from app.tasks.worker import claim_specific_task, release_lease
+from app.tasks.models import Task, TaskConfirmation
+from app.tasks.service import (
+    confirm_task,
+)
 from app.tests.dispatch.helpers import capability_declaration
 from app.tests.governance.helpers import Org, make_org, publish_policy
 from app.tests.plans.test_p4_1_flow import (
@@ -132,9 +120,6 @@ from app.tests.plans.test_p4_3_execution import (
     _CAP_PREVIEW as NC_CAP_PREVIEW,
     _CAP_READBACK as NC_CAP_READBACK,
     _CAP_WRITE as NC_CAP_WRITE,
-    _complete_read_task,
-    _submit_b2_read_task,
-    _submit_b2_write_task,
 )
 
 __all__ = [
@@ -819,165 +804,49 @@ def setup_invoice_world(
 # --- Archive online handoff (5.3 step 3) ---------------------------------------
 
 
-def _run_b2_read_call(
-    session: Session,
-    *,
-    actor: GovernancePrincipal,
-    task: Any,
-    call_id: str,
-    worker_id: str,
-    now: datetime,
-) -> None:
-    plan_lock = lock_plan_execution(session, task_id=task.task_id, now=now)
-    assert plan_lock is not None
-    op_lock = lock_plan_business_operation_context(session, plan_lock=plan_lock)
-    claim = claim_specific_task(
-        session,
-        task_id=task.task_id,
-        worker_id=worker_id,
-        execution_mode=B2_EXECUTION_MODE,
-        now=now,
+def _load_handoff(session: Session, handoff_id: str) -> OnlineHandoff:
+    session.expire_all()
+    handoff = session.scalar(
+        select(OnlineHandoff)
+        .where(OnlineHandoff.handoff_id == handoff_id)
+        .execution_options(populate_existing=True)
     )
-    _start_attempt_impl(
-        session,
-        task_id=task.task_id,
-        actor=actor,
-        worker_id=claim.lease.worker_id,
-        fencing_token=claim.lease.fencing_token,
-        execution_ref=f"exec_{uuid.uuid4().hex[:12]}",
-        boundary=B2_BOUNDARY,
-        now=now,
-        _plan_lock=plan_lock,
-        _plan_op_lock=op_lock,
-    )
-    _recheck_execution_impl(
-        session,
-        task_id=task.task_id,
-        actor=actor,
-        capability=task.requested_capabilities[0],
-        call_id=call_id,
-        payload_hash_value=task.payload_hash,
-        worker_id=claim.lease.worker_id,
-        fencing_token=claim.lease.fencing_token,
-        now=now,
-        _plan_lock=plan_lock,
-        _plan_op_lock=op_lock,
-    )
-    _complete_read_task(
-        session,
-        actor=actor,
-        task=task,
-        call_id=call_id,
-        worker_id=claim.lease.worker_id,
-        fencing_token=claim.lease.fencing_token,
-        now=now,
-    )
+    assert handoff is not None
+    return handoff
 
 
-def _submit_invoice_b2_write_task(
-    session: Session,
-    *,
-    actor: GovernancePrincipal,
-    capability: str,
-    tool_name: str,
-    arguments: dict[str, Any],
-    now: datetime,
-    confirm_web: bool = True,
-) -> tuple[Any, Any]:
-    """Submit the governed B2 write call with the frozen step action id."""
+def _load_task(session: Session, task_id: str) -> Task:
+    task = session.scalar(
+        select(Task)
+        .where(Task.task_id == task_id)
+        .execution_options(populate_existing=True)
+    )
+    assert task is not None
+    return task
 
-    plan_obj = build_write_call_plan(
-        capability=capability,
-        tool_name=tool_name,
-        arguments=arguments,
-        config=B2ConnectorConfig(),
-    )
-    task = submit_task(
-        session,
-        requester=actor,
-        idempotency_key=plan_obj.idempotency_key,
-        goal=plan_obj.goal,
-        owner=actor,
-        executor=actor,
-        assignee=actor,
-        approver=None,
-        summary=plan_obj.goal["summary"],
-        sla={"confirmation_channel": "web"},
-        execution_mode=B2_EXECUTION_MODE,
-        dispatch_mode="online",
-        resource_scope=plan_obj.resource_scope,
-        requested_capabilities=(capability,),
-        policy_set_id=NEXTCLOUD_POLICY_SET_ID,
-        payload=plan_obj.execution_payload,
-        max_attempts=1,
-        retry_budget=0,
-        retry_safe=False,
-        max_calls=1,
-        max_runtime_seconds=300,
-        client_task_ref=plan_obj.client_task_ref,
-        correlation_id=plan_obj.correlation_id,
-        now=now,
-    )
-    task.result = {
-        **dict(task.result or {}),
-        "governed_bypass_possible": True,
-        "boundary": B2_BOUNDARY,
-        "tool_name": plan_obj.tool_name,
-        "capability": plan_obj.capability,
-        "evidence_ref": plan_obj.evidence_ref,
-        "result_ref": plan_obj.result_ref,
-    }
-    session.flush()
-    if confirm_web:
-        conf = session.scalar(
-            select(TaskConfirmation)
-            .where(
-                TaskConfirmation.task_id == task.task_id,
-                TaskConfirmation.status == "pending",
-            )
-            .order_by(TaskConfirmation.id.desc())
+
+def _remote_readback_outcome(outcome: Any, readback_path: str) -> ToolCallOutcome:
+    if outcome is None:
+        file_id = "ncid-" + uuid.uuid4().hex[:20]
+        return ToolCallOutcome(
+            is_error=False,
+            structured_content={
+                "entries": [
+                    {
+                        "name": readback_path.rstrip("/").rsplit("/", 1)[-1],
+                        "fileid": file_id,
+                    }
+                ]
+            },
         )
-        assert conf is not None
-        task = confirm_task(
-            session,
-            task_id=task.task_id,
-            actor=actor,
-            confirmation_id=conf.confirmation_id,
-            channel="web",
-            now=now,
-        )
-    return task, plan_obj
-
-
-def _simulated_remote_file_id(write_plan: Any, handoff: Any) -> str:
-    # The simulated remote assigns its own opaque identity for the created
-    # archive entry; the harness never derives it from local digests.
-    digest = hashlib.sha256(
-        (str(write_plan.result_ref) + str(handoff.object_version)).encode()
-    ).hexdigest()
-    return 'ncid-' + digest[:20]
-
-
-def _project_verified_b2_version(task: Any) -> None:
-    # complete_task validates the EvidenceRecord (ver_nextcloud_b2 @ 1.0.0)
-    # against the goal criterion, but its persisted verification doc omits
-    # the version.  The connector-fact projection in handoffs reads the doc,
-    # so mirror the already-verified fact verbatim; anything else fails loud
-    # instead of fabricating evidence.
-    result_doc = dict(task.result or {})
-    verification = result_doc.get("verification")
-    if (
-        result_doc.get("outcome") != "passed"
-        or not isinstance(verification, dict)
-        or verification.get("result") != "passed"
-        or verification.get("verifier_id") != "ver_nextcloud_b2"
-    ):
-        raise AssertionError("B2 completion did not produce passed verification")
-    if verification.get("verifier_version") != "1.0.0":
-        task.result = {
-            **result_doc,
-            "verification": {**verification, "verifier_version": "1.0.0"},
-        }
+    if isinstance(outcome, ToolCallOutcome):
+        return outcome
+    assert isinstance(outcome, RemoteReadbackOutcome)
+    structured = outcome.structured_content
+    return ToolCallOutcome(
+        is_error=outcome.is_error,
+        structured_content=dict(structured) if structured is not None else None,
+    )
 
 
 def run_archive_online_handoff(
@@ -988,377 +857,221 @@ def run_archive_online_handoff(
     *,
     now: datetime | None = None,
     confirm_web: bool = True,
-    remote_readback: RemoteReadbackOutcome | None = None,
+    remote_readback: Any = None,
 ) -> dict[str, Any]:
-    # Every task submission and gate re-check below must resolve the
-    # world stub registry that carries the trusted in-process B2 adapter
-    # identity; without the scope the dispatch gate fails closed.
-    with scoped_connector_registry(world.get("finance_registry")):
-        timestamp = world["now"] if now is None else now
-        actor = world["requester_p"]
+    """Drive the archive triplet through the production handoff entrypoints.
 
-        # Canonical business arguments come from the frozen trusted-side plan
-        # step templates (preview mirrors the write sibling verbatim), never
-        # from client-side assumptions.
-        step_rows = {
-            s.step_id: s
-            for s in session.scalars(
-                select(PlanStep).where(
-                    PlanStep.plan_id == plan_ctx["plan_id"],
-                    PlanStep.revision == plan_ctx["revision"],
-                )
+    Preview, write and readback all execute through the real connector
+    wrapper functions.  The test supplies only the transport-shaped upstream
+    result; every settlement, fact bridge and StepOutput issuance happens in
+    production code.
+    """
+    timestamp = world["now"] if now is None else now
+    actor = world["requester_p"]
+    config = B2ConnectorConfig()
+
+    step_rows = {
+        s.step_id: s
+        for s in session.scalars(
+            select(PlanStep).where(
+                PlanStep.plan_id == plan_ctx["plan_id"],
+                PlanStep.revision == plan_ctx["revision"],
             )
-        }
-        preview_template = dict(step_rows["step_preview"].argument_template)
-        write_business = dict(step_rows["step_write"].argument_template)
-        readback_template = dict(step_rows["step_readback"].argument_template)
-        assert preview_template == write_business, (
-            "trusted expansion must mirror write business args into preview"
         )
-        if ops.get("archive_args"):
-            assert ops["archive_args"].get("path") == write_business.get("path")
-        write_args = {
-            **write_business,
-            "confirm": True,
-            "plan_state": _PLAN_STATE,
-        }
+    }
+    preview_template = dict(step_rows["step_preview"].argument_template)
+    write_business = dict(step_rows["step_write"].argument_template)
+    readback_template = dict(step_rows["step_readback"].argument_template)
+    preview_tool = step_rows["step_preview"].action_id
+    write_tool = step_rows["step_write"].action_id
+    readback_tool = step_rows["step_readback"].action_id
+    expects_output = tuple(step_rows["step_write"].allowed_output_fields or ()) == (
+        "file_id",
+    )
+    assert preview_template == write_business, (
+        "trusted expansion must mirror write business args into preview"
+    )
+    if ops.get("archive_args"):
+        assert ops["archive_args"].get("path") == write_business.get("path")
+    write_args = {
+        **write_business,
+        "confirm": True,
+        "plan_state": _PLAN_STATE,
+    }
 
-        handoff = create_handoff(
-            session,
-            actor=actor,
-            plan_id=plan_ctx["plan_id"],
-            revision=plan_ctx["revision"],
-            step_id="step_write",
-            preview_step_id="step_preview",
-            object_version="v1",
-            readback_step_id="step_readback",
-            now=timestamp,
+    handoff = create_handoff(
+        session,
+        actor=actor,
+        plan_id=plan_ctx["plan_id"],
+        revision=plan_ctx["revision"],
+        step_id="step_write",
+        preview_step_id="step_preview",
+        object_version="v1",
+        readback_step_id="step_readback",
+        now=timestamp,
+    )
+    handoff_id = handoff.handoff_id
+    session.commit()
+
+    engine = session.get_bind()
+    factory = lambda: Session(engine)  # noqa: E731 - SQLAlchemy session factory
+    prev_call = f"call_p44prev_{uuid.uuid4().hex[:12]}"
+
+    async def _preview_forward() -> ToolCallOutcome:
+        return ToolCallOutcome(
+            is_error=False,
+            structured_content={
+                "requiresConfirmation": True,
+                "plan_state": _PLAN_STATE,
+            },
         )
-        prev_call = f"call_p44prev_{uuid.uuid4().hex[:12]}"
-        prev_task = _submit_b2_read_task(
-            session,
+
+    async def _run_preview() -> Any:
+        return await execute_handoff_preview(
+            handoff_id=handoff_id,
             actor=actor,
             capability=NC_CAP_PREVIEW,
-            tool_name=step_rows["step_preview"].action_id,
+            write_capability=NC_CAP_WRITE,
+            tool_name=preview_tool,
             arguments=preview_template,
             call_id=prev_call,
-            now=timestamp,
-        )
-        handoff = lock_handoff(
-            session,
-            actor=actor,
-            handoff_id=handoff.handoff_id,
-            phase="preview",
-            now=timestamp,
-        )
-        handoff = attach_read(
-            session,
-            actor=actor,
-            handoff=handoff,
-            phase="preview",
-            task=prev_task,
-            call_id=prev_call,
-            now=timestamp,
-        )
-        handoff = authorize_call(
-            session,
-            actor=actor,
-            handoff=handoff,
-            phase="preview",
-            task=prev_task,
-            call_id=prev_call,
-            tool_name=step_rows["step_preview"].action_id,
-            arguments=preview_template,
-            now=timestamp,
-        )
-        _run_b2_read_call(
-            session,
-            actor=actor,
-            task=prev_task,
-            call_id=prev_call,
-            worker_id="b2pep-preview",
+            config=config,
+            forward=_preview_forward,
+            upstream_version="1.4.0",
+            session_factory=factory,
             now=timestamp,
         )
 
-        handoff = lock_handoff(
-            session,
-            actor=actor,
-            handoff_id=handoff.handoff_id,
-            phase="bind",
-            now=timestamp,
-        )
-        handoff = finish_preview(
-            session,
-            actor=actor,
-            handoff=handoff,
-            task=prev_task,
-            plan_state=_PLAN_STATE,
-            now=timestamp,
-        )
-        write_task, write_plan = _submit_invoice_b2_write_task(
-            session,
-            actor=actor,
-            capability=NC_CAP_WRITE,
-            tool_name=step_rows["step_write"].action_id,
-            arguments=write_args,
-            now=timestamp,
-            confirm_web=confirm_web,
-        )
-        handoff = bind_write(
-            session, actor=actor, handoff=handoff, task=write_task, now=timestamp
-        )
-        session.flush()
+    with scoped_connector_registry(world.get("finance_registry")):
+        preview_result = asyncio.run(_run_preview())
+    assert preview_result.kind == "completed"
 
-        write_call = f"call_p44w_{uuid.uuid4().hex[:12]}"
-        handoff = lock_handoff(
-            session,
-            actor=actor,
-            handoff_id=handoff.handoff_id,
-            phase="write",
-            now=timestamp,
-        )
-        handoff = authorize_call(
-            session,
-            actor=actor,
-            handoff=handoff,
-            phase="write",
-            task=write_task,
-            call_id=write_call,
-            tool_name=step_rows["step_write"].action_id,
-            arguments=write_args,
-            now=timestamp,
-        )
-        payload_hash_value = write_task.payload_hash
-        w_lock = lock_plan_execution(session, task_id=write_task.task_id, now=timestamp)
-        assert w_lock is not None
-        w_op_lock = lock_plan_business_operation_context(session, plan_lock=w_lock)
-        verified = verify_plan_execution(
-            session,
-            plan_lock=w_lock,
-            task=write_task,
-            actor=actor,
-            business_operation=w_op_lock.operation,
-            business_operation_link=w_op_lock.link,
-            payload_hash_value=payload_hash_value,
-            now=timestamp,
-        )
-        assert verified.payload_hash == payload_hash_value
-        w_claim = claim_specific_task(
-            session,
-            task_id=write_task.task_id,
-            worker_id="b2pep-write",
-            execution_mode=B2_EXECUTION_MODE,
-            now=timestamp,
-        )
-        write_task = _start_attempt_impl(
-            session,
-            task_id=write_task.task_id,
-            actor=actor,
-            worker_id=w_claim.lease.worker_id,
-            fencing_token=w_claim.lease.fencing_token,
-            execution_ref=f"exec_{uuid.uuid4().hex[:12]}",
-            boundary=B2_BOUNDARY,
-            now=timestamp,
-            _plan_lock=w_lock,
-            _plan_op_lock=w_op_lock,
-        )
-        _recheck_execution_impl(
-            session,
-            task_id=write_task.task_id,
-            actor=actor,
-            capability=NC_CAP_WRITE,
-            call_id=write_call,
-            payload_hash_value=payload_hash_value,
-            channel="web",
-            worker_id=w_claim.lease.worker_id,
-            fencing_token=w_claim.lease.fencing_token,
-            now=timestamp,
-            _plan_lock=w_lock,
-            _plan_op_lock=w_op_lock,
-        )
-        write_task = mark_running(
-            session,
-            task_id=write_task.task_id,
-            actor=actor,
-            worker_id=w_claim.lease.worker_id,
-            fencing_token=w_claim.lease.fencing_token,
-            evidence_ref=f"evidence:nextcloud:start:{write_call}",
-            boundary=B2_BOUNDARY,
-            now=timestamp,
-        )
-        write_task = record_attempt_result(
-            session,
-            task_id=write_task.task_id,
-            actor=actor,
-            outcome="completed",
-            worker_id=w_claim.lease.worker_id,
-            fencing_token=w_claim.lease.fencing_token,
-            result_ref=write_plan.result_ref,
-            evidence_refs=(write_plan.evidence_ref,),
-            boundary=B2_BOUNDARY,
-            now=timestamp,
-        )
-        write_task = complete_task(
-            session,
-            task_id=write_task.task_id,
-            actor=actor,
-            result_ref=write_plan.result_ref,
-            evidence_refs=(write_plan.evidence_ref,),
-            worker_id=w_claim.lease.worker_id,
-            fencing_token=w_claim.lease.fencing_token,
-            evidence=(
-                EvidenceRecord(
-                    criterion_id="crit_nextcloud_write",
-                    verifier_id="ver_nextcloud_b2",
-                    verifier_version="1.0.0",
-                    evidence_ref=write_plan.evidence_ref,
-                    observed="passed",
-                    source="connector",
-                ),
-            ),
-            now=timestamp,
-        )
-        release_lease(
-            session,
-            task_id=write_task.task_id,
-            worker_id=w_claim.lease.worker_id,
-            fencing_token=w_claim.lease.fencing_token,
-            now=timestamp,
-        )
-        _project_verified_b2_version(write_task)
-        session.flush()
+    handoff = _load_handoff(session, handoff_id)
+    preview_task = _load_task(session, handoff.preview_task_id)
+    write_task = _load_task(session, handoff.task_id)
+    write_plan = build_write_call_plan(
+        capability=NC_CAP_WRITE,
+        tool_name=write_tool,
+        arguments=write_args,
+        config=config,
+    )
 
-        rb_call = f"call_p44rb_{uuid.uuid4().hex[:12]}"
-        rb_task = _submit_b2_read_task(
-            session,
-            actor=actor,
-            capability=NC_CAP_READBACK,
-            tool_name=step_rows["step_readback"].action_id,
-            arguments=readback_template,
-            call_id=rb_call,
-            now=timestamp,
-        )
-        handoff = lock_handoff(
-            session,
-            actor=actor,
-            handoff_id=handoff.handoff_id,
-            phase="readback",
-            now=timestamp,
-        )
-        handoff = attach_read(
-            session,
-            actor=actor,
-            handoff=handoff,
-            phase="readback",
-            task=rb_task,
-            call_id=rb_call,
-            now=timestamp,
-        )
-        handoff = authorize_call(
-            session,
-            actor=actor,
-            handoff=handoff,
-            phase="readback",
-            task=rb_task,
-            call_id=rb_call,
-            tool_name=step_rows["step_readback"].action_id,
-            arguments=readback_template,
-            now=timestamp,
-        )
-        _run_b2_read_call(
-            session,
-            actor=actor,
-            task=rb_task,
-            call_id=rb_call,
-            worker_id="b2pep-readback",
-            now=timestamp,
-        )
-        _project_verified_b2_version(rb_task)
-        readback_path = str(readback_template["path"])
-        simulated_remote = remote_readback
-        if simulated_remote is None:
-            simulated_remote = RemoteReadbackOutcome(
-                is_error=False,
-                structured_content={
-                    'entries': [
-                        {
-                            'name': readback_path.rstrip('/').rsplit('/', 1)[-1],
-                            'fileid': _simulated_remote_file_id(write_plan, handoff),
-                        }
-                    ],
-                },
-            )
-        rb_task = record_archive_readback_fact(
-            session,
-            task=rb_task,
-            call_id=rb_call,
-            outcome=simulated_remote,
-            path=readback_path,
-            now=timestamp,
-        )
-
-        handoff = lock_handoff(
-            session,
-            actor=actor,
-            handoff_id=handoff.handoff_id,
-            phase="settle",
-            now=timestamp,
-        )
-        handoff = settle_call(
-            session,
-            actor=actor,
-            handoff=handoff,
-            phase="write",
-            task=write_task,
-            call_id=write_call,
-            now=timestamp,
-        )
-        handoff = lock_handoff(
-            session,
-            actor=actor,
-            handoff_id=handoff.handoff_id,
-            phase="settle",
-            now=timestamp,
-        )
-        handoff = settle_call(
-            session,
-            actor=actor,
-            handoff=handoff,
-            phase="readback",
-            task=rb_task,
-            call_id=rb_call,
-            now=timestamp,
-        )
-        write_task = record_verified_write_execution_facts(
-            session,
-            task=write_task,
-            call_id=write_call,
-            now=timestamp,
-        )
-        plan_row = session.get(Plan, handoff.plan_row_id)
-        write_step_row = session.get(PlanStep, handoff.step_row_id)
-        step_output = issue_step_output(
-            session,
-            plan=plan_row,
-            step=write_step_row,
-            task=write_task,
-            call_id=write_call,
-            now=timestamp,
-        )
+    if not confirm_web:
         return {
             "handoff": handoff,
             "write_args": write_args,
-            "write_tool": step_rows["step_write"].action_id,
+            "write_tool": write_tool,
             "preview_args": preview_template,
             "readback_args": readback_template,
-            "preview_task": prev_task,
+            "preview_task": preview_task,
             "write_task": write_task,
-            "write_call_id": write_call,
-            "readback_task": rb_task,
-            "readback_call_id": rb_call,
+            "write_call_id": None,
+            "readback_task": None,
+            "readback_call_id": None,
             "write_plan": write_plan,
-            "step_output": step_output,
+            "step_output": None,
         }
+
+    with scoped_connector_registry(world.get("finance_registry")):
+        confirmation = session.scalar(
+            select(TaskConfirmation)
+            .where(
+                TaskConfirmation.task_id == write_task.task_id,
+                TaskConfirmation.status == "pending",
+            )
+            .order_by(TaskConfirmation.id.desc())
+        )
+        assert confirmation is not None
+        write_task = confirm_task(
+            session,
+            task_id=write_task.task_id,
+            actor=actor,
+            confirmation_id=confirmation.confirmation_id,
+            channel="web",
+            now=timestamp,
+        )
+        assert write_task.state == "queued"
+        session.commit()
+
+    async def _write_forward() -> ToolCallOutcome:
+        return ToolCallOutcome(is_error=False, structured_content={"ok": True})
+
+    async def _run_write() -> Any:
+        return await execute_handoff_write(
+            handoff_id=handoff_id,
+            actor=actor,
+            capability=NC_CAP_WRITE,
+            tool_name=write_tool,
+            arguments=write_args,
+            config=config,
+            forward=_write_forward,
+            upstream_version="1.4.0",
+            session_factory=factory,
+            now=timestamp,
+        )
+
+    with scoped_connector_registry(world.get("finance_registry")):
+        write_result = asyncio.run(_run_write())
+    assert write_result.kind == "terminal"
+    assert write_result.connector is not None
+    assert write_result.connector.kind == "completed"
+    write_call = write_result.connector.call_id
+    assert isinstance(write_call, str) and write_call
+
+    handoff = _load_handoff(session, handoff_id)
+    assert handoff.write_call_id == write_call
+
+    readback_path = str(readback_template["path"])
+    rb_call = f"call_p44rb_{uuid.uuid4().hex[:12]}"
+    readback_outcome = _remote_readback_outcome(remote_readback, readback_path)
+
+    async def _readback_forward() -> ToolCallOutcome:
+        return readback_outcome
+
+    async def _run_readback() -> Any:
+        return await execute_handoff_readback(
+            handoff_id=handoff_id,
+            actor=actor,
+            capability=NC_CAP_READBACK,
+            tool_name=readback_tool,
+            arguments=readback_template,
+            call_id=rb_call,
+            config=config,
+            forward=_readback_forward,
+            upstream_version="1.4.0",
+            session_factory=factory,
+            now=timestamp,
+        )
+
+    with scoped_connector_registry(world.get("finance_registry")):
+        readback_result = asyncio.run(_run_readback())
+    assert readback_result.kind == "completed"
+
+    handoff = _load_handoff(session, handoff_id)
+    preview_task = _load_task(session, handoff.preview_task_id)
+    write_task = _load_task(session, handoff.task_id)
+    readback_task = _load_task(session, handoff.readback_task_id)
+    step_output = session.scalar(
+        select(StepOutput)
+        .where(StepOutput.step_row_id == handoff.step_row_id)
+        .execution_options(populate_existing=True)
+    )
+    if expects_output:
+        assert step_output is not None
+    return {
+        "handoff": handoff,
+        "write_args": write_args,
+        "write_tool": write_tool,
+        "preview_args": preview_template,
+        "readback_args": readback_template,
+        "preview_task": preview_task,
+        "write_task": write_task,
+        "write_call_id": write_call,
+        "readback_task": readback_task,
+        "readback_call_id": rb_call,
+        "write_plan": write_plan,
+        "step_output": step_output,
+    }
 
 
 

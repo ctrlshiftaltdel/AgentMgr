@@ -131,9 +131,24 @@ def complete_task(
         )
     evidence_tuple = tuple(evidence_refs)
     verifier_ids = sorted({record.verifier_id for record in evidence_records})
+    selected_verifier_id = verifier_ids[0] if verifier_ids else None
+    # Only a version tied to a criterion that actually passed is verified.
+    # Missing or ambiguous evidence is recorded as null, never defaulted.
+    verified_criteria = set(outcome.passed_criteria)
+    verified_versions = sorted(
+        {
+            record.verifier_version
+            for record in evidence_records
+            if record.criterion_id in verified_criteria
+            and record.verifier_id == selected_verifier_id
+        }
+    )
     verification_doc = {
         "result": outcome.result,
-        "verifier_id": verifier_ids[0] if verifier_ids else None,
+        "verifier_id": selected_verifier_id,
+        "verifier_version": (
+            verified_versions[0] if len(verified_versions) == 1 else None
+        ),
         "verified_at": _rfc3339(timestamp),
         "evidence_refs": list(evidence_tuple),
     }

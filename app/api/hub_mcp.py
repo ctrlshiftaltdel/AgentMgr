@@ -575,6 +575,7 @@ def build_hub_mcp_server(
                     "plan_revision": plan_revision,
                     "answers": answers,
                 },
+                registry=registry,
             )
             session.commit()
             return result

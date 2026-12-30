@@ -230,6 +230,7 @@ def build_hub_v1_router(
                 actor=actor,
                 request_id=request_id,
                 body=body.model_dump(),
+                registry=registry,
             )
             session.commit()
             return result

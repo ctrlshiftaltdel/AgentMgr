@@ -175,6 +175,8 @@ def _translate_coordinator_error(exc: PlanCoordinatorError) -> ApiError:
         return ApiError(422, "plan_untrusted_definition", str(exc))
     if reason == "plan_request_mismatch":
         return ApiError(409, "plan_request_mismatch", str(exc))
+    if reason == "plan_business_operation_conflict":
+        return ApiError(409, "business_operation_conflict", str(exc))
     return ApiError(409, "plan_conflict", str(exc))
 
 
@@ -1017,6 +1019,7 @@ def provide_input(
     expected_task_payload_hash: str | None = None,
     coerce_strings: bool = False,
     now: datetime | None = None,
+    registry: Any | None = None,
 ) -> dict[str, Any]:
     """Answer one ClarificationQuestion (plan scope here, task scope via T11).
 
@@ -1060,6 +1063,7 @@ def provide_input(
         answers=answers,
         expected_revision=expected_revision,
         coerce_strings=coerce_strings,
+        registry=registry,
         now=now,
     )
 
@@ -1104,6 +1108,7 @@ def _provide_plan_level_input(
     answers: Mapping[str, Any],
     expected_revision: int,
     coerce_strings: bool,
+    registry: Any | None,
     now: datetime | None,
 ) -> dict[str, Any]:
     if question.status != "pending":
@@ -1157,6 +1162,7 @@ def _provide_plan_level_input(
             session,
             actor=actor,
             req=req,
+            registry=registry,
             now=now,
         )
         view["question_id"] = result.question.question_id
@@ -1174,6 +1180,7 @@ def _provide_plan_level_input(
             actor=actor,
             req=req,
             result=result,
+            registry=registry,
             now=now,
         )
 
@@ -1189,6 +1196,7 @@ def _activate_after_clarification(
     actor: HubActor,
     req: HubRequest,
     result: Any,
+    registry: Any | None,
     now: datetime | None,
 ) -> dict[str, Any]:
     """Merge validated gap answers into the proposal and run real gates.
@@ -1264,7 +1272,7 @@ def _activate_after_clarification(
         session,
         company_id=req.company_id,
         steps=steps,
-        registry=None,
+        registry=registry,
     )
     findings = list(expansion.findings) + _precheck_step_permissions(
         session, actor=actor, expansion=expansion, now=now
@@ -1322,7 +1330,7 @@ def _activate_after_clarification(
         actor=actor,
         req=req,
         steps=steps,
-        registry=None,
+        registry=registry,
         now=now,
     )
     view["question_id"] = result.question.question_id
@@ -1426,6 +1434,7 @@ def _continue_subset(
     *,
     actor: HubActor,
     req: HubRequest,
+    registry: Any | None,
     now: datetime | None,
 ) -> dict[str, Any]:
     from app.plans.proposals import NormalizedProposalStep
@@ -1476,7 +1485,7 @@ def _continue_subset(
         actor=actor,
         req=req,
         steps=kept,
-        registry=None,
+        registry=registry,
         now=now,
     )
 

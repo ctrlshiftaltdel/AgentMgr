@@ -42,6 +42,9 @@ from app.plans.execution import (
     lock_plan_business_operation_context,
     lock_plan_execution,
 )
+from app.plans.models import Plan, PlanStep
+from app.plans.output_policy import NEXTCLOUD_ARCHIVE_WRITE_IDENTITY
+from app.plans.outputs import issue_step_output
 from app.tasks import worker
 from app.tasks._service.execution_ops import _start_attempt_impl
 from app.tasks._service.verification_ops import _recheck_execution_impl
@@ -70,6 +73,130 @@ def _extract_preview_plan_state(outcome: ToolCallOutcome) -> tuple[bool, str | N
     raise nc.ConnectorRejected(
         "upstream_bad_response",
         message="preview returned an invalid plan_state",
+    )
+
+
+def _record_archive_handoff_readback(
+    session: Session,
+    *,
+    handoff: Any,
+    readback_task: Task,
+    readback_outcome: ToolCallOutcome,
+    arguments: Mapping[str, Any],
+    now: datetime,
+) -> tuple[Plan, PlanStep, str, str] | None:
+    """Record the verified read-back fact for the new archive output policy.
+
+    Existing B2 handoffs do not declare output fields and keep their previous
+    settlement semantics.  Only the new Nextcloud archive output policy, whose
+    single producer field is ``file_id``, records the connector facts and
+    issues an immutable ``StepOutput`` snapshot.  The returned context is used
+    after ``settle_call`` completes the handoff.
+    """
+    write_step = session.scalar(
+        select(PlanStep)
+        .where(PlanStep.id == handoff.step_row_id)
+        .execution_options(populate_existing=True)
+    )
+    if write_step is None:
+        raise TaskError(
+            "task_not_found",
+            "online handoff write step is missing",
+            context={"handoff_id": handoff.handoff_id},
+        )
+    declared_outputs = tuple(write_step.allowed_output_fields or ())
+    if (
+        declared_outputs != ("file_id",)
+        or write_step.tool_contract_id
+        != NEXTCLOUD_ARCHIVE_WRITE_IDENTITY.tool_contract_id
+        or write_step.tool_contract_version
+        != NEXTCLOUD_ARCHIVE_WRITE_IDENTITY.tool_contract_version
+    ):
+        return
+
+    plan = session.scalar(
+        select(Plan)
+        .where(Plan.id == handoff.plan_row_id)
+        .execution_options(populate_existing=True)
+    )
+    if plan is None:
+        raise TaskError(
+            "task_not_found",
+            "online handoff plan is missing",
+            context={"handoff_id": handoff.handoff_id},
+        )
+    path = arguments.get("path")
+    if not isinstance(path, str) or not path.strip():
+        raise TaskError(
+            "required_input_missing",
+            "archive read-back requires the governed archive path",
+            context={"field": "path", "handoff_id": handoff.handoff_id},
+        )
+    readback_call_id = handoff.readback_call_id
+    write_call_id = handoff.write_call_id
+    write_task_id = handoff.task_id
+    if (
+        not isinstance(readback_call_id, str)
+        or not readback_call_id
+        or not isinstance(write_call_id, str)
+        or not write_call_id
+        or not isinstance(write_task_id, str)
+        or not write_task_id
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "online handoff is missing bound task or call identifiers",
+            context={"handoff_id": handoff.handoff_id},
+        )
+
+    handoffs.record_archive_readback_fact(
+        session,
+        task=readback_task,
+        call_id=readback_call_id,
+        outcome=handoffs.RemoteReadbackOutcome(
+            is_error=readback_outcome.is_error,
+            structured_content=readback_outcome.structured_content,
+        ),
+        path=path,
+        now=now,
+    )
+    return plan, write_step, write_task_id, write_call_id
+
+
+def _issue_archive_handoff_output(
+    session: Session,
+    *,
+    plan: Plan,
+    step: PlanStep,
+    write_task_id: str,
+    write_call_id: str,
+    now: datetime,
+) -> None:
+    """Project verified write facts and issue the immutable archive output."""
+    write_task = session.scalar(
+        select(Task)
+        .where(Task.task_id == write_task_id)
+        .execution_options(populate_existing=True)
+    )
+    if write_task is None:
+        raise TaskError(
+            "task_not_found",
+            "completed archive handoff write task is missing",
+            context={"write_task_id": write_task_id},
+        )
+    handoffs.record_verified_write_execution_facts(
+        session,
+        task=write_task,
+        call_id=write_call_id,
+        now=now,
+    )
+    issue_step_output(
+        session,
+        plan=plan,
+        step=step,
+        task=write_task,
+        call_id=write_call_id,
+        now=now,
     )
 
 
@@ -1065,6 +1192,14 @@ async def execute_handoff_readback(
             )
             try:
                 with session.begin_nested():
+                    output_ctx = _record_archive_handoff_readback(
+                        session,
+                        handoff=handoff,
+                        readback_task=task,
+                        readback_outcome=outcome,
+                        arguments=arguments,
+                        now=settle_now,
+                    )
                     handoffs.settle_call(
                         session,
                         actor=actor,
@@ -1074,6 +1209,16 @@ async def execute_handoff_readback(
                         call_id=prepared.call_id,
                         now=settle_now,
                     )
+                    if output_ctx is not None:
+                        plan, step, write_task_id, write_call_id = output_ctx
+                        _issue_archive_handoff_output(
+                            session,
+                            plan=plan,
+                            step=step,
+                            write_task_id=write_task_id,
+                            write_call_id=write_call_id,
+                            now=settle_now,
+                        )
             except (TaskError, GovernanceError, PlanError, SQLAlchemyError) as exc:
                 settle_error = exc
                 if isinstance(exc, DBAPIError) and exc.connection_invalidated:
