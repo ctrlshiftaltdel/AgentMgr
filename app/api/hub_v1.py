@@ -1,8 +1,16 @@
 """Independent Hub ``/api/v1/`` REST router (Issue #170 / P1H-3 / ADR-012).
 
-Exposes ONLY Hub discovery, request submission/query/cancel, and task
+Exposes ONLY Hub discovery, request submission/query/input/cancel, and task
 query/result/cancel/execute endpoints authenticated strictly with Hub Opaque
 Tokens (:func:`app.api.hub_auth.authenticate_hub_token`).
+
+Request endpoints delegate to the unified P4-4 request entrypoints in
+:mod:`app.api.hub_service` (which forward to the shared request core):
+structured single-step submissions keep the
+existing response shape, static-DAG `plan` proposals are coordinated by the
+core, and `POST /api/v1/requests/{request_id}/input` answers pending
+`ClarificationQuestion`s (plan-level routing and task-level T11 advancement
+happen inside the core; this surface never exposes /confirm or /approve).
 
 Hard boundary:
 * NEVER exposes ``/confirm`` or ``/approve`` endpoints.  Human confirmation and
@@ -31,16 +39,17 @@ from app.api.hub_auth import (
     has_required_scopes,
 )
 from app.api.hub_service import (
-    cancel_hub_request,
     cancel_hub_task,
     execute_hub_task,
-    get_hub_request,
     get_hub_task,
     get_hub_task_result,
+    cancel_request,
+    get_request,
+    provide_input,
+    submit_request,
     list_hub_services,
     list_hub_tasks,
     search_hub_capabilities,
-    submit_hub_request,
 )
 from app.db.session import SessionLocal
 from app.dispatch.registry import ConnectorRegistry
@@ -60,6 +69,19 @@ class SubmitHubRequestBody(BaseModel):
     summary: str | None = Field(default=None, max_length=500)
     operation_key: str | None = Field(default=None, max_length=255)
     natural_id: str | None = Field(default=None, max_length=255)
+    plan: dict[str, Any] | None = Field(default=None)
+
+
+class ProvideHubRequestInputBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question_id: str = Field(..., min_length=1, max_length=128)
+    plan_revision: int = Field(..., ge=1)
+    answers: dict[str, Any] = Field(default_factory=dict)
+
+
+class CancelHubRequestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
 class TaskActionBody(BaseModel):
@@ -170,17 +192,10 @@ def build_hub_v1_router(
         session = session_factory()
         try:
             actor = _auth(session, request, required_scopes=())
-            result = submit_hub_request(
+            result = submit_request(
                 session,
                 actor=actor,
-                idempotency_key=body.idempotency_key,
-                payload=body.payload,
-                hub_tool_name=body.hub_tool_name,
-                tool_contract_id=body.tool_contract_id,
-                tool_contract_version=body.tool_contract_version,
-                summary=body.summary,
-                operation_key=body.operation_key,
-                natural_id=body.natural_id,
+                body=body.model_dump(exclude_none=True),
                 source="hub_api",
                 registry=registry,
             )
@@ -197,16 +212,47 @@ def build_hub_v1_router(
         session = session_factory()
         try:
             actor = _auth(session, request, required_scopes=("hub.read",))
-            return get_hub_request(session, actor=actor, request_id=request_id)
+            return get_request(session, actor=actor, request_id=request_id)
+        finally:
+            session.close()
+
+    @router.post("/requests/{request_id}/input")
+    def post_request_input(
+        request: Request,
+        request_id: str,
+        body: ProvideHubRequestInputBody,
+    ) -> dict[str, Any]:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=("hub.write",))
+            result = provide_input(
+                session,
+                actor=actor,
+                request_id=request_id,
+                body=body.model_dump(),
+            )
+            session.commit()
+            return result
+        except Exception:
+            session.rollback()
+            raise
         finally:
             session.close()
 
     @router.post("/requests/{request_id}/cancel")
-    def post_cancel_request(request: Request, request_id: str) -> dict[str, Any]:
+    def post_cancel_request(
+        request: Request,
+        request_id: str,
+        body: CancelHubRequestBody | None = None,
+    ) -> dict[str, Any]:
         session = session_factory()
         try:
             actor = _auth(session, request, required_scopes=("hub.write",))
-            result = cancel_hub_request(session, actor=actor, request_id=request_id)
+            result = cancel_request(
+                session,
+                actor=actor,
+                request_id=request_id,
+            )
             session.commit()
             return result
         except Exception:

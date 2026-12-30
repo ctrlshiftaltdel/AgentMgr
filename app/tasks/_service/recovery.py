@@ -450,8 +450,20 @@ def retry_task(
             .limit(1)
         )
         if op_call_role in SIDE_EFFECT_CALL_ROLES:
+            payload_doc = dict(task.payload or {})
+            nested_content = payload_doc.get("business_content")
+            # Plan-bound tasks carry the plan_task_payload envelope; the
+            # submission path computed the stored fingerprint from the
+            # business_content member, so the live fingerprint must use the
+            # same source. Any other shape falls back to the whole payload
+            # and fails closed on the mismatch check below.
+            fingerprint_source = (
+                nested_content
+                if isinstance(nested_content, Mapping)
+                else payload_doc
+            )
             _cleaned, live_fp = canonical_operation_fingerprint(
-                dict(task.payload or {})
+                dict(fingerprint_source)
             )
             sibling_conflict = any(
                 sib.id != _locked_operation.id

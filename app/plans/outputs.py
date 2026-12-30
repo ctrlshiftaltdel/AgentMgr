@@ -45,6 +45,7 @@ from app.governance.tool_contract import tool_contract_hash_matches
 from app.plans.models import (
     BusinessOperation,
     BusinessOperationTask,
+    OnlineHandoff,
     Plan,
     PlanBudgetLedger,
     PlanStep,
@@ -786,7 +787,14 @@ def _verify_snapshot_bindings_and_hash(
         step_id=upstream_step.step_id,
         reason="step_output_evidence_invalid",
     )
-    if not any(ref in source_policy.allowed_evidence_refs for ref in evidence_refs):
+    if not any(
+        ref in source_policy.allowed_evidence_refs
+        or (
+            source_policy.evidence_ref_matcher is not None
+            and source_policy.evidence_ref_matcher(ref)
+        )
+        for ref in evidence_refs
+    ):
         raise TaskError(
             "evidence_missing",
             "StepOutput contains invalid or unauthorized evidence_refs",
@@ -1309,13 +1317,18 @@ def _verify_verification_evidence_doc(
             if not isinstance(verifier, Mapping):
                 continue
             crit_ref = crit.get("evidence_ref")
+            if not isinstance(crit_ref, str):
+                continue
+            ref_authorized = crit_ref in policy.allowed_evidence_refs or (
+                policy.evidence_ref_matcher is not None
+                and bool(policy.evidence_ref_matcher(crit_ref))
+            )
             if (
                 verifier.get("verifier_id") == policy.verifier_id
                 and verifier.get("version") == policy.verifier_version
                 and crit.get("expected") == "passed"
-                and isinstance(crit_ref, str)
-                and crit_ref in policy.allowed_evidence_refs
                 and crit_ref in evidence_refs
+                and ref_authorized
             ):
                 matched_criterion = True
                 break
@@ -1407,6 +1420,49 @@ def _assert_existing_snapshot_matches(
                 "existing StepOutput conflicts with newly verified snapshot",
                 context={"reason": "step_output_snapshot_conflict", "field": key},
             )
+
+
+def _is_settled_handoff_writer(
+    session: Session,
+    *,
+    operation: Any,
+    plan: Plan,
+    step: PlanStep,
+    task: Task,
+    call_id: str,
+) -> bool:
+    '''Prove a released writer slot belonged to THIS settled handoff write task.
+
+    The slot is clearable only after settle_call on a COMPLETED handoff;
+    this re-check binds company, plan revision, step, operation, write task
+    and write call id, and requires the verified read-back to be attached.
+    '''
+    if (
+        operation is None
+        or operation.status != "succeeded"
+        or operation.active_writer_task_id is not None
+    ):
+        return False
+    handoff = session.scalar(
+        select(OnlineHandoff)
+        .where(
+            OnlineHandoff.company_id == plan.company_id,
+            OnlineHandoff.plan_row_id == plan.id,
+            OnlineHandoff.plan_id == plan.plan_id,
+            OnlineHandoff.revision == plan.revision,
+            OnlineHandoff.step_row_id == step.id,
+            OnlineHandoff.operation_id == operation.id,
+            OnlineHandoff.task_id == task.task_id,
+            OnlineHandoff.write_call_id == call_id,
+            OnlineHandoff.status == "COMPLETED",
+            OnlineHandoff.readback_step_row_id.is_not(None),
+            OnlineHandoff.readback_task_id.is_not(None),
+            OnlineHandoff.readback_call_id.is_not(None),
+        )
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    return handoff is not None
 
 
 def issue_step_output(
@@ -1561,11 +1617,27 @@ def issue_step_output(
         op_row = session.get(
             BusinessOperation, op_link.operation_id, populate_existing=True
         )
+        # Online handoff writes settle the BusinessOperation (releasing the
+        # writer slot) before the read-back completes the handoff.  The
+        # released slot only proves THIS task when a COMPLETED handoff binds
+        # the exact task, write call, and attached read-back; any other
+        # succeeded task with a cleared slot is rejected.
+        writer_slot_held = op_row is not None and (
+            op_row.active_writer_task_id == task.task_id
+            or _is_settled_handoff_writer(
+                session,
+                operation=op_row,
+                plan=plan,
+                step=step,
+                task=task,
+                call_id=call_id,
+            )
+        )
         if (
             op_row is None
+            or not writer_slot_held
             or op_row.company_id != plan.company_id
             or op_row.service_id != src_contract.service.id
-            or op_row.active_writer_task_id != task.task_id
             or op_row.status not in {"in_flight", "succeeded"}
             or (
                 step.operation_key is not None

@@ -99,7 +99,7 @@ from app.tasks.auth_source import (
 )
 from app.tasks.contracts import resolve_task_contract
 from app.tasks.errors import TaskError
-from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskLease
+from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskEvent, TaskLease
 from app.tasks.service import (
     _live_approval_ref,
     _live_confirmation_ref,
@@ -124,6 +124,9 @@ __all__ = [
     "create_handoff",
     "finish_preview",
     "lock_handoff",
+    "record_archive_readback_fact",
+    "record_verified_write_execution_facts",
+    "RemoteReadbackOutcome",
     "settle_call",
     "verify_online_execution",
 ]
@@ -2094,6 +2097,368 @@ def _verify_succeeded_b2_call(
             context={"task_id": task.task_id, "call_id": call_id},
         )
     return list(dict.fromkeys(ver_refs))
+
+
+_ARCHIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+_ARCHIVE_WRITE_EVIDENCE_RE = re.compile(
+    r"^evidence:nextcloud:write:(?P<digest>[0-9a-f]{32})-(?P<attempt>[1-9][0-9]*)$"
+)
+
+
+@dataclass(frozen=True)
+class RemoteReadbackOutcome:
+    '''Structural remote read-back response at the app.plans boundary.
+
+    The integration layer converts its normalized connector outcome into
+    this trusted shape before calling the fact bridge; app.plans never
+    imports connector modules (P4-3 / QA layering rule).
+    '''
+
+    is_error: bool
+    structured_content: Mapping[str, Any] | None = None
+
+
+def _extract_archive_readback_identity(
+    outcome: RemoteReadbackOutcome,
+    *,
+    path: str,
+) -> str:
+    """Extract the single created-entry identity from a governed read response.
+
+    Pure connector parsing over the actual remote response: the identity is
+    whatever the upstream returned for the created archive entry; the server
+    never fabricates it from local digests.
+    """
+    if not isinstance(outcome.is_error, bool):
+        raise TaskError(
+            "evidence_missing",
+            "read-back response shape is invalid",
+            context={"reason": "readback_response_invalid"},
+        )
+    if outcome.is_error:
+        raise TaskError(
+            "evidence_missing",
+            "read-back response reported an upstream error",
+            context={"reason": "readback_remote_error"},
+        )
+    structured = outcome.structured_content
+    if not isinstance(structured, Mapping):
+        raise TaskError(
+            "evidence_missing",
+            "read-back response carries no structured listing",
+            context={"reason": "readback_response_invalid"},
+        )
+    entries = structured.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise TaskError(
+            "evidence_missing",
+            "read-back response carries no directory entries",
+            context={"reason": "readback_response_invalid"},
+        )
+    expected_name = str(path).rstrip("/").rsplit("/", 1)[-1]
+    matches = [
+        entry
+        for entry in entries
+        if isinstance(entry, Mapping) and entry.get("name") == expected_name
+    ]
+    if len(matches) != 1:
+        raise TaskError(
+            "evidence_missing",
+            "read-back response must identify exactly one created archive entry",
+            context={
+                "reason": "readback_entry_ambiguous",
+                "expected_name": expected_name,
+            },
+        )
+    identity = matches[0].get("fileid")
+    if not isinstance(identity, str) or _ARCHIVE_FILE_ID_RE.fullmatch(identity) is None:
+        raise TaskError(
+            "evidence_missing",
+            "read-back entry identity is missing or invalid",
+            context={"reason": "readback_file_id_invalid"},
+        )
+    return identity
+
+
+def _task_execution_boundary(session: Session, task: Task) -> str | None:
+    '''Execution boundary fact from the append-only task event history.
+
+    complete_task never mirrors the boundary into the persisted result
+    document; the authoritative record is the governed transition
+    payload.
+    '''
+    boundaries: set[str] = set()
+    events = session.scalars(
+        select(TaskEvent)
+        .where(
+            TaskEvent.task_id == task.task_id,
+            TaskEvent.event_type.in_((
+                'execution.started',
+                'execution.completed',
+            )),
+        )
+        .order_by(TaskEvent.sequence.asc())
+    )
+    for row in events:
+        payload = row.payload
+        if isinstance(payload, Mapping) and isinstance(payload.get('boundary'), str):
+            boundaries.add(payload['boundary'])
+    if len(boundaries) != 1:
+        return None
+    return next(iter(boundaries))
+
+
+def _matched_write_evidence_ref(
+    result_doc: Mapping[str, Any],
+    task: Task,
+) -> str | None:
+    '''Write evidence ref bound to the succeeded attempt, from real refs.
+
+    complete_task persists evidence refs as a list; the bound write ref
+    is the list entry whose digest and attempt match this attempt.
+    '''
+    refs = result_doc.get('evidence_refs')
+    if not isinstance(refs, list):
+        return None
+    for ref in refs:
+        if not isinstance(ref, str):
+            continue
+        match = _ARCHIVE_WRITE_EVIDENCE_RE.fullmatch(ref)
+        if match is not None and int(match.group('attempt')) == task.attempt:
+            return ref
+    return None
+
+
+
+
+def record_archive_readback_fact(
+    session: Session,
+    *,
+    task: Task,
+    call_id: str,
+    outcome: RemoteReadbackOutcome,
+    path: str,
+    now: datetime | None = None,
+) -> Task:
+    """Record the upstream-verified file identity on the succeeded read task.
+
+    Real B2 connector bridge: validates the governed read task, its verified
+    verification record, and the billed ledger call, then parses the actual
+    remote response and persists only the derived identity (never raw
+    response content).  Tests may only simulate the remote response.
+    """
+    if task.state != "succeeded" or task.attempt < 1:
+        raise TaskError(
+            "evidence_missing",
+            "connector facts require a succeeded task with an attempt",
+            context={"reason": "task_not_succeeded"},
+        )
+    ledger = session.scalar(
+        select(PlanBudgetLedger)
+        .where(PlanBudgetLedger.call_id == call_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        ledger is None
+        or ledger.company_id != task.company_id
+        or ledger.task_id != task.task_id
+        or ledger.attempt != task.attempt
+    ):
+        raise TaskError(
+            "grant_scope_mismatch",
+            "read-back call_id is not billed for this task attempt",
+            context={"reason": "ledger_call_binding_mismatch"},
+        )
+    attempt = session.scalar(
+        select(TaskAttempt)
+        .where(
+            TaskAttempt.task_id == task.task_id,
+            TaskAttempt.attempt_number == task.attempt,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if (
+        attempt is None
+        or attempt.state != "succeeded"
+        or attempt.ended_at is None
+        or not attempt.stop_confirmed
+        or (attempt.call_id is not None and attempt.call_id != call_id)
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "succeeded read-back TaskAttempt matching call_id is missing",
+            context={"reason": "attempt_binding_mismatch"},
+        )
+    result_doc = task.result if isinstance(task.result, Mapping) else {}
+    verification = result_doc.get("verification")
+    boundary = _task_execution_boundary(session, task)
+    if (
+        result_doc.get("outcome") != "passed"
+        or result_doc.get("all_criteria_passed") is not True
+        or boundary != _B2_BOUNDARY
+        or not isinstance(verification, Mapping)
+        or verification.get("result") != "passed"
+        or verification.get("verifier_id") != _B2_VERIFIER_ID
+        or verification.get("verifier_version") != _B2_VERIFIER_VERSION
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "read-back task lacks verified passed B2 verification evidence",
+            context={"reason": "verification_missing"},
+        )
+    identity = _extract_archive_readback_identity(outcome, path=path)
+    existing_fact = result_doc.get("readback_file")
+    if existing_fact is not None:
+        if (
+            not isinstance(existing_fact, Mapping)
+            or existing_fact.get("call_id") != call_id
+            or existing_fact.get("file_id") != identity
+        ):
+            raise TaskError(
+                "task_idempotency_conflict",
+                "conflicting read-back file identity fact already recorded",
+                context={"reason": "readback_fact_conflict"},
+            )
+        return task
+    updated = dict(result_doc)
+    updated["boundary"] = _B2_BOUNDARY
+    updated["connector_id"] = _B2_CONNECTOR_ID
+    updated["is_test_double"] = False
+    updated["evidence_provenance"] = "real_upstream"
+    updated["outcome_category"] = "VERIFIED"
+    updated["readback_file"] = {"call_id": call_id, "file_id": identity}
+    task.result = updated
+    session.flush()
+    return task
+
+
+def record_verified_write_execution_facts(
+    session: Session,
+    *,
+    task: Task,
+    call_id: str,
+    now: datetime | None = None,
+) -> Task:
+    """Project verified B2 connector facts onto a settled handoff write task.
+
+    Real connector bridge over DB facts only: the write task must carry its
+    verified passed B2 verification record, the billed ledger call, the
+    bound write evidence ref, and a COMPLETED handoff whose verified
+    read-back task recorded the actual upstream file identity.
+    """
+    if task.state != "succeeded" or task.attempt < 1:
+        raise TaskError(
+            "evidence_missing",
+            "connector facts require a succeeded task with an attempt",
+            context={"reason": "task_not_succeeded"},
+        )
+    ledger = session.scalar(
+        select(PlanBudgetLedger)
+        .where(PlanBudgetLedger.call_id == call_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        ledger is None
+        or ledger.company_id != task.company_id
+        or ledger.task_id != task.task_id
+        or ledger.attempt != task.attempt
+    ):
+        raise TaskError(
+            "grant_scope_mismatch",
+            "write call_id is not billed for this task attempt",
+            context={"reason": "ledger_call_binding_mismatch"},
+        )
+    attempt = session.scalar(
+        select(TaskAttempt)
+        .where(
+            TaskAttempt.task_id == task.task_id,
+            TaskAttempt.attempt_number == task.attempt,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if (
+        attempt is None
+        or attempt.state != "succeeded"
+        or attempt.ended_at is None
+        or not attempt.stop_confirmed
+        or (attempt.call_id is not None and attempt.call_id != call_id)
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "succeeded write TaskAttempt matching call_id is missing",
+            context={"reason": "attempt_binding_mismatch"},
+        )
+    result_doc = task.result if isinstance(task.result, Mapping) else {}
+    verification = result_doc.get("verification")
+    evidence_ref = _matched_write_evidence_ref(result_doc, task)
+    if (
+        result_doc.get("outcome") != "passed"
+        or result_doc.get("all_criteria_passed") is not True
+        or _task_execution_boundary(session, task) != _B2_BOUNDARY
+        or not isinstance(verification, Mapping)
+        or verification.get("result") != "passed"
+        or verification.get("verifier_id") != _B2_VERIFIER_ID
+        or verification.get("verifier_version") != _B2_VERIFIER_VERSION
+        or evidence_ref is None
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "write task lacks verified passed B2 verification evidence",
+            context={"reason": "verification_missing"},
+        )
+    handoff = session.scalar(
+        select(OnlineHandoff)
+        .where(
+            OnlineHandoff.company_id == task.company_id,
+            OnlineHandoff.task_id == task.task_id,
+            OnlineHandoff.write_call_id == call_id,
+            OnlineHandoff.status == "COMPLETED",
+            OnlineHandoff.readback_task_id.is_not(None),
+            OnlineHandoff.readback_call_id.is_not(None),
+        )
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    if handoff is None:
+        raise TaskError(
+            "evidence_missing",
+            "write connector facts require a completed handoff with attached read-back",
+            context={"reason": "readback_not_verified"},
+        )
+    readback_task = session.scalar(
+        select(Task)
+        .where(Task.task_id == handoff.readback_task_id)
+        .execution_options(populate_existing=True)
+    )
+    readback_fact = (
+        readback_task.result.get("readback_file")
+        if readback_task is not None and isinstance(readback_task.result, Mapping)
+        else None
+    )
+    if (
+        not isinstance(readback_fact, Mapping)
+        or readback_fact.get("call_id") != handoff.readback_call_id
+        or not isinstance(readback_fact.get("file_id"), str)
+        or not readback_fact.get("file_id")
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "verified read-back file identity fact is missing",
+            context={"reason": "readback_not_verified"},
+        )
+    if (
+        result_doc.get("is_test_double") is False
+        and result_doc.get("evidence_provenance") == "real_upstream"
+        and result_doc.get("outcome_category") == "VERIFIED"
+    ):
+        return task
+    updated = dict(result_doc)
+    updated["is_test_double"] = False
+    updated["evidence_provenance"] = "real_upstream"
+    updated["outcome_category"] = "VERIFIED"
+    task.result = updated
+    session.flush()
+    return task
 
 
 def _merge_evidence_refs(existing: Any, new_refs: Iterable[str]) -> list[str]:

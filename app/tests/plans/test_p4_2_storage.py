@@ -246,7 +246,9 @@ def _assert_insert_rejected(
 
 def test_0027_migration_metadata_and_self_contained() -> None:
     script = ScriptDirectory.from_config(alembic_config())
-    assert script.get_heads() == ["0028_online_handoffs"]
+    assert script.get_heads() == ["0029_step_outputs_invoice"]
+    rev_0029 = script.get_revision("0029_step_outputs_invoice")
+    assert rev_0029 is not None and rev_0029.down_revision == "0028_online_handoffs"
     rev_0028 = script.get_revision("0028_online_handoffs")
     assert rev_0028 is not None and rev_0028.down_revision == "0027_step_outputs"
     rev = script.get_revision("0027_step_outputs")
@@ -261,6 +263,18 @@ def test_0027_migration_metadata_and_self_contained() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.append(node.module)
     assert [n for n in imported if n == "app" or n.startswith("app.")] == []
+
+    mig_0029_path: Path = (
+        REPO_ROOT / "migrations" / "versions" / "0029_step_outputs_invoice.py"
+    )
+    tree_0029 = ast.parse(mig_0029_path.read_text(encoding="utf-8"))
+    imported_0029: list[str] = []
+    for node in ast.walk(tree_0029):
+        if isinstance(node, ast.Import):
+            imported_0029.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_0029.append(node.module)
+    assert [n for n in imported_0029 if n == "app" or n.startswith("app.")] == []
 
 
 def test_step_output_persists_immutable_and_rejects_duplicates(

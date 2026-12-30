@@ -1646,6 +1646,97 @@ def _validate_and_bind_operations(
     return bound_ids
 
 
+_DEFERRED_OPERATION_REASON_MAP = {
+    "business_operation_conflict": "plan_business_operation_conflict",
+    "business_operation_in_flight": "plan_conflict_in_flight",
+    "business_operation_unknown": "plan_conflict_unknown",
+    "business_operation_already_succeeded": "plan_write_already_succeeded",
+    "business_operation_writer_conflict": "plan_business_operation_conflict",
+    "business_operation_company_mismatch": "plan_company_mismatch",
+    "business_operation_not_found": "plan_business_operation_invalid",
+    "invalid_business_operation": "plan_business_operation_invalid",
+    "invalid_request": "plan_request_mismatch",
+}
+
+
+def register_deferred_plan_step_operation(
+    session: Session,
+    *,
+    plan: Plan,
+    step: PlanStep,
+    now: datetime | None = None,
+) -> int:
+    """Register the business operation of a reference-carrying plan step.
+
+    Steps whose frozen argument_template still contains unresolved cross-step
+    output references cannot be fingerprinted at plan submission: registering
+    the raw template digest would overwrite the identity of the content that
+    is actually dispatched.  The deferred registration runs at dispatch time
+    inside the established lock order - after the Plan/PlanStep/PlanStepTask
+    locks and immediately before the BusinessOperation lock - and resolves
+    the step envelope (which replaces every declared reference with the
+    verified upstream StepOutput value) before registering through the same
+    audited register-or-resolve path used everywhere else.  Same-key,
+    unknown-result, in-flight, and already-succeeded conflict semantics are
+    therefore identical to eager registration; nothing is skipped and no
+    check is weakened.  The operation is resolved idempotently by its
+    server-derived operation key on any later dispatch of the same revision.
+    """
+    from app.plans.execution import _resolve_plan_step_envelope
+    from app.plans.dag import extract_step_input_refs
+    from app.plans.service import (
+        SIDE_EFFECT_CALL_ROLES,
+        register_or_resolve_business_operation,
+    )
+
+    if (
+        step.operation_key is None
+        or step.call_role not in SIDE_EFFECT_CALL_ROLES
+        or not extract_step_input_refs(step.argument_template or {})
+    ):
+        raise PlanCoordinatorError(
+            "plan_business_operation_invalid",
+            "deferred registration is only valid for a side-effect step with "
+            "declared cross-step StepOutput references and a server-derived "
+            "operation key",
+            context={"step_id": step.step_id, "call_role": step.call_role},
+        )
+    resolved_content, _resolved_outputs, _payload = _resolve_plan_step_envelope(
+        session,
+        plan=plan,
+        step=step,
+    )
+    try:
+        key_service = session.get(DispatchService, int(step.service_id))
+        key_capability = session.get(DispatchCapability, int(step.capability_id))
+        if key_service is None or key_capability is None:
+            raise PlanError(
+                "invalid_business_operation",
+                "deferred registration service/capability rows are missing",
+                context={"step_id": step.step_id},
+            )
+        resolution = register_or_resolve_business_operation(
+            session,
+            company_id=plan.company_id,
+            service_id=int(step.service_id),
+            business_domain=str(key_service.service_key),
+            action=str(key_capability.internal_operation),
+            business_content=dict(resolved_content),
+            explicit_operation_key=step.operation_key,
+            first_request_id=int(plan.request_id),
+            now=now,
+        )
+    except PlanError as exc:
+        raise PlanCoordinatorError(
+            _DEFERRED_OPERATION_REASON_MAP.get(
+                exc.reason_code, "plan_business_operation_conflict"
+            ),
+            str(exc),
+            context={"step_id": step.step_id, **exc.context},
+        ) from exc
+    return int(resolution.operation.id)
+
+
 def _check_prior_plan_step_conflicts(
     ctx: _LockedPlanContext,
     *,
@@ -3244,6 +3335,12 @@ def activate_plan_revision(
         )
     _authorize_request_actor(actor, req, owner_plans=(target,))
 
+    if req.status in _TERMINAL_REQUEST_STATUSES:
+        raise PlanCoordinatorError(
+            "plan_request_mismatch",
+            f"cannot activate plan revision for terminal request status {req.status!r}",
+            context={"request_id": req.request_id, "status": req.status},
+        )
     if target.revision_state in {"superseded", "closed"}:
         raise PlanCoordinatorError(
             "plan_revision_immutable",

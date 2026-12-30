@@ -881,6 +881,22 @@ def assert_plan_ready(
                 "step_id": step.step_id,
             },
         )
+    # A durably cancelled request must never schedule again.  Only the
+    # explicit cancel marker blocks here: the coarse per-task statuses
+    # ("completed" after one step, "failed" after a retriable step) stay
+    # dispatchable while the revision itself remains active.
+    if req.status == "cancelled":
+        raise TaskError(
+            "task_terminal_state_immutable",
+            "the plan request has been durably cancelled",
+            context={
+                "plan_id": plan.plan_id,
+                "revision": plan.revision,
+                "step_id": step.step_id,
+                "request_status": req.status,
+                "reason": "request_cancelled",
+            },
+        )
     if plan.input_revision != req.input_revision:
         raise TaskError(
             "decision_revision_stale",

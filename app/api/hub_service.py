@@ -112,12 +112,16 @@ __all__ = [
     "HUB_TEST_DOUBLE_EVIDENCE_REF",
     "cancel_hub_request",
     "cancel_hub_task",
+    "cancel_request",
     "execute_hub_task",
     "get_hub_request",
     "get_hub_task",
     "get_hub_task_result",
+    "get_request",
     "list_hub_services",
     "list_hub_tasks",
+    "provide_input",
+    "submit_request",
     "search_hub_capabilities",
     "submit_hub_request",
 ]
@@ -1939,4 +1943,98 @@ def execute_hub_task(
     _sync_linked_requests(session, task)
     return get_hub_task_result(
         session, actor=actor, task_id=task.task_id, now=now
+    )
+
+
+# ---------------------------------------------------------------------------
+# P4-4 unified request entrypoints (Issue #204)
+#
+# Both Hub transports (REST "/api/v1" and MCP) access the shared P4-4
+# request core exclusively through these wrappers.  They delegate to
+# :mod:`app.api.hub_requests` (imported lazily so the core's own single-step
+# delegation back into this module never forms an import cycle) and keep the
+# transport-facing contract stable:
+# * `provide_input` takes the request body
+#   `{question_id, plan_revision, answers}`; the plan revision doubles as the
+#   optimistic `expected_revision` guard, and channel/identity are always
+#   resolved server-side (never accepted from the client).
+# * `submit_request` forwards the preserved legacy single-step body fields or
+#   the structured `plan` proposal; free-form text is rejected by the core.
+# ---------------------------------------------------------------------------
+
+
+def submit_request(
+    session: Session,
+    *,
+    actor: HubActor,
+    body: Mapping[str, Any],
+    source: str,
+    registry: ConnectorRegistry | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Unified P4-4 submit (legacy single-step format or `plan` proposal)."""
+    from app.api.hub_requests import submit_request as _core_submit_request
+
+    return _core_submit_request(
+        session,
+        actor=actor,
+        body=dict(body),
+        source=source,
+        registry=registry,
+        now=now,
+    )
+
+
+def get_request(
+    session: Session,
+    *,
+    actor: HubActor,
+    request_id: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Unified plan-aware Hub request view (single-step shape preserved)."""
+    from app.api.hub_requests import get_request as _core_get_request
+
+    return _core_get_request(
+        session, actor=actor, request_id=request_id, now=now
+    )
+
+
+def provide_input(
+    session: Session,
+    *,
+    actor: HubActor,
+    request_id: str,
+    body: Mapping[str, Any],
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Unified clarification answer (plan-level routing or task-level T11)."""
+    from app.api.hub_requests import provide_input as _core_provide_input
+
+    return _core_provide_input(
+        session,
+        actor=actor,
+        request_id=request_id,
+        answers=body.get("answers", {}),
+        question_id=body.get("question_id"),
+        expected_revision=body.get("plan_revision"),
+        expected_task_revision=None,
+        expected_task_payload_hash=None,
+        coerce_strings=False,
+        now=now,
+    )
+
+
+def cancel_request(
+    session: Session,
+    *,
+    actor: HubActor,
+    request_id: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Unified request cancel (plan revoke or legacy single-step cancel)."""
+    from app.api.hub_requests import cancel_request as _core_cancel_request
+
+    return _core_cancel_request(
+        session, actor=actor, request_id=request_id, now=now
     )

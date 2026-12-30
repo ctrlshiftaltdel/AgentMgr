@@ -172,6 +172,7 @@ def test_hub_app_surface_has_v1_routes_and_zero_decision_bypass(
         "/api/v1/capabilities",
         "/api/v1/requests",
         "/api/v1/requests/{request_id}",
+        "/api/v1/requests/{request_id}/input",
         "/api/v1/requests/{request_id}/cancel",
         "/api/v1/tasks",
         "/api/v1/tasks/{task_id}",
@@ -193,7 +194,7 @@ def test_hub_app_surface_has_v1_routes_and_zero_decision_bypass(
 
     # MCP tool catalog contract: discovery + application tools, zero confirm/approve/nextcloud.
     assert HUB_MCP_TOOLS == (HUB_DISCOVERY_TOOLS | HUB_APPLICATION_TOOLS)
-    assert len(HUB_MCP_TOOLS) == 10
+    assert len(HUB_MCP_TOOLS) == 11
     assert not any(
         kw in name
         for name in HUB_MCP_TOOLS
