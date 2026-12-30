@@ -1485,6 +1485,74 @@ def _verify_preview_consistency(
     return _to_utc(preview_row.completed_at)
 
 
+def _assert_post_preview_gates(
+    session: Session,
+    *,
+    handoff: OnlineHandoff,
+    task: Task,
+    preview_completed_at: datetime,
+) -> None:
+    """Reject execution grants, approvals, or confirmations predating handoff/preview."""
+    floor = max(_to_utc(handoff.created_at), preview_completed_at)
+    if task.grant_id:
+        bound_grant = session.scalar(
+            select(ExecutionGrant)
+            .where(ExecutionGrant.grant_id == task.grant_id)
+            .execution_options(populate_existing=True)
+        )
+        if bound_grant is None or _to_utc(bound_grant.issued_at) < floor:
+            raise TaskError(
+                "task_guard_rejected",
+                "write task execution grant is missing or predates handoff preview completion",
+                context={"handoff_id": handoff.handoff_id, "task_id": task.task_id},
+            )
+    if task.approval_ref:
+        if not isinstance(task.approval_ref, Mapping):
+            raise TaskError(
+                "task_guard_rejected",
+                "write task approval reference is invalid",
+                context={"handoff_id": handoff.handoff_id, "task_id": task.task_id},
+            )
+        decided_raw = task.approval_ref.get("decided_at")
+        if not isinstance(decided_raw, str):
+            raise TaskError(
+                "task_guard_rejected",
+                "write task approval decided_at timestamp is missing or invalid",
+                context={"handoff_id": handoff.handoff_id, "task_id": task.task_id},
+            )
+        try:
+            decided_at = _to_utc(
+                datetime.fromisoformat(decided_raw.replace("Z", "+00:00"))
+            )
+        except ValueError as exc:
+            raise TaskError(
+                "task_guard_rejected",
+                "write task approval decided_at timestamp is unparseable",
+                context={"handoff_id": handoff.handoff_id, "task_id": task.task_id},
+            ) from exc
+        if decided_at < floor:
+            raise TaskError(
+                "task_guard_rejected",
+                "write task approval predates handoff preview completion",
+                context={"handoff_id": handoff.handoff_id, "task_id": task.task_id},
+            )
+    early_conf = session.scalar(
+        select(TaskConfirmation.id)
+        .where(
+            TaskConfirmation.task_id == task.task_id,
+            TaskConfirmation.satisfied_at.is_not(None),
+            TaskConfirmation.satisfied_at < floor,
+        )
+        .limit(1)
+    )
+    if early_conf is not None:
+        raise TaskError(
+            "task_guard_rejected",
+            "write task confirmation predates handoff preview completion",
+            context={"handoff_id": handoff.handoff_id, "task_id": task.task_id},
+        )
+
+
 # ---------------------------------------------------------------------------
 # Locking & shared DB verification helpers
 # ---------------------------------------------------------------------------
@@ -2904,46 +2972,12 @@ def bind_write(
             "pre-existing write task cannot be bound to a newer online handoff",
             context={"handoff_id": locked.handoff_id, "task_id": task.task_id},
         )
-    if task.grant_id:
-        bound_grant = session.scalar(
-            select(ExecutionGrant)
-            .where(ExecutionGrant.grant_id == task.grant_id)
-            .execution_options(populate_existing=True)
-        )
-        if bound_grant is not None and _to_utc(bound_grant.created_at) < preview_completed_at:
-            raise TaskError(
-                "task_guard_rejected",
-                "write task execution grant predates handoff preview completion",
-                context={"handoff_id": locked.handoff_id, "task_id": task.task_id},
-            )
-    approval_ref = task.approval_ref if isinstance(task.approval_ref, Mapping) else {}
-    decided_raw = approval_ref.get("decided_at")
-    if isinstance(decided_raw, str):
-        try:
-            decided_at = _to_utc(datetime.fromisoformat(decided_raw.replace("Z", "+00:00")))
-        except ValueError:
-            decided_at = None
-        if decided_at is not None and decided_at < preview_completed_at:
-            raise TaskError(
-                "task_guard_rejected",
-                "write task approval predates handoff preview completion",
-                context={"handoff_id": locked.handoff_id, "task_id": task.task_id},
-            )
-    early_conf = session.scalar(
-        select(TaskConfirmation.id)
-        .where(
-            TaskConfirmation.task_id == task.task_id,
-            TaskConfirmation.satisfied_at.is_not(None),
-            TaskConfirmation.satisfied_at < preview_completed_at,
-        )
-        .limit(1)
+    _assert_post_preview_gates(
+        session,
+        handoff=locked,
+        task=task,
+        preview_completed_at=preview_completed_at,
     )
-    if early_conf is not None:
-        raise TaskError(
-            "task_guard_rejected",
-            "write task confirmation predates handoff preview completion",
-            context={"handoff_id": locked.handoff_id, "task_id": task.task_id},
-        )
     _assert_task_not_in_other_handoff(
         session, task_id=task.task_id, handoff_id=locked.handoff_id
     )
@@ -3146,7 +3180,9 @@ def authorize_call(
                 "write task payload hash differs from bound handoff payload_hash",
                 context={"handoff_id": locked.handoff_id},
             )
-        _verify_preview_consistency(session, handoff=locked, plan_state=plan_state)
+        preview_completed_at = _verify_preview_consistency(
+            session, handoff=locked, plan_state=plan_state
+        )
         if (
             operation.status != "in_flight"
             or operation.active_writer_task_id != task.task_id
@@ -3156,6 +3192,12 @@ def authorize_call(
                 "write task does not hold the active in-flight writer slot",
                 context={"handoff_id": locked.handoff_id, "task_id": task.task_id},
             )
+        _assert_post_preview_gates(
+            session,
+            handoff=locked,
+            task=task,
+            preview_completed_at=preview_completed_at,
+        )
         _check_write_gates(session, task=task, timestamp=timestamp)
 
     args_hash = _canonical_hash(dict(arguments), field_name="arguments")
@@ -3458,7 +3500,15 @@ def verify_online_execution(
                 "recomputed B2 payload hash differs from bound handoff payload_hash",
                 context={"handoff_id": handoff.handoff_id},
             )
-        _verify_preview_consistency(session, handoff=handoff, plan_state=plan_state)
+        preview_completed_at = _verify_preview_consistency(
+            session, handoff=handoff, plan_state=plan_state
+        )
+        _assert_post_preview_gates(
+            session,
+            handoff=handoff,
+            task=task,
+            preview_completed_at=preview_completed_at,
+        )
         _check_write_gates(session, task=task, timestamp=timestamp)
     else:
         raise TaskError(

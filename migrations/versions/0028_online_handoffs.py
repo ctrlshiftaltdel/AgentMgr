@@ -590,8 +590,8 @@ BEGIN
             FROM public.tasks AS pt
             WHERE pt.task_id = NEW.preview_task_id;
             IF task_row.created_at < NEW.created_at
-               OR (preview_completed_at IS NOT NULL
-                   AND task_row.created_at < preview_completed_at) THEN
+               OR preview_completed_at IS NULL
+               OR task_row.created_at < preview_completed_at THEN
                 RAISE EXCEPTION
                     'online_handoffs write task cannot predate handoff creation or preview completion'
                     USING ERRCODE = 'restrict_violation';

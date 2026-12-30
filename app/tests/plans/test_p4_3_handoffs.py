@@ -2080,3 +2080,199 @@ def test_close_handoff_system_recovery_expiry_and_timed_out_guard(
     assert w_task.state == "cancelled"
     op = session.get(BusinessOperation, w["op"].id)
     assert op is not None and op.status == "failed_no_side_effects"
+
+
+def test_post_preview_gate_guards_reject_stale_grant_approval_and_confirmation(
+    session: Session,
+) -> None:
+    from app.governance.models import ExecutionGrant
+
+    w = _setup_world(session, with_readback=False)
+    actor = w["actor"]
+    t_hof = _T0 + timedelta(seconds=10)
+    t_prev = _T0 + timedelta(seconds=20)
+    t_write = _T0 + timedelta(seconds=30)
+
+    handoff = create_handoff(
+        session,
+        actor=actor,
+        plan_id=w["plan"].plan_id,
+        revision=w["plan"].revision,
+        step_id=w["write_step"].step_id,
+        preview_step_id=w["preview_step"].step_id,
+        object_version="v1",
+        now=t_hof,
+    )
+    handoff, _p_task, _p_call = _complete_preview_phase(
+        session, w, handoff, plan_state=PLAN_STATE, now=t_prev
+    )
+    w_args = {**B2_ARGS, "confirm": True, "plan_state": PLAN_STATE}
+    w_task, _ = _submit_b2_write_task(
+        session, actor=actor, arguments=w_args, now=t_write
+    )
+    handoff = bind_write(
+        session, actor=actor, handoff=handoff, task=w_task, now=t_write
+    )
+    w_task = _confirm_write_task(
+        session, actor=actor, task=w_task, now=t_write + timedelta(seconds=5)
+    )
+    assert w_task.state == "queued" and w_task.grant_id is not None
+
+    # 1. Pre-preview ExecutionGrant.issued_at rejected in authorize_call.
+    grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == w_task.grant_id)
+    )
+    assert grant is not None
+    orig_issued_at = grant.issued_at
+    grant.issued_at = t_prev - timedelta(seconds=1)
+    session.flush()
+    with pytest.raises(TaskError) as exc_grant:
+        authorize_call(
+            session,
+            actor=actor,
+            handoff=handoff,
+            phase="write",
+            task=w_task,
+            call_id=_call_id(),
+            tool_name=TOOL_NAME,
+            arguments=w_args,
+            now=t_write + timedelta(seconds=10),
+        )
+    assert exc_grant.value.reason_code == "task_guard_rejected"
+    grant.issued_at = orig_issued_at
+    session.flush()
+
+    # 2. Missing, malformed, or pre-preview approval_ref["decided_at"] fails closed.
+    orig_approval_ref = w_task.approval_ref
+    for bad_approval in (
+        {"approval_id": "appr_missing_ts"},
+        {"approval_id": "appr_bad_ts", "decided_at": "not-an-iso-timestamp"},
+        {
+            "approval_id": "appr_early_ts",
+            "decided_at": (t_prev - timedelta(seconds=1)).isoformat(),
+        },
+    ):
+        w_task.approval_ref = bad_approval
+        session.flush()
+        with pytest.raises(TaskError) as exc_appr:
+            authorize_call(
+                session,
+                actor=actor,
+                handoff=handoff,
+                phase="write",
+                task=w_task,
+                call_id=_call_id(),
+                tool_name=TOOL_NAME,
+                arguments=w_args,
+                now=t_write + timedelta(seconds=10),
+            )
+        assert exc_appr.value.reason_code == "task_guard_rejected"
+    w_task.approval_ref = orig_approval_ref
+    session.flush()
+
+    # 3. Pre-preview TaskConfirmation.satisfied_at rejected in authorize_call and verify_online_execution.
+    conf = session.scalar(
+        select(TaskConfirmation).where(TaskConfirmation.task_id == w_task.task_id)
+    )
+    assert conf is not None and conf.satisfied_at is not None
+    orig_satisfied_at = conf.satisfied_at
+    conf.satisfied_at = t_prev - timedelta(seconds=1)
+    session.flush()
+    with pytest.raises(TaskError) as exc_conf:
+        authorize_call(
+            session,
+            actor=actor,
+            handoff=handoff,
+            phase="write",
+            task=w_task,
+            call_id=_call_id(),
+            tool_name=TOOL_NAME,
+            arguments=w_args,
+            now=t_write + timedelta(seconds=10),
+        )
+    assert exc_conf.value.reason_code == "task_guard_rejected"
+    conf.satisfied_at = orig_satisfied_at
+    session.flush()
+
+    w_call = _call_id()
+    handoff = authorize_call(
+        session,
+        actor=actor,
+        handoff=handoff,
+        phase="write",
+        task=w_task,
+        call_id=w_call,
+        tool_name=TOOL_NAME,
+        arguments=w_args,
+        now=t_write + timedelta(seconds=10),
+    )
+    conf.satisfied_at = t_prev - timedelta(seconds=1)
+    session.flush()
+    with pytest.raises(TaskError) as exc_verify_conf:
+        verify_online_execution(
+            session,
+            actor=actor,
+            plan=w["plan"],
+            step=w["write_step"],
+            task=w_task,
+            payload_hash_value=w_task.payload_hash,
+            now=t_write + timedelta(seconds=10),
+        )
+    assert exc_verify_conf.value.reason_code == "task_guard_rejected"
+
+
+def test_close_handoff_rejects_timed_out_needs_human_and_unverified_failed_attempt(
+    session: Session,
+) -> None:
+    w = _setup_world(session, with_readback=False)
+    actor = w["actor"]
+    handoff = create_handoff(
+        session,
+        actor=actor,
+        plan_id=w["plan"].plan_id,
+        revision=w["plan"].revision,
+        step_id=w["write_step"].step_id,
+        preview_step_id=w["preview_step"].step_id,
+        object_version="v1",
+        now=_T0,
+    )
+    handoff, _p_task, _p_call = _complete_preview_phase(
+        session, w, handoff, plan_state=PLAN_STATE, now=_T0
+    )
+    w_args = {**B2_ARGS, "confirm": True, "plan_state": PLAN_STATE}
+    w_task, _ = _submit_b2_write_task(
+        session, actor=actor, arguments=w_args, now=_T0 + timedelta(seconds=5)
+    )
+    handoff = bind_write(
+        session, actor=actor, handoff=handoff, task=w_task, now=_T0 + timedelta(seconds=5)
+    )
+
+    for blocked_state in ("timed_out", "needs_human"):
+        w_task.state = blocked_state
+        w_task.stop_confirmed = True
+        w_task.completed_at = _T0 + timedelta(seconds=10)
+        session.flush()
+        with pytest.raises(TaskError) as exc_state:
+            close_handoff(
+                session,
+                actor=actor,
+                handoff_id=handoff.handoff_id,
+                expired=False,
+                now=_T0 + timedelta(seconds=12),
+            )
+        assert exc_state.value.reason_code == "task_active_attempt_unreconciled"
+
+    w_task.state = "failed"
+    w_task.attempt = 1
+    w_task.stop_confirmed = True
+    w_task.completed_at = _T0 + timedelta(seconds=10)
+    session.flush()
+    with pytest.raises(TaskError) as exc_failed:
+        close_handoff(
+            session,
+            actor=actor,
+            handoff_id=handoff.handoff_id,
+            expired=False,
+            now=_T0 + timedelta(seconds=12),
+        )
+    assert exc_failed.value.reason_code == "task_active_attempt_unreconciled"

@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
@@ -36,6 +37,7 @@ from app.integrations.nextcloud import (
     ToolCallOutcome,
 )
 from app.plans import handoffs
+from app.plans.errors import PlanError
 from app.plans.execution import (
     lock_plan_business_operation_context,
     lock_plan_execution,
@@ -594,7 +596,7 @@ async def execute_handoff_preview(
                 phase="bind",
                 now=settle_now,
             )
-        except (TaskError, GovernanceError) as exc:
+        except (TaskError, GovernanceError, PlanError, SQLAlchemyError) as exc:
             session.rollback()
             bind_error = exc
             lock_failed = True
@@ -630,9 +632,19 @@ async def execute_handoff_preview(
                         base_url=base_url,
                         now=settle_now,
                     )
-            except (nc.ConnectorRejected, TaskError, GovernanceError) as exc:
+            except (
+                nc.ConnectorRejected,
+                TaskError,
+                GovernanceError,
+                PlanError,
+                SQLAlchemyError,
+            ) as exc:
                 bind_error = exc
-            session.commit()
+                if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                    session.rollback()
+                    lock_failed = True
+            if not lock_failed:
+                session.commit()
 
     if lock_failed:
         nc._record_tool_outcome(  # noqa: SLF001
@@ -692,6 +704,7 @@ async def execute_handoff_write(
             task = session.scalar(
                 select(Task)
                 .where(Task.task_id == handoff.task_id)
+                .with_for_update()
                 .execution_options(populate_existing=True)
             )
             if (
@@ -911,7 +924,7 @@ async def execute_handoff_write(
                 phase="settle",
                 now=settle_now,
             )
-        except (TaskError, GovernanceError) as exc:
+        except (TaskError, GovernanceError, PlanError, SQLAlchemyError) as exc:
             session.rollback()
             settle_error = exc
             lock_failed = True
@@ -937,9 +950,13 @@ async def execute_handoff_write(
                         call_id=prepared.call_id,
                         now=settle_now,
                     )
-            except (TaskError, GovernanceError) as exc:
+            except (TaskError, GovernanceError, PlanError, SQLAlchemyError) as exc:
                 settle_error = exc
-            session.commit()
+                if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                    session.rollback()
+                    lock_failed = True
+            if not lock_failed:
+                session.commit()
 
     if lock_failed:
         nc._record_tool_outcome(  # noqa: SLF001
@@ -1031,7 +1048,7 @@ async def execute_handoff_readback(
                 phase="settle",
                 now=settle_now,
             )
-        except (TaskError, GovernanceError) as exc:
+        except (TaskError, GovernanceError, PlanError, SQLAlchemyError) as exc:
             session.rollback()
             settle_error = exc
             lock_failed = True
@@ -1057,9 +1074,13 @@ async def execute_handoff_readback(
                         call_id=prepared.call_id,
                         now=settle_now,
                     )
-            except (TaskError, GovernanceError) as exc:
+            except (TaskError, GovernanceError, PlanError, SQLAlchemyError) as exc:
                 settle_error = exc
-            session.commit()
+                if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                    session.rollback()
+                    lock_failed = True
+            if not lock_failed:
+                session.commit()
 
     if lock_failed:
         nc._record_tool_outcome(  # noqa: SLF001

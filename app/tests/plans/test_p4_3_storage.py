@@ -1107,6 +1107,8 @@ def test_online_handoff_readback_retry_and_pre_preview_and_close_guards(
     # 2. Closing BOUND handoff when write_task is timed_out or needs_human is rejected.
     for blocked_state in ("timed_out", "needs_human"):
         write_task.state = blocked_state
+        write_task.stop_confirmed = True
+        write_task.completed_at = now + timedelta(seconds=26)
         session.flush()
         _assert_rejected(
             session,
@@ -1169,6 +1171,8 @@ def test_online_handoff_readback_retry_and_pre_preview_and_close_guards(
     )
 
     rb_task_1.state = "timed_out"
+    rb_task_1.stop_confirmed = True
+    rb_task_1.completed_at = now + timedelta(seconds=34)
     session.flush()
 
     hof.readback_task_id = rb_task_2.task_id

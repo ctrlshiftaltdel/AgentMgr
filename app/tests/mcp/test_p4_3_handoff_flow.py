@@ -1321,3 +1321,105 @@ async def test_handoff_write_settle_failure_still_commits_outcome_and_releases_l
     assert _handoff_row(engine, bundle.handoff_id).status == "BOUND"
     _assert_header_not_forwarded(fake)
     await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_handoff_settle_sqlalchemy_error_on_lock_and_readback_still_commits_and_releases(
+    write_world, engine, monkeypatch
+):
+    from sqlalchemy.exc import OperationalError
+
+    _base_env(monkeypatch)
+    fake = PreviewPlanUpstream(preview_plan_state=None)
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    biz_args = {"path": "/synthetic-settle-sqla-isolation"}
+    readback_args = {"path": "/synthetic-settle-sqla-isolation"}
+    write_args = {**biz_args, "confirm": True}
+    bundle = _create_plan_and_handoff(
+        engine,
+        write_world,
+        tool_name="files_mkdir",
+        write_contract_id="nextcloud.files.create",
+        business_args=biz_args,
+        readback_args=readback_args,
+    )
+
+    real_lock_handoff = handoffs.lock_handoff
+    real_settle_call = handoffs.settle_call
+
+    async with open_b2_session(app, headers=_handoff_headers(bundle.handoff_id)) as session:
+        prev = await session.call_tool("files_mkdir", biz_args)
+        assert prev.is_error is False, _tool_text(prev)
+        hof = _handoff_row(engine, bundle.handoff_id)
+        gate = _tool_json(await session.call_tool("files_mkdir", write_args))
+        _confirm_on_trusted_page(
+            engine,
+            hof.task_id,
+            gate["confirmation_id"],
+            employee_id=write_world.employee_id,
+        )
+
+        # 1. Inject SQLAlchemy OperationalError during lock_handoff(phase="settle") on write.
+        def _lock_boom(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("phase") == "settle":
+                raise OperationalError("SELECT 1", {}, Exception("synthetic lock_timeout"))
+            return real_lock_handoff(*args, **kwargs)
+
+        monkeypatch.setattr(handoffs, "lock_handoff", _lock_boom)
+        write_res = await session.call_tool("files_mkdir", write_args)
+        assert write_res.is_error is True
+
+        # Fallback fresh-session outcome recording must have committed and released the lease.
+        write_task_after = _task(engine, hof.task_id)
+        assert write_task_after.state == "succeeded"
+        with Session(engine) as db:
+            leases = list(
+                db.scalars(select(TaskLease).where(TaskLease.task_id == hof.task_id))
+            )
+            assert leases and all(lease.released_at is not None for lease in leases)
+        assert _handoff_row(engine, bundle.handoff_id).status == "BOUND"
+
+        # Restore lock_handoff and late-settle the write so readback can run.
+        monkeypatch.setattr(handoffs, "lock_handoff", real_lock_handoff)
+        with Session(engine) as db:
+            emp = resolve_employee_principal(db, employee_id=write_world.employee_id)
+            locked = handoffs.lock_handoff(
+                db, actor=emp, handoff_id=bundle.handoff_id, phase="settle"
+            )
+            w_task = db.scalar(select(Task).where(Task.task_id == locked.task_id))
+            assert w_task is not None and locked.write_call_id is not None
+            handoffs.settle_call(
+                db,
+                actor=emp,
+                handoff=locked,
+                phase="write",
+                task=w_task,
+                call_id=locked.write_call_id,
+            )
+            db.commit()
+
+        # 2. Inject SQLAlchemy OperationalError during settle_call(phase="readback").
+        def _rb_settle_boom(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("phase") == "readback":
+                raise OperationalError("SELECT 1", {}, Exception("synthetic readback settle error"))
+            return real_settle_call(*args, **kwargs)
+
+        monkeypatch.setattr(handoffs, "settle_call", _rb_settle_boom)
+        rb_res = await session.call_tool("files_list", readback_args)
+        assert rb_res.is_error is True
+
+    hof_after_rb = _handoff_row(engine, bundle.handoff_id)
+    assert hof_after_rb.status == "BOUND"
+    assert hof_after_rb.readback_task_id is not None
+    rb_task_after = _task(engine, hof_after_rb.readback_task_id)
+    assert rb_task_after.state == "succeeded"
+    with Session(engine) as db:
+        rb_leases = list(
+            db.scalars(
+                select(TaskLease).where(TaskLease.task_id == hof_after_rb.readback_task_id)
+            )
+        )
+        assert rb_leases and all(lease.released_at is not None for lease in rb_leases)
+    _assert_header_not_forwarded(fake)
+    await adapter.aclose()
