@@ -46,6 +46,11 @@ from app.governance.policies import (
     payload_hash,
 )
 from app.governance.principal import principal_ref
+from app.plans.handoffs import (
+    ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1,
+    ARCHIVE_VERIFICATION_CONTRACT_V1,
+    validate_archive_handoff_proof,
+)
 from app.plans.models import OnlineHandoff
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt
@@ -1534,7 +1539,7 @@ def _verify_nextcloud_file_id_binding(
     if not isinstance(file_id, str) or _ARCHIVE_FILE_ID_RE.fullmatch(file_id) is None:
         raise TaskError(
             "payload_hash_mismatch",
-            "StepOutput file_id is not a verified upstream archive identity",
+            "StepOutput file_id is not a verified archive identity",
             context={
                 "reason": "step_output_file_id_invalid",
                 "step_id": step_id,
@@ -1552,11 +1557,12 @@ def _extract_nextcloud_archive_file_facts(
 ) -> dict[str, Any]:
     '''Verify archive read-back facts from DB rows only (P4-4 / Issue #204).
 
-    The file_id comes from the independently verified read-back fact of the
-    handoff read-back task (recorded by the B2 handoff connector from the
-    actual upstream response); it is NEVER derived from the write digest.
+    The file_id comes from the explicit versioned synthetic-verifier proof of
+    the handoff read-back task, compared against the server-locked write
+    intent and pre-write upload evidence.  It is never derived from the write
+    digest, and the read-back fact is never accepted as self-authoritative.
     The write digest only binds this task to its governed write call.  The
-    verifier never reads task.result adapter_output and performs no I/O.
+    verifier never reads raw adapter output and performs no I/O.
     '''
     if tuple(requested_fields) != ("file_id",):
         raise TaskError(
@@ -1681,6 +1687,15 @@ def _extract_nextcloud_archive_file_facts(
             context={"reason": "readback_not_verified", "step_id": step.step_id},
         )
 
+    if (
+        handoff.company_id != plan.company_id
+        or handoff.requester_principal_id != plan.requester_principal_id
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive handoff is outside the plan organization or requester",
+            context={"reason": "readback_not_verified", "step_id": step.step_id},
+        )
     readback_task = session.scalar(
         select(Task).where(Task.task_id == handoff.readback_task_id)
     )
@@ -1690,15 +1705,14 @@ def _extract_nextcloud_archive_file_facts(
         or readback_task.requester_principal_id != plan.requester_principal_id
         or readback_task.state != "succeeded"
         or readback_task.attempt < 1
+        or not isinstance(readback_task.result, Mapping)
     ):
         raise TaskError(
             "evidence_missing",
             "verified read-back task is missing or not succeeded",
             context={"reason": "readback_not_verified", "step_id": step.step_id},
         )
-    readback_result = (
-        readback_task.result if isinstance(readback_task.result, Mapping) else {}
-    )
+    readback_result = readback_task.result
     readback_verification = readback_result.get("verification")
     if (
         readback_result.get("outcome") != "passed"
@@ -1729,7 +1743,10 @@ def _extract_nextcloud_archive_file_facts(
         or readback_attempt.state != "succeeded"
         or readback_attempt.ended_at is None
         or not readback_attempt.stop_confirmed
-        or (readback_attempt.call_id is not None and readback_attempt.call_id != handoff.readback_call_id)
+        or (
+            readback_attempt.call_id is not None
+            and readback_attempt.call_id != handoff.readback_call_id
+        )
         or readback_attempt.result_ref != readback_result.get("result_ref")
     ):
         raise TaskError(
@@ -1737,18 +1754,8 @@ def _extract_nextcloud_archive_file_facts(
             "verified read-back attempt does not bind the handoff read-back call",
             context={"reason": "readback_not_verified", "step_id": step.step_id},
         )
-    readback_fact = readback_result.get("readback_file")
-    if (
-        not isinstance(readback_fact, Mapping)
-        or readback_fact.get("call_id") != handoff.readback_call_id
-    ):
-        raise TaskError(
-            "evidence_missing",
-            "read-back file identity fact is missing or misbound",
-            context={"reason": "readback_not_verified", "step_id": step.step_id},
-        )
-    file_id = readback_fact.get("file_id")
-    if not isinstance(file_id, str) or _ARCHIVE_FILE_ID_RE.fullmatch(file_id) is None:
+    file_id = validate_archive_handoff_proof(session, handoff=handoff)
+    if _ARCHIVE_FILE_ID_RE.fullmatch(file_id) is None:
         raise TaskError(
             "evidence_missing",
             "read-back file identity is not a valid upstream identifier",
@@ -1930,10 +1937,11 @@ def nextcloud_archive_write_capability_declaration() -> dict[str, Any]:
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
+                "invoice_file": {"type": "string"},
                 "confirm": {"type": "boolean"},
                 "plan_state": {"type": "string"},
             },
-            "required": ["path"],
+            "required": ["path", "invoice_file"],
             "additionalProperties": False,
         },
         "output_schema": {
@@ -1942,6 +1950,18 @@ def nextcloud_archive_write_capability_declaration() -> dict[str, Any]:
                 "file_id": dict(_NEXTCLOUD_FILE_ID_SCHEMA),
             },
             "required": ["file_id"],
+        },
+        "hooks": {
+            "idempotency": {
+                "strategy": "key_fields",
+                "fields": ["path", "invoice_file"],
+            },
+            "reconciliation": {"strategy": "record_lookup"},
+            "verification": {
+                "strategy": "synthetic_independent_verifier",
+                "contract": ARCHIVE_VERIFICATION_CONTRACT_V1,
+                "source": ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1,
+            },
         },
         "risk": {"level": "medium", "side_effects": ["write"]},
     }

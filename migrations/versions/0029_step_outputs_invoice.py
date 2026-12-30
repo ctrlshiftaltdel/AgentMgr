@@ -19,7 +19,10 @@ next to the frozen reimbursement family from 0027:
   a VERIFIED outcome, anchored on a COMPLETED online_handoffs row whose
   independently verified read-back task (ver_nextcloud_b2@1.0.0, active
   verify_readback binding, succeeded read-back attempt on the handoff
-  read-back call) recorded exactly the issued file_id.
+  read-back call) recorded an explicit synthetic-verifier proof.  The
+  trigger reloads the locked write intent and pre-write upload evidence and
+  requires the actual read-back full path, object version, content digest,
+  call id, file id, contract and source to match before accepting file_id.
 
 All provenance, binding, succeeded-task, verification, billed-ledger, and
 attempt-evidence checks from 0027 apply unchanged to both families.  Like
@@ -66,8 +69,13 @@ DECLARE
     result_attempt text;
     file_id_text text;
     handoff_row record;
+    readback_step_row record;
     readback_task_row record;
     readback_attempt_row record;
+    locked_directory text;
+    locked_invoice_file text;
+    locked_file_path text;
+    upload_content_sha256 text;
 BEGIN
     SELECT
         p.company_id,
@@ -112,7 +120,8 @@ BEGIN
         s.tool_contract_version,
         s.tool_contract_hash,
         s.call_role,
-        s.allowed_output_fields
+        s.allowed_output_fields,
+        s.argument_template
     INTO step_row
     FROM public.plan_steps AS s
     WHERE s.id = NEW.step_row_id;
@@ -610,9 +619,12 @@ BEGIN
         -- handoff bound to this exact write call, never from the write
         -- digest alone.
         SELECT
+            h.handoff_id,
             h.readback_task_id,
             h.readback_call_id,
-            h.readback_step_row_id
+            h.readback_step_row_id,
+            h.intent_hash,
+            h.object_version
         INTO handoff_row
         FROM public.online_handoffs AS h
         WHERE h.company_id = NEW.company_id
@@ -632,6 +644,96 @@ BEGIN
         IF NOT FOUND THEN
             RAISE EXCEPTION
                 'step_outputs archive requires a completed online handoff binding the write call and verified read-back'
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+
+        locked_directory := step_row.argument_template->>'path';
+        locked_invoice_file := step_row.argument_template->>'invoice_file';
+        IF jsonb_typeof(step_row.argument_template) IS DISTINCT FROM 'object'
+           OR jsonb_typeof(step_row.argument_template->'path') IS DISTINCT FROM 'string'
+           OR jsonb_typeof(step_row.argument_template->'invoice_file') IS DISTINCT FROM 'string'
+           OR locked_directory IS NULL
+           OR locked_directory = ''
+           OR btrim(locked_directory) IS DISTINCT FROM locked_directory
+           OR left(locked_directory, 1) IS DISTINCT FROM '/'
+           OR (locked_directory <> '/' AND right(locked_directory, 1) = '/')
+           OR locked_directory ~ '//'
+           OR locked_directory ~ '/(\.|\.\.)(/|$)'
+           OR locked_directory ~ '[[:cntrl:]]'
+           OR position(chr(92) in locked_directory) > 0
+           OR locked_invoice_file IS NULL
+           OR locked_invoice_file = ''
+           OR btrim(locked_invoice_file) IS DISTINCT FROM locked_invoice_file
+           OR locked_invoice_file IN ('.', '..')
+           OR position('/' in locked_invoice_file) > 0
+           OR position(chr(92) in locked_invoice_file) > 0
+           OR locked_invoice_file ~ '[[:cntrl:]]'
+           OR octet_length(locked_invoice_file) > 255 THEN
+            RAISE EXCEPTION
+                'step_outputs archive requires a canonical locked write target'
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+
+        locked_file_path := CASE
+            WHEN locked_directory = '/' THEN '/' || locked_invoice_file
+            ELSE locked_directory || '/' || locked_invoice_file
+        END;
+
+        IF jsonb_typeof(task_row.result->'archive_write_intent') IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION
+                'step_outputs archive upload evidence must be an object'
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+
+        IF (SELECT count(*) FROM jsonb_object_keys(task_row.result->'archive_write_intent')) <> 7 THEN
+            RAISE EXCEPTION
+                'step_outputs archive upload evidence must contain exactly the allowed keys'
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+
+        IF handoff_row.intent_hash !~ '^sha256:[0-9a-f]{64}$'
+           OR handoff_row.object_version !~ '^[A-Za-z0-9][A-Za-z0-9._:+~=/-]{0,255}$'
+           OR task_row.result->'archive_write_intent'->>'verification_contract'
+               IS DISTINCT FROM 'agentmgr.nextcloud.archive-verification.v1'
+           OR task_row.result->'archive_write_intent'->>'evidence_source'
+               IS DISTINCT FROM 'synthetic_versioned_verifier_v1'
+           OR task_row.result->'archive_write_intent'->>'intent_hash'
+               IS DISTINCT FROM handoff_row.intent_hash
+           OR task_row.result->'archive_write_intent'->>'directory'
+               IS DISTINCT FROM locked_directory
+           OR task_row.result->'archive_write_intent'->>'file_path'
+               IS DISTINCT FROM locked_file_path
+           OR task_row.result->'archive_write_intent'->>'object_version'
+               IS DISTINCT FROM handoff_row.object_version
+           OR task_row.result->'archive_write_intent'->>'content_sha256'
+               !~ '^sha256:[0-9a-f]{64}$' THEN
+            RAISE EXCEPTION
+                'step_outputs archive upload evidence is not bound to the locked write intent'
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+
+        upload_content_sha256 := task_row.result->'archive_write_intent'->>'content_sha256';
+
+        SELECT
+            rs.call_role,
+            rs.service_id,
+            rs.argument_template
+        INTO readback_step_row
+        FROM public.plan_steps AS rs
+        WHERE rs.id = handoff_row.readback_step_row_id
+          AND rs.company_id = NEW.company_id
+          AND rs.request_id = NEW.request_id
+          AND rs.plan_row_id = NEW.plan_row_id
+          AND rs.plan_id = NEW.plan_id
+          AND rs.revision = NEW.revision;
+
+        IF NOT FOUND
+           OR readback_step_row.call_role IS DISTINCT FROM 'verify_readback'
+           OR readback_step_row.service_id IS DISTINCT FROM step_row.service_id
+           OR jsonb_typeof(readback_step_row.argument_template) IS DISTINCT FROM 'object'
+           OR readback_step_row.argument_template->>'path' IS DISTINCT FROM locked_directory THEN
+            RAISE EXCEPTION
+                'step_outputs archive read-back step does not bind the locked write target'
                 USING ERRCODE = 'restrict_violation';
         END IF;
 
@@ -673,12 +775,34 @@ BEGIN
                 USING ERRCODE = 'restrict_violation';
         END IF;
 
+        IF jsonb_typeof(readback_task_row.result->'readback_file') IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION
+                'step_outputs archive read-back proof must be an object'
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+
+        IF (SELECT count(*) FROM jsonb_object_keys(readback_task_row.result->'readback_file')) <> 7 THEN
+            RAISE EXCEPTION
+                'step_outputs archive read-back proof must contain exactly the allowed keys'
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+
         IF readback_task_row.result->'readback_file'->>'call_id'
                IS DISTINCT FROM handoff_row.readback_call_id
+           OR readback_task_row.result->'readback_file'->>'contract'
+               IS DISTINCT FROM 'agentmgr.nextcloud.archive-verification.v1'
+           OR readback_task_row.result->'readback_file'->>'source'
+               IS DISTINCT FROM 'synthetic_versioned_verifier_v1'
            OR readback_task_row.result->'readback_file'->>'file_id'
-               IS DISTINCT FROM file_id_text THEN
+               IS DISTINCT FROM file_id_text
+           OR readback_task_row.result->'readback_file'->>'file_path'
+               IS DISTINCT FROM locked_file_path
+           OR readback_task_row.result->'readback_file'->>'object_version'
+               IS DISTINCT FROM handoff_row.object_version
+           OR readback_task_row.result->'readback_file'->>'content_sha256'
+               IS DISTINCT FROM upload_content_sha256 THEN
             RAISE EXCEPTION
-                'step_outputs archive file_id is not anchored on the verified read-back fact'
+                'step_outputs archive file_id is not anchored on a read-back proof matching locked upload evidence'
                 USING ERRCODE = 'restrict_violation';
         END IF;
 

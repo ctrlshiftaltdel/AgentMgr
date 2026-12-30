@@ -37,6 +37,7 @@ No function calls ``session.commit()``; callers own the transaction boundary.
 from __future__ import annotations
 
 import copy
+import posixpath
 import re
 import uuid
 from collections.abc import Iterable, Mapping
@@ -112,6 +113,8 @@ from app.tasks.verification import validate_goal
 from app.workflow.models import ApprovalStep, WorkflowInstance
 
 __all__ = [
+    "ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1",
+    "ARCHIVE_VERIFICATION_CONTRACT_V1",
     "DEFAULT_HANDOFF_TTL_SECONDS",
     "HANDOFF_PHASES",
     "HANDOFF_STATUSES",
@@ -128,6 +131,8 @@ __all__ = [
     "record_verified_write_execution_facts",
     "RemoteReadbackOutcome",
     "settle_call",
+    "validate_archive_handoff_proof",
+    "validate_archive_readback_fact",
     "verify_online_execution",
 ]
 
@@ -2100,8 +2105,41 @@ def _verify_succeeded_b2_call(
 
 
 _ARCHIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+_ARCHIVE_OBJECT_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+~=/-]{0,255}$")
+_ARCHIVE_CONTENT_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ARCHIVE_WRITE_EVIDENCE_RE = re.compile(
     r"^evidence:nextcloud:write:(?P<digest>[0-9a-f]{32})-(?P<attempt>[1-9][0-9]*)$"
+)
+
+# Explicit versioned contracts for the synthetic archive independence boundary.
+# Production Nextcloud MCP v1.4.0 has no strong read-back identity/version/digest
+# capability, so archive-output handoffs fail closed unless the published
+# capability and runtime connector explicitly opt into this versioned verifier.
+ARCHIVE_VERIFICATION_CONTRACT_V1 = "agentmgr.nextcloud.archive-verification.v1"
+ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1 = "synthetic_versioned_verifier_v1"
+_ARCHIVE_WRITE_CONTRACT_ID = "nextcloud.files.create"
+_ARCHIVE_WRITE_CONTRACT_VERSION = "1.4.0"
+_ARCHIVE_UPLOAD_DOCUMENT_KEYS = frozenset(
+    {
+        "verification_contract",
+        "evidence_source",
+        "intent_hash",
+        "directory",
+        "file_path",
+        "object_version",
+        "content_sha256",
+    }
+)
+_ARCHIVE_READBACK_PROOF_KEYS = frozenset(
+    {
+        "call_id",
+        "contract",
+        "source",
+        "file_id",
+        "file_path",
+        "object_version",
+        "content_sha256",
+    }
 )
 
 
@@ -2115,69 +2153,497 @@ class RemoteReadbackOutcome:
     '''
 
     is_error: bool
+    content: tuple[Mapping[str, Any], ...] = ()
     structured_content: Mapping[str, Any] | None = None
 
 
-def _extract_archive_readback_identity(
-    outcome: RemoteReadbackOutcome,
-    *,
-    path: str,
-) -> str:
-    """Extract the single created-entry identity from a governed read response.
+def _canonical_archive_directory(value: Any) -> str:
+    """Return one canonical absolute POSIX archive directory or fail closed."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or not value.startswith("/")
+        or value.startswith("//")
+        or len(value) > 1024
+        or "\\" in value
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    ):
+        raise TaskError(
+            "required_input_missing",
+            "archive directory must be a canonical absolute path",
+            context={"reason": "archive_directory_invalid"},
+        )
+    if value != "/" and value.endswith("/"):
+        raise TaskError(
+            "required_input_missing",
+            "archive directory must not have a trailing separator",
+            context={"reason": "archive_directory_invalid"},
+        )
+    parts = value.split("/")[1:]
+    if any(part in {"", ".", ".."} for part in parts):
+        raise TaskError(
+            "required_input_missing",
+            "archive directory must not contain traversal or empty segments",
+            context={"reason": "archive_directory_invalid"},
+        )
+    normalized = posixpath.normpath(value)
+    if normalized != value:
+        raise TaskError(
+            "required_input_missing",
+            "archive directory is not normalized",
+            context={"reason": "archive_directory_invalid"},
+        )
+    return normalized
 
-    Pure connector parsing over the actual remote response: the identity is
-    whatever the upstream returned for the created archive entry; the server
-    never fabricates it from local digests.
-    """
+
+def _canonical_archive_file_path(value: Any) -> str:
+    """Return one canonical absolute POSIX file path or fail closed."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or not value.startswith("/")
+        or value.startswith("//")
+        or value.endswith("/")
+        or len(value) > 2048
+        or "\\" in value
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive file path must be a canonical absolute path",
+            context={"reason": "archive_file_path_invalid"},
+        )
+    parts = value.split("/")[1:]
+    if len(parts) < 2 or any(
+        not part or part in {".", ".."} or len(part.encode("utf-8")) > 255
+        for part in parts
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive file path must contain canonical non-empty segments",
+            context={"reason": "archive_file_path_invalid"},
+        )
+    if posixpath.normpath(value) != value:
+        raise TaskError(
+            "evidence_missing",
+            "archive file path is not normalized",
+            context={"reason": "archive_file_path_invalid"},
+        )
+    return value
+
+
+def _archive_locked_target(write_template: Mapping[str, Any]) -> tuple[str, str]:
+    """Derive the expected directory and full file path from locked write args."""
+    directory = _canonical_archive_directory(write_template.get("path"))
+    filename = write_template.get("invoice_file")
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename != filename.strip()
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or len(filename.encode("utf-8")) > 255
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in filename)
+    ):
+        raise TaskError(
+            "required_input_missing",
+            "archive write intent must lock a safe invoice filename",
+            context={"field": "invoice_file", "reason": "archive_filename_invalid"},
+        )
+    file_path = f"/{filename}" if directory == "/" else f"{directory}/{filename}"
+    return directory, _canonical_archive_file_path(file_path)
+
+
+def _validate_archive_upload_evidence(
+    raw: Any,
+    *,
+    write_template: Mapping[str, Any],
+    intent_hash: str,
+    object_version: str,
+) -> dict[str, Any]:
+    """Validate upload evidence locked before dispatch against the write intent."""
+    if not isinstance(raw, Mapping) or set(raw.keys()) != _ARCHIVE_UPLOAD_DOCUMENT_KEYS:
+        raise TaskError(
+            "evidence_missing",
+            "archive upload evidence has an invalid shape",
+            context={"reason": "archive_upload_evidence_invalid"},
+        )
+    directory, expected_file_path = _archive_locked_target(write_template)
+    if (
+        raw.get("verification_contract") != ARCHIVE_VERIFICATION_CONTRACT_V1
+        or raw.get("evidence_source") != ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive upload evidence lacks the exact synthetic verifier contract",
+            context={"reason": "archive_upload_evidence_contract_invalid"},
+        )
+    if (
+        not isinstance(intent_hash, str)
+        or _ARCHIVE_CONTENT_SHA256_RE.fullmatch(intent_hash) is None
+        or raw.get("intent_hash") != intent_hash
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive upload evidence is not bound to the locked write intent",
+            context={"reason": "archive_write_intent_mismatch"},
+        )
+    if raw.get("directory") != directory or raw.get("file_path") != expected_file_path:
+        raise TaskError(
+            "evidence_missing",
+            "archive upload evidence path does not match the locked write intent",
+            context={"reason": "archive_file_path_mismatch"},
+        )
+    if (
+        not isinstance(object_version, str)
+        or _ARCHIVE_OBJECT_VERSION_RE.fullmatch(object_version) is None
+        or raw.get("object_version") != object_version
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive upload evidence object version does not match the handoff",
+            context={"reason": "archive_object_version_mismatch"},
+        )
+    content_sha256 = raw.get("content_sha256")
+    if (
+        not isinstance(content_sha256, str)
+        or _ARCHIVE_CONTENT_SHA256_RE.fullmatch(content_sha256) is None
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive upload evidence content digest is invalid",
+            context={"reason": "archive_content_digest_invalid"},
+        )
+    return dict(raw)
+
+
+def validate_archive_readback_fact(
+    raw: Any,
+    *,
+    write_template: Mapping[str, Any],
+    upload_document: Mapping[str, Any],
+    intent_hash: str,
+    object_version: str,
+    readback_call_id: str,
+) -> dict[str, Any]:
+    """Verify read-back facts against the locked intent and upload evidence."""
+    upload = _validate_archive_upload_evidence(
+        upload_document,
+        write_template=write_template,
+        intent_hash=intent_hash,
+        object_version=object_version,
+    )
+    if (
+        not isinstance(raw, Mapping)
+        or set(raw.keys()) != _ARCHIVE_READBACK_PROOF_KEYS
+        or raw.get("call_id") != readback_call_id
+        or raw.get("contract") != ARCHIVE_VERIFICATION_CONTRACT_V1
+        or raw.get("source") != ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive read-back proof is missing or not bound to the synthetic verifier",
+            context={"reason": "readback_proof_invalid"},
+        )
+    file_id = raw.get("file_id")
+    if not isinstance(file_id, str) or _ARCHIVE_FILE_ID_RE.fullmatch(file_id) is None:
+        raise TaskError(
+            "evidence_missing",
+            "archive read-back file identity is invalid",
+            context={"reason": "readback_file_id_invalid"},
+        )
+    file_path = _canonical_archive_file_path(raw.get("file_path"))
+    if file_path != upload["file_path"]:
+        raise TaskError(
+            "evidence_missing",
+            "archive read-back file path does not match the upload evidence",
+            context={"reason": "archive_file_path_mismatch"},
+        )
+    if raw.get("object_version") != upload["object_version"]:
+        raise TaskError(
+            "evidence_missing",
+            "archive read-back object version does not match the upload evidence",
+            context={"reason": "archive_object_version_mismatch"},
+        )
+    if raw.get("content_sha256") != upload["content_sha256"]:
+        raise TaskError(
+            "evidence_missing",
+            "archive read-back content digest does not match the upload evidence",
+            context={"reason": "archive_content_digest_mismatch"},
+        )
+    return dict(raw)
+
+
+def _extract_archive_readback_proof(
+    outcome: RemoteReadbackOutcome,
+) -> Mapping[str, Any]:
+    """Read the explicit strong-proof envelope; never parse files_list entries."""
     if not isinstance(outcome.is_error, bool):
         raise TaskError(
             "evidence_missing",
-            "read-back response shape is invalid",
+            "read-back outcome shape is invalid",
             context={"reason": "readback_response_invalid"},
         )
     if outcome.is_error:
         raise TaskError(
             "evidence_missing",
-            "read-back response reported an upstream error",
+            "read-back outcome reported an upstream error",
             context={"reason": "readback_remote_error"},
         )
     structured = outcome.structured_content
     if not isinstance(structured, Mapping):
         raise TaskError(
             "evidence_missing",
-            "read-back response carries no structured listing",
-            context={"reason": "readback_response_invalid"},
+            "read-back outcome carries no synthetic verifier proof",
+            context={"reason": "readback_proof_missing"},
         )
-    entries = structured.get("entries")
-    if not isinstance(entries, list) or not entries:
+    proof = structured.get("archive_verification")
+    if not isinstance(proof, Mapping):
         raise TaskError(
             "evidence_missing",
-            "read-back response carries no directory entries",
-            context={"reason": "readback_response_invalid"},
+            "read-back outcome carries no strong archive proof",
+            context={"reason": "readback_proof_missing"},
         )
-    expected_name = str(path).rstrip("/").rsplit("/", 1)[-1]
-    matches = [
-        entry
-        for entry in entries
-        if isinstance(entry, Mapping) and entry.get("name") == expected_name
-    ]
-    if len(matches) != 1:
+    return proof
+
+
+def _is_archive_output_step(step: PlanStep) -> bool:
+    """Return whether this write step produces the governed archive file_id."""
+    return (
+        step.call_role == "primary_write"
+        and tuple(step.allowed_output_fields or ()) == ("file_id",)
+        and step.tool_contract_id == _ARCHIVE_WRITE_CONTRACT_ID
+        and step.tool_contract_version == _ARCHIVE_WRITE_CONTRACT_VERSION
+    )
+
+
+def _verify_archive_output_capability(
+    session: Session,
+    *,
+    write_step: PlanStep,
+    readback_step: PlanStep | None,
+) -> None:
+    """Fail closed before preview/write unless the catalog declares the proof contract."""
+    if not _is_archive_output_step(write_step):
+        return
+    if readback_step is None:
         raise TaskError(
-            "evidence_missing",
-            "read-back response must identify exactly one created archive entry",
+            "tool_contract_mismatch",
+            "archive output requires a governed read-back step",
+            context={"step_id": write_step.step_id},
+        )
+    cap = session.scalar(
+        select(DispatchCapability)
+        .where(DispatchCapability.id == write_step.capability_id)
+        .execution_options(populate_existing=True)
+    )
+    hooks = cap.hooks if cap is not None and isinstance(cap.hooks, Mapping) else None
+    verification = (
+        hooks.get("verification")
+        if hooks is not None and isinstance(hooks.get("verification"), Mapping)
+        else None
+    )
+    if (
+        verification is None
+        or verification.get("contract") != ARCHIVE_VERIFICATION_CONTRACT_V1
+        or verification.get("source") != ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1
+    ):
+        raise TaskError(
+            "tool_contract_mismatch",
+            "archive output capability lacks the versioned strong-evidence verifier contract",
             context={
-                "reason": "readback_entry_ambiguous",
-                "expected_name": expected_name,
+                "step_id": write_step.step_id,
+                "reason": "archive_verification_unsupported",
             },
         )
-    identity = matches[0].get("fileid")
-    if not isinstance(identity, str) or _ARCHIVE_FILE_ID_RE.fullmatch(identity) is None:
+
+
+def validate_archive_handoff_proof(
+    session: Session,
+    *,
+    handoff: OnlineHandoff,
+) -> str:
+    """Independently validate locked upload evidence against actual read-back DB facts.
+
+    This pure DB verifier never trusts read-back content as its own authority.
+    It reloads the immutable write/read-back step templates and task results,
+    then requires the read-back full path, object version, and content digest
+    to equal both the locked write intent and the pre-write upload evidence.
+    """
+    if (
+        not isinstance(handoff.task_id, str)
+        or not handoff.task_id
+        or not isinstance(handoff.intent_hash, str)
+        or _ARCHIVE_CONTENT_SHA256_RE.fullmatch(handoff.intent_hash) is None
+        or not isinstance(handoff.object_version, str)
+        or _ARCHIVE_OBJECT_VERSION_RE.fullmatch(handoff.object_version) is None
+        or not isinstance(handoff.write_call_id, str)
+        or not handoff.write_call_id
+        or not isinstance(handoff.readback_call_id, str)
+        or not handoff.readback_call_id
+        or not isinstance(handoff.readback_task_id, str)
+        or not handoff.readback_task_id
+    ):
         raise TaskError(
             "evidence_missing",
-            "read-back entry identity is missing or invalid",
-            context={"reason": "readback_file_id_invalid"},
+            "archive handoff lacks bound intent, version, or call identifiers",
+            context={"reason": "archive_handoff_binding_invalid"},
         )
-    return identity
+    write_step = session.scalar(
+        select(PlanStep)
+        .where(
+            PlanStep.id == handoff.step_row_id,
+            PlanStep.company_id == handoff.company_id,
+            PlanStep.request_id == handoff.request_id,
+            PlanStep.plan_row_id == handoff.plan_row_id,
+            PlanStep.plan_id == handoff.plan_id,
+            PlanStep.revision == handoff.revision,
+        )
+        .execution_options(populate_existing=True)
+    )
+    readback_step = session.scalar(
+        select(PlanStep)
+        .where(
+            PlanStep.id == handoff.readback_step_row_id,
+            PlanStep.company_id == handoff.company_id,
+            PlanStep.request_id == handoff.request_id,
+            PlanStep.plan_row_id == handoff.plan_row_id,
+            PlanStep.plan_id == handoff.plan_id,
+            PlanStep.revision == handoff.revision,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if (
+        write_step is None
+        or not _is_archive_output_step(write_step)
+        or not isinstance(write_step.argument_template, Mapping)
+        or readback_step is None
+        or readback_step.call_role != "verify_readback"
+        or readback_step.service_id != write_step.service_id
+        or not isinstance(readback_step.argument_template, Mapping)
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive handoff steps are missing or not archive-output bound",
+            context={"reason": "archive_step_binding_invalid"},
+        )
+    directory, _expected_file_path = _archive_locked_target(
+        write_step.argument_template
+    )
+    if readback_step.argument_template.get("path") != directory:
+        raise TaskError(
+            "evidence_missing",
+            "read-back step directory does not match the locked write intent",
+            context={"reason": "archive_directory_mismatch"},
+        )
+    write_task = session.scalar(
+        select(Task)
+        .where(Task.task_id == handoff.task_id)
+        .execution_options(populate_existing=True)
+    )
+    readback_task = session.scalar(
+        select(Task)
+        .where(Task.task_id == handoff.readback_task_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        write_task is None
+        or write_task.company_id != handoff.company_id
+        or write_task.requester_principal_id != handoff.requester_principal_id
+        or write_task.state != "succeeded"
+        or write_task.attempt < 1
+        or not isinstance(write_task.result, Mapping)
+        or readback_task is None
+        or readback_task.company_id != handoff.company_id
+        or readback_task.requester_principal_id != handoff.requester_principal_id
+        or readback_task.state != "succeeded"
+        or readback_task.attempt < 1
+        or not isinstance(readback_task.result, Mapping)
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive write/read-back tasks are not succeeded governed tasks",
+            context={"reason": "archive_task_state_invalid"},
+        )
+    write_binding = session.scalar(
+        select(PlanStepTask).where(
+            PlanStepTask.task_id == write_task.task_id,
+            PlanStepTask.company_id == handoff.company_id,
+            PlanStepTask.request_id == handoff.request_id,
+            PlanStepTask.plan_row_id == handoff.plan_row_id,
+            PlanStepTask.plan_id == handoff.plan_id,
+            PlanStepTask.revision == handoff.revision,
+            PlanStepTask.step_row_id == write_step.id,
+            PlanStepTask.step_id == write_step.step_id,
+            PlanStepTask.call_role == "primary_write",
+            PlanStepTask.binding_status == "active",
+        )
+    )
+    readback_binding = session.scalar(
+        select(PlanStepTask).where(
+            PlanStepTask.task_id == readback_task.task_id,
+            PlanStepTask.company_id == handoff.company_id,
+            PlanStepTask.request_id == handoff.request_id,
+            PlanStepTask.plan_row_id == handoff.plan_row_id,
+            PlanStepTask.plan_id == handoff.plan_id,
+            PlanStepTask.revision == handoff.revision,
+            PlanStepTask.step_row_id == readback_step.id,
+            PlanStepTask.step_id == readback_step.step_id,
+            PlanStepTask.call_role == "verify_readback",
+            PlanStepTask.binding_status == "active",
+        )
+    )
+    if write_binding is None or readback_binding is None:
+        raise TaskError(
+            "evidence_missing",
+            "archive write/read-back tasks are not actively bound to their plan steps",
+            context={"reason": "archive_task_binding_invalid"},
+        )
+    readback_result = readback_task.result
+    readback_verification = readback_result.get("verification")
+    if (
+        readback_result.get("outcome") != "passed"
+        or readback_result.get("all_criteria_passed") is not True
+        or readback_result.get("is_test_double") is not False
+        or not isinstance(readback_verification, Mapping)
+        or readback_verification.get("result") != "passed"
+        or readback_verification.get("verifier_id") != _B2_VERIFIER_ID
+        or readback_verification.get("verifier_version") != _B2_VERIFIER_VERSION
+    ):
+        raise TaskError(
+            "evidence_missing",
+            "archive read-back task lacks verified B2 evidence",
+            context={"reason": "archive_readback_verification_invalid"},
+        )
+    upload_document = write_task.result.get("archive_write_intent")
+    expected_directory, expected_file_path = _archive_locked_target(
+        write_step.argument_template
+    )
+    upload = _validate_archive_upload_evidence(
+        upload_document,
+        write_template=write_step.argument_template,
+        intent_hash=handoff.intent_hash,
+        object_version=handoff.object_version,
+    )
+    if upload["directory"] != expected_directory or upload["file_path"] != expected_file_path:
+        raise TaskError(
+            "evidence_missing",
+            "archive upload evidence does not match the locked write intent",
+            context={"reason": "archive_file_path_mismatch"},
+        )
+    readback_fact = readback_result.get("readback_file")
+    validated = validate_archive_readback_fact(
+        readback_fact,
+        write_template=write_step.argument_template,
+        upload_document=upload,
+        intent_hash=handoff.intent_hash,
+        object_version=handoff.object_version,
+        readback_call_id=handoff.readback_call_id,
+    )
+    return str(validated["file_id"])
 
 
 def _task_execution_boundary(session: Session, task: Task) -> str | None:
@@ -2240,12 +2706,13 @@ def record_archive_readback_fact(
     path: str,
     now: datetime | None = None,
 ) -> Task:
-    """Record the upstream-verified file identity on the succeeded read task.
+    """Record strong synthetic-verifier evidence on a succeeded read-back task.
 
-    Real B2 connector bridge: validates the governed read task, its verified
-    verification record, and the billed ledger call, then parses the actual
-    remote response and persists only the derived identity (never raw
-    response content).  Tests may only simulate the remote response.
+    The verifier envelope is treated as an explicit versioned contract, never
+    as a fabricated ``files_list`` field.  This function independently reloads
+    the locked write intent and pre-write upload evidence, compares full path,
+    object version, and content digest, and persists only the allowlisted
+    proof (never raw upstream output or credentials).
     """
     if task.state != "succeeded" or task.attempt < 1:
         raise TaskError(
@@ -2306,19 +2773,39 @@ def record_archive_readback_fact(
             "read-back task lacks verified passed B2 verification evidence",
             context={"reason": "verification_missing"},
         )
-    identity = _extract_archive_readback_identity(outcome, path=path)
+    proof = _extract_archive_readback_proof(outcome)
+    if proof.get("file_path") != path:
+        raise TaskError(
+            "evidence_missing",
+            "read-back path does not match the verified proof full path",
+            context={"reason": "archive_file_path_mismatch"},
+        )
+    handoff = session.scalar(
+        select(OnlineHandoff)
+        .where(
+            OnlineHandoff.company_id == task.company_id,
+            OnlineHandoff.readback_task_id == task.task_id,
+            OnlineHandoff.readback_call_id == call_id,
+        )
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    if handoff is None:
+        raise TaskError(
+            "evidence_missing",
+            "read-back task is not bound to an online handoff",
+            context={"reason": "readback_handoff_missing"},
+        )
+    persisted_fact = {"call_id": call_id, **dict(proof)}
     existing_fact = result_doc.get("readback_file")
     if existing_fact is not None:
-        if (
-            not isinstance(existing_fact, Mapping)
-            or existing_fact.get("call_id") != call_id
-            or existing_fact.get("file_id") != identity
-        ):
+        if not isinstance(existing_fact, Mapping) or dict(existing_fact) != persisted_fact:
             raise TaskError(
                 "task_idempotency_conflict",
-                "conflicting read-back file identity fact already recorded",
+                "conflicting read-back archive proof already recorded",
                 context={"reason": "readback_fact_conflict"},
             )
+        validate_archive_handoff_proof(session, handoff=handoff)
         return task
     updated = dict(result_doc)
     updated["boundary"] = _B2_BOUNDARY
@@ -2326,9 +2813,12 @@ def record_archive_readback_fact(
     updated["is_test_double"] = False
     updated["evidence_provenance"] = "real_upstream"
     updated["outcome_category"] = "VERIFIED"
-    updated["readback_file"] = {"call_id": call_id, "file_id": identity}
+    updated["readback_file"] = persisted_fact
     task.result = updated
     session.flush()
+    # Re-load and compare against the pre-write upload evidence and locked
+    # plan step, so a read-back proof can never be self-authoritative.
+    validate_archive_handoff_proof(session, handoff=handoff)
     return task
 
 
@@ -2344,7 +2834,8 @@ def record_verified_write_execution_facts(
     Real connector bridge over DB facts only: the write task must carry its
     verified passed B2 verification record, the billed ledger call, the
     bound write evidence ref, and a COMPLETED handoff whose verified
-    read-back task recorded the actual upstream file identity.
+    read-back task recorded the explicit synthetic verifier proof bound to
+    the locked write intent and pre-write upload evidence.
     """
     if task.state != "succeeded" or task.attempt < 1:
         raise TaskError(
@@ -2425,27 +2916,7 @@ def record_verified_write_execution_facts(
             "write connector facts require a completed handoff with attached read-back",
             context={"reason": "readback_not_verified"},
         )
-    readback_task = session.scalar(
-        select(Task)
-        .where(Task.task_id == handoff.readback_task_id)
-        .execution_options(populate_existing=True)
-    )
-    readback_fact = (
-        readback_task.result.get("readback_file")
-        if readback_task is not None and isinstance(readback_task.result, Mapping)
-        else None
-    )
-    if (
-        not isinstance(readback_fact, Mapping)
-        or readback_fact.get("call_id") != handoff.readback_call_id
-        or not isinstance(readback_fact.get("file_id"), str)
-        or not readback_fact.get("file_id")
-    ):
-        raise TaskError(
-            "evidence_missing",
-            "verified read-back file identity fact is missing",
-            context={"reason": "readback_not_verified"},
-        )
+    validate_archive_handoff_proof(session, handoff=handoff)
     if (
         result_doc.get("is_test_double") is False
         and result_doc.get("evidence_provenance") == "real_upstream"
@@ -2735,6 +3206,14 @@ def create_handoff(
     _verify_live_step_catalog(session, plan=plan, step=write_step)
     if readback_step is not None:
         _verify_live_step_catalog(session, plan=plan, step=readback_step)
+    # Archive file_id output must be backed by the explicit versioned synthetic
+    # verifier contract published on the write capability.  Fail before any
+    # handoff/preview/write side effect when the catalog lacks that capability.
+    _verify_archive_output_capability(
+        session,
+        write_step=write_step,
+        readback_step=readback_step,
+    )
 
     step_row_ids = {write_step.id, preview_step.id}
     if readback_step is not None:

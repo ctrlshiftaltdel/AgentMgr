@@ -1,13 +1,13 @@
 """P4-4 output-policy tests: Nextcloud file_id issuance and consumption.
 
 Unit tests cover the trusted source registry, transfer edges, evidence-ref
-matching, producer-field derivation, and declaration builders.  The database
-integration test drives the section 5.3 archive chain end to end and proves
-that file_id is issued only from the independently read-back remote
-identity (the test simulates the remote response; the digest binds the
-write call only and never becomes file_id), that the finance test double
-can never anchor an output edge, and that consumption resolves strictly
-from immutable StepOutput snapshots.
+matching, producer-field derivation, and declaration builders.  Database
+integration tests drive the section 5.3 archive chain with the explicit
+versioned synthetic verifier, proving that the issued file_id is bound to
+the locked write intent, pre-write upload evidence, canonical full path,
+object version, and actual content digest.  The finance test double can
+never anchor an output edge, and consumption resolves strictly from
+immutable StepOutput snapshots.
 """
 
 from __future__ import annotations
@@ -16,10 +16,11 @@ import re
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.plans.models import Plan, PlanStep
+from app.plans.handoffs import create_handoff, validate_archive_handoff_proof
+from app.plans.models import Plan, PlanStep, StepOutput
 from app.plans.output_policy import (
     FAKE_FINANCE_ADAPTER_ID,
     FAKE_FINANCE_ADAPTER_VERSION,
@@ -33,15 +34,22 @@ from app.plans.output_policy import (
     nextcloud_archive_service_declaration,
     nextcloud_archive_write_capability_declaration,
 )
-from app.plans.handoffs import RemoteReadbackOutcome
+from app.plans.models import OnlineHandoff
 from app.plans.outputs import (
     issue_step_output,
     resolve_plan_inputs,
     validate_output_edges,
 )
 from app.tasks.errors import TaskError
+from app.tasks.connectors.nextcloud_handoff import (
+    ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1,
+    ARCHIVE_VERIFICATION_CONTRACT_V1,
+)
+from app.tasks.models import Task
 from app.tests.plans.p4_4_invoice_support import (
+    SyntheticArchiveVerifier,
     answer_invoice_clarification,
+    get_invoice_request,
     open_ambiguity_question,
     run_archive_online_handoff,
     setup_invoice_world,
@@ -213,9 +221,16 @@ class TestDeclarationBuilders:
         policy = get_output_source_policy(NEXTCLOUD_ARCHIVE_WRITE_IDENTITY)
         assert policy is not None
         assert decl["internal_operation"] == "archive.files_create"
+        assert set(decl["input_schema"]["required"]) == {"path", "invoice_file"}
         assert decl["output_schema"]["properties"]["file_id"] == (
             policy.fields["file_id"].schema
         )
+        assert set(decl["output_schema"]["properties"]) == {"file_id"}
+        assert decl["hooks"]["verification"] == {
+            "strategy": "synthetic_independent_verifier",
+            "contract": ARCHIVE_VERIFICATION_CONTRACT_V1,
+            "source": ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1,
+        }
 
     def test_write_capability_has_no_read_operations(self) -> None:
         decl = nextcloud_archive_write_capability_declaration()
@@ -229,51 +244,35 @@ class TestDeclarationBuilders:
 # ---------------------------------------------------------------------------
 
 
-_REMOTE_ARCHIVE_FILE_ID = "nc-7f3a9c2e41b8d6f0"
-
-
-def _remote_readback_outcome(path: str) -> RemoteReadbackOutcome:
-    """Simulated remote response: the upstream assigns its own identity.
-
-    The harness only stands in for the transport layer; the identity value is
-    chosen by the simulated remote, not derived from any local digest.
-    """
-    return RemoteReadbackOutcome(
-        is_error=False,
-        structured_content={
-            "entries": [
-                {
-                    "name": str(path).rstrip("/").rsplit("/", 1)[-1],
-                    "fileid": _REMOTE_ARCHIVE_FILE_ID,
-                }
-            ]
-        },
-    )
-
-
-def test_archive_chain_issues_file_id_and_finance_consumes_snapshot(
+def _prepare_archive_plan(
     session: Session,
-) -> None:
-    world = setup_invoice_world(session)
+    *,
+    write_strong_verifier: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    world = setup_invoice_world(
+        session, write_strong_verifier=write_strong_verifier
+    )
     ctx = submit_invoice_request(session, world)
-
     open_ambiguity_question(session, world, ctx)
-    envelope = answer_invoice_clarification(
+    answer_invoice_clarification(
         session, world, ctx, chosen_file=ctx["files"][0]
     )
     session.commit()
-    assert envelope["scope"] == "plan"
-    # The plan row is minted by the audited answer activation, so its
-    # identity only appears on the provide_input envelope.
-    assert envelope["plan_id"]
-    assert envelope["revision_state"] == "active"
-    view = envelope
+    view = get_invoice_request(session, world, ctx)
+    assert view["status"] == "in_progress"
+    return world, ctx, view
 
+
+def _plan_and_steps(
+    session: Session,
+    world: dict[str, Any],
+    view: dict[str, Any],
+) -> tuple[Plan, dict[str, PlanStep]]:
     plan = session.scalar(
         select(Plan).where(
             Plan.company_id == world["org"].company.id,
-            Plan.plan_id == envelope["plan_id"],
-            Plan.revision == envelope["revision"],
+            Plan.plan_id == view["plan_id"],
+            Plan.revision == view["revision"],
         )
     )
     assert plan is not None
@@ -283,44 +282,100 @@ def test_archive_chain_issues_file_id_and_finance_consumes_snapshot(
             select(PlanStep).where(PlanStep.plan_row_id == plan.id)
         )
     }
-    draft_step = steps["step_draft"]
+    return plan, steps
 
-    # Fail closed: without the succeeded archive task and its issued
-    # snapshot, the finance step cannot resolve its cross-step input.
-    with pytest.raises(TaskError):
-        resolve_plan_inputs(session, plan=plan, step=draft_step)
 
+def _run_completed_archive(
+    session: Session,
+    *,
+    verifier: SyntheticArchiveVerifier | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    world, ctx, view = _prepare_archive_plan(session)
     archive = run_archive_online_handoff(
         session,
         world,
         view,
         {
-            # Preview and write share the unified template that includes the
-            # clarified archive target; the readback stays directory-scoped.
+            # Preview and write share the clarified archive target; the
+            # read-back capability stays directory-scoped.
             "archive_args": {
                 "path": ctx["directory"],
                 "invoice_file": ctx["files"][0],
             },
             "read_args": {"path": ctx["directory"]},
         },
-        remote_readback=_remote_readback_outcome(ctx["directory"]),
+        archive_verifier=verifier,
+    )
+    session.commit()
+    return world, ctx, view, archive
+
+
+def test_archive_chain_issues_file_id_and_finance_consumes_snapshot(
+    session: Session,
+) -> None:
+    world, ctx, view = _prepare_archive_plan(session)
+    plan, steps = _plan_and_steps(session, world, view)
+    draft_step = steps["step_draft"]
+    assert steps["step_write"].argument_template["invoice_file"] == ctx["files"][0]
+    assert steps["step_preview"].argument_template["invoice_file"] == ctx["files"][0]
+
+    # Fail closed: without the succeeded archive task and its issued
+    # snapshot, the finance step cannot resolve its cross-step input.
+    with pytest.raises(TaskError):
+        resolve_plan_inputs(session, plan=plan, step=draft_step)
+
+    verifier = SyntheticArchiveVerifier()
+    archive = run_archive_online_handoff(
+        session,
+        world,
+        view,
+        {
+            "archive_args": {
+                "path": ctx["directory"],
+                "invoice_file": ctx["files"][0],
+            },
+            "read_args": {"path": ctx["directory"]},
+        },
+        archive_verifier=verifier,
     )
     session.commit()
     assert archive["handoff"].status == "COMPLETED"
+    assert archive["handoff"].object_version == "v1"
     write_task = archive["write_task"]
     session.refresh(write_task)
     assert write_task.state == "succeeded"
     session.refresh(steps["step_write"])
     assert list(steps["step_write"].allowed_output_fields) == ["file_id"]
 
-    # The issued snapshot carries the remote identity: read back via the
-    # governed read task, recorded by the connector bridge from the actual
-    # remote response, and issued through the real B2 verification path.
-    # The write digest binds the write call only and never surfaces as
-    # file_id.
+    expected_file_path = f"{ctx['directory']}/{ctx['files'][0]}"
+    committed = verifier.committed_object
+    expected_file_id = committed.file_id
+    expected_digest = committed.content_sha256
+    assert committed.file_path == expected_file_path
+    assert committed.object_version == "v1"
+    assert expected_digest.startswith("sha256:")
+    assert len(expected_digest) == len("sha256:") + 64
+    assert verifier.bind_calls[-1]["file_path"] == expected_file_path
+    assert verifier.verify_calls[-1]["locked_upload_evidence"].file_path == expected_file_path
+    assert verifier.verify_calls[-1]["write_call_id"] == archive["write_call_id"]
+
+    locked_upload = write_task.result["archive_write_intent"]
+    assert locked_upload == {
+        "verification_contract": ARCHIVE_VERIFICATION_CONTRACT_V1,
+        "evidence_source": ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1,
+        "intent_hash": archive["handoff"].intent_hash,
+        "directory": ctx["directory"],
+        "file_path": expected_file_path,
+        "object_version": "v1",
+        "content_sha256": expected_digest,
+    }
+
+    # The issued snapshot carries the stable file identity from the explicit
+    # synthetic verifier, bound to the pre-write upload evidence and actual
+    # read-back object facts.  The write digest never surfaces as file_id.
     snapshot = archive["step_output"]
     assert snapshot is not None
-    assert snapshot.values_json == {"file_id": _REMOTE_ARCHIVE_FILE_ID}
+    assert snapshot.values_json == {"file_id": expected_file_id}
     assert snapshot.task_id == write_task.task_id
     assert snapshot.verifier_id == "ver_nextcloud_b2"
 
@@ -334,13 +389,13 @@ def test_archive_chain_issues_file_id_and_finance_consumes_snapshot(
     )
     assert result_match is not None, "write result_ref must bind a 32-hex digest"
     digest = result_match.group(1)
-    assert _REMOTE_ARCHIVE_FILE_ID != "ncfile_" + digest
+    assert expected_file_id != "ncfile_" + digest
     assert any(
         ref == "evidence:nextcloud:write:" + digest + "-" + str(write_task.attempt)
         for ref in write_result["evidence_refs"]
     )
     assert all(
-        _REMOTE_ARCHIVE_FILE_ID != ref
+        expected_file_id != ref
         for ref in write_result["evidence_refs"]
         if isinstance(ref, str)
     )
@@ -349,8 +404,17 @@ def test_archive_chain_issues_file_id_and_finance_consumes_snapshot(
     assert readback_result["is_test_double"] is False
     assert readback_result["readback_file"] == {
         "call_id": archive["readback_call_id"],
-        "file_id": _REMOTE_ARCHIVE_FILE_ID,
+        "contract": ARCHIVE_VERIFICATION_CONTRACT_V1,
+        "source": ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1,
+        "file_id": expected_file_id,
+        "file_path": expected_file_path,
+        "object_version": "v1",
+        "content_sha256": expected_digest,
     }
+    assert (
+        validate_archive_handoff_proof(session, handoff=archive["handoff"])
+        == expected_file_id
+    )
 
     # Idempotent re-issue returns the same immutable snapshot row.
     again = issue_step_output(
@@ -365,7 +429,7 @@ def test_archive_chain_issues_file_id_and_finance_consumes_snapshot(
     # The finance draft consumes the archived file_id strictly from the
     # verified StepOutput snapshot.
     resolved, refs = resolve_plan_inputs(session, plan=plan, step=draft_step)
-    assert resolved["invoice_file_id"] == _REMOTE_ARCHIVE_FILE_ID
+    assert resolved["invoice_file_id"] == expected_file_id
     assert any(
         ref["input_field"] == "invoice_file_id"
         and ref["source_step"] == "step_write"
@@ -407,3 +471,153 @@ def test_archive_chain_issues_file_id_and_finance_consumes_snapshot(
         assert draft_read_step.allowed_output_fields in ((), None) or tuple(
             draft_read_step.allowed_output_fields
         ) == ()
+
+
+def test_create_handoff_rejects_missing_strong_verifier_before_preview_or_write(
+    session: Session,
+) -> None:
+    world, _ctx, view = _prepare_archive_plan(
+        session, write_strong_verifier=False
+    )
+    before_handoffs = int(session.scalar(select(func.count(OnlineHandoff.id))))
+    before_tasks = int(session.scalar(select(func.count(Task.id))))
+
+    with pytest.raises(TaskError) as exc_info:
+        create_handoff(
+            session,
+            actor=world["requester_p"],
+            plan_id=view["plan_id"],
+            revision=view["revision"],
+            step_id="step_write",
+            preview_step_id="step_preview",
+            object_version="v1",
+            readback_step_id="step_readback",
+            now=world["now"],
+        )
+
+    assert exc_info.value.reason_code == "tool_contract_mismatch"
+    assert exc_info.value.context["reason"] == "archive_verification_unsupported"
+    assert int(session.scalar(select(func.count(OnlineHandoff.id)))) == before_handoffs
+    assert int(session.scalar(select(func.count(Task.id)))) == before_tasks
+
+
+def test_same_name_stale_version_never_issues_archive_output(session: Session) -> None:
+    world, ctx, view = _prepare_archive_plan(session)
+    expected_file_path = f"{ctx['directory']}/{ctx['files'][0]}"
+    verifier = SyntheticArchiveVerifier(serve_stale=True)
+    stale = verifier.store.seed_stale_same_name(file_path=expected_file_path)
+
+    with pytest.raises(TaskError) as exc_info:
+        run_archive_online_handoff(
+            session,
+            world,
+            view,
+            {"archive_args": {"path": ctx["directory"]}},
+            archive_verifier=verifier,
+        )
+
+    assert exc_info.value.reason_code == "evidence_missing"
+    assert verifier.verify_calls
+    assert verifier.verify_calls[0]["receipt_id"] == stale.receipt_id
+    session.expire_all()
+    handoff = session.scalar(
+        select(OnlineHandoff)
+        .where(OnlineHandoff.company_id == world["org"].company.id)
+        .order_by(OnlineHandoff.id.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    assert handoff is not None
+    assert handoff.status == "BOUND"
+    assert handoff.readback_task_id is not None
+    failed_readback = session.scalar(
+        select(Task)
+        .where(Task.task_id == handoff.readback_task_id)
+        .execution_options(populate_existing=True)
+    )
+    assert failed_readback is not None
+    assert failed_readback.state == "failed"
+    assert "readback_file" not in (failed_readback.result or {})
+    assert session.scalar(select(StepOutput).limit(1)) is None
+    assert verifier.committed_object.object_version == "v1"
+
+
+@pytest.mark.parametrize(
+    ("tamper", "expected_reason"),
+    [
+        ("readback_contract", "readback_proof_invalid"),
+        ("readback_source", "readback_proof_invalid"),
+        ("readback_noncanonical_path", "archive_file_path_invalid"),
+        ("readback_different_directory", "archive_file_path_mismatch"),
+        ("readback_wrong_version", "archive_object_version_mismatch"),
+        ("readback_wrong_digest", "archive_content_digest_mismatch"),
+        ("readback_extra_fileid", "readback_proof_invalid"),
+        ("readback_self_proof", "readback_proof_invalid"),
+        ("readback_wrong_call_id", "readback_proof_invalid"),
+        ("upload_path_tampered", "archive_file_path_mismatch"),
+        ("upload_digest_tampered", "archive_content_digest_mismatch"),
+        ("upload_version_tampered", "archive_object_version_mismatch"),
+    ],
+)
+def test_archive_proof_rejects_readback_or_upload_evidence_not_bound_to_lock(
+    session: Session,
+    tamper: str,
+    expected_reason: str,
+) -> None:
+    world, ctx, _view, archive = _run_completed_archive(session)
+    handoff = archive["handoff"]
+    write_task = archive["write_task"]
+    readback_task = archive["readback_task"]
+    readback_file = dict(readback_task.result["readback_file"])
+    upload = dict(write_task.result["archive_write_intent"])
+    expected_file_path = f"{ctx['directory']}/{ctx['files'][0]}"
+
+    if tamper == "readback_contract":
+        readback_file["contract"] = "agentmgr.nextcloud.archive-verification.v0"
+    elif tamper == "readback_source":
+        readback_file["source"] = "untrusted-files-list"
+    elif tamper == "readback_noncanonical_path":
+        readback_file["file_path"] = f"{ctx['directory']}/./{ctx['files'][0]}"
+    elif tamper == "readback_different_directory":
+        other_directory = ctx["directory"].rsplit("/", 1)[0] + "/other"
+        readback_file["file_path"] = f"{other_directory}/{ctx['files'][0]}"
+    elif tamper == "readback_wrong_version":
+        readback_file["object_version"] = "v2"
+    elif tamper == "readback_wrong_digest":
+        readback_file["content_sha256"] = "sha256:" + "b" * 64
+    elif tamper == "readback_extra_fileid":
+        readback_file["fileid"] = readback_file["file_id"]
+    elif tamper == "readback_self_proof":
+        readback_file = {
+            "call_id": readback_file["call_id"],
+            "file_id": readback_file["file_id"],
+        }
+    elif tamper == "readback_wrong_call_id":
+        readback_file["call_id"] = "call_other_000000000000"
+    elif tamper == "upload_path_tampered":
+        upload["file_path"] = f"{ctx['directory']}/other.pdf"
+    elif tamper == "upload_digest_tampered":
+        upload["content_sha256"] = "sha256:" + "c" * 64
+    elif tamper == "upload_version_tampered":
+        upload["object_version"] = "v2"
+    else:
+        raise AssertionError(f"unknown tamper mode: {tamper}")
+
+    if tamper.startswith("readback_"):
+        readback_result = dict(readback_task.result)
+        readback_result["readback_file"] = readback_file
+        readback_task.result = readback_result
+    else:
+        write_result = dict(write_task.result)
+        write_result["archive_write_intent"] = upload
+        write_task.result = write_result
+    session.flush()
+
+    with pytest.raises(TaskError) as exc_info:
+        validate_archive_handoff_proof(session, handoff=handoff)
+
+    assert exc_info.value.reason_code == "evidence_missing"
+    assert exc_info.value.context["reason"] == expected_reason
+    assert handoff.object_version == "v1"
+    assert handoff.company_id == world["org"].company.id
+    assert expected_file_path == f"{ctx['directory']}/{ctx['files'][0]}"

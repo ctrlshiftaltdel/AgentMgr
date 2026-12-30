@@ -24,7 +24,11 @@ piece is missing, the tests fail against the real implementation.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import posixpath
 import uuid
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -80,7 +84,6 @@ from app.plans.models import (
 )
 from app.plans.handoffs import (
     create_handoff,
-    RemoteReadbackOutcome,
 )
 from app.plans.output_policy import (
     NEXTCLOUD_ARCHIVE_ADAPTER_ID,
@@ -95,6 +98,10 @@ from app.tasks.connectors.nextcloud import (
     build_write_call_plan,
 )
 from app.tasks.connectors.nextcloud_handoff import (
+    ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1,
+    ARCHIVE_VERIFICATION_CONTRACT_V1,
+    ArchiveReadbackEvidence,
+    ArchiveUploadEvidence,
     execute_handoff_preview,
     execute_handoff_readback,
     execute_handoff_write,
@@ -135,6 +142,8 @@ __all__ = [
     "NC_CAP_READBACK",
     "NC_CAP_WRITE",
     "FakeFinanceScenario",
+    "SyntheticArchiveStore",
+    "SyntheticArchiveVerifier",
     "answer_invoice_clarification",
     "answer_via_svc",
     "cancel_invoice_request",
@@ -621,6 +630,7 @@ def setup_invoice_world(
     session: Session,
     *,
     finance_published: bool = True,
+    write_strong_verifier: bool = True,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Create org, policies, catalog, bindings, hub actors, finance double."""
@@ -703,6 +713,10 @@ def setup_invoice_world(
     for cap_name, (internal_op, risk, permissions) in nc_specs.items():
         if cap_name == NC_CAP_WRITE:
             overrides = nextcloud_archive_write_capability_declaration()
+            if not write_strong_verifier:
+                hooks = dict(overrides["hooks"])
+                hooks["verification"] = {"strategy": "response_schema"}
+                overrides["hooks"] = hooks
         else:
             overrides = {
                 "internal_operation": internal_op,
@@ -825,28 +839,271 @@ def _load_task(session: Session, task_id: str) -> Task:
     return task
 
 
-def _remote_readback_outcome(outcome: Any, readback_path: str) -> ToolCallOutcome:
-    if outcome is None:
-        file_id = "ncid-" + uuid.uuid4().hex[:20]
+def _synthetic_invoice_bytes(file_path: str) -> bytes:
+    """Deterministic synthetic upload body for the test-only archive store."""
+    return (
+        "%PDF-1.4\n"
+        "% AgentMgr P4-4 synthetic invoice fixture\n"
+        f"{file_path}\n"
+    ).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class SyntheticArchiveObject:
+    """One immutable object version in the synthetic archive store."""
+
+    receipt_id: str
+    file_id: str
+    file_path: str
+    object_version: str
+    content: bytes
+
+    @property
+    def content_sha256(self) -> str:
+        return "sha256:" + hashlib.sha256(self.content).hexdigest()
+
+
+@dataclass
+class SyntheticArchiveStore:
+    """Test-only object store with distinct versions and opaque receipts.
+
+    The store deliberately can retain a stale same-name object next to a new
+    version.  Read-back responses expose only an opaque receipt over the real
+    MCP ``content`` block shape; the independent verifier resolves that receipt
+    against this store instead of interpreting any ``files_list`` identity.
+    """
+
+    objects: dict[str, SyntheticArchiveObject] = field(default_factory=dict)
+    directory_receipts: dict[str, list[str]] = field(default_factory=dict)
+
+    def add_object(
+        self,
+        *,
+        file_path: str,
+        object_version: str,
+        content: bytes,
+    ) -> SyntheticArchiveObject:
+        receipt_id = "rcpt_" + uuid.uuid4().hex
+        obj = SyntheticArchiveObject(
+            receipt_id=receipt_id,
+            file_id="ncid-" + uuid.uuid4().hex[:20],
+            file_path=file_path,
+            object_version=object_version,
+            content=content,
+        )
+        directory = posixpath.dirname(file_path)
+        self.objects[receipt_id] = obj
+        self.directory_receipts.setdefault(directory, []).append(receipt_id)
+        return obj
+
+    def seed_stale_same_name(
+        self,
+        *,
+        file_path: str,
+        object_version: str = "v0-stale",
+        content: bytes | None = None,
+    ) -> SyntheticArchiveObject:
+        """Seed an older same-name object that must never be mistaken for v1."""
+        return self.add_object(
+            file_path=file_path,
+            object_version=object_version,
+            content=(
+                content
+                if content is not None
+                else _synthetic_invoice_bytes(file_path) + b"STALE"
+            ),
+        )
+
+    def resolve(self, receipt_id: str) -> SyntheticArchiveObject:
+        obj = self.objects.get(receipt_id)
+        if obj is None:
+            raise ValueError("synthetic archive receipt does not resolve")
+        return obj
+
+    def readback_receipt(self, directory: str, *, serve_stale: bool = False) -> str:
+        receipts = self.directory_receipts.get(directory, [])
+        if not receipts:
+            raise ValueError("synthetic archive directory has no object")
+        return receipts[0] if serve_stale and len(receipts) > 1 else receipts[-1]
+
+
+def _synthetic_write_target(write_arguments: dict[str, Any]) -> tuple[str, str]:
+    directory = write_arguments.get("path")
+    invoice_file = write_arguments.get("invoice_file")
+    if (
+        not isinstance(directory, str)
+        or not directory.startswith("/")
+        or posixpath.normpath(directory) != directory
+        or not isinstance(invoice_file, str)
+        or not invoice_file
+        or "/" in invoice_file
+        or invoice_file in {".", ".."}
+    ):
+        raise ValueError("synthetic write arguments do not contain a safe target")
+    file_path = f"/{invoice_file}" if directory == "/" else f"{directory}/{invoice_file}"
+    if posixpath.normpath(file_path) != file_path:
+        raise ValueError("synthetic write target is not canonical")
+    return directory, file_path
+
+
+@dataclass
+class SyntheticArchiveVerifier:
+    """Explicit test-only ``ArchiveReadbackVerifier`` for P4-4 fixtures.
+
+    This is a synthetic store verifier, not a claim about the production
+    Nextcloud MCP v1.4.0 capability.  It implements the exact versioned
+    contract declared by the P4-4 test capability and transports only an
+    opaque receipt inside an MCP text content block.  The production bridge
+    compares the normalized object facts with the pre-write upload evidence
+    and the server-locked write intent before any fact is persisted.
+    """
+
+    contract: str = ARCHIVE_VERIFICATION_CONTRACT_V1
+    source: str = ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1
+    serve_stale: bool = False
+    upload_digest_override: str | None = None
+    store: SyntheticArchiveStore = field(default_factory=SyntheticArchiveStore)
+    bind_calls: list[dict[str, Any]] = field(default_factory=list)
+    verify_calls: list[dict[str, Any]] = field(default_factory=list)
+    _expected_object_version: str | None = None
+    _last_write_target: str | None = None
+
+    @property
+    def committed_object(self) -> SyntheticArchiveObject:
+        if self._last_write_target is None:
+            raise ValueError("synthetic archive has no committed upload")
+        receipts = self.store.directory_receipts[posixpath.dirname(self._last_write_target)]
+        return self.store.resolve(receipts[-1])
+
+    @property
+    def file_id(self) -> str:
+        return self.committed_object.file_id
+
+    def bind_write(
+        self,
+        *,
+        intent_hash: str,
+        directory: str,
+        expected_object_version: str,
+        write_arguments: dict[str, Any],
+        file_path: str | None = None,
+    ) -> ArchiveUploadEvidence:
+        derived_directory, derived_file_path = _synthetic_write_target(write_arguments)
+        if derived_directory != directory:
+            raise ValueError("synthetic write directory mismatch")
+        if file_path is not None and file_path != derived_file_path:
+            raise ValueError("synthetic write file path mismatch")
+        content = _synthetic_invoice_bytes(derived_file_path)
+        digest = self.upload_digest_override or (
+            "sha256:" + hashlib.sha256(content).hexdigest()
+        )
+        self._expected_object_version = expected_object_version
+        self._last_write_target = derived_file_path
+        self.bind_calls.append(
+            {
+                "intent_hash": intent_hash,
+                "directory": directory,
+                "file_path": derived_file_path,
+                "expected_object_version": expected_object_version,
+                "write_arguments": dict(write_arguments),
+            }
+        )
+        return ArchiveUploadEvidence(
+            intent_hash=intent_hash,
+            directory=directory,
+            file_path=derived_file_path,
+            object_version=expected_object_version,
+            content_sha256=digest,
+            source=self.source,
+        )
+
+    def commit_write(
+        self,
+        write_arguments: dict[str, Any],
+        *,
+        require_bound: bool = True,
+    ) -> SyntheticArchiveObject:
+        """Simulate the upstream side effect after pre-write evidence binding."""
+        _directory, file_path = _synthetic_write_target(write_arguments)
+        if require_bound and self._last_write_target != file_path:
+            raise ValueError("synthetic write target was not bound before dispatch")
+        if require_bound and self._expected_object_version is None:
+            raise ValueError("synthetic object version was not bound before dispatch")
+        object_version = self._expected_object_version or "v1"
+        obj = self.store.add_object(
+            file_path=file_path,
+            object_version=object_version,
+            content=_synthetic_invoice_bytes(file_path),
+        )
+        self._last_write_target = file_path
+        return obj
+
+    def readback_outcome(self, readback_arguments: dict[str, Any]) -> ToolCallOutcome:
+        directory = readback_arguments.get("path")
+        if not isinstance(directory, str):
+            raise ValueError("synthetic read-back requires a directory path")
+        receipt = self.store.readback_receipt(
+            directory, serve_stale=self.serve_stale
+        )
+        payload = json.dumps(
+            {"synthetic_archive_receipt": receipt},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        # Real MCP ``tools/call`` transport shape: content is an array of
+        # content blocks.  No fabricated ``files_list`` fields are present.
         return ToolCallOutcome(
             is_error=False,
-            structured_content={
-                "entries": [
-                    {
-                        "name": readback_path.rstrip("/").rsplit("/", 1)[-1],
-                        "fileid": file_id,
-                    }
-                ]
-            },
+            content=(({"type": "text", "text": payload}),),
+            structured_content=None,
         )
-    if isinstance(outcome, ToolCallOutcome):
-        return outcome
-    assert isinstance(outcome, RemoteReadbackOutcome)
-    structured = outcome.structured_content
-    return ToolCallOutcome(
-        is_error=outcome.is_error,
-        structured_content=dict(structured) if structured is not None else None,
-    )
+
+    def verify(
+        self,
+        outcome: ToolCallOutcome,
+        *,
+        locked_upload_evidence: ArchiveUploadEvidence,
+        write_arguments: dict[str, Any],
+        write_call_id: str,
+    ) -> ArchiveReadbackEvidence:
+        if outcome.is_error:
+            raise ValueError("synthetic read-back reported an upstream error")
+        if len(outcome.content) != 1:
+            raise ValueError("synthetic read-back must carry one MCP content block")
+        block = outcome.content[0]
+        if not isinstance(block, dict) or set(block.keys()) != {"type", "text"}:
+            raise ValueError("synthetic read-back has an invalid MCP content block")
+        if block.get("type") != "text" or not isinstance(block.get("text"), str):
+            raise ValueError("synthetic read-back content block is not text")
+        try:
+            payload = json.loads(block["text"])
+        except json.JSONDecodeError as exc:
+            raise ValueError("synthetic read-back receipt is not JSON") from exc
+        if not isinstance(payload, dict) or set(payload.keys()) != {
+            "synthetic_archive_receipt"
+        }:
+            raise ValueError("synthetic read-back receipt envelope is invalid")
+        receipt = payload.get("synthetic_archive_receipt")
+        if not isinstance(receipt, str):
+            raise ValueError("synthetic read-back receipt is missing")
+        obj = self.store.resolve(receipt)
+        _directory, expected_file_path = _synthetic_write_target(write_arguments)
+        if obj.file_path != expected_file_path:
+            raise ValueError("synthetic read-back resolved a different file path")
+        self.verify_calls.append(
+            {
+                "receipt_id": receipt,
+                "locked_upload_evidence": locked_upload_evidence,
+                "write_arguments": dict(write_arguments),
+                "write_call_id": write_call_id,
+            }
+        )
+        return ArchiveReadbackEvidence(
+            file_id=obj.file_id,
+            file_path=obj.file_path,
+            object_version=obj.object_version,
+            content_sha256=obj.content_sha256,
+        )
 
 
 def run_archive_online_handoff(
@@ -857,7 +1114,7 @@ def run_archive_online_handoff(
     *,
     now: datetime | None = None,
     confirm_web: bool = True,
-    remote_readback: Any = None,
+    archive_verifier: SyntheticArchiveVerifier | None = None,
 ) -> dict[str, Any]:
     """Drive the archive triplet through the production handoff entrypoints.
 
@@ -891,8 +1148,14 @@ def run_archive_online_handoff(
     assert preview_template == write_business, (
         "trusted expansion must mirror write business args into preview"
     )
+    directory, expected_file_path = _synthetic_write_target(write_business)
+    assert readback_template.get("path") == directory
     if ops.get("archive_args"):
         assert ops["archive_args"].get("path") == write_business.get("path")
+        if "invoice_file" in ops["archive_args"]:
+            assert ops["archive_args"]["invoice_file"] == write_business["invoice_file"]
+    verifier = archive_verifier or SyntheticArchiveVerifier()
+    assert verifier.contract == ARCHIVE_VERIFICATION_CONTRACT_V1
     write_args = {
         **write_business,
         "confirm": True,
@@ -970,6 +1233,7 @@ def run_archive_online_handoff(
             "readback_call_id": None,
             "write_plan": write_plan,
             "step_output": None,
+            "archive_verifier": verifier,
         }
 
     with scoped_connector_registry(world.get("finance_registry")):
@@ -994,6 +1258,7 @@ def run_archive_online_handoff(
         session.commit()
 
     async def _write_forward() -> ToolCallOutcome:
+        verifier.commit_write(write_args, require_bound=expects_output)
         return ToolCallOutcome(is_error=False, structured_content={"ok": True})
 
     async def _run_write() -> Any:
@@ -1006,6 +1271,7 @@ def run_archive_online_handoff(
             config=config,
             forward=_write_forward,
             upstream_version="1.4.0",
+            archive_verification=verifier,
             session_factory=factory,
             now=timestamp,
         )
@@ -1020,13 +1286,14 @@ def run_archive_online_handoff(
 
     handoff = _load_handoff(session, handoff_id)
     assert handoff.write_call_id == write_call
+    if expects_output:
+        assert verifier.bind_calls[-1]["file_path"] == expected_file_path
+    assert verifier.file_id
 
-    readback_path = str(readback_template["path"])
     rb_call = f"call_p44rb_{uuid.uuid4().hex[:12]}"
-    readback_outcome = _remote_readback_outcome(remote_readback, readback_path)
 
     async def _readback_forward() -> ToolCallOutcome:
-        return readback_outcome
+        return verifier.readback_outcome(readback_template)
 
     async def _run_readback() -> Any:
         return await execute_handoff_readback(
@@ -1039,6 +1306,7 @@ def run_archive_online_handoff(
             config=config,
             forward=_readback_forward,
             upstream_version="1.4.0",
+            archive_verification=verifier,
             session_factory=factory,
             now=timestamp,
         )
@@ -1071,6 +1339,8 @@ def run_archive_online_handoff(
         "readback_call_id": rb_call,
         "write_plan": write_plan,
         "step_output": step_output,
+        "archive_verifier": verifier,
+        "synthetic_file_id": verifier.file_id,
     }
 
 
