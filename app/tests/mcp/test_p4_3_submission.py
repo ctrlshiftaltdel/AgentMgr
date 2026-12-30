@@ -21,24 +21,29 @@ Reuses fixtures and helpers from ``test_nextcloud_write_gates.py``.
 
 from __future__ import annotations
 
+import copy
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.dispatch.catalog.models import DispatchCapability, DispatchService
+from app.dispatch.catalog.models import (
+    DispatchCapability,
+    DispatchService,
+    DispatchServiceCompany,
+)
 from app.governance.policies import payload_hash
 from app.governance.principal import resolve_employee_principal
 from app.plans.models import Plan, PlanStep, PlanStepTask
 from app.plans.service import register_or_get_request
 from app.tasks.connectors import nextcloud as connector
-from app.tasks.models import Task
-from app.tasks.service import deny_task
+from app.tasks.models import Task, TaskConfirmation
+from app.tasks.service import reject_confirmation
 from app.tests.mcp.test_nextcloud_write_gates import (
     _clear_audit_ledger,  # noqa: F401 - imported autouse pytest fixture
     _confirm_on_trusted_page,
@@ -64,6 +69,22 @@ def _all_tasks(engine) -> list[Task]:
         return rows
 
 
+def _assert_confirmation_unconsumed(engine, task_id: str) -> None:
+    with Session(engine) as db:
+        rows = list(
+            db.scalars(
+                select(TaskConfirmation)
+                .where(TaskConfirmation.task_id == task_id)
+                .order_by(TaskConfirmation.id)
+            )
+        )
+        assert len(rows) == 1
+        row = rows[0]
+        assert row.status == "pending"
+        assert row.consumed_at is None
+        assert row.consumed_by_call_id is None
+
+
 def _make_plan(path: str) -> connector.WriteCallPlan:
     return connector.build_write_call_plan(
         capability="nextcloud.files.create@1.4.0",
@@ -81,22 +102,33 @@ def _bind_task_to_plan(
     plan: connector.WriteCallPlan,
     now: datetime,
 ) -> PlanStepTask:
+    company_identity = inspect(write_world.org.company).identity
+    assert company_identity is not None
+    company_id = int(company_identity[0])
     with Session(engine) as db:
         actor = resolve_employee_principal(
             db, employee_id=write_world.employee_id
         )
         cap = db.scalar(
-            select(DispatchCapability).where(
+            select(DispatchCapability)
+            .join(
+                DispatchServiceCompany,
+                DispatchServiceCompany.service_id
+                == DispatchCapability.service_id,
+            )
+            .where(
+                DispatchServiceCompany.company_id == company_id,
                 DispatchCapability.tool_contract_id == "nextcloud.files.create",
                 DispatchCapability.tool_contract_version == "1.4.0",
             )
+            .order_by(DispatchCapability.id.desc())
         )
         assert cap is not None and cap.tool_contract_hash is not None
         svc = db.get(DispatchService, cap.service_id)
         assert svc is not None
         req_reg = register_or_get_request(
             db,
-            company_id=write_world.org.company.id,
+            company_id=company_id,
             requester_principal_id=actor.principal_id,
             source="mcp",
             idempotency_key=f"idem_p43_{uuid.uuid4().hex[:16]}",
@@ -107,7 +139,7 @@ def _bind_task_to_plan(
         plan_id = f"plan_{uuid.uuid4().hex[:24]}"
         plan_row = Plan(
             plan_id=plan_id,
-            company_id=write_world.org.company.id,
+            company_id=company_id,
             request_id=req_reg.request.id,
             revision=1,
             input_revision=1,
@@ -133,7 +165,7 @@ def _bind_task_to_plan(
         db.flush()
         step_row = PlanStep(
             plan_row_id=plan_row.id,
-            company_id=write_world.org.company.id,
+            company_id=company_id,
             request_id=req_reg.request.id,
             plan_id=plan_row.plan_id,
             revision=1,
@@ -161,7 +193,7 @@ def _bind_task_to_plan(
         db.add(step_row)
         db.flush()
         binding = PlanStepTask(
-            company_id=write_world.org.company.id,
+            company_id=company_id,
             request_id=req_reg.request.id,
             plan_row_id=plan_row.id,
             plan_id=plan_row.plan_id,
@@ -177,6 +209,7 @@ def _bind_task_to_plan(
         )
         db.add(binding)
         db.commit()
+        db.refresh(binding)
         db.expunge(binding)
         return binding
 
@@ -214,7 +247,7 @@ def _create_standalone_write_task(
 def test_handoff_rejects_idempotently_returned_existing_task_simulated(
     write_world, engine, monkeypatch
 ):
-    """方向 1（模拟）：count 后 submit_task 直接返回既有已确认独立任务 → 接力拒绝且无副作用。"""
+    """方向 1（模拟）：count 后 submit_task 直接返回既有待确认独立任务 → 接力拒绝且无副作用。"""
     now = datetime.now(UTC)
     config = connector.B2ConnectorConfig()
     plan = _make_plan("/p4-3/handoff-sim-race")
@@ -226,10 +259,12 @@ def test_handoff_rejects_idempotently_returned_existing_task_simulated(
         confirm=True,
         sentinel="standalone-approved-keep-me",
     )
-    assert existing.state == "queued"
-    original_result = dict(existing.result or {})
+    assert existing.state == "awaiting_confirmation"
+    _assert_confirmation_unconsumed(engine, existing.task_id)
+    original_result = copy.deepcopy(existing.result)
     original_grant_id = existing.grant_id
-    original_conf_ref = dict(existing.confirmation_ref or {})
+    original_conf_ref = copy.deepcopy(existing.confirmation_ref)
+    assert original_conf_ref is None
 
     monkeypatch.setattr(connector, "_call_attempt_count", lambda *a, **kw: 0)
     monkeypatch.setattr(
@@ -259,10 +294,14 @@ def test_handoff_rejects_idempotently_returned_existing_task_simulated(
         db.rollback()
 
     after = _task(engine, existing.task_id)
-    assert after.state == "queued"
+    assert after.state == "awaiting_confirmation"
     assert after.result == original_result
+    assert type(after.result) is type(original_result)
     assert after.grant_id == original_grant_id
+    assert after.confirmation_ref is None
     assert after.confirmation_ref == original_conf_ref
+    assert type(after.confirmation_ref) is type(original_conf_ref)
+    _assert_confirmation_unconsumed(engine, existing.task_id)
     assert [t.task_id for t in _all_tasks(engine)] == [existing.task_id]
     assert _gate_events(engine) == []
     with Session(engine) as db:
@@ -283,10 +322,13 @@ def test_handoff_rejects_real_submit_task_idempotency_race(
     real_count = connector._call_attempt_count  # noqa: SLF001
     raced_task_id: list[str] = []
     original_result: list[dict[str, Any]] = []
+    race_triggered = False
 
     def count_then_race(session, *, actor, plan):
+        nonlocal race_triggered
         count = real_count(session, actor=actor, plan=plan)
-        if not raced_task_id:
+        if not race_triggered:
+            race_triggered = True
             raced = _create_standalone_write_task(
                 engine,
                 write_world=write_world,
@@ -321,9 +363,10 @@ def test_handoff_rejects_real_submit_task_idempotency_race(
 
     assert len(raced_task_id) == 1
     after = _task(engine, raced_task_id[0])
-    assert after.state == "queued"
+    assert after.state == "awaiting_confirmation"
     assert after.idempotency_key == expected_idem
     assert after.result == original_result[0]
+    _assert_confirmation_unconsumed(engine, raced_task_id[0])
     assert [t.task_id for t in _all_tasks(engine)] == raced_task_id
     with Session(engine) as db:
         assert list(db.scalars(select(PlanStepTask))) == []
@@ -390,10 +433,13 @@ def test_standalone_rejects_real_submit_task_race_with_plan_bound_task(
     real_count = connector._call_attempt_count  # noqa: SLF001
     raced_task_id: list[str] = []
     original_result: list[dict[str, Any]] = []
+    race_triggered = False
 
     def count_then_bind_plan(session, *, actor, plan):
+        nonlocal race_triggered
         count = real_count(session, actor=actor, plan=plan)
-        if not raced_task_id:
+        if not race_triggered:
+            race_triggered = True
             bound = _create_standalone_write_task(
                 engine,
                 write_world=write_world,
@@ -426,8 +472,9 @@ def test_standalone_rejects_real_submit_task_race_with_plan_bound_task(
 
     assert len(raced_task_id) == 1
     after = _task(engine, raced_task_id[0])
-    assert after.state == "queued"
+    assert after.state == "awaiting_confirmation"
     assert after.result == original_result[0]
+    _assert_confirmation_unconsumed(engine, raced_task_id[0])
     assert [t.task_id for t in _all_tasks(engine)] == raced_task_id
 
 
@@ -450,11 +497,27 @@ def test_standalone_rejects_even_terminal_plan_bound_task_from_submit_task(
         actor = resolve_employee_principal(
             db, employee_id=write_world.employee_id
         )
-        denied = deny_task(
+        task_row = db.scalar(
+            select(Task).where(Task.task_id == bound_task.task_id)
+        )
+        assert task_row is not None
+        gate = connector._gate_for_task(  # noqa: SLF001
+            db,
+            task=task_row,
+            actor=actor,
+            now=now,
+            base_url=None,
+            mint=True,
+        )
+        assert gate is not None
+        conf_id = gate.confirmation_id
+        assert isinstance(conf_id, str) and conf_id
+        denied = reject_confirmation(
             db,
             task_id=bound_task.task_id,
             actor=actor,
-            reason_code="synthetic_terminal_plan",
+            confirmation_id=conf_id,
+            reason="synthetic_terminal_plan",
             now=now,
         )
         assert denied.state == "denied"
@@ -652,8 +715,9 @@ async def test_execute_write_call_rejects_plan_bound_race_without_forwarding(
     assert excinfo.value.code == "handoff_task_bound"
     assert forwarded is False
     after = _task(engine, bound_task.task_id)
-    assert after.state == "queued"
+    assert after.state == "awaiting_confirmation"
     assert after.result == original_result
+    _assert_confirmation_unconsumed(engine, bound_task.task_id)
     with Session(engine) as db:
         assert len(list(db.scalars(select(OutboxEvent)))) == outbox_before
 

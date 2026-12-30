@@ -183,6 +183,7 @@ def _setup_nc_world(
     budget_max_calls: int = 10,
     budget_max_cost_units: Decimal = Decimal("50.000000"),
     with_readback: bool = True,
+    with_extra_read_step: bool = False,
 ) -> dict[str, Any]:
     org: Org = make_org(session)
     admin = resolve_employee_principal(session, employee_id=org.admin.id)
@@ -234,7 +235,7 @@ def _setup_nc_world(
         now=now,
     ).operation
 
-    step_count = 3 if with_readback else 2
+    step_count = 2 + (1 if with_readback else 0) + (1 if with_extra_read_step else 0)
     plan = Plan(
         plan_id=f"plan_{uuid.uuid4().hex[:16]}",
         company_id=org.company.id,
@@ -339,6 +340,19 @@ def _setup_nc_world(
             step_op=None,
             cost=Decimal("1.000000"),
         )
+    extra_step: PlanStep | None = None
+    if with_extra_read_step:
+        extra_step = _add_step(
+            step_id="step_extra",
+            step_order=3 if with_readback else 2,
+            action_id=_READBACK_TOOL,
+            call_role="verify_readback",
+            cap=caps[_CAP_READBACK],
+            depends_on=[],
+            argument_template=_READBACK_BUSINESS_ARGS,
+            step_op=None,
+            cost=Decimal("1.000000"),
+        )
 
     return {
         "org": org,
@@ -352,6 +366,7 @@ def _setup_nc_world(
         "preview_step": preview_step,
         "write_step": write_step,
         "readback_step": readback_step,
+        "extra_step": extra_step,
     }
 
 
@@ -389,6 +404,10 @@ def _submit_b2_read_task(
                     "expected": "passed",
                     "evidence_ref": evidence_ref,
                 }
+            ],
+            "out_of_scope": [
+                "Direct upstream MCP access bypassing AgentMgr",
+                "Write operations",
             ],
         },
         owner=actor,
@@ -823,8 +842,13 @@ def test_b2_resource_scope_matches_p41_normalized_scope_and_rejects_drift(
     )
     assert isinstance(verified, VerifiedPlanExecution)
     assert verified.payload_hash == payload_hash(envelope)
-    # Original B2 scope on task is preserved verbatim.
-    assert task.resource_scope == _B2_SCOPE
+    # submit_task persists validate_resource_scope()'s 5-key shape while
+    # preserving the input order of data_classifications.
+    assert task.resource_scope == {
+        **_B2_SCOPE,
+        "resource_ids": [],
+        "exclude_resource_ids": [],
+    }
 
     # Semantic/structural deviations MUST still fail closed with resource_scope_denied.
     bad_scopes = [
@@ -872,7 +896,10 @@ def test_non_handoff_rejects_raw_b2_payload_and_spoofed_handoff_markers(
         call_id=f"call_noh_{uuid.uuid4().hex[:12]}",
         now=now,
     )
-    raw_b2_task.result = {}  # Strip boundary marker to ensure payload check rejects too.
+    base_result = {
+        k: v for k, v in dict(raw_b2_task.result or {}).items() if k != "boundary"
+    }
+    raw_b2_task.result = dict(base_result)  # Strip only boundary marker; keep tool_contract/risk.
     session.flush()
     _bind_step_and_op(
         session, plan=plan, step=preview_step, task=raw_b2_task, op=op, now=now
@@ -900,7 +927,7 @@ def test_non_handoff_rejects_raw_b2_payload_and_spoofed_handoff_markers(
         ("online_handoff", True),
         ("boundary", "b2_pep"),
     ):
-        raw_b2_task.result = {spoof_key: spoof_val}
+        raw_b2_task.result = {**base_result, spoof_key: spoof_val}
         session.flush()
         with pytest.raises(TaskError) as exc_spoof:
             verify_plan_execution(
@@ -1219,9 +1246,9 @@ def test_online_handoff_rejects_unbound_task_dispatch_mode_tamper_and_writer_los
         return pl, ol
 
     # 1. Flipping dispatch_mode away from 'online' is rejected.
+    pl, ol = _auth_and_lock()
     write_task.dispatch_mode = "background"
     session.flush()
-    pl, ol = _auth_and_lock()
     with pytest.raises(TaskError) as exc_mode:
         verify_plan_execution(
             session,
@@ -1236,7 +1263,9 @@ def test_online_handoff_rejects_unbound_task_dispatch_mode_tamper_and_writer_los
     write_task.dispatch_mode = "online"
     session.flush()
 
-    # 2. Tampered raw payload (hash updated) rejected against handoff.payload_hash.
+    # 2a. Tampered raw payload with recomputed hash triggers the tx-scoped
+    # authorization proof binding check first (_validate_auth_grant) before
+    # payload verification inside verify_online_execution.
     tampered = {**original_payload, "arguments": {**write_args, "path": "/evil"}}
     write_task.payload = tampered
     write_task.payload_hash = payload_hash(tampered)
@@ -1251,7 +1280,24 @@ def test_online_handoff_rejects_unbound_task_dispatch_mode_tamper_and_writer_los
             business_operation_link=ol.link,
             now=now,
         )
-    assert exc_hash.value.reason_code == "payload_hash_mismatch"
+    assert exc_hash.value.reason_code == "grant_scope_mismatch"
+    assert exc_hash.value.context.get("reason") == "handoff_auth_binding_mismatch"
+
+    # 2b. Tampered raw payload with original hash bypasses _validate_auth_grant
+    # and is rejected by _verify_b2_write_task with payload_hash_mismatch.
+    write_task.payload_hash = original_hash
+    session.flush()
+    with pytest.raises(TaskError) as exc_raw_tamper:
+        verify_plan_execution(
+            session,
+            plan_lock=pl,
+            task=write_task,
+            actor=actor,
+            business_operation=ol.operation,
+            business_operation_link=ol.link,
+            now=now,
+        )
+    assert exc_raw_tamper.value.reason_code == "payload_hash_mismatch"
     write_task.payload = original_payload
     write_task.payload_hash = original_hash
     session.flush()
@@ -1337,13 +1383,121 @@ def test_online_handoff_exhausted_budget_preserves_grant_and_confirmation(
     session: Session,
 ) -> None:
     now = datetime(2026, 12, 30, 8, 30, 0, tzinfo=UTC)
-    # Only 1 call allowed: preview consumes it, write must be rejected.
+    # Only 1 call allowed: preview consumes it, so bind_write must fail early
+    # via assert_plan_ready while leaving handoff PENDING and grant/confirmation intact.
     w = _setup_nc_world(session, now=now, budget_max_calls=1, with_readback=False)
     actor: GovernancePrincipal = w["requester"]
-    ctx = _prepare_complete_preview_and_bind_write(session, w, now=now, with_readback=False)
-    handoff: OnlineHandoff = ctx["handoff"]
-    write_task: Task = ctx["write_task"]
-    write_args: dict[str, Any] = ctx["write_args"]
+    plan: Plan = w["plan"]
+    preview_step: PlanStep = w["preview_step"]
+    write_step: PlanStep = w["write_step"]
+
+    handoff = create_handoff(
+        session,
+        actor=actor,
+        plan_id=plan.plan_id,
+        revision=plan.revision,
+        step_id=write_step.step_id,
+        preview_step_id=preview_step.step_id,
+        object_version="v1",
+        readback_step_id=None,
+        now=now,
+    )
+    preview_call_id = f"call_p43bp_{uuid.uuid4().hex[:12]}"
+    preview_task = _submit_b2_read_task(
+        session,
+        actor=actor,
+        capability=_CAP_PREVIEW,
+        tool_name=_WRITE_TOOL,
+        arguments=_WRITE_BUSINESS_ARGS,
+        call_id=preview_call_id,
+        now=now,
+    )
+    handoff = lock_handoff(
+        session, actor=actor, handoff_id=handoff.handoff_id, phase="preview", now=now
+    )
+    attach_read(
+        session,
+        actor=actor,
+        handoff=handoff,
+        phase="preview",
+        task=preview_task,
+        call_id=preview_call_id,
+        now=now,
+    )
+    authorize_call(
+        session,
+        actor=actor,
+        handoff=handoff,
+        phase="preview",
+        task=preview_task,
+        call_id=preview_call_id,
+        tool_name=_WRITE_TOOL,
+        arguments=_WRITE_BUSINESS_ARGS,
+        now=now,
+    )
+    p_lock = lock_plan_execution(session, task_id=preview_task.task_id, now=now)
+    assert p_lock is not None
+    p_op_lock = lock_plan_business_operation_context(session, plan_lock=p_lock)
+    p_claim = claim_specific_task(
+        session,
+        task_id=preview_task.task_id,
+        worker_id="b2pep-preview",
+        execution_mode=B2_EXECUTION_MODE,
+        now=now,
+    )
+    preview_task = _start_attempt_impl(
+        session,
+        task_id=preview_task.task_id,
+        actor=actor,
+        worker_id=p_claim.lease.worker_id,
+        fencing_token=p_claim.lease.fencing_token,
+        execution_ref=f"exec_{uuid.uuid4().hex[:12]}",
+        boundary=B2_BOUNDARY,
+        now=now,
+        _plan_lock=p_lock,
+        _plan_op_lock=p_op_lock,
+    )
+    _recheck_execution_impl(
+        session,
+        task_id=preview_task.task_id,
+        actor=actor,
+        capability=_CAP_PREVIEW,
+        call_id=preview_call_id,
+        payload_hash_value=preview_task.payload_hash,
+        worker_id=p_claim.lease.worker_id,
+        fencing_token=p_claim.lease.fencing_token,
+        now=now,
+        _plan_lock=p_lock,
+        _plan_op_lock=p_op_lock,
+    )
+    preview_task = _complete_read_task(
+        session,
+        actor=actor,
+        task=preview_task,
+        call_id=preview_call_id,
+        worker_id=p_claim.lease.worker_id,
+        fencing_token=p_claim.lease.fencing_token,
+        now=now,
+    )
+    handoff = lock_handoff(
+        session, actor=actor, handoff_id=handoff.handoff_id, phase="bind", now=now
+    )
+    finish_preview(
+        session,
+        actor=actor,
+        handoff=handoff,
+        task=preview_task,
+        plan_state=_PLAN_STATE,
+        now=now,
+    )
+    write_args = {**_WRITE_BUSINESS_ARGS, "confirm": True, "plan_state": _PLAN_STATE}
+    write_task, _ = _submit_b2_write_task(
+        session,
+        actor=actor,
+        arguments=write_args,
+        now=now,
+        confirm_web=True,
+    )
     session.commit()
 
     conf_before = session.scalar(
@@ -1353,7 +1507,128 @@ def test_online_handoff_exhausted_budget_preserves_grant_and_confirmation(
     )
     assert conf_before is not None and conf_before.status == "satisfied"
 
-    call_id = f"call_p43b_{uuid.uuid4().hex[:12]}"
+    handoff = lock_handoff(
+        session, actor=actor, handoff_id=handoff.handoff_id, phase="bind", now=now
+    )
+    with pytest.raises(TaskError) as exc_budget:
+        bind_write(
+            session, actor=actor, handoff=handoff, task=write_task, now=now
+        )
+    assert exc_budget.value.reason_code == "budget_exceeded"
+    assert exc_budget.value.context.get("reason") == "calls_exhausted"
+    assert "plan cumulative call budget is exhausted" in str(exc_budget.value)
+    session.commit()
+
+    refreshed_handoff = session.get(
+        OnlineHandoff, handoff.id, populate_existing=True
+    )
+    assert refreshed_handoff is not None
+    assert refreshed_handoff.status == "PENDING"
+    assert refreshed_handoff.task_id is None
+    assert refreshed_handoff.write_call_id is None
+    assert (
+        session.scalar(
+            select(PlanStepTask).where(PlanStepTask.task_id == write_task.task_id)
+        )
+        is None
+    )
+
+    grant = session.scalar(
+        select(ExecutionGrant).where(ExecutionGrant.grant_id == write_task.grant_id)
+    )
+    conf_after = session.scalar(
+        select(TaskConfirmation).where(
+            TaskConfirmation.confirmation_id == conf_before.confirmation_id
+        )
+    )
+    assert grant is not None and grant.status == "active" and grant.usable is True
+    assert int(grant.usage["calls_consumed"]) == 0
+    assert conf_after is not None and conf_after.status == "satisfied"
+    ledger_rows = list(
+        session.scalars(
+            select(PlanBudgetLedger).where(
+                PlanBudgetLedger.request_id == plan.request_id
+            )
+        ).all()
+    )
+    assert [r.call_id for r in ledger_rows] == [preview_call_id]
+    assert (
+        session.scalar(
+            select(PlanBudgetLedger).where(
+                PlanBudgetLedger.task_id == write_task.task_id
+            )
+        )
+        is None
+    )
+
+
+def test_online_handoff_verify_exhausted_budget_preserves_grant_and_confirmation(
+    session: Session,
+) -> None:
+    now = datetime(2026, 12, 30, 8, 35, 0, tzinfo=UTC)
+    # 2 calls allowed: preview consumes #1, write binds & authorizes while #2
+    # remains, then an independent real step consumes #2 through PEP so
+    # verify_plan_execution rejects the write with budget_exceeded.
+    w = _setup_nc_world(
+        session,
+        now=now,
+        budget_max_calls=2,
+        with_readback=False,
+        with_extra_read_step=True,
+    )
+    actor: GovernancePrincipal = w["requester"]
+    plan: Plan = w["plan"]
+    extra_step: PlanStep = w["extra_step"]
+    ctx = _prepare_complete_preview_and_bind_write(
+        session, w, now=now, with_readback=False
+    )
+    handoff: OnlineHandoff = ctx["handoff"]
+    write_task: Task = ctx["write_task"]
+    write_args: dict[str, Any] = ctx["write_args"]
+
+    extra_envelope = plan_task_payload(plan, extra_step)
+    extra_task = submit_task(
+        session,
+        requester=actor,
+        idempotency_key=f"idem_extra_{uuid.uuid4().hex[:12]}",
+        goal={
+            "summary": "Extra read step for budget exhaustion",
+            "completion_criteria": [
+                {
+                    "criterion_id": "crit_extra",
+                    "type": "verifier_result",
+                    "verifier": {"verifier_id": "ver_extra", "version": "1.0.0"},
+                    "expected": "passed",
+                    "evidence_ref": "evidence:extra:ok",
+                }
+            ],
+        },
+        owner=actor,
+        executor=actor,
+        assignee=actor,
+        execution_mode=B2_EXECUTION_MODE,
+        dispatch_mode="online",
+        resource_scope=dict(_B2_SCOPE),
+        requested_capabilities=(_CAP_READBACK,),
+        policy_set_id=NEXTCLOUD_POLICY_SET_ID,
+        payload=extra_envelope,
+        max_calls=1,
+        max_runtime_seconds=60,
+        now=now,
+    )
+    _bind_step_and_op(
+        session, plan=plan, step=extra_step, task=extra_task, op=None, now=now
+    )
+    session.commit()
+
+    conf_before = session.scalar(
+        select(TaskConfirmation)
+        .where(TaskConfirmation.task_id == write_task.task_id)
+        .order_by(TaskConfirmation.id.desc())
+    )
+    assert conf_before is not None and conf_before.status == "satisfied"
+
+    write_call_id = f"call_p43bw_{uuid.uuid4().hex[:12]}"
     handoff = lock_handoff(
         session, actor=actor, handoff_id=handoff.handoff_id, phase="write", now=now
     )
@@ -1363,11 +1638,54 @@ def test_online_handoff_exhausted_budget_preserves_grant_and_confirmation(
         handoff=handoff,
         phase="write",
         task=write_task,
-        call_id=call_id,
+        call_id=write_call_id,
         tool_name=_WRITE_TOOL,
         arguments=write_args,
         now=now,
     )
+
+    extra_call_id = f"call_p43ext_{uuid.uuid4().hex[:12]}"
+    e_lock = lock_plan_execution(session, task_id=extra_task.task_id, now=now)
+    assert e_lock is not None
+    e_op_lock = lock_plan_business_operation_context(session, plan_lock=e_lock)
+    e_claim = claim_specific_task(
+        session,
+        task_id=extra_task.task_id,
+        worker_id="b2pep-extra",
+        execution_mode=B2_EXECUTION_MODE,
+        now=now,
+    )
+    extra_task = _start_attempt_impl(
+        session,
+        task_id=extra_task.task_id,
+        actor=actor,
+        worker_id=e_claim.lease.worker_id,
+        fencing_token=e_claim.lease.fencing_token,
+        execution_ref=f"exec_{uuid.uuid4().hex[:12]}",
+        now=now,
+        _plan_lock=e_lock,
+        _plan_op_lock=e_op_lock,
+    )
+    _recheck_execution_impl(
+        session,
+        task_id=extra_task.task_id,
+        actor=actor,
+        capability=_CAP_READBACK,
+        call_id=extra_call_id,
+        payload_hash_value=extra_task.payload_hash,
+        worker_id=e_claim.lease.worker_id,
+        fencing_token=e_claim.lease.fencing_token,
+        now=now,
+        _plan_lock=e_lock,
+        _plan_op_lock=e_op_lock,
+    )
+    assert (
+        session.scalar(
+            select(PlanBudgetLedger).where(PlanBudgetLedger.call_id == extra_call_id)
+        )
+        is not None
+    )
+
     w_lock = lock_plan_execution(session, task_id=write_task.task_id, now=now)
     assert w_lock is not None
     w_op_lock = lock_plan_business_operation_context(session, plan_lock=w_lock)
@@ -1383,8 +1701,18 @@ def test_online_handoff_exhausted_budget_preserves_grant_and_confirmation(
             now=now,
         )
     assert exc_budget.value.reason_code == "budget_exceeded"
-    session.commit()
+    assert exc_budget.value.context.get("reason") == "calls_exhausted"
+    assert "plan cumulative call budget is exhausted" in str(exc_budget.value)
+    assert (
+        session.scalar(
+            select(PlanBudgetLedger).where(PlanBudgetLedger.call_id == write_call_id)
+        )
+        is None
+    )
 
+    # Roll back the rejected write tx (write_call_id has a deferred FK to
+    # plan_budget_ledger) and verify grant and confirmation remain untouched.
+    session.rollback()
     grant = session.scalar(
         select(ExecutionGrant).where(ExecutionGrant.grant_id == write_task.grant_id)
     )
@@ -1398,7 +1726,7 @@ def test_online_handoff_exhausted_budget_preserves_grant_and_confirmation(
     assert conf_after is not None and conf_after.status == "satisfied"
     assert (
         session.scalar(
-            select(PlanBudgetLedger).where(PlanBudgetLedger.call_id == call_id)
+            select(PlanBudgetLedger).where(PlanBudgetLedger.call_id == write_call_id)
         )
         is None
     )

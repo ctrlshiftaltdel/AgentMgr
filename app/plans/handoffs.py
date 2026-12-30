@@ -58,10 +58,6 @@ from app.dispatch.catalog.models import (
 from app.governance.errors import GovernanceError, PolicyError
 from app.governance.grants import revoke_grant
 from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
-from app.governance.nextcloud_policy import (
-    NEXTCLOUD_CONNECTOR_ID,
-    NEXTCLOUD_POLICY_SET_ID,
-)
 from app.governance.policies import (
     DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
     payload_hash,
@@ -143,6 +139,8 @@ PREVIEW_TTL_SECONDS = 300
 
 _B2_BOUNDARY = "b2_pep"
 _B2_EXECUTION_MODE = "governed_resource_access"
+_B2_CONNECTOR_ID = "conn_nextcloud_mcp"
+_B2_POLICY_SET_ID = "polset_nextcloud"
 _B2_VERIFIER_ID = "ver_nextcloud_b2"
 _B2_VERIFIER_VERSION = "1.0.0"
 _B2_READ_CRITERION_ID = "crit_nextcloud_read"
@@ -170,6 +168,15 @@ _WRITE_PAYLOAD_KEYS = frozenset(
     }
 )
 _B2_SCOPE_KEYS = frozenset({"scope_type", "connector_ids", "data_classifications"})
+_TASK_SCOPE_KEYS = frozenset(
+    {
+        "scope_type",
+        "connector_ids",
+        "data_classifications",
+        "resource_ids",
+        "exclude_resource_ids",
+    }
+)
 _FORBIDDEN_KEY_FRAGMENTS: tuple[str, ...] = (
     "plaintext",
     "token_hash",
@@ -552,7 +559,10 @@ def _require_actor(
 
 
 def _canonical_b2_scope(
-    scope: Any, *, require_exact_keys: bool = False, field_name: str = "resource_scope"
+    scope: Any,
+    *,
+    expected_keys: frozenset[str] | None = None,
+    field_name: str = "resource_scope",
 ) -> dict[str, Any]:
     if not isinstance(scope, Mapping):
         raise TaskError(
@@ -560,10 +570,18 @@ def _canonical_b2_scope(
             f"{field_name} must be a mapping",
             context={"field": field_name},
         )
-    if require_exact_keys and set(scope.keys()) != _B2_SCOPE_KEYS:
+    actual_keys = set(scope.keys())
+    if expected_keys is not None:
+        if actual_keys != expected_keys:
+            raise TaskError(
+                "resource_scope_denied",
+                f"{field_name} keys do not match contract",
+                context={"field": field_name},
+            )
+    elif actual_keys not in {_B2_SCOPE_KEYS, _TASK_SCOPE_KEYS}:
         raise TaskError(
             "resource_scope_denied",
-            "B2 task resource_scope keys do not match contract",
+            f"{field_name} keys do not match contract",
             context={"field": field_name},
         )
     try:
@@ -576,7 +594,7 @@ def _canonical_b2_scope(
         ) from exc
     if (
         normalized["scope_type"] != "connector"
-        or normalized["connector_ids"] != [NEXTCLOUD_CONNECTOR_ID]
+        or normalized["connector_ids"] != [_B2_CONNECTOR_ID]
         or normalized["resource_ids"]
         or normalized["exclude_resource_ids"]
         or not normalized["data_classifications"]
@@ -588,9 +606,21 @@ def _canonical_b2_scope(
         )
     return {
         "scope_type": "connector",
-        "connector_ids": [NEXTCLOUD_CONNECTOR_ID],
+        "connector_ids": [_B2_CONNECTOR_ID],
         "data_classifications": list(normalized["data_classifications"]),
     }
+
+
+def _scope_compare_hash(scope: Mapping[str, Any], *, field_name: str) -> str:
+    """Hash a validated B2 scope with set-normalized order for comparison only."""
+    return _canonical_hash(
+        {
+            "scope_type": scope["scope_type"],
+            "connector_ids": sorted(scope["connector_ids"]),
+            "data_classifications": sorted(scope["data_classifications"]),
+        },
+        field_name=field_name,
+    )
 
 
 def _validate_clean_business_args(
@@ -937,7 +967,7 @@ def _validate_step_triplet(
     preview_scope = _canonical_b2_scope(
         preview_step.resource_scope, field_name="preview.resource_scope"
     )
-    if _canonical_hash(write_scope, field_name="write.resource_scope") != _canonical_hash(
+    if _scope_compare_hash(write_scope, field_name="write.resource_scope") != _scope_compare_hash(
         preview_scope, field_name="preview.resource_scope"
     ):
         raise TaskError(
@@ -1014,7 +1044,7 @@ def _validate_step_triplet(
         rb_scope = _canonical_b2_scope(
             readback_step.resource_scope, field_name="readback.resource_scope"
         )
-        if _canonical_hash(rb_scope, field_name="readback.resource_scope") != _canonical_hash(
+        if _scope_compare_hash(rb_scope, field_name="readback.resource_scope") != _scope_compare_hash(
             write_scope, field_name="write.resource_scope"
         ):
             raise TaskError(
@@ -1060,7 +1090,7 @@ def _verify_task_base_identity(
     if (
         task.execution_mode != _B2_EXECUTION_MODE
         or task.dispatch_mode != "online"
-        or task.policy_set_id != NEXTCLOUD_POLICY_SET_ID
+        or task.policy_set_id != _B2_POLICY_SET_ID
         or (task.result or {}).get("boundary") != _B2_BOUNDARY
     ):
         raise TaskError(
@@ -1100,10 +1130,16 @@ def _verify_b2_read_task(
             "B2 task contract binding does not match plan step",
             context={"task_id": task.task_id, "step_id": step.step_id},
         )
-    task_scope = _canonical_b2_scope(task.resource_scope, require_exact_keys=True)
-    step_scope = _canonical_b2_scope(step.resource_scope)
-    if _canonical_hash(task_scope, field_name="resource_scope") != _canonical_hash(
-        step_scope, field_name="resource_scope"
+    task_scope = _canonical_b2_scope(
+        task.resource_scope,
+        expected_keys=_TASK_SCOPE_KEYS,
+        field_name="task.resource_scope",
+    )
+    step_scope = _canonical_b2_scope(
+        step.resource_scope, field_name="step.resource_scope"
+    )
+    if _scope_compare_hash(task_scope, field_name="task.resource_scope") != _scope_compare_hash(
+        step_scope, field_name="step.resource_scope"
     ):
         raise TaskError(
             "resource_scope_denied",
@@ -1136,7 +1172,7 @@ def _verify_b2_read_task(
         raw_payload.get("tool_name") != step.action_id
         or raw_payload.get("capability") != expected_cap
         or raw_payload.get("call_id") != call_id
-        or raw_payload.get("connector_id") != NEXTCLOUD_CONNECTOR_ID
+        or raw_payload.get("connector_id") != _B2_CONNECTOR_ID
     ):
         raise TaskError(
             "payload_hash_mismatch",
@@ -1148,7 +1184,7 @@ def _verify_b2_read_task(
         "arguments": raw_args,
         "capability": expected_cap,
         "call_id": call_id,
-        "connector_id": NEXTCLOUD_CONNECTOR_ID,
+        "connector_id": _B2_CONNECTOR_ID,
         "upstream_version": upstream_version,
     }
     expected_hash = _canonical_hash(expected_payload, field_name="payload_hash")
@@ -1229,10 +1265,16 @@ def _verify_b2_write_task(
             "B2 write task contract binding does not match plan step",
             context={"task_id": task.task_id, "step_id": step.step_id},
         )
-    task_scope = _canonical_b2_scope(task.resource_scope, require_exact_keys=True)
-    step_scope = _canonical_b2_scope(step.resource_scope)
-    if _canonical_hash(task_scope, field_name="resource_scope") != _canonical_hash(
-        step_scope, field_name="resource_scope"
+    task_scope = _canonical_b2_scope(
+        task.resource_scope,
+        expected_keys=_TASK_SCOPE_KEYS,
+        field_name="task.resource_scope",
+    )
+    step_scope = _canonical_b2_scope(
+        step.resource_scope, field_name="step.resource_scope"
+    )
+    if _scope_compare_hash(task_scope, field_name="task.resource_scope") != _scope_compare_hash(
+        step_scope, field_name="step.resource_scope"
     ):
         raise TaskError(
             "resource_scope_denied",
@@ -1246,6 +1288,19 @@ def _verify_b2_write_task(
             "payload_hash_mismatch",
             "B2 write task payload schema is invalid",
             context={"task_id": task.task_id},
+        )
+    payload_scope = _canonical_b2_scope(
+        raw_payload.get("resource_scope"),
+        expected_keys=_B2_SCOPE_KEYS,
+        field_name="payload.resource_scope",
+    )
+    if _scope_compare_hash(
+        payload_scope, field_name="payload.resource_scope"
+    ) != _scope_compare_hash(task_scope, field_name="task.resource_scope"):
+        raise TaskError(
+            "resource_scope_denied",
+            "B2 write payload resource_scope does not match task scope",
+            context={"task_id": task.task_id, "step_id": step.step_id},
         )
     attempt_num = raw_payload.get("attempt")
     if not _is_positive_int(attempt_num):
@@ -1295,11 +1350,12 @@ def _verify_b2_write_task(
             "tool_name": step.action_id,
             "arguments": raw_args,
             "capability": expected_cap,
-            "resource_scope": task_scope,
+            "resource_scope": payload_scope,
         },
         field_name="content_digest",
     ).split(":", 1)[1]
     evidence_ref = f"evidence:nextcloud:write:{content_digest[:32]}-{attempt_num}"
+    result_ref = f"result_{content_digest[:32]}-{attempt_num}"
     expected_goal = validate_goal(
         {
             "summary": (
@@ -1329,7 +1385,7 @@ def _verify_b2_write_task(
         "plan_state": plan_state,
         "arguments": raw_args,
         "goal": expected_goal,
-        "resource_scope": task_scope,
+        "resource_scope": payload_scope,
         "requested_capabilities": [expected_cap],
         "execution_mode": _B2_EXECUTION_MODE,
         "attempt": attempt_num,
@@ -1342,7 +1398,7 @@ def _verify_b2_write_task(
         or _canonical_hash(dict(task.goal or {}), field_name="goal")
         != _canonical_hash(expected_goal, field_name="goal")
         or _canonical_hash(dict(raw_payload["resource_scope"]), field_name="resource_scope")
-        != _canonical_hash(task_scope, field_name="resource_scope")
+        != _canonical_hash(payload_scope, field_name="resource_scope")
         or task.idempotency_key != f"idem_nc_w_{content_digest[:44]}_{attempt_num}"
         or task.client_task_ref != f"ncw_{content_digest[:24]}"
         or task.correlation_id != f"corr_{content_digest[:24]}"
@@ -1350,6 +1406,18 @@ def _verify_b2_write_task(
         raise TaskError(
             "payload_hash_mismatch",
             "B2 write task payload, hash, goal, or keys do not match canonical B2 plan",
+            context={"task_id": task.task_id, "step_id": step.step_id},
+        )
+    result_doc = task.result if isinstance(task.result, Mapping) else {}
+    if (
+        result_doc.get("tool_name") != step.action_id
+        or result_doc.get("capability") != expected_cap
+        or result_doc.get("evidence_ref") != evidence_ref
+        or result_doc.get("result_ref") != result_ref
+    ):
+        raise TaskError(
+            "grant_scope_mismatch",
+            "B2 write task metadata does not match canonical B2 plan",
             context={"task_id": task.task_id, "step_id": step.step_id},
         )
     return raw_args, business_args, plan_state, expected_hash
@@ -1511,9 +1579,6 @@ def _lock_handoff_graph(
                 OnlineHandoff.employee_id,
                 OnlineHandoff.requester_principal_id,
                 OnlineHandoff.operation_id,
-                OnlineHandoff.preview_task_id,
-                OnlineHandoff.task_id,
-                OnlineHandoff.readback_task_id,
             ).where(OnlineHandoff.handoff_id == hid)
         ).one_or_none()
     if peek is None:
@@ -1535,9 +1600,6 @@ def _lock_handoff_graph(
         peek_employee_id,
         peek_requester,
         peek_operation_id,
-        peek_preview_tid,
-        peek_write_tid,
-        peek_readback_tid,
     ) = peek
 
     # Lock order: Plan -> PlanStep (id ASC) -> PlanStepTask (id ASC) -> OnlineHandoff
@@ -1556,6 +1618,8 @@ def _lock_handoff_graph(
             "online handoff disappeared",
             context={"handoff_id": hid},
         )
+    # Re-check only immutable graph identity fields; mutable task pointers are
+    # protected by the locks held above and evaluated fresh for idempotency.
     if (
         handoff.id != peek_id
         or handoff.company_id != peek_company_id
@@ -1569,9 +1633,6 @@ def _lock_handoff_graph(
         or handoff.employee_id != peek_employee_id
         or handoff.requester_principal_id != peek_requester
         or handoff.operation_id != peek_operation_id
-        or handoff.preview_task_id != peek_preview_tid
-        or handoff.task_id != peek_write_tid
-        or handoff.readback_task_id != peek_readback_tid
     ):
         raise TaskError(
             "task_state_revision_conflict",
@@ -2672,6 +2733,22 @@ def bind_write(
             context={"handoff_id": locked.handoff_id, "status": locked.status},
         )
 
+    # Lock order: Task is acquired after Plan -> Step -> Binding -> OnlineHandoff
+    # -> BusinessOperation -> AuthSource so verification never reads stale rows.
+    locked_task = session.scalar(
+        select(Task)
+        .where(Task.task_id == task.task_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_task is None:
+        raise TaskError(
+            "task_not_found",
+            "B2 write task not found",
+            context={"task_id": task.task_id},
+        )
+    task = locked_task
+
     _raw_args, _business_args, plan_state, computed_hash = _verify_b2_write_task(
         session,
         task=task,
@@ -2694,11 +2771,13 @@ def bind_write(
                 context={"handoff_id": locked.handoff_id},
             )
         existing_binding = session.scalar(
-            select(PlanStepTask).where(
+            select(PlanStepTask)
+            .where(
                 PlanStepTask.task_id == task.task_id,
                 PlanStepTask.step_row_id == write_step.id,
                 PlanStepTask.binding_status == "active",
             )
+            .execution_options(populate_existing=True)
         )
         if existing_binding is None:
             raise TaskError(
@@ -3319,6 +3398,25 @@ def settle_call(
         ev_refs = _verify_succeeded_b2_call(
             session, plan=plan, step=write_step, task=task, call_id=call_id
         )
+        if locked.status == "COMPLETED":
+            if operation.status != "succeeded" or (
+                operation.active_writer_task_id is not None
+                and operation.active_writer_task_id != task.task_id
+            ):
+                raise TaskError(
+                    "grant_scope_mismatch",
+                    "business operation writer slot does not match settled write task",
+                    context={"handoff_id": locked.handoff_id},
+                )
+            existing_refs = locked.evidence_refs or ()
+            if any(ref not in existing_refs for ref in ev_refs):
+                raise TaskError(
+                    "evidence_missing",
+                    "completed handoff is missing verified write evidence_refs",
+                    context={"handoff_id": locked.handoff_id, "call_id": call_id},
+                )
+            _clear_auth_grant(session, (task.task_id,))
+            return locked
         with session.begin_nested():
             if operation.active_writer_task_id == task.task_id:
                 try:
@@ -3344,9 +3442,8 @@ def settle_call(
                 )
             locked.evidence_refs = _merge_evidence_refs(locked.evidence_refs, ev_refs)
             if readback_step is None:
-                if locked.status != "COMPLETED":
-                    locked.status = "COMPLETED"
-                    locked.completed_at = timestamp
+                locked.status = "COMPLETED"
+                locked.completed_at = timestamp
             locked.updated_at = timestamp
             session.flush()
     else:
@@ -3377,11 +3474,20 @@ def settle_call(
         ev_refs = _verify_succeeded_b2_call(
             session, plan=plan, step=readback_step, task=task, call_id=call_id
         )
+        if locked.status == "COMPLETED":
+            existing_refs = locked.evidence_refs or ()
+            if any(ref not in existing_refs for ref in ev_refs):
+                raise TaskError(
+                    "evidence_missing",
+                    "completed handoff is missing verified readback evidence_refs",
+                    context={"handoff_id": locked.handoff_id, "call_id": call_id},
+                )
+            _clear_auth_grant(session, (task.task_id,))
+            return locked
         with session.begin_nested():
             locked.evidence_refs = _merge_evidence_refs(locked.evidence_refs, ev_refs)
-            if locked.status != "COMPLETED":
-                locked.status = "COMPLETED"
-                locked.completed_at = timestamp
+            locked.status = "COMPLETED"
+            locked.completed_at = timestamp
             locked.updated_at = timestamp
             session.flush()
 

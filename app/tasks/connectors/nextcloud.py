@@ -113,7 +113,7 @@ from app.integrations.nextcloud import (
     NextcloudUpstreamError,
     ToolCallOutcome,
 )
-from app.plans.models import PlanStepTask
+from app.plans.models import OnlineHandoff, PlanStepTask
 from app.security.approval.links import trusted_decision_path
 from app.tasks import worker
 from app.tasks._service.execution_ops import _start_attempt_impl
@@ -1330,6 +1330,23 @@ def _is_plan_bound_task(session: Session, task_id: str) -> bool:
     )
 
 
+def _has_bound_online_handoff(session: Session, task_ids: list[str]) -> bool:
+    """Whether any of ``task_ids`` has an ``OnlineHandoff`` still in ``BOUND``."""
+    if not task_ids:
+        return False
+    return (
+        session.scalar(
+            select(OnlineHandoff.id)
+            .where(
+                OnlineHandoff.task_id.in_(task_ids),
+                OnlineHandoff.status == "BOUND",
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def _latest_call_task(
     session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan
 ) -> Task | None:
@@ -1337,9 +1354,11 @@ def _latest_call_task(
 
     Only tasks created by this connector count (``_is_b2_write_task``): a B1
     task whose client-chosen ``client_task_ref`` happens to collide must never
-    be treated as this call's governed attempt (Issue #113 N5).  Plan-bound
-    (online handoff) tasks can never be stolen, bypassed or revoked by a
-    standalone headerless call (P4-3 / #202).
+    be treated as this call's governed attempt (Issue #113 N5).  If any
+    matching B2 write task is linked to a ``BOUND`` :class:`OnlineHandoff`
+    (even when the task itself is terminal or shadowed by a newer standalone
+    task), a standalone headerless call must be refused with
+    ``handoff_task_bound`` (P4-3 / #202).
     """
     rows = session.scalars(
         select(Task)
@@ -1349,9 +1368,15 @@ def _latest_call_task(
         )
         .order_by(Task.id.desc())
     )
-    for task in rows:
-        if not _is_b2_write_task(task):
-            continue
+    b2_tasks = [task for task in rows if _is_b2_write_task(task)]
+    if not b2_tasks:
+        return None
+    if _has_bound_online_handoff(session, [task.task_id for task in b2_tasks]):
+        raise ConnectorRejected(
+            "handoff_task_bound",
+            message="this call is bound to an online handoff task",
+        )
+    for task in b2_tasks:
         if _is_plan_bound_task(session, task.task_id):
             if task.state in _B2_PROTECTED_PLAN_STATES:
                 raise ConnectorRejected(

@@ -20,6 +20,8 @@ Validates :mod:`app.plans.handoffs` against real PostgreSQL (requires
 from __future__ import annotations
 
 import ast
+import threading
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -28,7 +30,7 @@ from typing import Any
 
 import pytest
 from alembic import command
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -41,8 +43,15 @@ from app.governance.nextcloud_policy import (
 from app.governance.policies import payload_hash
 from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeChannelBinding
-from app.plans.execution import record_plan_budget_call
 from app.plans.handoffs import (
+    _B2_BOUNDARY,
+    _B2_CONNECTOR_ID,
+    _B2_EXECUTION_MODE,
+    _B2_POLICY_SET_ID,
+    _B2_READ_CRITERION_ID,
+    _B2_VERIFIER_ID,
+    _B2_VERIFIER_VERSION,
+    _B2_WRITE_CRITERION_ID,
     attach_read,
     authorize_call,
     bind_write,
@@ -55,20 +64,24 @@ from app.plans.handoffs import (
 )
 from app.plans.models import (
     BusinessOperation,
+    BusinessOperationTask,
     HubRequest,
     OnlineHandoff,
     Plan,
     PlanBudgetLedger,
     PlanStep,
+    PlanStepTask,
 )
 from app.plans.service import register_or_get_request, register_or_resolve_business_operation
 from app.tasks import worker
 from app.tasks.connectors.nextcloud import (
     B2_BOUNDARY,
+    B2_CONNECTOR_ID,
     B2_CRITERION_ID,
     B2_EXECUTION_MODE,
     B2_VERIFIER_ID,
     B2_VERIFIER_VERSION,
+    B2_WRITE_CRITERION_ID,
     B2ConnectorConfig,
     build_write_call_plan,
 )
@@ -154,6 +167,7 @@ def _setup_world(
     preview_args: dict[str, Any] | None = None,
     write_depends_on: list[str] | None = None,
     readback_depends_on: list[str] | None = None,
+    step_scope: dict[str, Any] | None = None,
     readback_scope: dict[str, Any] | None = None,
     policy_version: str = "1.0.0",
 ) -> dict[str, Any]:
@@ -175,7 +189,7 @@ def _setup_world(
         EmployeeChannelBinding(
             employee_id=org.employee.id,
             channel_type="nextcloud",
-            external_user_id="synthetic-emp",
+            external_user_id=f"synthetic-emp-{uuid.uuid4().hex[:12]}",
             verified_at=_T0,
             status="active",
         )
@@ -286,8 +300,17 @@ def _setup_world(
         session.add(row)
         return row
 
+    default_scope = step_scope or B2_SCOPE
     preview_step = _mk_step(
-        "step_preview", 0, tool_name, "preview", p_cap, [], p_args, op_row=op
+        "step_preview",
+        0,
+        tool_name,
+        "preview",
+        p_cap,
+        [],
+        p_args,
+        scope=default_scope,
+        op_row=op,
     )
     write_step = _mk_step(
         "step_write",
@@ -297,6 +320,7 @@ def _setup_world(
         w_cap,
         ["step_preview"] if write_depends_on is None else write_depends_on,
         w_args,
+        scope=default_scope,
         op_row=op,
     )
     readback_step = (
@@ -308,7 +332,7 @@ def _setup_world(
             r_cap,
             ["step_write"] if readback_depends_on is None else readback_depends_on,
             RB_ARGS,
-            scope=readback_scope or B2_SCOPE,
+            scope=readback_scope or default_scope,
         )
         if with_readback
         else None
@@ -479,7 +503,11 @@ def _execute_and_complete(
 ) -> Task:
     worker_id = "b2pep-" + uuid.uuid4().hex[:12]
     claim = worker.claim_specific_task(
-        session, task_id=task.task_id, worker_id=worker_id, now=now
+        session,
+        task_id=task.task_id,
+        worker_id=worker_id,
+        execution_mode=B2_EXECUTION_MODE,
+        now=now,
     )
     ft = int(claim.lease.fencing_token)
     task = start_attempt(
@@ -526,21 +554,20 @@ def _execute_and_complete(
         expected_revision=task.state_revision,
         now=now,
     )
-    if (
-        session.scalar(
-            select(PlanBudgetLedger.id).where(PlanBudgetLedger.call_id == call_id)
-        )
-        is None
-    ):
-        record_plan_budget_call(
-            session,
-            plan=plan,
-            step=step,
-            task=task,
-            call_id=call_id,
-            attempt=task.attempt,
-            now=now,
-        )
+    ledger = session.scalar(
+        select(PlanBudgetLedger).where(PlanBudgetLedger.call_id == call_id)
+    )
+    assert ledger is not None
+    assert ledger.company_id == plan.company_id
+    assert ledger.request_id == plan.request_id
+    assert ledger.plan_row_id == plan.id
+    assert ledger.plan_id == plan.plan_id
+    assert ledger.revision == plan.revision
+    assert ledger.step_row_id == step.id
+    assert ledger.step_id == step.step_id
+    assert ledger.task_id == task.task_id
+    assert ledger.call_role == step.call_role
+    assert ledger.attempt == task.attempt
     task = record_attempt_result(
         session,
         task_id=task.task_id,
@@ -668,13 +695,31 @@ def test_handoffs_module_does_not_import_connectors() -> None:
         "app.tasks.connectors",
         "app.api.mcp.nextcloud_gateway",
         "app.integrations.nextcloud",
+        "app.governance.nextcloud_policy",
+        "app.governance.nextcloud_catalog",
     )
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 assert not alias.name.startswith(forbidden), alias.name
+                assert alias.name != "importlib", alias.name
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert not node.module.startswith(forbidden), node.module
+            assert node.module != "importlib", node.module
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+                raise AssertionError("dynamic __import__ is forbidden in handoffs.py")
+
+
+def test_b2_protocol_constants_match_real_b2() -> None:
+    assert _B2_CONNECTOR_ID == NEXTCLOUD_CONNECTOR_ID == B2_CONNECTOR_ID
+    assert _B2_POLICY_SET_ID == NEXTCLOUD_POLICY_SET_ID
+    assert _B2_BOUNDARY == B2_BOUNDARY
+    assert _B2_EXECUTION_MODE == B2_EXECUTION_MODE
+    assert _B2_VERIFIER_ID == B2_VERIFIER_ID
+    assert _B2_VERIFIER_VERSION == B2_VERIFIER_VERSION
+    assert _B2_READ_CRITERION_ID == B2_CRITERION_ID
+    assert _B2_WRITE_CRITERION_ID == B2_WRITE_CRITERION_ID
 
 
 # ---------------------------------------------------------------------------
@@ -820,13 +865,21 @@ def test_full_online_handoff_lifecycle_with_readback_and_late_settle(session: Se
     assert handoff.status == "COMPLETED"
     assert handoff.completed_at == t_late
     assert f"evidence:nextcloud:{rb_call}" in handoff.evidence_refs
-    # Idempotent settle preserves completed_at and does not duplicate evidence_refs.
+    # Idempotent settle preserves completed_at, updated_at, and evidence_refs with zero writes.
     before_refs = list(handoff.evidence_refs)
+    before_updated_at = handoff.updated_at
     handoff = settle_call(
         session, actor=actor, handoff=handoff, phase="readback", task=rb_task, call_id=rb_call, now=t_late + timedelta(seconds=10)
     )
     assert handoff.completed_at == t_late
+    assert handoff.updated_at == before_updated_at
     assert handoff.evidence_refs == before_refs
+    # Repeat settle still enforces call authenticity on COMPLETED handoffs.
+    with pytest.raises(TaskError) as exc_bad_rb:
+        settle_call(
+            session, actor=actor, handoff=handoff, phase="readback", task=rb_task, call_id=_call_id(), now=t_late + timedelta(seconds=10)
+        )
+    assert exc_bad_rb.value.reason_code == "grant_scope_mismatch"
 
 
 def test_none_plan_state_and_no_readback_completes_on_write(session: Session) -> None:
@@ -885,6 +938,21 @@ def test_none_plan_state_and_no_readback_completes_on_write(session: Session) ->
     handoff = settle_call(session, actor=actor, handoff=handoff, phase="write", task=w_task, call_id=w_call, now=_T0)
     assert handoff.status == "COMPLETED"
     assert handoff.completed_at == _T0
+    # Idempotent repeat settle without readback performs zero writes while still verifying.
+    before_refs = list(handoff.evidence_refs)
+    before_updated_at = handoff.updated_at
+    handoff = settle_call(
+        session, actor=actor, handoff=handoff, phase="write", task=w_task, call_id=w_call, now=_T0 + timedelta(seconds=10)
+    )
+    assert handoff.status == "COMPLETED"
+    assert handoff.completed_at == _T0
+    assert handoff.updated_at == before_updated_at
+    assert handoff.evidence_refs == before_refs
+    with pytest.raises(TaskError) as exc_bad_w:
+        settle_call(
+            session, actor=actor, handoff=handoff, phase="write", task=w_task, call_id=_call_id(), now=_T0 + timedelta(seconds=10)
+        )
+    assert exc_bad_w.value.reason_code == "grant_scope_mismatch"
 
 
 # ---------------------------------------------------------------------------
@@ -1252,3 +1320,423 @@ def test_close_handoff_refuses_after_write_call_or_checkout(session: Session) ->
     assert row.status == "BOUND"
     assert PLAN_STATE not in str(row.evidence_refs)
     assert row.close_reason is None
+
+
+def test_resource_scope_contract_by_source_rejects_nonempty_and_drift(
+    session: Session,
+) -> None:
+    normalized_step_scope = {
+        **B2_SCOPE,
+        "resource_ids": [],
+        "exclude_resource_ids": [],
+    }
+    w = _setup_world(session, with_readback=False, step_scope=normalized_step_scope)
+    actor = w["actor"]
+    handoff = create_handoff(
+        session,
+        actor=actor,
+        plan_id=w["plan"].plan_id,
+        revision=w["plan"].revision,
+        step_id=w["write_step"].step_id,
+        preview_step_id=w["preview_step"].step_id,
+        object_version="v1",
+        now=_T0,
+    )
+
+    p_call = _call_id()
+    p_task = _submit_b2_read_task(
+        session,
+        actor=actor,
+        capability=PREVIEW_CAP,
+        tool_name=TOOL_NAME,
+        arguments=B2_ARGS,
+        call_id=p_call,
+        now=_T0,
+    )
+    assert set(p_task.resource_scope.keys()) == {
+        "scope_type",
+        "connector_ids",
+        "data_classifications",
+        "resource_ids",
+        "exclude_resource_ids",
+    }
+    orig_read_scope = dict(p_task.resource_scope)
+    bad_read_scopes = [
+        dict(B2_SCOPE),  # 3-key persisted Task.resource_scope rejected
+        {**orig_read_scope, "resource_ids": ["res_1"]},
+        {**orig_read_scope, "exclude_resource_ids": ["res_2"]},
+        {**orig_read_scope, "data_classifications": ["public"]},
+        {**orig_read_scope, "data_classifications": ["public", "public", "internal", "confidential"]},
+        {**orig_read_scope, "extra": []},
+    ]
+    for bad_scope in bad_read_scopes:
+        p_task.resource_scope = bad_scope
+        session.flush()
+        with pytest.raises(TaskError) as exc:
+            attach_read(
+                session,
+                actor=actor,
+                handoff=handoff,
+                phase="preview",
+                task=p_task,
+                call_id=p_call,
+                now=_T0,
+            )
+        assert exc.value.reason_code == "resource_scope_denied"
+    p_task.resource_scope = orig_read_scope
+    session.flush()
+
+    handoff = attach_read(
+        session,
+        actor=actor,
+        handoff=handoff,
+        phase="preview",
+        task=p_task,
+        call_id=p_call,
+        now=_T0,
+    )
+    handoff = authorize_call(
+        session,
+        actor=actor,
+        handoff=handoff,
+        phase="preview",
+        task=p_task,
+        call_id=p_call,
+        tool_name=TOOL_NAME,
+        arguments=B2_ARGS,
+        now=_T0,
+    )
+    p_task = _execute_and_complete(
+        session,
+        actor=actor,
+        plan=w["plan"],
+        step=w["preview_step"],
+        task=p_task,
+        call_id=p_call,
+        capability=PREVIEW_CAP,
+        evidence_ref=f"evidence:nextcloud:{p_call}",
+        result_ref="result_" + p_call[len("call_") :],
+        criterion_id=B2_CRITERION_ID,
+        now=_T0,
+    )
+    handoff = finish_preview(
+        session,
+        actor=actor,
+        handoff=handoff,
+        task=p_task,
+        plan_state=PLAN_STATE,
+        now=_T0,
+    )
+
+    w_args = {**B2_ARGS, "confirm": True, "plan_state": PLAN_STATE}
+    w_task, _w_plan = _submit_b2_write_task(
+        session, actor=actor, arguments=w_args, now=_T0
+    )
+    orig_write_scope = dict(w_task.resource_scope)
+    orig_write_payload = dict(w_task.payload)
+    assert set(orig_write_scope.keys()) == {
+        "scope_type",
+        "connector_ids",
+        "data_classifications",
+        "resource_ids",
+        "exclude_resource_ids",
+    }
+    assert set(orig_write_payload["resource_scope"].keys()) == {
+        "scope_type",
+        "connector_ids",
+        "data_classifications",
+    }
+
+    # Write Task.resource_scope rejects 3-key, non-empty ids, drift, duplicates, and extra keys.
+    for bad_scope in (
+        dict(B2_SCOPE),
+        {**orig_write_scope, "resource_ids": ["res_1"]},
+        {**orig_write_scope, "exclude_resource_ids": ["res_2"]},
+        {**orig_write_scope, "data_classifications": ["public"]},
+        {**orig_write_scope, "data_classifications": ["public", "public", "internal", "confidential"]},
+        {**orig_write_scope, "extra": []},
+    ):
+        w_task.resource_scope = bad_scope
+        session.flush()
+        with pytest.raises(TaskError) as exc:
+            bind_write(session, actor=actor, handoff=handoff, task=w_task, now=_T0)
+        assert exc.value.reason_code == "resource_scope_denied"
+    w_task.resource_scope = orig_write_scope
+    session.flush()
+
+    # Write payload.resource_scope rejects 5-key shape even with empty id lists.
+    for bad_payload_scope in (
+        {**orig_write_payload["resource_scope"], "resource_ids": [], "exclude_resource_ids": []},
+        {**orig_write_payload["resource_scope"], "data_classifications": ["public"]},
+        {
+            **orig_write_payload["resource_scope"],
+            "data_classifications": ["public", "public", "internal", "confidential"],
+        },
+        {**orig_write_payload["resource_scope"], "extra": []},
+    ):
+        w_task.payload = {**orig_write_payload, "resource_scope": bad_payload_scope}
+        session.flush()
+        with pytest.raises(TaskError) as exc:
+            bind_write(session, actor=actor, handoff=handoff, task=w_task, now=_T0)
+        assert exc.value.reason_code == "resource_scope_denied"
+    w_task.payload = orig_write_payload
+    session.flush()
+
+    handoff = bind_write(session, actor=actor, handoff=handoff, task=w_task, now=_T0)
+    assert handoff.status == "BOUND"
+
+
+# ---------------------------------------------------------------------------
+# 5. Real two-session concurrent bind_write race tests
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_lock_wait(
+    observer: Session,
+    *,
+    pid: int,
+    thread: threading.Thread,
+    timeout_seconds: float = 5.0,
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if not thread.is_alive():
+            return
+        wait_event_type = observer.scalar(
+            text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid"),
+            {"pid": pid},
+        )
+        if wait_event_type == "Lock":
+            return
+        time.sleep(0.01)
+    raise TimeoutError(
+        f"concurrent session pid={pid} did not block on row lock within {timeout_seconds}s"
+    )
+
+
+def _run_bind_race(
+    engine: Engine,
+    *,
+    same_task: bool,
+) -> tuple[
+    tuple[str, str, str],
+    tuple[str, str | None, str | None],
+    str,
+    str,
+    str | None,
+    int,
+    int,
+    int,
+]:
+    with Session(engine) as setup_sess:
+        w = _setup_world(setup_sess, with_readback=False)
+        actor = w["actor"]
+        handoff = create_handoff(
+            setup_sess,
+            actor=actor,
+            plan_id=w["plan"].plan_id,
+            revision=w["plan"].revision,
+            step_id=w["write_step"].step_id,
+            preview_step_id=w["preview_step"].step_id,
+            object_version="v1",
+            ttl_seconds=120,
+            now=_T0,
+        )
+        handoff, _p_task, _p_call = _complete_preview_phase(
+            setup_sess, w, handoff, plan_state=PLAN_STATE, now=_T0
+        )
+        w_args = {**B2_ARGS, "confirm": True, "plan_state": PLAN_STATE}
+        w_task_a, w_plan_a = _submit_b2_write_task(
+            setup_sess, actor=actor, arguments=w_args, attempt=1, now=_T0
+        )
+        task_b_id: str | None = None
+        if same_task:
+            target_b_task_id = w_task_a.task_id
+        else:
+            w_task_b, _ = _submit_b2_write_task(
+                setup_sess, actor=actor, arguments=w_args, attempt=2, now=_T0
+            )
+            task_b_id = w_task_b.task_id
+            target_b_task_id = w_task_b.task_id
+
+        employee_id = w["org"].employee.id
+        plan_row_id = w["plan"].id
+        write_step_row_id = w["write_step"].id
+        op_row_id = w["op"].id
+        handoff_id = handoff.handoff_id
+        task_a_id = w_task_a.task_id
+        task_a_hash = w_plan_a.payload_hash
+        setup_sess.commit()
+
+    b_ready = threading.Event()
+    b_pid_box: list[int] = []
+    b_result: dict[str, Any] = {}
+
+    def _worker_b() -> None:
+        try:
+            with Session(engine) as s_b:
+                s_b.execute(text("SET LOCAL lock_timeout = '10s'"))
+                s_b.execute(text("SET LOCAL statement_timeout = '15s'"))
+                b_pid_box.append(int(s_b.scalar(text("SELECT pg_backend_pid()"))))
+                b_ready.set()
+                actor_b = resolve_employee_principal(s_b, employee_id=employee_id)
+                hof_b = s_b.scalar(
+                    select(OnlineHandoff).where(OnlineHandoff.handoff_id == handoff_id)
+                )
+                task_b = s_b.scalar(
+                    select(Task).where(Task.task_id == target_b_task_id)
+                )
+                assert hof_b is not None and task_b is not None
+                bound_b = bind_write(
+                    s_b,
+                    actor=actor_b,
+                    handoff=hof_b,
+                    task=task_b,
+                    now=_T0 + timedelta(seconds=15),
+                )
+                status_b = bound_b.status
+                tid_b = bound_b.task_id
+                hash_b = bound_b.payload_hash
+                s_b.commit()
+                b_result["ok"] = (status_b, tid_b, hash_b)
+        except Exception as exc:
+            b_result["exc"] = exc
+
+    t_b = threading.Thread(target=_worker_b, daemon=True)
+    with Session(engine) as s_a:
+        try:
+            s_a.execute(text("SET LOCAL lock_timeout = '10s'"))
+            s_a.execute(text("SET LOCAL statement_timeout = '15s'"))
+            # Hold Plan lock first so session B completes unlocked peek(PENDING)
+            # and genuinely blocks waiting for session A's bind transaction.
+            s_a.execute(
+                select(Plan.id).where(Plan.id == plan_row_id).with_for_update()
+            ).one()
+
+            t_b.start()
+            assert b_ready.wait(timeout=5.0), "session B did not start in time"
+            _wait_for_lock_wait(s_a, pid=b_pid_box[0], thread=t_b, timeout_seconds=5.0)
+            assert t_b.is_alive(), f"session B exited before blocking: {b_result!r}"
+
+            actor_a = resolve_employee_principal(s_a, employee_id=employee_id)
+            hof_a = s_a.scalar(
+                select(OnlineHandoff).where(OnlineHandoff.handoff_id == handoff_id)
+            )
+            task_a = s_a.scalar(select(Task).where(Task.task_id == task_a_id))
+            assert hof_a is not None and task_a is not None
+            bound_a = bind_write(
+                s_a,
+                actor=actor_a,
+                handoff=hof_a,
+                task=task_a,
+                now=_T0 + timedelta(seconds=10),
+            )
+            outcome_a = (bound_a.status, str(bound_a.task_id), str(bound_a.payload_hash))
+            s_a.commit()
+        except Exception:
+            s_a.rollback()
+            raise
+        finally:
+            t_b.join(timeout=10.0)
+            assert not t_b.is_alive(), "session B thread hung past timeout"
+
+    assert outcome_a == ("BOUND", task_a_id, task_a_hash)
+    if same_task:
+        assert "exc" not in b_result, f"same-task concurrent bind failed: {b_result!r}"
+        outcome_b = b_result["ok"]
+    else:
+        exc_b = b_result.get("exc")
+        assert isinstance(exc_b, TaskError), f"expected TaskError, got {b_result!r}"
+        assert exc_b.reason_code == "task_idempotency_conflict"
+        outcome_b = (exc_b.reason_code, None, None)
+
+    with Session(engine) as verify_sess:
+        row = verify_sess.scalar(
+            select(OnlineHandoff).where(OnlineHandoff.handoff_id == handoff_id)
+        )
+        assert row is not None
+        assert row.status == "BOUND"
+        assert row.task_id == task_a_id
+        assert row.payload_hash == task_a_hash
+
+        step_bindings = list(
+            verify_sess.scalars(
+                select(PlanStepTask).where(PlanStepTask.step_row_id == write_step_row_id)
+            ).all()
+        )
+        assert len(step_bindings) == 1
+        assert step_bindings[0].task_id == task_a_id
+        assert step_bindings[0].binding_status == "active"
+
+        op_write_links = list(
+            verify_sess.scalars(
+                select(BusinessOperationTask).where(
+                    BusinessOperationTask.operation_id == op_row_id,
+                    BusinessOperationTask.call_role == "primary_write",
+                )
+            ).all()
+        )
+        assert len(op_write_links) == 1
+        assert op_write_links[0].task_id == task_a_id
+
+        op = verify_sess.get(BusinessOperation, op_row_id)
+        assert op is not None
+        assert op.status == "in_flight"
+        assert op.active_writer_task_id == task_a_id
+
+        if task_b_id is not None:
+            b_step_bindings = list(
+                verify_sess.scalars(
+                    select(PlanStepTask).where(PlanStepTask.task_id == task_b_id)
+                ).all()
+            )
+            assert b_step_bindings == []
+            b_op_links = list(
+                verify_sess.scalars(
+                    select(BusinessOperationTask).where(
+                        BusinessOperationTask.task_id == task_b_id
+                    )
+                ).all()
+            )
+            assert b_op_links == []
+
+    return (
+        outcome_a,
+        outcome_b,
+        task_a_id,
+        task_a_hash,
+        task_b_id,
+        plan_row_id,
+        write_step_row_id,
+        op_row_id,
+    )
+
+
+def test_concurrent_bind_write_same_task_is_idempotent(engine: Engine) -> None:
+    reset_business_state(engine)
+    seed_permission_catalog_if_schema_present(engine)
+    try:
+        outcome_a, outcome_b, task_a_id, task_a_hash, *_ = _run_bind_race(
+            engine, same_task=True
+        )
+        assert outcome_a == ("BOUND", task_a_id, task_a_hash)
+        assert outcome_b == ("BOUND", task_a_id, task_a_hash)
+    finally:
+        reset_business_state(engine)
+        seed_permission_catalog_if_schema_present(engine)
+
+
+def test_concurrent_bind_write_different_task_rejects_mismatch_single_binding(
+    engine: Engine,
+) -> None:
+    reset_business_state(engine)
+    seed_permission_catalog_if_schema_present(engine)
+    try:
+        outcome_a, outcome_b, task_a_id, task_a_hash, *_ = _run_bind_race(
+            engine, same_task=False
+        )
+        assert outcome_a == ("BOUND", task_a_id, task_a_hash)
+        assert outcome_b == ("task_idempotency_conflict", None, None)
+    finally:
+        reset_business_state(engine)
+        seed_permission_catalog_if_schema_present(engine)
