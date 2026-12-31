@@ -468,7 +468,24 @@ def test_service_and_capability_lifecycle_drift_and_isolation(
         detect_capability_drift(
             session, cap_id, observed_contract_hash=drifted_cap_hash
         )
+        detect_service_drift(
+            session, svc_id, observed_contract_hash=drifted_svc_hash
+        )
         session.commit()
+
+    # L1: While parent service is SUSPENDED, capability Resume button is gated with hint
+    both_susp = admin_client.get(f"/admin/services/{svc_id}")
+    assert both_susp.status_code == 200
+    assert "需先恢复所属服务" in both_susp.text
+    assert f"/admin/services/{svc_id}/capabilities/{cap_id}/resume" not in both_susp.text
+
+    # Restore parent service via trusted observer -> capability Resume form reappears
+    fake_observer.service_hashes[svc_id] = locked_svc_hash
+    assert admin_client.post(f"/admin/services/{svc_id}/resume").status_code == 303
+    parent_restored_det = admin_client.get(f"/admin/services/{svc_id}")
+    assert parent_restored_det.status_code == 200
+    assert "需先恢复所属服务" not in parent_restored_det.text
+    assert f"/admin/services/{svc_id}/capabilities/{cap_id}/resume" in parent_restored_det.text
 
     # (a) Missing observation -> 409
     fake_observer.capability_hashes[cap_id] = None
@@ -570,7 +587,7 @@ def test_service_and_capability_lifecycle_drift_and_isolation(
 def test_requests_plans_and_handoffs_isolation(
     admin_client: TestClient, engine: Engine, world: World
 ) -> None:
-    _other_co_id, _other_adm_id, other_adm_no = _create_second_company(engine)
+    _other_co_id, other_adm_id, other_adm_no = _create_second_company(engine)
     now = datetime.now(UTC)
     plan_sha = "sha256:" + "b" * 64
     intent_sha = "sha256:" + "d" * 64
@@ -843,6 +860,21 @@ def test_requests_plans_and_handoffs_isolation(
     assert "task_b2_handoff_01" in det.text
     assert "/admin/requests?status=in_progress&amp;q=nextcloud_talk" in det.text
 
+    # Scoped requester employee check: list and detail agree and never leak cross-company employee
+    with Session(engine) as session:
+        session.execute(
+            text(
+                "UPDATE requests SET requester_employee_id = :eid WHERE request_id = :rid"
+            ),
+            {"eid": other_adm_id, "rid": req_id_str},
+        )
+        session.commit()
+    mismatch_lst = admin_client.get("/admin/requests")
+    mismatch_det = admin_client.get(f"/admin/requests/{req_id_str}")
+    assert mismatch_lst.status_code == 200 and mismatch_det.status_code == 200
+    assert "（已删除）" in mismatch_lst.text and "（已删除）" in mismatch_det.text
+    assert other_adm_no not in mismatch_lst.text and other_adm_no not in mismatch_det.text
+
     # Cross-company admin gets 404 and does not see Company 1's request
     admin_client.cookies.clear()
     _login(admin_client, other_adm_no)
@@ -1018,6 +1050,20 @@ def test_tasks_cancel_escalate_and_isolation(
     assert "任务已直接取消" not in after_queued.text
     assert "/admin/tasks/task_b2_queued_01/cancel" not in after_queued.text
 
+    # Blank revision -> 422, stale revision -> 409 (task unchanged) on cancel
+    assert (
+        admin_client.post(
+            "/admin/tasks/task_b2_await_01/cancel", data={"expected_revision": ""}
+        ).status_code
+        == 422
+    )
+    assert (
+        admin_client.post(
+            "/admin/tasks/task_b2_await_01/cancel", data={"expected_revision": "99"}
+        ).status_code
+        == 409
+    )
+
     # Medium 1: cancelling an awaiting_confirmation task transitions immediately to cancelled
     res_cancel_await = admin_client.post(
         "/admin/tasks/task_b2_await_01/cancel", data={"expected_revision": "1"}
@@ -1029,6 +1075,22 @@ def test_tasks_cancel_escalate_and_isolation(
     after_await = admin_client.get(res_cancel_await.headers["location"])
     assert after_await.status_code == 200
     assert "任务已直接取消" in after_await.text
+
+    # Blank revision -> 422, stale revision -> 409 on escalate
+    assert (
+        admin_client.post(
+            "/admin/tasks/task_b2_escalate_01/escalate",
+            data={"reason_code": "ops_review", "expected_revision": ""},
+        ).status_code
+        == 422
+    )
+    assert (
+        admin_client.post(
+            "/admin/tasks/task_b2_escalate_01/escalate",
+            data={"reason_code": "ops_review", "expected_revision": "99"},
+        ).status_code
+        == 409
+    )
 
     # Escalate queued task -> needs_human; both escalate and cancel forms hidden on needs_human
     res_esc = admin_client.post(
@@ -1236,14 +1298,14 @@ def test_governance_console_policies_grants_delegations_and_isolation(
 
         si = ServiceIdentity(
             company_id=world.company.id,
-            name="svc_b2_connector",
+            name="svc_b2_alpha",
             description="Batch2 test connector",
             owner_employee_id=world.sysadmin.id,
             status="active",
         )
         si2 = ServiceIdentity(
             company_id=world.company.id,
-            name="svc_b2_connector_2",
+            name="svc_b2_beta",
             description="Batch2 second connector",
             owner_employee_id=world.sysadmin.id,
             status="active",
@@ -1290,7 +1352,7 @@ def test_governance_console_policies_grants_delegations_and_isolation(
         ("grants", "grnt_b2_page_205"),
         ("decisions", "gdec_b2_console_01"),
         ("delegations", "dlg_b2_console_01"),
-        ("service_identities", "svc_b2_connector"),
+        ("service_identities", "svc_b2_alpha"),
     ):
         page = admin_client.get(f"/admin/governance-console?tab={tab}")
         assert page.status_code == 200, tab
@@ -1309,11 +1371,11 @@ def test_governance_console_policies_grants_delegations_and_isolation(
     assert "grnt_b2_console_01" in grants_p6.text
 
     # Verify page=2&page_size=1 pagination across the other 4 governance tabs
-    for tab, older_needle in (
-        ("policies", "1.0.0"),
-        ("decisions", "gdec_b2_console_01"),
-        ("delegations", "dlg_b2_console_01"),
-        ("service_identities", "svc_b2_connector"),
+    for tab, older_needle, newer_needle in (
+        ("policies", "1.0.0", "1.1.0"),
+        ("decisions", "gdec_b2_console_01", "gdec_b2_console_02"),
+        ("delegations", "dlg_b2_console_01", "dlg_b2_console_02"),
+        ("service_identities", "svc_b2_alpha", "svc_b2_beta"),
     ):
         p2 = admin_client.get(
             f"/admin/governance-console?tab={tab}&page=2&page_size=1"
@@ -1321,6 +1383,7 @@ def test_governance_console_policies_grants_delegations_and_isolation(
         assert p2.status_code == 200, tab
         assert "第 2 / 2 页" in p2.text, tab
         assert older_needle in p2.text, tab
+        assert newer_needle not in p2.text, tab
 
     # Publish v1.1.0, then rollback to v1.0.0
     assert (

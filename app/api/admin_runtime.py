@@ -464,7 +464,12 @@ def request_detail(
         )
 
     requester = (
-        session.get(Employee, hub_req.requester_employee_id)
+        session.scalar(
+            select(Employee).where(
+                Employee.id == hub_req.requester_employee_id,
+                Employee.company_id == principal.company_id,
+            )
+        )
         if hub_req.requester_employee_id is not None
         else None
     )
@@ -529,9 +534,11 @@ def request_detail(
             active_nav="requests",
         ),
         hub_req=hub_req,
-        requester_label=_employee_label(requester)
-        if requester is not None
-        else hub_req.requester_principal_id,
+        requester_label=(
+            _employee_label(requester)
+            if hub_req.requester_employee_id is not None
+            else hub_req.requester_principal_id
+        ),
         plans=plans,
         steps=steps,
         step_tasks=step_tasks,
@@ -785,6 +792,17 @@ def task_cancel_submit(
                     back_url=_build_tasks_list_url(state=clean_state, q=clean_q),
                     back_label="返回任务列表",
                 )
+            if parsed_rev is None:
+                return _message_page(
+                    session,
+                    principal,
+                    status_code=422,
+                    title="校验失败",
+                    heading="缺少版本号参数",
+                    detail="expected_revision 为必填非负整数，请刷新任务详情后重试。",
+                    back_url=back_detail_url,
+                    back_label="返回任务详情",
+                )
             gov_principal = resolve_employee_principal(
                 session,
                 principal.employee_id,
@@ -794,9 +812,7 @@ def task_cancel_submit(
                 session,
                 task_id=task.task_id,
                 actor=gov_principal,
-                expected_revision=(
-                    parsed_rev if parsed_rev is not None else task.state_revision
-                ),
+                expected_revision=parsed_rev,
             )
             resulting_state = updated.state
     except TaskStateConflict:
@@ -919,6 +935,17 @@ def task_escalate_submit(
                     back_url=_build_tasks_list_url(state=clean_state, q=clean_q),
                     back_label="返回任务列表",
                 )
+            if parsed_rev is None:
+                return _message_page(
+                    session,
+                    principal,
+                    status_code=422,
+                    title="校验失败",
+                    heading="缺少版本号参数",
+                    detail="expected_revision 为必填非负整数，请刷新任务详情后重试。",
+                    back_url=back_detail_url,
+                    back_label="返回任务详情",
+                )
             gov_principal = resolve_employee_principal(
                 session,
                 principal.employee_id,
@@ -929,9 +956,7 @@ def task_escalate_submit(
                 task_id=task.task_id,
                 actor=gov_principal,
                 reason_code=cleaned_reason,
-                expected_revision=(
-                    parsed_rev if parsed_rev is not None else task.state_revision
-                ),
+                expected_revision=parsed_rev,
             )
     except TaskStateConflict:
         return _message_page(
