@@ -1329,7 +1329,7 @@ def execute_hub_task(
     * tasks whose ``BusinessOperation`` writer slot or payload fingerprint no
       longer matches.
     """
-    _reverify_hub_actor(session, actor, now=now)
+    _permissions, caller_scopes = _reverify_hub_actor(session, actor, now=now)
     task_preview = _load_company_task(
         session, actor=actor, task_id=task_id, require_mutate=True
     )
@@ -1621,6 +1621,7 @@ def execute_hub_task(
         call_id=call_id,
         request_id=req_id,
         operation_key=locked_op.operation_key,
+        caller_scopes=caller_scopes,
     )
 
     def _normalize_ref(raw_ref: str) -> str:

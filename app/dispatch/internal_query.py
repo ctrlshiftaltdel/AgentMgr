@@ -243,6 +243,13 @@ def _task_hub_actor(
             "forbidden", "task authorization context is invalid"
         )
     scopes = tuple(str(scope) for scope in raw_scopes)
+    # Counts must not exceed what either the submitting or the executing
+    # authorization can discover.
+    if context.caller_scopes is None:
+        raise InternalQueryAdapterError(
+            "context_missing", "executing caller scopes are missing"
+        )
+    scopes = tuple(sorted(frozenset(scopes) & context.caller_scopes))
 
     kind = raw.get("source_kind")
     if kind == "hub_token":

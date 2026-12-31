@@ -24,9 +24,13 @@ Hub application (``create_hub_app``), never bypassing the catalog:
 7. Suspension: hides discovery, blocks resolution and execution of an
    already-queued task (fail closed with no adapter side effects), while
    historical task records stay queryable for the owner.
-8. ``task.status_read`` stays closed: it is never published, never resolvable,
-   and even a deliberately published probe capability fails closed at
-   execution with ``unsupported_operation`` (no accidental opening).
+8. ``task.status_read`` stays closed: it is never published or resolvable,
+   publishing a probe is rejected as unregistered, and the handler itself
+   rejects the operation with ``unsupported_operation``.
+9. Adapter defence in depth: task ownership, contract binding, authorization
+   context and channel binding mismatches fail closed on direct invocation.
+10. Token revocation and contract drift after queueing block execution.
+11. Counts are bounded by both the submitting and the executing token scopes.
 
 Only new test code lives in this file; a separate verification agent runs the
 tests. No real credentials or user data are used anywhere.
@@ -35,6 +39,8 @@ tests. No real credentials or user data are used anywhere.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
+from datetime import UTC, datetime
 import json
 from typing import Any
 
@@ -50,6 +56,7 @@ from app.db.models.organization import Company, Employee
 from app.dispatch.assembly import assemble_builtin_adapters
 from app.dispatch.catalog import (
     CatalogError,
+    detect_capability_drift,
     publish_capability,
     publish_service,
     register_capability,
@@ -58,27 +65,33 @@ from app.dispatch.catalog import (
     verify_capability,
     verify_service,
 )
+from app.dispatch.catalog.models import DispatchCapability
+from app.dispatch.contracts import InProcessAdapterContext, SideEffectDisposition
 from app.dispatch.internal_query import (
     CATALOG_READ_CAPABILITY,
     CATALOG_READ_HUB_TOOL_NAME,
+    CATALOG_READ_OPERATION,
     CATALOG_READ_SERVICE_KEY,
     CATALOG_READ_TOOL_CONTRACT_ID,
     CATALOG_READ_TOOL_CONTRACT_VERSION,
     INTERNAL_QUERY_ADAPTER_ID,
     INTERNAL_QUERY_ADAPTER_VERSION,
+    InternalQueryAdapterError,
     build_catalog_read_capability_declaration,
     build_catalog_read_service_declaration,
+    execute_internal_query,
 )
 from app.dispatch.registry import ConnectorRegistry
 from app.governance.policies import DEFAULT_POLICY_SET_ID
 from app.identity.authorization import Principal
-from app.identity.hub_tokens import IssuedHubToken, issue_token
-from app.identity.models import EmployeeRole, Role
+from app.identity.hub_tokens import IssuedHubToken, issue_token, revoke_token
+from app.identity.models import EmployeeChannelBinding, EmployeeRole, Role
 from app.identity.permissions import (
     PERMISSIONS,
     ROLE_PERMISSION_NUMBERS,
     permissions_for_role,
 )
+from app.tasks.models import Task
 from app.tests.conftest import (
     alembic_config,
     reset_business_state,
@@ -880,8 +893,8 @@ def test_task_status_read_stays_closed(
     assert res.status_code == 404, res.text
     assert res.json()["error"]["code"] == "not_found"
 
-    # Even a deliberately published probe must fail closed at execution.
-    try:
+    # Publishing a probe must be rejected: the operation is not registered.
+    with pytest.raises(CatalogError) as rejected:
         _publish_capability(
             session,
             org=world["org"],
@@ -892,27 +905,317 @@ def test_task_status_read_stays_closed(
                 "tool_mapping": {"hub_tool_name": STATUS_READ_HUB_TOOL_NAME},
             },
         )
-    except CatalogError as exc:
-        # Adapter no longer registers the operation at all: fail closed upstream.
-        assert exc.code == "internal_adapter_unregistered"
-        return
+    assert rejected.value.code == "internal_adapter_unregistered"
+    session.rollback()
 
-    sub = _rest_submit(
+    res = _rest_submit(
         client,
         token,
         idempotency_key="p01-status-read-probe",
         hub_tool_name=STATUS_READ_HUB_TOOL_NAME,
     )
+    assert res.status_code == 404, res.text
+    assert res.json()["error"]["code"] == "not_found"
+
+
+def test_narrow_executor_token_bounds_counts(
+    session: Session, client: TestClient
+) -> None:
+    world = _seed_world(session)
+    # A second capability on the same service that needs hub.write to discover.
+    _publish_capability(
+        session,
+        org=world["org"],
+        svc=world["service"],
+        contract_id=MIRROR_CONTRACT,
+        declaration_overrides={
+            "risk": {"level": "low", "side_effects": ["internal_write"]},
+            "tool_mapping": {"hub_tool_name": MIRROR_HUB_TOOL_NAME},
+        },
+    )
+    session.commit()
+    assert len(_rest_capabilities(client, world["employee"])) == 2
+    narrow_expected = {
+        "service_count": len(_rest_services(client, world["read_only"])),
+        "capability_count": len(_rest_capabilities(client, world["read_only"])),
+    }
+    assert narrow_expected == {"service_count": 1, "capability_count": 1}
+
+    sub = _rest_submit(client, world["employee"], idempotency_key="p01-narrow")
     assert sub.status_code == 200, sub.text
     task_id = sub.json()["task_id"]
-    assert sub.json()["state"] == "queued"
+    res = _rest_execute(client, world["read_only"], task_id)
+    assert res.status_code == 200, res.text
+    assert res.json()["state"] == "succeeded"
+    assert res.json()["result"]["adapter_output"] == narrow_expected
 
-    exec_res = _rest_execute(client, token, task_id)
-    assert exec_res.status_code == 200, exec_res.text
-    exec_data = exec_res.json()
-    assert exec_data["state"] == "failed"
-    assert exec_data["result"]["side_effect_disposition"] == "NONE"
-    assert exec_data["attempts"][0]["state"] == "failed"
-    assert exec_data["attempts"][0]["error_code"] == "unsupported_operation"
-    assert "service_count" not in exec_data["result"]
-    assert "capability_count" not in exec_data["result"]
+
+def _queued_context(
+    session: Session, client: TestClient
+) -> tuple[dict[str, Any], Task, InProcessAdapterContext]:
+    """Queue a real catalog.read task and build its matching adapter context."""
+
+    world = _seed_world(session)
+    sub = _rest_submit(client, world["employee"], idempotency_key="p01-adapter")
+    assert sub.status_code == 200, sub.text
+    assert sub.json()["state"] == "queued"
+    task = session.scalar(select(Task).where(Task.task_id == sub.json()["task_id"]))
+    assert task is not None
+    context = InProcessAdapterContext(
+        company_id=task.company_id,
+        employee_id=task.requester_employee_id,
+        principal_id=task.requester_principal_id,
+        task_id=task.task_id,
+        operation=CATALOG_READ_OPERATION,
+        payload={},
+        call_id="call_p01_adapter",
+        caller_scopes=frozenset({"hub.read", "hub.write"}),
+    )
+    return world, task, context
+
+
+def _assert_adapter_rejects(
+    session: Session, context: InProcessAdapterContext, code: str
+) -> None:
+    with pytest.raises(InternalQueryAdapterError) as rejected:
+        execute_internal_query(session, context)
+    assert rejected.value.code == code
+    assert rejected.value.side_effect_disposition == SideEffectDisposition.NONE
+
+
+def test_adapter_rejects_status_read_operation(
+    session: Session, client: TestClient
+) -> None:
+    _world, _task, context = _queued_context(session, client)
+
+    _assert_adapter_rejects(
+        session,
+        replace(context, operation="task.status_read"),
+        "unsupported_operation",
+    )
+
+
+def test_adapter_rejects_foreign_task_ownership(
+    session: Session, client: TestClient
+) -> None:
+    world, _task, context = _queued_context(session, client)
+    assert execute_internal_query(session, context).output == {
+        "service_count": 1,
+        "capability_count": 1,
+    }
+
+    for foreign in (
+        replace(context, task_id="task_p01_missing"),
+        replace(context, company_id=world["co_b"].id),
+        replace(context, employee_id=world["org"].admin.id),
+        replace(context, principal_id="principal_p01_other"),
+    ):
+        _assert_adapter_rejects(session, foreign, "context_missing")
+
+
+@pytest.mark.parametrize(
+    ("caller_scopes", "code"),
+    [
+        (None, "context_missing"),
+        (frozenset(), "forbidden"),
+        (frozenset({"hub.write"}), "forbidden"),
+    ],
+)
+def test_adapter_rejects_missing_or_insufficient_caller_scopes(
+    session: Session,
+    client: TestClient,
+    caller_scopes: frozenset[str] | None,
+    code: str,
+) -> None:
+    _world, _task, context = _queued_context(session, client)
+
+    _assert_adapter_rejects(
+        session, replace(context, caller_scopes=caller_scopes), code
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("service_key", "p01_other_service"),
+        ("tool_contract_id", MIRROR_CONTRACT),
+        ("tool_contract_version", "2.0.0"),
+        ("requested_capabilities", []),
+        ("requested_capabilities", [f"{MIRROR_CONTRACT}@1.0.0"]),
+        (
+            "requested_capabilities",
+            [CATALOG_READ_CAPABILITY, f"{MIRROR_CONTRACT}@1.0.0"],
+        ),
+    ],
+)
+def test_adapter_rejects_contract_binding_mismatch(
+    session: Session, client: TestClient, field: str, value: Any
+) -> None:
+    _world, task, context = _queued_context(session, client)
+
+    if field == "requested_capabilities":
+        task.requested_capabilities = value
+    else:
+        binding = {**task.tool_contract_binding, field: value}
+        task.result = {**task.result, "tool_contract": binding}
+    session.flush()
+
+    _assert_adapter_rejects(session, context, "forbidden")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "code"),
+    [
+        (None, "context_missing"),
+        ({"company_id": -1}, "forbidden"),
+        ({"employee_id": -1}, "forbidden"),
+        ({"source_kind": "other"}, "forbidden"),
+        ({"token_id": 0}, "forbidden"),
+        ({"audience": "other"}, "forbidden"),
+        ({"scopes": "hub.read"}, "forbidden"),
+        ({"scopes": [""]}, "forbidden"),
+        ({"scopes": []}, "forbidden"),
+        ({"expires_at": "invalid"}, "context_missing"),
+        ({"expires_at": "2000-01-01T00:00:00+00:00"}, "forbidden"),
+    ],
+)
+def test_adapter_rejects_invalid_authorization_context(
+    session: Session,
+    client: TestClient,
+    overrides: dict[str, Any] | None,
+    code: str,
+) -> None:
+    _world, task, context = _queued_context(session, client)
+
+    result = dict(task.result)
+    if overrides is None:
+        del result["hub_authorization"]
+    else:
+        result["hub_authorization"] = {**result["hub_authorization"], **overrides}
+    task.result = result
+    session.flush()
+
+    _assert_adapter_rejects(session, context, code)
+
+
+def test_adapter_rejects_non_hub_decision_source(
+    session: Session, client: TestClient
+) -> None:
+    _world, task, context = _queued_context(session, client)
+    task.sla = {**task.sla, "decision_auth_source": "other"}
+    session.flush()
+
+    _assert_adapter_rejects(session, context, "context_missing")
+
+
+@pytest.mark.parametrize(
+    ("source_overrides", "row_overrides"),
+    [
+        ({"channel_binding_id": 0}, {}),
+        ({"channel_binding_id": -1}, {}),
+        ({"channel_binding_id": 2**62}, {}),
+        ({"channel_type": ""}, {}),
+        ({"channel_type": "other"}, {}),
+        ({}, {"status": "revoked"}),
+        ({}, {"verified_at": None}),
+        ({}, {"employee_id": "admin"}),
+    ],
+)
+def test_adapter_rejects_invalid_channel_binding(
+    session: Session,
+    client: TestClient,
+    source_overrides: dict[str, Any],
+    row_overrides: dict[str, Any],
+) -> None:
+    world, task, context = _queued_context(session, client)
+    binding = EmployeeChannelBinding(
+        employee_id=context.employee_id,
+        channel_type="wechat",
+        external_user_id="wx_p01_adapter",
+        status="active",
+        verified_at=datetime.now(UTC),
+    )
+    session.add(binding)
+    session.flush()
+    source = {
+        "source_kind": "channel_binding",
+        "company_id": context.company_id,
+        "employee_id": context.employee_id,
+        "channel_type": "wechat",
+        "channel_binding_id": binding.id,
+        "scopes": ["hub.read"],
+    }
+    task.result = {**task.result, "hub_authorization": source}
+    session.flush()
+    # Control: the unmodified binding is accepted.
+    assert execute_internal_query(session, context).output["capability_count"] == 1
+
+    task.result = {
+        **task.result,
+        "hub_authorization": {**source, **source_overrides},
+    }
+    for field, value in row_overrides.items():
+        setattr(binding, field, world["org"].admin.id if value == "admin" else value)
+    session.flush()
+
+    _assert_adapter_rejects(session, context, "forbidden")
+
+
+def test_token_revoked_after_queueing_blocks_execution(
+    session: Session, client: TestClient
+) -> None:
+    world, task, context = _queued_context(session, client)
+    org = world["org"]
+    admin = Principal(employee_id=org.admin.id, company_id=org.company.id)
+    # A second valid token passes entry authentication, so the rejection comes
+    # from the revoked authorization source bound to the queued task.
+    second = issue_token(
+        session,
+        principal=admin,
+        employee_id=org.employee.id,
+        scopes=("hub.read", "hub.write"),
+        ttl=3600,
+    )
+    revoke_token(
+        session,
+        principal=admin,
+        token_id=world["employee"].token_id,
+        reason="manual_revoke",
+    )
+    session.commit()
+
+    res = _rest_execute(client, second, context.task_id)
+    assert res.status_code == 401, res.text
+    assert res.json()["error"]["code"] == "identity_unverified"
+    _assert_adapter_rejects(session, context, "forbidden")
+    session.refresh(task)
+    assert task.state == "queued"
+    assert _rest_result(client, second, context.task_id)["attempts"] == []
+
+
+def test_contract_drift_after_queueing_blocks_execution(
+    session: Session, client: TestClient
+) -> None:
+    world, task, context = _queued_context(session, client)
+    token = world["employee"]
+    capability_id = session.scalar(
+        select(DispatchCapability.id).where(
+            DispatchCapability.service_id == world["service"].id,
+            DispatchCapability.tool_contract_id == CATALOG_READ_TOOL_CONTRACT_ID,
+        )
+    )
+
+    drifted = detect_capability_drift(
+        session, capability_id, observed_contract_hash="f" * 64
+    )
+    assert drifted.lifecycle_status == "SUSPENDED"
+    assert drifted.suspension_reason == "contract_drift"
+    session.commit()
+
+    assert _rest_capabilities(client, token) == []
+    res = _rest_execute(client, token, context.task_id)
+    assert res.status_code == 404, res.text
+    assert res.json()["error"]["code"] == "not_found"
+    session.refresh(task)
+    assert task.state == "queued"
+    assert _rest_result(client, token, context.task_id)["attempts"] == []
