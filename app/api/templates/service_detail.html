@@ -4,14 +4,20 @@
   <a class="btn secondary sm" href="{{ back_list_url }}">← 返回服务列表</a>
 </div>
 
+{% set lifecycle_labels = {"REGISTERED": "已注册，待校验", "VERIFIED": "已校验，待人工发布", "PUBLISHED": "已发布", "SUSPENDED": "已停用", "REMOVED": "已退役"} %}
+{% set health_labels = {"healthy": "健康", "degraded": "降级", "unhealthy": "异常", "unknown": "未知"} %}
 <h1>服务详情 · <span class="mono">{{ service.service_key }}</span></h1>
 
-{% if notice %}
+{% if notice == "onboarded" %}
+<div class="ok">接入信息已登记。请核对下方的校验、发布和策略状态。</div>
+{% elif notice == "onboard_exists" %}
+<div class="warn">该服务此前已接入，本次没有改动。</div>
+{% elif notice %}
 <div class="ok">操作已成功完成（{{ notice }}）。</div>
 {% endif %}
 
 {% if is_shared %}
-<div class="warn">该服务已发布至 {{ bound_company_count }} 个组织（跨组织共享服务）。单组织后台仅可查看，禁止直接变更生命周期或健康状态。</div>
+<div class="warn">这是多组织共享服务。单组织后台仅可查看，禁止直接变更生命周期或健康状态。</div>
 {% endif %}
 
 <div class="card">
@@ -20,15 +26,91 @@
     <table>
       <tbody>
         <tr><th>服务 ID / Key</th><td class="mono">#{{ service.id }} · {{ service.service_key }}</td><th>名称</th><td>{{ service.name }}</td></tr>
-        <tr><th>生命周期状态</th><td><span class="badge {{ 'active' if service.lifecycle_status == 'PUBLISHED' else 'neutral' }}">{{ service.lifecycle_status }}</span></td><th>健康状态</th><td><span class="badge {{ 'active' if service.health_status == 'healthy' else 'inactive' }}">{{ service.health_status }}</span></td></tr>
+        <tr><th>生命周期状态</th><td><span class="badge {{ 'active' if service.lifecycle_status == 'PUBLISHED' else 'neutral' }}">{{ lifecycle_labels.get(service.lifecycle_status, service.lifecycle_status) }}（{{ service.lifecycle_status }}）</span></td><th>健康状态</th><td><span class="badge {{ 'active' if service.health_status == 'healthy' else 'inactive' }}">{{ health_labels.get(service.health_status, service.health_status) }}</span></td></tr>
         <tr><th>传输协议 / 驱动</th><td class="mono">{{ service.transport_protocol }} / {{ service.driver_kind }}</td><th>认证模式</th><td class="mono">{{ service.auth_mode }}</td></tr>
-        <tr><th>端点 URL</th><td class="mono">{{ service.endpoint_url or '（进程内适配器）' }}</td><th>契约哈希</th><td class="mono">{{ service.contract_hash or '—' }}</td></tr>
+        <tr><th>端点 URL</th><td class="mono wrap-anywhere">{{ service.endpoint_url or "（进程内适配器）" }}</td><th>契约哈希</th><td class="mono wrap-anywhere">{{ service.contract_hash or '—' }}</td></tr>
         {% if service.suspension_reason or service.observed_contract_hash %}
-        <tr><th>暂停原因</th><td class="mono">{{ service.suspension_reason or '—' }}</td><th>漂移观测哈希</th><td class="mono">{{ service.observed_contract_hash or '—' }}</td></tr>
+        <tr><th>停用原因</th><td class="mono">{{ service.suspension_reason or '—' }}</td><th>漂移观测哈希</th><td class="mono">{{ service.observed_contract_hash or '—' }}</td></tr>
         {% endif %}
       </tbody>
     </table>
   </div>
+</div>
+
+{% if diagnostics is defined and diagnostics %}
+<div class="card">
+  <h2>当前组织的可见性</h2>
+  <p><span class="badge {{ "active" if diagnostics["visible"] else "inactive" }}">{{ "目录检查通过" if diagnostics["visible"] else "目录检查未通过" }}</span></p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>能力</th><th>目录检查</th><th>原因与说明</th></tr></thead>
+      <tbody>
+        {% for entry in diagnostics["items"] %}
+        <tr>
+          <td class="mono wrap-anywhere">{{ entry.hub_tool_name or entry.tool_contract_id }}@{{ entry.version }}</td>
+          <td><span class="badge {{ "active" if entry.visible else "inactive" }}">{{ "通过" if entry.visible else "不可见" }}</span></td>
+          <td>{{ entry.message }}{% if entry.code %} <span class="mono muted">{{ entry.code }}</span>{% endif %}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="3" class="muted">尚无可检查的能力。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted">{{ diagnostics["note"] }}</p>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>发布步骤与配套策略</h2>
+  <ol class="steps">
+    <li>校验服务，再校验能力。</li>
+    <li>核对本页的展示契约后，人工发布服务，再发布能力。发布范围为当前组织。</li>
+    <li>确认调用者的角色权限和令牌范围。目录发布不会授予这些权限。</li>
+    <li>在<a href="/admin/governance-console?tab=policies">策略版本</a>核对配套策略。策略须人工审核后发布。</li>
+  </ol>
+  {% if catalog_policy is defined and catalog_policy %}
+  <h3 style="margin-top:14px">内置查询的配套策略</h3>
+  {% if catalog_policy["status"] == "published" %}
+  <p><span class="badge active">已发布</span> 版本 {{ catalog_policy["version"] }}</p>
+  {% elif catalog_policy["status"] == "draft_pending" %}
+  <p><span class="badge inactive">草稿待人工发布</span> 草稿记录 #{{ catalog_policy["policy_version_id"] }}，版本 {{ catalog_policy["version"] }}。请审核内容后在策略版本页发布。</p>
+  <h3>固定模板变更摘要（新增一条允许规则）</h3>
+  <p class="muted">以下仅为固定模板摘要，不是策略全文，不展示组织现有规则内容。</p>
+  <div class="table-wrap">
+    <table class="kv">
+      <tbody>
+        <tr><th>能力</th><td><span class="mono wrap-anywhere">{{ catalog_contract["tool_contract_id"] }}@{{ catalog_contract["version"] }}</span>，只读查询服务数和能力数</td></tr>
+        <tr><th>适用范围</th><td>仅内置目录查询连接，内部数据，低风险，受治理的资源访问</td></tr>
+        <tr><th>权限</th><td>本规则不要求额外的角色权限。调用者仍须通过 Hub 身份和令牌范围检查。</td></tr>
+        <tr><th>人工步骤</th><td>调用时无需本人确认，无需审批。策略草稿本身仍须人工发布。</td></tr>
+        <tr><th>委派</th><td>不可委派</td></tr>
+        <tr><th>执行限制</th><td>每次授权最多调用 1 次，授权有效期（TTL）300 秒，策略运行时长上限 60 秒。能力契约另有更短的超时限制。</td></tr>
+        <tr><th>原规则</th><td>已有发布版本时，原有规则和设置保持不变，仅追加本规则。首次发布时默认拒绝，只包含本规则。</td></tr>
+        <tr><th>发布影响</th><td>仅影响当前组织。发布后新版本生效，原版本停用，绑定原版本的未完成执行授权会被拒绝，需重新评估和签发。服务和能力仍须分别发布后才能调用。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  {% elif catalog_policy["status"] == "missing" %}
+  <p><span class="badge neutral">尚无草稿</span></p>
+  {% else %}
+  <p><span class="badge revoked">需要人工核对</span> 请先在策略版本页核对现有策略，确认前不要发布。</p>
+  {% endif %}
+  {% if catalog_policy["reason"] %}<p class="muted wrap-anywhere">原因：{{ catalog_policy["reason"] }}</p>{% endif %}
+  {% if catalog_policy["stale_draft_ids"] %}
+  <div class="warn">以下草稿已过期，请勿发布：{% for draft_id in catalog_policy["stale_draft_ids"] %}#{{ draft_id }}{{ "" if loop.last else "、" }}{% endfor %}</div>
+  {% endif %}
+  <div class="actions-bar">
+    {% set blocked_states = ["SUSPENDED", "REMOVED"] %}
+    {% set blocked_capabilities = cap_rows | map(attribute="capability") | selectattr("lifecycle_status", "in", blocked_states) | selectattr("hub_tool_name", "equalto", catalog_contract["hub_tool_name"]) | list %}
+    {% if catalog_policy["status"] == "missing" and service.lifecycle_status not in blocked_states and not blocked_capabilities %}
+    <form class="inline" method="post" action="{{ catalog_policy["action_url"] }}">
+      <button class="btn" type="submit">生成策略草稿</button>
+    </form>
+    {% endif %}
+    <a class="btn secondary" href="{{ catalog_policy["console_url"] }}">查看策略版本</a>
+  </div>
+  {% endif %}
 </div>
 
 {% if not is_shared and service.lifecycle_status != 'REMOVED' %}
@@ -39,7 +121,7 @@
     <form class="inline" method="post" action="/admin/services/{{ service.id }}/verify">
       <input type="hidden" name="return_status" value="{{ status_filter }}">
       <input type="hidden" name="return_q" value="{{ q_filter }}">
-      <button class="btn" type="submit">校验服务（Verify）</button>
+      <button class="btn" type="submit">校验服务</button>
     </form>
     {% endif %}
     {% if service.lifecycle_status == 'VERIFIED' %}
@@ -47,30 +129,31 @@
       <input type="hidden" name="expected_contract_hash" value="{{ service.contract_hash }}">
       <input type="hidden" name="return_status" value="{{ status_filter }}">
       <input type="hidden" name="return_q" value="{{ q_filter }}">
-      <button class="btn" type="submit">发布至当前组织（Publish）</button>
+      <button class="btn" type="submit">人工发布至当前组织</button>
     </form>
     {% endif %}
     {% if service.lifecycle_status == 'PUBLISHED' %}
     <form class="inline" method="post" action="/admin/services/{{ service.id }}/suspend">
       <input type="hidden" name="return_status" value="{{ status_filter }}">
       <input type="hidden" name="return_q" value="{{ q_filter }}">
-      <input type="text" name="reason" placeholder="暂停原因" value="admin_suspended">
-      <button class="btn danger-outline" type="submit">暂停服务（Suspend）</button>
+      <input type="text" name="reason" placeholder="停用原因" aria-label="停用原因" value="admin_suspended">
+      <button class="btn danger-outline" type="submit">停用服务</button>
     </form>
     {% endif %}
     {% if service.lifecycle_status == 'SUSPENDED' %}
     <form class="inline" method="post" action="/admin/services/{{ service.id }}/resume">
       <input type="hidden" name="return_status" value="{{ status_filter }}">
       <input type="hidden" name="return_q" value="{{ q_filter }}">
-      <button class="btn" type="submit">通过可信观测恢复服务（Resume）</button>
+      <button class="btn" type="submit">通过可信观测恢复服务</button>
     </form>
     {% endif %}
     <form class="inline" method="post" action="/admin/services/{{ service.id }}/remove">
       <input type="hidden" name="return_status" value="{{ status_filter }}">
       <input type="hidden" name="return_q" value="{{ q_filter }}">
-      <button class="btn danger" type="submit">退役移除（Remove）</button>
+      <button class="btn danger" type="submit">退役移除</button>
     </form>
   </div>
+  <p class="muted">停用后新调用会被阻断，可经检查后恢复。退役后无法恢复。</p>
 
   <h3>更新健康状态</h3>
   <form method="post" action="/admin/services/{{ service.id }}/health" class="form-row">
@@ -80,7 +163,7 @@
       <label for="health_status">健康状态</label>
       <select id="health_status" name="health_status">
         {% for hs in health_statuses %}
-        <option value="{{ hs }}" {{ 'selected' if service.health_status == hs else '' }}>{{ hs }}</option>
+        <option value="{{ hs }}" {{ 'selected' if service.health_status == hs else '' }}>{{ health_labels.get(hs, hs) }}</option>
         {% endfor %}
       </select>
     </div>
@@ -100,7 +183,7 @@
       <thead>
         <tr>
           <th>ID</th>
-          <th>Tool Contract</th>
+          <th>能力契约</th>
           <th>生命周期</th>
           <th>契约哈希</th>
           <th>操作</th>
@@ -112,7 +195,7 @@
         <tr>
           <td class="mono">#{{ cap.id }}</td>
           <td class="mono">{{ cap.tool_contract_id }}@{{ cap.tool_contract_version }}</td>
-          <td><span class="badge {{ 'active' if cap.lifecycle_status == 'PUBLISHED' else 'neutral' }}">{{ cap.lifecycle_status }}</span></td>
+          <td><span class="badge {{ 'active' if cap.lifecycle_status == 'PUBLISHED' else 'neutral' }}">{{ lifecycle_labels.get(cap.lifecycle_status, cap.lifecycle_status) }}（{{ cap.lifecycle_status }}）</span>{% if cap.suspension_reason %}<div class="muted">停用原因：{{ cap.suspension_reason }}</div>{% endif %}</td>
           <td class="mono">{{ (cap.tool_contract_hash[:16] ~ '…') if cap.tool_contract_hash else '—' }}</td>
           <td>
             {% if is_shared or item.is_shared %}
@@ -126,7 +209,7 @@
               <form class="inline" method="post" action="/admin/services/{{ service.id }}/capabilities/{{ cap.id }}/verify">
                 <input type="hidden" name="return_status" value="{{ status_filter }}">
                 <input type="hidden" name="return_q" value="{{ q_filter }}">
-                <button class="btn secondary sm" type="submit">Verify</button>
+                <button class="btn secondary sm" type="submit">校验</button>
               </form>
                 {% else %}
               <span class="muted">需先校验所属服务</span>
@@ -138,7 +221,7 @@
                 <input type="hidden" name="expected_contract_hash" value="{{ cap.tool_contract_hash }}">
                 <input type="hidden" name="return_status" value="{{ status_filter }}">
                 <input type="hidden" name="return_q" value="{{ q_filter }}">
-                <button class="btn sm" type="submit">Publish</button>
+                <button class="btn sm" type="submit">发布</button>
               </form>
                 {% else %}
               <span class="muted">需先发布所属服务</span>
@@ -149,7 +232,7 @@
                 <input type="hidden" name="reason" value="admin_suspended">
                 <input type="hidden" name="return_status" value="{{ status_filter }}">
                 <input type="hidden" name="return_q" value="{{ q_filter }}">
-                <button class="btn danger-outline sm" type="submit">Suspend</button>
+                <button class="btn danger-outline sm" type="submit">停用</button>
               </form>
               {% endif %}
               {% if cap.lifecycle_status == 'SUSPENDED' %}
@@ -157,7 +240,7 @@
               <form class="inline" method="post" action="/admin/services/{{ service.id }}/capabilities/{{ cap.id }}/resume">
                 <input type="hidden" name="return_status" value="{{ status_filter }}">
                 <input type="hidden" name="return_q" value="{{ q_filter }}">
-                <button class="btn sm" type="submit">Resume</button>
+                <button class="btn sm" type="submit">恢复</button>
               </form>
                 {% else %}
               <span class="muted">需先恢复所属服务</span>
@@ -166,7 +249,7 @@
               <form class="inline" method="post" action="/admin/services/{{ service.id }}/capabilities/{{ cap.id }}/remove">
                 <input type="hidden" name="return_status" value="{{ status_filter }}">
                 <input type="hidden" name="return_q" value="{{ q_filter }}">
-                <button class="btn danger sm" type="submit">Remove</button>
+                <button class="btn danger sm" type="submit">退役</button>
               </form>
             </div>
             {% endif %}
@@ -178,5 +261,33 @@
       </tbody>
     </table>
   </div>
+</div>
+
+<div class="card">
+  <h2>展示契约</h2>
+  {% if catalog_contract is defined and catalog_contract %}
+  <p>固定模板：{{ "只读" if catalog_contract["read_only"] else "非只读" }}，输入为{{ catalog_contract["input"] }}。返回调用者有权看到的服务数 <span class="mono">service_count</span> 和能力数 <span class="mono">capability_count</span>，不返回清单。</p>
+  {% endif %}
+  {% for item in cap_rows %}
+  {% set cap = item.capability %}
+  {% set declaration = cap.declaration or {} %}
+  {% set input_fields = (declaration.get("input_schema") or {}).get("properties") or {} %}
+  {% set output_fields = (declaration.get("output_schema") or {}).get("properties") or {} %}
+  <h3 class="mono wrap-anywhere">{{ cap.tool_contract_id }}@{{ cap.tool_contract_version }}</h3>
+  <div class="table-wrap">
+    <table class="kv">
+      <tbody>
+        <tr><th>Hub 工具名</th><td class="mono wrap-anywhere">{{ cap.hub_tool_name or "—" }}</td></tr>
+        <tr><th>风险等级</th><td>{{ {"low": "低", "medium": "中", "high": "高", "critical": "严重"}.get(cap.risk_level, "未声明") }}</td></tr>
+        <tr><th>输入字段</th><td class="mono wrap-anywhere">{{ input_fields | list | join("、") if input_fields else "无声明字段" }}</td></tr>
+        <tr><th>返回字段</th><td class="mono wrap-anywhere">{{ output_fields | list | join("、") if output_fields else "无声明字段" }}</td></tr>
+        <tr><th>能力所需权限</th><td class="mono wrap-anywhere">{{ cap.required_permissions | join("、") if cap.required_permissions else "契约未声明额外权限，仍需通过 Hub 身份与策略检查" }}</td></tr>
+        <tr><th>调用前确认</th><td>{{ "契约不要求" if cap.confirmation_policy == "none" else (cap.confirmation_policy or "未声明") }}</td></tr>
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">注册能力后在这里核对输入、返回字段和权限要求。</p>
+  {% endfor %}
 </div>
 {% endblock %}

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NoReturn, Protocol
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, Form
+from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import select
@@ -50,6 +50,20 @@ from app.dispatch.catalog.models import (
     DispatchService,
     DispatchServiceCompany,
 )
+from app.dispatch.catalog.onboarding import (
+    OnboardingConflict,
+    capability_diagnostics,
+    catalog_read_contract,
+    catalog_read_state,
+    register_catalog_read,
+)
+from app.dispatch.internal_query import CATALOG_READ_SERVICE_KEY
+from app.governance.catalog_read_policy import (
+    diagnose_catalog_read_policy,
+    ensure_catalog_read_policy_draft,
+)
+from app.governance.errors import GovernanceError
+from app.governance.principal import resolve_employee_principal
 from app.identity.authorization import Principal, has_permission
 
 __all__ = [
@@ -105,6 +119,34 @@ _CATALOG_ERROR_MESSAGES: dict[str, str] = {
     "invalid_health_status": "健康状态取值无效。",
     "invalid_declaration": "声明内容未通过校验。",
 }
+
+_ONBOARD_URL = "/admin/services/onboard/catalog-read"
+_POLICY_CONSOLE_URL = "/admin/governance-console?tab=policies"
+_ONBOARDING_MESSAGES: dict[str, str] = {
+    "service_unavailable": "当前组织无法接入该内置服务。",
+    "service_removed": "该服务已退役移除，无法重新接入。",
+    "service_suspended": "该服务已停用。请通过恢复流程处理，系统未做任何修改。",
+    "capability_suspended": "该能力已停用。请通过恢复流程处理，系统未做任何修改。",
+    "capability_removed": "该能力已退役移除，无法重新接入。",
+    "template_mismatch": "已有声明与固定模板不一致，系统未做任何修改。",
+}
+_DIAGNOSTICS_NOTE = (
+    "以上仅为当前组织的目录检查结果。普通用户还需要具备 hub.read 令牌范围、"
+    "能力要求的权限，实际调用另受治理策略约束。"
+)
+
+
+def _onboarding_context(session: Session, company_id: int) -> dict[str, object]:
+    state, service_id = catalog_read_state(session, company_id=company_id)
+    return {
+        **catalog_read_contract(),
+        "title": "内置目录查询 (catalog.read)",
+        "action_url": _ONBOARD_URL,
+        "state": state,
+        "detail_url": None
+        if service_id is None
+        else _build_service_detail_url(service_id),
+    }
 
 
 class ContractObserver(Protocol):
@@ -548,6 +590,7 @@ def services_list(
         status_filter=clean_status,
         q_filter=clean_q,
         notice=notice or "",
+        onboarding=_onboarding_context(session, principal.company_id),
     )
 
 
@@ -626,6 +669,34 @@ def service_detail(
         for cap in capabilities
     ]
 
+    catalog_contract = None
+    catalog_policy = None
+    if service.service_key == CATALOG_READ_SERVICE_KEY and not is_shared:
+        catalog_contract = catalog_read_contract()
+        policy = diagnose_catalog_read_policy(
+            session, company_id=principal.company_id
+        )
+        catalog_policy = {
+            "status": policy.status,
+            "policy_version_id": policy.policy_version_id,
+            "version": policy.version,
+            "reason": policy.reason,
+            "stale_draft_ids": policy.stale_draft_ids,
+            "console_url": _POLICY_CONSOLE_URL,
+            "action_url": _ONBOARD_URL,
+        }
+    items = capability_diagnostics(
+        session,
+        company_id=principal.company_id,
+        service=service,
+        capabilities=list(capabilities),
+    )
+    diagnostics = {
+        "visible": any(item["visible"] for item in items),
+        "items": items,
+        "note": _DIAGNOSTICS_NOTE,
+    }
+
     return _render(
         "service_detail.html",
         **_page_context(
@@ -643,6 +714,101 @@ def service_detail(
         status_filter=clean_status,
         q_filter=clean_q,
         notice=notice or "",
+        diagnostics=diagnostics,
+        catalog_contract=catalog_contract,
+        catalog_policy=catalog_policy,
+    )
+
+
+# --- Routes: Built-in Service Onboarding -------------------------------------
+# Declared before ``/services/{service_id}/{action}``, which would otherwise match.
+
+
+async def _has_request_body(request: Request) -> bool:
+    return bool(await request.body())
+
+
+@router.post("/services/onboard/catalog-read")
+def onboard_catalog_read(
+    has_body: bool = Depends(_has_request_body),
+    session: Session = Depends(get_session),
+    principal: Principal = Depends(get_admin_principal),
+    request_id: str | None = Depends(get_request_id),
+) -> Response:
+    _require_identity_manage(
+        session,
+        principal,
+        resource_type="dispatch_service",
+        resource_id=CATALOG_READ_SERVICE_KEY,
+        attempted_action="onboard",
+        request_id=request_id,
+    )
+
+    def _failure(status_code: int, detail: str) -> HTMLResponse:
+        return _message_page(
+            session,
+            principal,
+            status_code=status_code,
+            title="接入未完成",
+            heading="内置服务接入未完成",
+            detail=detail,
+        )
+
+    if has_body:
+        return _failure(422, "固定模板接入不接受任何提交字段。")
+
+    try:
+        with _unit_of_work(session):
+            actor = session.scalar(
+                select(Employee)
+                .where(
+                    Employee.id == principal.employee_id,
+                    Employee.company_id == principal.company_id,
+                )
+                .execution_options(populate_existing=True)
+            )
+            if actor is None or actor.status != "active" or not has_permission(
+                session, principal, "identity", "manage", "company"
+            ):
+                _forbid(
+                    session,
+                    principal,
+                    resource_type="dispatch_service",
+                    resource_id=CATALOG_READ_SERVICE_KEY,
+                    attempted_action="onboard",
+                    request_id=request_id,
+                )
+            result = register_catalog_read(
+                session,
+                actor_id=principal.employee_id,
+                company_id=principal.company_id,
+            )
+            policy = ensure_catalog_read_policy_draft(
+                session,
+                principal=resolve_employee_principal(
+                    session,
+                    employee_id=principal.employee_id,
+                    identity_assurance="verified_session",
+                ),
+            )
+    except OnboardingConflict as exc:
+        return _failure(409, _ONBOARDING_MESSAGES[exc.code])
+    except CatalogError as exc:
+        return _failure(
+            _catalog_error_status(exc.code),
+            _CATALOG_ERROR_MESSAGES.get(exc.code, f"服务接入被拒绝（{exc.code}）。"),
+        )
+    except GovernanceError as exc:
+        return _failure(409, f"策略草稿未通过校验（{exc.reason_code}），本次接入已撤销。")
+    except IntegrityError:
+        return _failure(409, "目标数据已被并发修改，请刷新页面后重试。")
+
+    return RedirectResponse(
+        url=_build_service_detail_url(
+            result.service_id,
+            notice="onboarded" if result.created or policy.created else "onboard_exists",
+        ),
+        status_code=303,
     )
 
 
