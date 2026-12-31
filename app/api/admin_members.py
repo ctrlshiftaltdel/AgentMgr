@@ -1196,6 +1196,7 @@ def tokens_issue(
                     Employee.company_id == principal.company_id,
                 )
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if target_emp is None:
                 raise HubTokenRejectedError("target_not_found")

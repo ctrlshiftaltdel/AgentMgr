@@ -1042,6 +1042,7 @@ def _bind_channel(
                     Employee.company_id == principal.company_id,
                 )
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if target is None:
                 return _render(
@@ -1071,6 +1072,7 @@ def _bind_channel(
                     EmployeeChannelBinding.external_user_id == cleaned_external,
                 )
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if existing is not None:
                 existing_owner = session.get(Employee, existing.employee_id)
@@ -1169,6 +1171,7 @@ def _unbind_channel(
                 select(EmployeeChannelBinding)
                 .where(EmployeeChannelBinding.id == bid)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if binding is None:
                 return _render(

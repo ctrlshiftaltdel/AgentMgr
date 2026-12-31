@@ -254,19 +254,27 @@ def _utcnow(now: datetime | None = None) -> datetime:
 
 
 def _require_identity_manage(session: Session, principal: Principal) -> None:
-    actor = session.get(Employee, principal.employee_id)
-    if (
-        actor is None
-        or actor.company_id != principal.company_id
-        or actor.status != "active"
-    ):
+    actor = session.scalar(
+        select(Employee)
+        .where(
+            Employee.id == principal.employee_id,
+            Employee.company_id == principal.company_id,
+            Employee.status == "active",
+        )
+        .execution_options(populate_existing=True)
+    )
+    if actor is None:
         raise MemberLifecycleError(
             "actor_inactive",
             "操作人账号不存在、跨组织或非在职状态。",
             http_status=403,
         )
-    company = session.get(Company, principal.company_id)
-    if company is None or company.status != "active":
+    company = session.scalar(
+        select(Company)
+        .where(Company.id == principal.company_id, Company.status == "active")
+        .execution_options(populate_existing=True)
+    )
+    if company is None:
         raise MemberLifecycleError(
             "company_inactive",
             "当前组织未处于激活状态。",
@@ -283,9 +291,10 @@ def _require_identity_manage(session: Session, principal: Principal) -> None:
 def _lock_company_for_write(session: Session, company_id: int) -> None:
     """Serialize member & org mutations per company to prevent deadlocks & TOCTOU."""
     locked = session.scalar(
-        select(Company.id)
+        select(Company)
         .where(Company.id == company_id, Company.status == "active")
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if locked is None:
         raise MemberLifecycleError(
@@ -293,6 +302,12 @@ def _lock_company_for_write(session: Session, company_id: int) -> None:
             "当前组织未处于激活状态。",
             http_status=403,
         )
+
+
+def _lock_and_verify_actor(session: Session, principal: Principal) -> None:
+    """Lock company row and re-verify actor active status + permission post-lock."""
+    _lock_company_for_write(session, principal.company_id)
+    _require_identity_manage(session, principal)
 
 
 def normalize_employee_no(raw: str) -> str:
@@ -360,6 +375,7 @@ def _lock_active_sysadmins(session: Session, company_id: int) -> list[int]:
         )
         .order_by(Employee.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).all()
     return list(rows)
 
@@ -489,8 +505,9 @@ def _revoke_member_credentials_and_work(
     actor_principal_id = gov_principal.principal_id
 
     # 1. Revoke active Hub tokens via hub_tokens.revoke_token (bounded re-query
-    #    closes rotate_token races without taking out-of-order locks).
+    #    closes rotate_token races; fails closed with 409 if rotation persists).
     revoked_token_ids: list[int] = []
+    halt_token_ids: list[int] = []
     for _ in range(10):
         active_tokens = session.scalars(
             select(HubToken)
@@ -501,6 +518,7 @@ def _revoke_member_credentials_and_work(
                 HubToken.expires_at > now,
             )
             .order_by(HubToken.token_id)
+            .execution_options(populate_existing=True)
         ).all()
         if not active_tokens:
             break
@@ -516,9 +534,11 @@ def _revoke_member_credentials_and_work(
                     request_id=request_id,
                 )
                 revoked_token_ids.append(tok.token_id)
+                halt_token_ids.append(tok.token_id)
             except HubTokenRejectedError as exc:
                 if exc.code == "already_revoked":
                     saw_already_revoked = True
+                    halt_token_ids.append(tok.token_id)
                     continue
                 if exc.code == "expired":
                     continue
@@ -529,9 +549,15 @@ def _revoke_member_credentials_and_work(
                 ) from exc
         if not saw_already_revoked:
             break
+    else:
+        raise MemberLifecycleError(
+            "concurrent_token_rotation",
+            "成员令牌正发生并发轮换，停用/移除已中止，请重试。",
+            http_status=409,
+        )
 
     session.flush()
-    for tid in revoked_token_ids:
+    for tid in dict.fromkeys(halt_token_ids):
         halt_tasks_for_revoked_token(
             session, token_id=tid, actor=gov_principal, now=now
         )
@@ -545,6 +571,7 @@ def _revoke_member_credentials_and_work(
         )
         .order_by(EmployeeChannelBinding.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).all()
     revoked_binding_ids: list[int] = []
     for binding in active_bindings:
@@ -589,6 +616,7 @@ def _revoke_member_credentials_and_work(
         )
         .order_by(GovernanceDelegation.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).all()
     revoked_delegations = 0
     for dlg in active_delegations:
@@ -597,8 +625,10 @@ def _revoke_member_credentials_and_work(
         dlg.reason = grant_reason
         revoked_delegations += 1
 
-    # 4. Revoke active execution grants for this employee via governance.grants.revoke_grant
-    active_grant_ids = list(
+    # 4 & 5. Preserve canonical lock order (Task -> ExecutionGrant / TaskLease)
+    #        to avoid AB-BA deadlocks with app/tasks/_service/*.
+    #        Step A: Read candidate active grant IDs unlocked.
+    candidate_grant_ids = list(
         session.scalars(
             select(ExecutionGrant.grant_id)
             .where(
@@ -607,85 +637,101 @@ def _revoke_member_credentials_and_work(
                 ExecutionGrant.status == "active",
             )
             .order_by(ExecutionGrant.id)
-            .with_for_update()
         ).all()
     )
+
+    #        Step B: Lock all affected Task rows first (ORDER BY Task.id FOR UPDATE).
+    queued_predicate = (
+        (Task.state == "queued")
+        & (Task.attempt == 0)
+        & or_(
+            Task.requester_employee_id == target.id,
+            Task.owner_employee_id == target.id,
+        )
+    )
+    if candidate_grant_ids:
+        task_filter = or_(queued_predicate, Task.grant_id.in_(candidate_grant_ids))
+    else:
+        task_filter = queued_predicate
+    affected_tasks = session.scalars(
+        select(Task)
+        .where(Task.company_id == target.company_id, task_filter)
+        .order_by(Task.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+
+    queued_tasks = [
+        t
+        for t in affected_tasks
+        if t.state == "queued"
+        and t.attempt == 0
+        and (
+            t.requester_employee_id == target.id
+            or t.owner_employee_id == target.id
+        )
+    ]
+
+    all_grant_ids_to_check = set(candidate_grant_ids)
+    for t in queued_tasks:
+        if t.grant_id is not None:
+            all_grant_ids_to_check.add(t.grant_id)
+
+    #        Step C: Lock & revoke ExecutionGrant rows (ORDER BY ExecutionGrant.id).
     revoked_grant_ids: list[str] = []
-    for gid in active_grant_ids:
-        try:
-            revoke_grant(
-                session,
-                grant_id=gid,
-                reason_code="identity_disabled",
-                principal=gov_principal,
-                now=now,
+    consumed_grant_set: set[str] = set()
+    if all_grant_ids_to_check:
+        locked_grants = session.scalars(
+            select(ExecutionGrant)
+            .where(
+                ExecutionGrant.company_id == target.company_id,
+                ExecutionGrant.grant_id.in_(all_grant_ids_to_check),
             )
-            revoked_grant_ids.append(gid)
-        except GovernanceError as exc:
-            if exc.reason_code in {"grant_consumed", "grant_expired"}:
+            .order_by(ExecutionGrant.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+        for grant in locked_grants:
+            if grant.status == "consumed":
+                consumed_grant_set.add(grant.grant_id)
                 continue
-            raise
+            if grant.status != "active":
+                continue
+            try:
+                revoke_grant(
+                    session,
+                    grant_id=grant.grant_id,
+                    reason_code="identity_disabled",
+                    principal=gov_principal,
+                    now=now,
+                )
+                revoked_grant_ids.append(grant.grant_id)
+            except GovernanceError as exc:
+                if exc.reason_code == "grant_consumed":
+                    consumed_grant_set.add(grant.grant_id)
+                    continue
+                if exc.reason_code in {"grant_expired", "grant_missing"}:
+                    continue
+                raise
 
     revoked_grant_set = set(revoked_grant_ids)
 
-    # Sync Task.grant_status for any task holding a revoked grant
-    if revoked_grant_ids:
-        linked_tasks = session.scalars(
-            select(Task)
-            .where(
-                Task.company_id == target.company_id,
-                Task.grant_id.in_(revoked_grant_ids),
-            )
-            .order_by(Task.id)
-            .with_for_update()
-        ).all()
-        for task in linked_tasks:
-            if task.grant_status != "consumed":
-                task.grant_status = "revoked"
+    #        Step D: Sync Task.grant_status on already-locked tasks.
+    for task in affected_tasks:
+        if task.grant_id is None:
+            continue
+        if task.grant_id in consumed_grant_set:
+            task.grant_status = "consumed"
+        elif task.grant_id in revoked_grant_set and task.grant_status != "consumed":
+            task.grant_status = "revoked"
 
-    # 5. Cancel un-dispatched queued tasks (attempt == 0) belonging to target
-    queued_tasks = session.scalars(
-        select(Task)
-        .where(
-            Task.company_id == target.company_id,
-            Task.state == "queued",
-            Task.attempt == 0,
-            or_(
-                Task.requester_employee_id == target.id,
-                Task.owner_employee_id == target.id,
-            ),
-        )
-        .order_by(Task.id)
-        .with_for_update()
-    ).all()
+    #        Step E: Release leases (Task -> TaskLease) & cancel queued tasks.
     cancelled_tasks = 0
     for task in queued_tasks:
         if task.grant_id is not None:
-            if task.grant_id not in revoked_grant_set:
-                try:
-                    existing_grant = session.scalar(
-                        select(ExecutionGrant.status).where(
-                            ExecutionGrant.grant_id == task.grant_id
-                        )
-                    )
-                    if existing_grant == "active":
-                        revoke_grant(
-                            session,
-                            grant_id=task.grant_id,
-                            reason_code="identity_disabled",
-                            principal=gov_principal,
-                            now=now,
-                        )
-                        revoked_grant_ids.append(task.grant_id)
-                        revoked_grant_set.add(task.grant_id)
-                except GovernanceError as exc:
-                    if exc.reason_code not in {
-                        "grant_consumed",
-                        "grant_expired",
-                        "grant_missing",
-                    }:
-                        raise
-            if task.grant_status != "consumed":
+            if task.grant_id in consumed_grant_set:
+                task.grant_status = "consumed"
+            elif task.grant_status != "consumed":
                 task.grant_status = "revoked"
 
         unreleased_leases = session.scalars(
@@ -696,6 +742,7 @@ def _revoke_member_credentials_and_work(
             )
             .order_by(TaskLease.id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         ).all()
         for lease in unreleased_leases:
             acquired = (
@@ -752,7 +799,7 @@ def create_member(
     """Create a single active member in ``principal.company_id``."""
     _require_identity_manage(session, principal)
     if not _company_locked:
-        _lock_company_for_write(session, principal.company_id)
+        _lock_and_verify_actor(session, principal)
     normalized_no = normalize_employee_no(employee_no)
 
     duplicate = session.scalar(
@@ -1025,7 +1072,7 @@ def commit_batch_import(
             "导入模式只允许 all_or_nothing 或 skip_invalid。",
             http_status=422,
         )
-    _lock_company_for_write(session, principal.company_id)
+    _lock_and_verify_actor(session, principal)
     preview = precheck_batch_import(session, principal, rows=rows)
     if not preview.rows:
         raise MemberLifecycleError(
@@ -1114,7 +1161,7 @@ def update_member(
 ) -> Employee:
     """Update department, manager, and optionally roles for an existing member."""
     _require_identity_manage(session, principal)
-    _lock_company_for_write(session, principal.company_id)
+    _lock_and_verify_actor(session, principal)
     target = session.scalar(
         select(Employee)
         .where(
@@ -1122,6 +1169,7 @@ def update_member(
             Employee.company_id == principal.company_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if target is None:
         raise MemberLifecycleError(
@@ -1245,7 +1293,7 @@ def change_member_role(
             "invalid_role_action", "允许的操作只有 grant 与 revoke。", http_status=422
         )
 
-    _lock_company_for_write(session, principal.company_id)
+    _lock_and_verify_actor(session, principal)
     target = session.scalar(
         select(Employee)
         .where(
@@ -1253,6 +1301,7 @@ def change_member_role(
             Employee.company_id == principal.company_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if target is None:
         raise MemberLifecycleError(
@@ -1453,7 +1502,7 @@ def disable_member(
             http_status=409,
         )
 
-    _lock_company_for_write(session, principal.company_id)
+    _lock_and_verify_actor(session, principal)
     target = session.scalar(
         select(Employee)
         .where(
@@ -1461,6 +1510,7 @@ def disable_member(
             Employee.company_id == principal.company_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if target is None:
         raise MemberLifecycleError(
@@ -1534,7 +1584,7 @@ def restore_member(
 ) -> Employee:
     """Restore an ``inactive`` member to ``active`` WITHOUT reviving credentials."""
     _require_identity_manage(session, principal)
-    _lock_company_for_write(session, principal.company_id)
+    _lock_and_verify_actor(session, principal)
     target = session.scalar(
         select(Employee)
         .where(
@@ -1542,6 +1592,7 @@ def restore_member(
             Employee.company_id == principal.company_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if target is None:
         raise MemberLifecycleError(
@@ -1604,7 +1655,7 @@ def remove_member(
             "reason_required", "离职移除必须填写原因说明。", http_status=422
         )
 
-    _lock_company_for_write(session, principal.company_id)
+    _lock_and_verify_actor(session, principal)
     target = session.scalar(
         select(Employee)
         .where(
@@ -1612,6 +1663,7 @@ def remove_member(
             Employee.company_id == principal.company_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if target is None:
         raise MemberLifecycleError(
@@ -1640,6 +1692,7 @@ def remove_member(
         )
         .order_by(Employee.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).all()
 
     effective_handover_manager_id: int | None = None
@@ -1758,7 +1811,7 @@ def create_department(
             "部门名称不能为空且不超过 100 个字符。",
             http_status=422,
         )
-    _lock_company_for_write(session, principal.company_id)
+    _lock_and_verify_actor(session, principal)
     _validate_department(session, principal.company_id, parent_id)
 
     duplicate_stmt = select(Department.id).where(
@@ -1814,7 +1867,7 @@ def update_department(
             "部门名称不能为空且不超过 100 个字符。",
             http_status=422,
         )
-    _lock_company_for_write(session, principal.company_id)
+    _lock_and_verify_actor(session, principal)
     dept = session.scalar(
         select(Department)
         .where(
@@ -1822,6 +1875,7 @@ def update_department(
             Department.company_id == principal.company_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if dept is None:
         raise MemberLifecycleError(
@@ -1883,7 +1937,7 @@ def delete_department(
 ) -> None:
     """Delete an empty department (0 members of any status and 0 child departments)."""
     _require_identity_manage(session, principal)
-    _lock_company_for_write(session, principal.company_id)
+    _lock_and_verify_actor(session, principal)
     dept = session.scalar(
         select(Department)
         .where(
@@ -1891,6 +1945,7 @@ def delete_department(
             Department.company_id == principal.company_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if dept is None:
         raise MemberLifecycleError(
