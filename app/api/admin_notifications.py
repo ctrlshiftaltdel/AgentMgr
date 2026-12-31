@@ -13,11 +13,12 @@ requests are resolved from company-scoped rows only. Untrusted values in
 closed whitelists and never echoed into the HTML.
 
 Listing is keyset-paginated by Notification.id descending (timeline order).
-The next-page link carries the smallest id of the current page as an
-exclusive upper bound (before_id) and the previous-page link carries the
-largest id of the current page as an exclusive lower bound (after_id), so
-notifications inserted while the operator pages cannot shift windows:
-forward paging never duplicates or skips rows. Malformed or out-of-range
+The first screen pins its largest id as an inclusive upper bound (max_id),
+the next-page link carries the smallest id shown as an exclusive upper
+bound (before_id), and the previous-page link carries the largest id shown
+as an exclusive lower bound (after_id). Notifications inserted while an
+operator pages get larger ids, stay outside the pinned window, and never
+shift or duplicate pages in either direction. Malformed or out-of-range
 cursor and bigint parameters are ignored instead of failing the request.
 """
 

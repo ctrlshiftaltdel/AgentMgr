@@ -10,7 +10,8 @@ Covers:
 - cross-company isolation for recipients, tasks, and originating requests
 - verified task/request entries; hidden when the underlying record is not
   visible to the caller's company
-- whitelisted filters and stable pagination over more than 200 rows
+- whitelisted filters and keyset pagination over more than 200 rows, stable
+  under concurrent inserts, and safe against malformed cursors/payloads
 """
 
 from __future__ import annotations
@@ -890,20 +891,20 @@ def test_notifications_stable_pagination_over_two_hundred_rows(
 
     _login(admin_client, world.sysadmin.employee_no)
     first_page = admin_client.get(
-        "/admin/notifications", params={"page_size": 50}
+        "/admin/notifications", params={"page_size": 40}
     )
     assert first_page.status_code == 200
     pages: list[str] = [first_page.text]
     seen = _notification_ids(first_page.text)
-    assert len(seen) == 50
-    assert seen == sorted(created, reverse=True)[:50]
+    assert len(seen) == 40
+    assert seen == sorted(created, reverse=True)[:40]
     first_max_id = seen[0]
 
     next_url = _next_url(first_page.text)
     assert next_url
     assert f"before_id={seen[-1]}" in next_url
     assert f"max_id={first_max_id}" in next_url
-    assert "page_size=50" in next_url
+    assert "page_size=40" in next_url
     while next_url:
         resp = admin_client.get(next_url)
         assert resp.status_code == 200
@@ -912,9 +913,9 @@ def test_notifications_stable_pagination_over_two_hundred_rows(
         next_url = _next_url(resp.text)
         if next_url:
             assert f"max_id={first_max_id}" in next_url
-    assert len(pages) == 5
+    assert len(pages) == 6
     assert [len(_notification_ids(page)) for page in pages] == [
-        50, 50, 50, 50, 5,
+        40, 40, 40, 40, 40, 5,
     ]
 
     assert len(seen) == total
@@ -922,11 +923,13 @@ def test_notifications_stable_pagination_over_two_hundred_rows(
     assert set(seen) == set(created)
     assert seen == sorted(created, reverse=True)
     assert "共 205 条" in pages[0]
-    assert "第 1 / 5 页" in pages[0]
+    assert "第 1 / 6 页" in pages[0]
     assert "下一页" in pages[0]
     assert "上一页" in pages[-1]
-    assert "第 5 / 5 页" in pages[-1]
+    assert "第 6 / 6 页" in pages[-1]
     assert "下一页" not in pages[-1]
+    assert "回到第一页" not in pages[0]
+    assert "回到第一页" in pages[1]
 
     # Previous-page cursor (after_id) returns the exact prior slice.
     page_two = admin_client.get(_next_url(pages[0]))
@@ -939,7 +942,7 @@ def test_notifications_stable_pagination_over_two_hundred_rows(
     back = admin_client.get(back_url)
     assert back.status_code == 200
     assert _notification_ids(back.text) == _notification_ids(pages[0])
-    assert "第 1 / 5 页" in back.text
+    assert "第 1 / 6 页" in back.text
 
     failed_total = sum(1 for index in range(total) if index % 5 == 0)
     filtered = admin_client.get(
@@ -1120,11 +1123,15 @@ def test_notifications_invalid_cursor_and_malformed_payload_do_not_error(
     for params in (
         {"before_id": "9" * 25},
         {"after_id": "9" * 25},
+        {"max_id": "9" * 25},
         {"before_id": "abc"},
         {"after_id": "-1"},
+        {"max_id": "-1"},
         {"before_id": "9223372036854775807"},
+        {"max_id": "9223372036854775807"},
         # 2**63, one above the max signed bigint.
         {"before_id": "9223372036854775808"},
+        {"max_id": "9223372036854775808"},
         {"before_id": "0"},
         {"before_id": ""},
     ):

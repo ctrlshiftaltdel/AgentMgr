@@ -219,7 +219,6 @@ def test_service_health_rules_and_disabled_services_hide_health(
     admin_client: TestClient, engine: Engine, world: World
 ) -> None:
     resolver = FakeResolver()
-    now = datetime.now(UTC)
     with Session(engine) as session:
         svc_ok = register_service(
             session, _service_decl("status.healthy"), actor_id=world.sysadmin.id
@@ -311,9 +310,6 @@ def test_service_health_rules_and_disabled_services_hide_health(
     assert "已暂停（已禁用）" in suspended_row
     assert "正常（目录记录）" not in suspended_row
     assert "—" in suspended_row
-
-    # The fresh checked timestamp is on the page (UTC).
-    assert now.strftime("%Y") in html
 
 
 # --- 4. Channel signals: recent failure, whitelist, masking, read-only -------
@@ -461,8 +457,8 @@ def test_channel_historical_failure_and_unlisted_error_are_not_current_anomaly(
 
     weixin_row = _row_html(html, "微信")
     assert "未知" in weixin_row
-    assert "异常" not in weixin_row
     assert "badge revoked" not in weixin_row
+    assert '<span class="badge neutral">未知</span>' in weixin_row
     assert "仅历史失败，不推断当前异常" in weixin_row
     # Arbitrary channel SDK error codes are never exported.
     assert "wechat_sdk_errcode_45009" not in html

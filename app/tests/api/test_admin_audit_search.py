@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -152,7 +153,7 @@ def _insert_request(
                 requester_principal_id=requester_principal_id,
                 source="mcp",
                 idempotency_key=f"idem-{request_id}",
-                input_hash="sha256:" + "a" * 64,
+                input_hash="a" * 64,
                 normalized_input={"goal": "audit-search-probe"},
             )
         )
@@ -172,7 +173,7 @@ def _insert_task(
             Task(
                 company_id=company_id,
                 task_id=task_id,
-                idempotency_key=f"idem-{task_id}",
+                idempotency_key=f"idem_{task_id}",
                 request_hash="sha256:" + "b" * 64,
                 correlation_id=f"corr_{task_id}",
                 requester_principal_id=requester_principal_id,
@@ -238,7 +239,7 @@ def test_pagination_over_200_events_is_complete_and_stable(
         page_sizes.append(len(page_ids))
         pages += 1
         match = _NEXT_LINK_RE.search(response.text)
-        url = match.group(1) if match else None
+        url = html.unescape(match.group(1)) if match else None
 
     assert pages == 5
     assert page_sizes == [50, 50, 50, 50, 5]
@@ -297,7 +298,7 @@ def test_time_window_filters_and_invalid_datetime_is_reported(
         "/admin/audit",
         params={
             "created_from": "2026-06-01 11:00",
-            "created_to": "2026-06-01 13:00",
+            "created_to": "2026-06-01 12:30",
         },
     )
     assert response.status_code == 200
@@ -494,8 +495,8 @@ def test_action_resource_and_event_id_filters_with_like_escaping(
         "/admin/audit", params={"before_id": "abc", "page_size": "-5"}
     )
     assert response.status_code == 200
-    assert "翻页游标" in response.text
-    assert "每页条数" in response.text
+    assert "「翻页游标」必须是正整数" in response.text
+    assert "已按默认值处理" in response.text
 
 
 # --- 5. details 白名单脱敏与非 dict 防御 ----------------------------------------
@@ -753,4 +754,3 @@ def test_audit_page_security_headers_and_empty_state(
     assert response.status_code == 200
     assert "empty.after" in response.text
     assert "筛选范围内共 1 条记录" in response.text
-

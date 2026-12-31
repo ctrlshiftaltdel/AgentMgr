@@ -238,4 +238,3 @@ def test_second_company_identity_manager_nav_and_pages(
     for path in OBSERVABILITY_PATHS:
         resp = admin_client.get(path)
         assert resp.status_code == 200, path
-

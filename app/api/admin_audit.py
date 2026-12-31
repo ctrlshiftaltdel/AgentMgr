@@ -62,6 +62,7 @@ _DETAILS_ALLOWED_KEYS: frozenset[str] = frozenset(
         "external_user_id_hash",
         "from_state",
         "from_status",
+        "marker",
         "operation",
         "reason",
         "reason_code",
@@ -304,15 +305,15 @@ def search_events(
         stmt = stmt.where(AuditEvent.created_at >= filters.created_from)
     if filters.created_to is not None:
         stmt = stmt.where(AuditEvent.created_at <= filters.created_to)
-    if before_id is not None:
-        stmt = stmt.where(AuditEvent.id < before_id)
-
     total_count = int(
         session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     )
+    page_stmt = stmt
+    if before_id is not None:
+        page_stmt = page_stmt.where(AuditEvent.id < before_id)
     fetched = list(
         session.scalars(
-            stmt.order_by(AuditEvent.id.desc()).limit(page_size + 1)
+            page_stmt.order_by(AuditEvent.id.desc()).limit(page_size + 1)
         ).all()
     )
     has_more = len(fetched) > page_size
