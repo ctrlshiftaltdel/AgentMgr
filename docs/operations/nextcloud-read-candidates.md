@@ -39,20 +39,15 @@
 
 ## 使用
 
-以下命令尚未运行过。请在已按项目要求准备好的开发环境中执行。`<input.json>` 和 `<baseline.json>` 是占位符。
-
-```bash
-uv run --no-sync python -m app.governance.nextcloud_read_candidates <input.json>
-uv run --no-sync python -m app.governance.nextcloud_read_candidates <input.json> --baseline <baseline.json>
-```
+程序入口是模块 `app.governance.nextcloud_read_candidates`，按项目约定经 `uv run --no-sync` 以模块方式启动。必填参数是输入文件路径，可选参数 `--baseline` 后接基线文件路径。完整命令尚未实际运行，验证后再写入本文。
 
 成功时退出码为 0，标准输出是候选清单。拒绝时退出码为 2，标准错误只有一个错误码，不产出部分清单。
 
-首次核对没有基线，结果中的 `baseline_status` 为 `not_provided`。维护者人工检查后可保存这份输出。以后用 `--baseline` 传入它，版本、双名或任一候选摘要变化都会被拒绝。基线文件由维护者保管，程序无法判断它是否经过审批。
+首次核对没有基线，结果中的 `baseline_status` 为 `not_provided`。维护者人工检查后可保存这份输出。以后用 `--baseline` 传入它，版本、摘要算法、双名、能力标识或任一候选摘要变化都会被拒绝。两个 `excluded_` 字段不参与比对，因为其它工具的发布情况随账号授权变化，不影响候选。基线文件由维护者保管，程序无法判断它是否经过审批。
 
 ## 摘要
 
-每项 `contract_digest` 是 SHA-256，输入先按 RFC 8785 规范化。摘要覆盖上游版本、映射版本、双名、`module`、`operation`、能力标识、归一化后的工具条目（含描述和两个 Schema 标志位）以及 Guide 全文。
+每项 `contract_digest` 是 SHA-256，输入先按 RFC 8785 规范化。摘要覆盖上游版本、映射版本、双名、`module`、`operation`、能力标识、归一化后的工具条目（名称、标题、描述、`inputSchema`、`annotations` 以及是否带 `confirm`、`plan_state`）和 Guide 全文。
 
 该摘要只用于离线比对。它与 Hub 目录的 `tool_contract_hash` 算法输入不同，不能用于发布。
 
@@ -72,7 +67,8 @@ uv run --no-sync python -m app.governance.nextcloud_read_candidates <input.json>
 
 ## 尚待验收
 
-- 单元测试、隐私扫描和上述命令均未运行。
+- 单元测试、隐私扫描和核对程序均未运行。
+- 专项测试在 `app/tests/governance/test_nextcloud_read_candidates.py`。单独运行时需要加 `--noconftest`，否则根 `conftest.py` 会连接测试库。
 - 未用真实上游核对这三项的 `tools/list` 条目和 Guide。程序只能检查输入内容，无法证明输入来自哪个上游。
 - Hub 侧尚无这三项的注册和发布。
 - 按工具名限制 B2 的读取范围尚未实现。
