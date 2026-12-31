@@ -1,26 +1,109 @@
 {% extends "base.html" %}
 {% block content %}
 <h1>审计日志</h1>
+
+{% if errors %}
+<div class="err">
+  {% for message in errors %}<p style="margin:2px 0">{{ message }}</p>{% endfor %}
+</div>
+{% endif %}
+
 <div class="card">
-  {% if events %}
+  <form method="get" action="/admin/audit">
+    <div class="form-row">
+      <div class="form-field">
+        <label for="audit-event-id">事件编号</label>
+        <input type="text" id="audit-event-id" name="event_id" value="{{ form_values.event_id }}" placeholder="精确编号">
+      </div>
+      <div class="form-field">
+        <label for="audit-actor">操作主体</label>
+        <input type="text" id="audit-actor" name="actor" value="{{ form_values.actor }}" placeholder="工号或员工编号">
+      </div>
+      <div class="form-field">
+        <label for="audit-action">动作</label>
+        <input type="text" id="audit-action" name="action" value="{{ form_values.action }}" placeholder="支持部分匹配">
+      </div>
+      <div class="form-field">
+        <label for="audit-resource-type">资源类型</label>
+        <input type="text" id="audit-resource-type" name="resource_type" value="{{ form_values.resource_type }}" placeholder="如 task">
+      </div>
+      <div class="form-field">
+        <label for="audit-resource-id">资源标识</label>
+        <input type="text" id="audit-resource-id" name="resource_id" value="{{ form_values.resource_id }}" placeholder="精确匹配">
+      </div>
+      <div class="form-field">
+        <label for="audit-created-from">时间自（UTC）</label>
+        <input type="text" id="audit-created-from" name="created_from" value="{{ form_values.created_from }}" placeholder="YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS">
+      </div>
+      <div class="form-field">
+        <label for="audit-created-to">时间至（UTC）</label>
+        <input type="text" id="audit-created-to" name="created_to" value="{{ form_values.created_to }}" placeholder="同上，日期含当日全天">
+      </div>
+      <div class="form-field">
+        <label for="audit-page-size">每页条数</label>
+        <select id="audit-page-size" name="page_size">
+          {% for option in page_size_options %}
+          <option value="{{ option }}" {{ 'selected' if option == page_size else '' }}>{{ option }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <div class="actions-bar" style="margin-top:10px">
+      <button class="btn" type="submit">查询</button>
+      <a class="btn secondary" href="/admin/audit">重置条件</a>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <p class="muted">筛选范围内共 {{ total_count }} 条记录，本页显示 {{ rows | length }} 条。</p>
+  {% if rows %}
+  <div class="table-wrap">
   <table>
-    <thead><tr><th>#</th><th>时间</th><th>操作人</th><th>动作</th><th>资源</th><th>资源 ID</th><th>详情</th></tr></thead>
-    <tbody>
-      {% for event in events %}
+    <thead>
       <tr>
-        <td>{{ event.id }}</td>
-        <td>{{ event.created_at }}</td>
-        <td>{{ event.actor_id }}</td>
-        <td>{{ event.action }}</td>
-        <td>{{ event.resource_type }}</td>
-        <td>{{ event.resource_id }}</td>
-        <td>{{ event.details }}</td>
+        <th>编号</th><th>时间（UTC）</th><th>操作主体</th><th>动作</th>
+        <th>资源类型</th><th>资源标识</th><th>关联</th><th>详情摘要</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td>{{ row.id }}</td>
+        <td>{{ row.time_label }}</td>
+        <td>{{ row.actor_label }}</td>
+        <td class="mono">{{ row.action }}</td>
+        <td>{{ row.resource_type }}</td>
+        <td class="mono">{{ row.resource_id }}</td>
+        <td>
+          {% if row.task_url %}<a href="{{ row.task_url }}">任务详情</a>{% endif %}
+          {% if row.request_url %}{% if row.task_url %} · {% endif %}<a href="{{ row.request_url }}">请求详情</a>{% endif %}
+          {% if not row.task_url and not row.request_url %}
+            {% if row.request_id %}<span class="mono">{{ row.request_id }}</span>{% else %}<span class="muted">—</span>{% endif %}
+          {% endif %}
+        </td>
+        <td>
+          {% if row.detail_items %}
+            {% for key, value in row.detail_items %}<div class="mono">{{ key }}: {{ value }}</div>{% endfor %}
+            {% if row.omitted_count %}<div class="muted">已省略 {{ row.omitted_count }} 项详情</div>{% endif %}
+          {% elif row.omitted_count %}
+            <div class="muted">已省略 {{ row.omitted_count }} 项详情</div>
+          {% else %}
+            <span class="muted">—</span>
+          {% endif %}
+        </td>
       </tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
+  <div class="actions-bar" style="margin-top:12px">
+    {% if top_url %}<a class="btn secondary sm" href="{{ top_url }}">回到第一页</a>{% endif %}
+    {% if next_url %}<a class="btn secondary sm" href="{{ next_url }}">下一页</a>{% endif %}
+  </div>
   {% else %}
-  <p class="muted">暂无审计记录。</p>
+  <p class="muted">没有符合条件的审计记录。可调整筛选条件后重新查询。</p>
   {% endif %}
 </div>
 {% endblock %}
+

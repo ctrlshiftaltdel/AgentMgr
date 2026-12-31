@@ -70,6 +70,8 @@ AgentMgr 帮助组织管理谁可以调用哪些服务、需要谁作决定，�
 
 建议先解决“发生了什么、影响谁、下一步由谁处理”。下表均为拟议交互，尚未承诺实现或上线。新增权限、密钥管理、可写配置、外部发送与批量导出单独评审。
 
+**本批状态（#216，评审中）。** 通知中心与系统状态正在按上表 P0 实现，分支尚未合入主干，合入前不视为已上线。新增只读页面 `/admin/notifications`（导航 `notifications`）与 `/admin/system-status`（导航 `system_status`），沿用与运行时页面相同的 `identity/manage/company` 门禁、`admin.deny` 拒绝审计与 `Cache-Control: no-store` 等安全响应头，仅注册 GET，不提供重发、探测或配置写入。入口归入侧栏“运行观测”分组，直接复用既有 `nav_identity` 标记（各页面上下文均按 `identity/manage/company` 计算），因此仪表盘、成员、部门、令牌、服务、请求、任务、治理台等既有页面同步显示或隐藏这两个入口，移动端沿用既有折叠布局。审计检索与 P1 项仍属后续评审范围。
+
 | 优先级与页面 | 操作与字段 | 验收条件 |
 | --- | --- | --- |
 | P0 审计检索 | 时间、事件、操作主体、资源标识筛选，稳定分页，按权限关联请求和任务 | 构造超过 200 条事件，翻页无重复遗漏。筛选前后保持同一可见范围，禁止泄露其他公司数量或字段 |
@@ -90,6 +92,7 @@ AgentMgr 帮助组织管理谁可以调用哪些服务、需要谁作决定，�
 | R1 | 对照请求、计划、接力和任务，分别验证允许与禁止取消、升级的状态 | [运行页面](../app/api/admin_runtime.py) · [请求接口测试](../app/tests/api/test_hub_requests_parity.py) |
 | G1 | 回滚策略后复核版本历史，撤销授权和委派后核对后续资格 | [治理台](../app/api/admin_governance_console.py) · [第二批测试](../app/tests/api/test_admin_console_batch2.py) |
 | A1 | 无审计权限时拒绝访问，受限范围内只出现获准主体的事件 | [管理路由](../app/api/admin.py) · [管理测试](../app/tests/api/test_admin.py) |
+| O1 | #216 评审中：有 `identity/manage/company` 时“运行观测”入口在仪表盘与成员、服务、运行、治理台等既有页面一致可见，新页面返回 200 并高亮对应导航；无权限时全部页面不渲染入口，访问 403 并记 `admin.deny`；仅允许 GET | [导航与注册](../app/api/admin.py) · [第三批导航测试](../app/tests/api/test_admin_batch3_nav.py) |
 | N1 | 区分投递与业务结果，检查租约回收和去重，避免重复业务写入 | [通知处理](../app/integrations/wechat/notification_worker.py) · [租约测试](../app/tests/workflow/test_p3_3_leases.py) |
 | L1 | 自然语言与结构化入口策略一致，模型故障不执行，禁发字段不出站 | [策略测试](../app/tests/analyzer/test_p5_2_policy.py) · [出站测试](../app/tests/analyzer/test_p5_2_outbound.py) · [降级测试](../app/tests/analyzer/test_p5_2_fail_closed.py) |
 

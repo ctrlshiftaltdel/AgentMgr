@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>通知中心</h1>
+
+<div class="card">
+  <p class="muted">只读视图：展示本组织的治理通知投递记录，不会触发重发或修改投递状态。</p>
+  <form method="get" action="/admin/notifications" class="form-row">
+    <div class="form-field">
+      <label for="event_type">事件类型</label>
+      <select id="event_type" name="event_type">
+        <option value="">全部事件</option>
+        {% for option in event_options %}
+        <option value="{{ option.value }}" {{ 'selected' if event_filter == option.value else '' }}>{{ option.label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="channel">渠道</label>
+      <select id="channel" name="channel">
+        <option value="">全部渠道</option>
+        {% for option in channel_options %}
+        <option value="{{ option.value }}" {{ 'selected' if channel_filter == option.value else '' }}>{{ option.label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="delivery_status">投递状态</label>
+      <select id="delivery_status" name="delivery_status">
+        <option value="">全部状态</option>
+        {% for option in delivery_options %}
+        <option value="{{ option.value }}" {{ 'selected' if delivery_filter == option.value else '' }}>{{ option.label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="recipient_id">收件人（脱敏）</label>
+      <select id="recipient_id" name="recipient_id">
+        <option value="">全部收件人</option>
+        {% for option in recipient_options %}
+        <option value="{{ option.value }}" {{ 'selected' if recipient_filter == option.value else '' }}>{{ option.label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="task_id">任务编号</label>
+      <input id="task_id" name="task_id" type="text" value="{{ task_filter }}" placeholder="task_...">
+    </div>
+    <input type="hidden" name="page_size" value="{{ page_size }}">
+    <div class="actions-bar">
+      <button class="btn" type="submit">筛选</button>
+      <a class="btn secondary" href="/admin/notifications">重置</a>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>通知投递记录（按收件人组织，本页 {{ page_count }} 条 / 共 {{ total_count }} 条）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>事件类型</th>
+          <th>收件人</th>
+          <th>渠道</th>
+          <th>投递状态</th>
+          <th>业务状态</th>
+          <th>最近尝试</th>
+          <th>失败类别</th>
+          <th>关联入口</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr data-notification-id="{{ row.id }}">
+          <td>
+            <strong>{{ row.event_label }}</strong>
+            <div class="muted mono">通知 #{{ row.id }}</div>
+          </td>
+          <td>{{ row.recipient_label }}</td>
+          <td>{{ row.channel_label }}</td>
+          <td>
+            <span class="badge {{ row.delivery_class }}">{{ row.delivery_label }}</span>
+          </td>
+          <td>
+            {% if row.task_url %}
+            <span class="badge {{ row.business_class }}">{{ row.business_label }}</span>
+            {% else %}
+            <span class="muted">无可见任务</span>
+            {% endif %}
+          </td>
+          <td class="mono">
+            {{ row.attempt_text }}
+            {% if row.last_attempt_at and row.last_attempt_at != '—' %}
+            <div class="muted">{{ row.last_attempt_at }}</div>
+            {% endif %}
+          </td>
+          <td>{{ row.failure_label }}</td>
+          <td>
+            {% if row.task_url or row.request_url %}
+            <div class="actions-bar">
+              {% if row.task_url %}<a class="btn secondary sm" href="{{ row.task_url }}">查看任务</a>{% endif %}
+              {% if row.request_url %}<a class="btn secondary sm" href="{{ row.request_url }}">查看原请求</a>{% endif %}
+            </div>
+            {% if row.task_id %}<div class="muted mono">任务 {{ row.task_id }}</div>{% endif %}
+            {% if row.request_id %}<div class="muted mono">原请求 {{ row.request_id }}</div>{% endif %}
+            {% else %}
+            <span class="muted">无可见入口</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="8" class="muted">
+            {% if has_filters %}
+            暂无匹配的通知记录，可调整筛选条件或<a href="/admin/notifications">重置筛选</a>。
+            {% else %}
+            当前组织暂无通知投递记录。
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted">第 {{ page }} / {{ total_pages }} 页（每页 {{ page_size }} 条，本页 {{ page_count }} 条 / 共 {{ total_count }} 条）。按时间线倒序展示；浏览期间新到的通知只会出现在第一页，翻页游标基于通知编号，不会导致重复或遗漏。</p>
+  <div class="actions-bar">
+    {% if prev_url %}<a class="btn secondary sm" href="{{ prev_url }}">← 上一页</a>{% endif %}
+    {% if next_url %}<a class="btn secondary sm" href="{{ next_url }}">下一页 →</a>{% endif %}
+    {% if page > 1 %}<a class="btn secondary sm" href="{{ first_url }}">回到第一页</a>{% endif %}
+  </div>
+</div>
+{% endblock %}
