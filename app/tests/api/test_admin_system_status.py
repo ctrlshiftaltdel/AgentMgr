@@ -238,7 +238,9 @@ def test_service_health_rules_and_disabled_services_hide_health(
             session, svc_ok.id, health_status="healthy", actor_id=world.sysadmin.id
         )
         assert svc_ok.health_checked_at is not None
-        ok_checked_at = svc_ok.health_checked_at.strftime("%Y-%m-%d %H:%M:%S")
+        ok_checked_at = svc_ok.health_checked_at.astimezone(UTC).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
 
         svc_bad = register_service(
             session, _service_decl("status.unhealthy"), actor_id=world.sysadmin.id
