@@ -255,6 +255,11 @@ def test_malformed_input_is_rejected(mutate: Callable[..., Any]) -> None:
         lambda t: t["annotations"].update(readOnlyHint="true"),
         lambda t: t["annotations"].update(readOnlyHint=1),
         lambda t: t["annotations"].update(destructiveHint=True),
+        lambda t: t["annotations"].update(destructiveHint="true"),
+        lambda t: t["annotations"].update(destructiveHint="false"),
+        lambda t: t["annotations"].update(destructiveHint=1),
+        lambda t: t["annotations"].update(destructiveHint=0),
+        lambda t: t["annotations"].update(destructiveHint=None),
         lambda t: t["inputSchema"]["properties"].update(confirm={"type": "boolean"}),
         lambda t: t["inputSchema"]["properties"].update(plan_state={"type": "string"}),
     ],
@@ -287,6 +292,22 @@ def test_each_guide_must_be_verified(name: str, guide: Any, code: str) -> None:
     else:
         document["guides"][name] = guide
     _rejected(document, code)
+
+
+@pytest.mark.parametrize("properties", [None, [], ["confirm"], "confirm", 1, False])
+@pytest.mark.parametrize("index", range(3))
+def test_non_object_properties_are_rejected(index: int, properties: Any) -> None:
+    document = _document()
+    document["tools"][index]["inputSchema"]["properties"] = properties
+    _rejected(document, "nextcloud_read_input_invalid")
+
+
+def test_false_destructive_hint_and_absent_properties_are_accepted() -> None:
+    document = _document()
+    for entry in document["tools"]:
+        entry["annotations"]["destructiveHint"] = False
+        del entry["inputSchema"]["properties"]
+    assert len(_report(document)["candidates"]) == 3
 
 
 # --- 摘要、基线与篡改 -------------------------------------------------------------
@@ -502,7 +523,13 @@ def test_cli_argument_errors_do_not_echo_values(
 # --- 无授权、无外发 ---------------------------------------------------------------
 
 
-def test_check_uses_no_network_or_database(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_check_uses_no_network_or_database(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _write(tmp_path / "input.json", _document())
+    baseline = _write(tmp_path / "baseline.json", _report())
     calls: list[str] = []
 
     def _forbidden(*args: Any, **kwargs: Any) -> None:
@@ -522,6 +549,8 @@ def test_check_uses_no_network_or_database(monkeypatch: pytest.MonkeyPatch) -> N
         monkeypatch.setattr(owner, name, _forbidden)
 
     _report(baseline=_report())
+    assert subject.main([source, "--baseline", baseline]) == 0
+    assert json.loads(capsys.readouterr().out)["baseline_status"] == "matched"
     assert calls == []
 
 

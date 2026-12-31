@@ -133,6 +133,9 @@ def _parse_tools(entries: Any) -> dict[str, NormalizedTool]:
             tool = parse_tool_entry(entry)
         except ValueError:
             _reject("input_invalid")
+        # 归一化把非对象的 properties 当作空对象，会漏掉 confirm。
+        if not isinstance(tool.input_schema.get("properties", {}), dict):
+            _reject("input_invalid")
         if tool.name in tools:
             _reject("tool_duplicate")
         tools[tool.name] = tool
@@ -202,7 +205,7 @@ def _build(document: Any) -> ReadCandidateReport:
             or tool.has_confirm
             or tool.has_plan_state
             or tool.annotations.get("readOnlyHint") is not True
-            or tool.annotations.get("destructiveHint") is True
+            or tool.annotations.get("destructiveHint", False) is not False
         ):
             _reject("not_read_only")
         guide = _check_guide(upstream_name, document["guides"])

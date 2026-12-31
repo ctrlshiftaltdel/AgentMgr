@@ -21,7 +21,7 @@
 
 上游版本固定为 `1.4.0`，映射版本固定为 `1.0.0`。
 
-这三项与正文读取、图片、版本、分享、标签、评论等工具共用能力 `nextcloud.files.read@1.4.0`。现有 B2 策略按能力放行，无法只开放这三项。输出中的 `excluded_files_read_tools` 列出共用该能力的其它工具。这个字段只说明它们不是候选，程序不会关闭它们。
+这三项与正文读取、图片、版本、分享、标签、评论等工具共用能力 `nextcloud.files.read@1.4.0`。现有 B2 策略按能力放行，无法只开放这三项。输出中的 `excluded_files_read_tools` 列出共用该能力的其它工具。这份列表取自 B2 静态映射，与输入清单无关，其中的工具不一定出现在上游发布的清单里。这个字段只说明它们不是候选，程序不会关闭它们。
 
 ## 输入
 
@@ -43,7 +43,9 @@
 
 成功时退出码为 0，标准输出是候选清单。拒绝时退出码为 2，标准错误只有一个错误码，不产出部分清单。
 
-首次核对没有基线，结果中的 `baseline_status` 为 `not_provided`。维护者人工检查后可保存这份输出。以后用 `--baseline` 传入它，版本、摘要算法、双名、能力标识或任一候选摘要变化都会被拒绝。两个 `excluded_` 字段不参与比对，因为其它工具的发布情况随账号授权变化，不影响候选。基线文件由维护者保管，程序无法判断它是否经过审批。
+首次核对没有基线，结果中的 `baseline_status` 为 `not_provided`。维护者人工检查后可保存这份输出。以后用 `--baseline` 传入它，版本、摘要算法、双名、能力标识或任一候选摘要变化都会被拒绝。两个 `excluded_` 字段不参与比对。`excluded_tool_count` 随输入清单变化。清单里有哪些其它工具取决于账号授权，不影响候选。`excluded_files_read_tools` 取自静态映射，不反映输入内容。基线文件由维护者保管，程序无法判断它是否经过审批。
+
+三项候选的 Guide 模块权限行完全相同，仅靠这一行无法确认某段 Guide 属于哪个工具。维护者须另行核对每段文本的来源。
 
 ## 摘要
 
@@ -57,17 +59,16 @@
 
 | 错误码后缀 | 含义 |
 | --- | --- |
-| `input_invalid` | 文件读不出、JSON 键重复、字段缺失、多余或类型错误 |
+| `input_invalid` | 文件读不出、JSON 键重复、字段缺失、多余或类型错误（含 `inputSchema.properties` 不是对象） |
 | `upstream_version_mismatch` | 上游版本与静态映射不同 |
 | `tool_duplicate`、`tool_missing` | 工具名重复，或缺少候选工具 |
 | `mapping_invalid`、`mapping_ambiguous`、`mapping_version_mismatch` | 双名不在固定表内或缺失，一名对应多条记录，映射版本不符 |
 | `guide_unverified`、`guide_mismatch`、`guide_ambiguous` | Guide 缺失、与静态映射不符，或含多行模块声明 |
-| `not_read_only` | 候选工具缺少 `readOnlyHint: true`，或带 `confirm`、`plan_state` |
+| `not_read_only` | 候选工具缺少 `readOnlyHint: true`，`destructiveHint` 存在且不是布尔值 `false`，或带 `confirm`、`plan_state` |
 | `baseline_invalid`、`contract_changed` | 基线格式错误，或与本次结果不一致 |
 
 ## 尚待验收
 
-- 单元测试、隐私扫描和核对程序均未运行。
 - 专项测试在 `app/tests/governance/test_nextcloud_read_candidates.py`。单独运行时需要加 `--noconftest`，否则根 `conftest.py` 会连接测试库。
 - 未用真实上游核对这三项的 `tools/list` 条目和 Guide。程序只能检查输入内容，无法证明输入来自哪个上游。
 - Hub 侧尚无这三项的注册和发布。
