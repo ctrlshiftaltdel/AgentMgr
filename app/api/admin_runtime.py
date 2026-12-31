@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
 from urllib.parse import urlencode
@@ -44,11 +45,11 @@ from app.tasks.errors import TaskError, TaskStateConflict
 from app.tasks.models import (
     TASK_ACTIVE_STATES,
     TASK_STATES,
-    TASK_TERMINAL_STATES,
     Task,
     TaskAttempt,
     TaskConfirmation,
     TaskEvent,
+    TaskLease,
 )
 from app.tasks.service import escalate_task, request_cancel
 
@@ -79,6 +80,49 @@ _REQUEST_STATUSES: tuple[str, ...] = (
     "failed",
     "cancelled",
 )
+
+# Exact domain cancelable states from app.tasks.state_machine (T03/T09/T13/T17/T21/T24/T32/T39/T47)
+_CANCELABLE_STATES: frozenset[str] = frozenset(
+    {
+        "draft",
+        "evaluated",
+        "awaiting_clarification",
+        "awaiting_confirmation",
+        "awaiting_approval",
+        "queued",
+        "dispatched",
+        "running",
+        "verifying",
+    }
+)
+
+
+def _can_admin_escalate(session: Session, task: Task) -> bool:
+    """Return whether a human admin without a worker lease can escalate ``task``."""
+    if task.state not in _ESCALATABLE_STATES:
+        return False
+    if task.dispatch_mode == "online" or task.execution_mode in {
+        "managed_execution",
+        "governed_resource_access",
+    }:
+        if task.state in {"dispatched", "running", "cancel_requested"}:
+            return False
+        if task.state == "queued":
+            has_live_lease = (
+                session.scalar(
+                    select(TaskLease.id)
+                    .where(
+                        TaskLease.task_id == task.task_id,
+                        TaskLease.released_at.is_(None),
+                        TaskLease.lease_expires_at > datetime.now(UTC),
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+            if has_live_lease:
+                return False
+    return True
 
 
 def _build_requests_list_url(*, status: str | None = None, q: str | None = None) -> str:
@@ -652,10 +696,8 @@ def task_detail(
         .order_by(ExecutionGrant.id.desc())
     ).all()
 
-    can_cancel = (
-        task.state not in TASK_TERMINAL_STATES and task.state != "cancel_requested"
-    )
-    can_escalate = task.state in _ESCALATABLE_STATES
+    can_cancel = task.state in _CANCELABLE_STATES
+    can_escalate = _can_admin_escalate(session, task)
 
     return _render(
         "task_detail.html",
