@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -29,6 +29,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.api.admin_status import _fmt_dt
 from app.audit.models import AuditEvent
 from app.db.models.organization import Company, Employee
 from app.dispatch.catalog.lifecycle import (
@@ -70,7 +71,7 @@ def admin_client(
     from app.api.app import create_app
 
     with TestClient(
-        create_app(), base_url="http://127.0.0.1:8000", follow_redirects=False
+        create_app(), base_url="http://localhost:8000", follow_redirects=False
     ) as test_client:
         yield test_client
 
@@ -642,3 +643,58 @@ def test_service_visible_only_via_explicit_binding_and_shared_guard(
     assert c1.status_code == 200
     assert "status.bound" not in c1.text
     assert "当前组织暂无可见服务记录" in c1.text
+
+
+# --- 8. Rendered timestamps normalize non-UTC offsets to UTC -----------------
+
+
+def test_rendered_timestamps_normalize_non_utc_offsets_to_utc(
+    admin_client: TestClient, engine: Engine, world: World
+) -> None:
+    """A +08:00-aware failure time must render as the UTC wall clock."""
+    now = datetime.now(UTC)
+    failed_at = (now - timedelta(minutes=5)).astimezone(
+        timezone(timedelta(hours=8))
+    )
+    utc_text = failed_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    offset_text = failed_at.strftime("%Y-%m-%d %H:%M:%S")
+    assert utc_text != offset_text
+    # 直接断言格式化函数本身：数据库 timestamptz 往返会把值规整为 UTC，
+    # 页面级断言因此失去鉴别力，回归必须落在 _fmt_dt 上。
+    assert _fmt_dt(failed_at) == utc_text
+    assert _fmt_dt(failed_at) != offset_text
+    with Session(engine) as session:
+        session.add(
+            EmployeeChannelBinding(
+                employee_id=world.claimant.id,
+                channel_type="weixin",
+                external_user_id="wx-status-tz-01",
+                status="active",
+                verified_at=now,
+            )
+        )
+        session.add(
+            Notification(
+                recipient_id=world.claimant.id,
+                channel_type="weixin",
+                event_type="task.awaiting_confirmation",
+                dedup_key=f"status-tz-{world.claimant.id}",
+                payload={},
+                delivery_status="failed",
+                attempt_count=1,
+                last_error="notification_delivery_error",
+                updated_at=failed_at,
+            )
+        )
+        session.commit()
+
+    _login(admin_client, world.sysadmin.employee_no)
+    resp = admin_client.get("/admin/system-status")
+    assert resp.status_code == 200
+    html = resp.text
+    weixin_row = _row_html(html, "微信")
+    assert "最近失败（UTC）" in html
+    assert utc_text in weixin_row
+    assert offset_text not in weixin_row
+    assert "异常" in weixin_row
+    assert "notification_delivery_error" in weixin_row

@@ -137,7 +137,10 @@ _FAILURE_RECENCY_WINDOW = timedelta(hours=24)
 def _fmt_dt(value: datetime | None) -> str:
     if value is None:
         return "—"
-    return value.strftime("%Y-%m-%d %H:%M:%S")
+    if value.tzinfo is None:
+        # 存储层约定 naive 值即 UTC（与 _as_utc 一致），先补齐时区。
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _as_utc(value: datetime) -> datetime:

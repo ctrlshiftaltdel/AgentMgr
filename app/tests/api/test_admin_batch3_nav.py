@@ -46,7 +46,7 @@ def admin_app(api_token: str, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
 @pytest.fixture()
 def admin_client(admin_app: FastAPI) -> Iterator[TestClient]:
     with TestClient(
-        admin_app, base_url="http://127.0.0.1:8000", follow_redirects=False
+        admin_app, base_url="http://localhost:8000", follow_redirects=False
     ) as test_client:
         yield test_client
 
@@ -216,7 +216,7 @@ def test_observability_pages_redirect_anonymous_to_login(
     admin_app: FastAPI,
 ) -> None:
     with TestClient(
-        admin_app, base_url="http://127.0.0.1:8000", follow_redirects=False
+        admin_app, base_url="http://localhost:8000", follow_redirects=False
     ) as client:
         for path in OBSERVABILITY_PATHS:
             resp = client.get(path)
