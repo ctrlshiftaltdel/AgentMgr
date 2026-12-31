@@ -7,14 +7,16 @@ Centralizes all platform-level member, department, and role governance rules:
   cycle checks, role Separation-of-Duties enforcement);
 * Safe disable (``status = 'inactive'``) with atomic revocation of active Hub
   tokens, active channel bindings, active delegations, active execution grants,
-  and un-dispatched queued tasks;
+  and un-dispatched queued tasks (plus halting tasks bound to revoked tokens or
+  unbound channels);
 * Safe restore (``status = 'active'``) that NEVER revives previously revoked
   tokens, bindings, grants, or delegations;
 * Handover & logical removal (``status = 'left'``) with mandatory reassignment
   of active/inactive direct reports, reason + ``employee_no`` confirmation, and
   no physical delete;
 * Department CRUD with parent cycle detection and empty-only deletion;
-* Self-protection and last-active-sysadmin protection under DB row locks;
+* Self-protection and last-active-sysadmin protection under company-scoped row
+  locks (preventing AB-BA deadlocks and TOCTOU races);
 * Strict company isolation and append-only ``audit_events`` recording.
 
 All functions only ``flush()`` on the caller's ``Session`` (except Hub token
@@ -24,8 +26,6 @@ caller owns the transaction commit/rollback boundary.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import re
 import secrets
 from collections.abc import Iterable, Mapping
@@ -37,13 +37,21 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
-from app.db.models.organization import Department, Employee
+from app.db.models.organization import Company, Department, Employee
 from app.expense.models import ExpenseClaim
+from app.governance.errors import GovernanceError
+from app.governance.grants import revoke_grant
 from app.governance.models import ExecutionGrant, GovernanceDelegation
+from app.governance.principal import resolve_employee_principal
 from app.identity.authorization import Principal, has_permission
+from app.identity.channel_routing import hash_channel_identity
 from app.identity.hub_tokens import HubTokenRejectedError, revoke_token
 from app.identity.models import EmployeeChannelBinding, EmployeeRole, HubToken, Role
-from app.tasks.models import Task, TaskEvent
+from app.tasks.auth_source import (
+    halt_tasks_for_revoked_token,
+    halt_tasks_for_unbound_channel,
+)
+from app.tasks.models import Task, TaskEvent, TaskLease
 
 __all__ = [
     "BatchImportPreview",
@@ -51,6 +59,7 @@ __all__ = [
     "BatchRowPreview",
     "DisableSummary",
     "IDENTITY_MANAGE_PERMISSION",
+    "MAX_BATCH_IMPORT_ROWS",
     "MemberImpact",
     "MemberLifecycleError",
     "ROLE_CONFLICT_PAIRS",
@@ -76,9 +85,12 @@ IDENTITY_MANAGE_PERMISSION: tuple[str, str, str] = ("identity", "manage", "compa
 
 SYSADMIN_ROLE = "sysadmin"
 
+MAX_BATCH_IMPORT_ROWS = 500
+
 #: Separation-of-Duties (SoD) conflict pairs.
-#: * ``sysadmin`` must never hold business approval / finance review roles (PLAN §9).
+#: * ``sysadmin`` must never hold business approval / finance / warehouse roles.
 #: * ``finance_operator`` and ``finance_lead`` separate maker from checker.
+#: * ``auditor`` is read-only oversight and must not hold operational/admin roles.
 ROLE_CONFLICT_PAIRS: tuple[tuple[str, str, str], ...] = (
     (
         "sysadmin",
@@ -96,9 +108,44 @@ ROLE_CONFLICT_PAIRS: tuple[tuple[str, str, str], ...] = (
         "职责分离冲突：系统管理员（sysadmin）不得兼任财务经办（finance_operator）。",
     ),
     (
+        "sysadmin",
+        "warehouse",
+        "职责分离冲突：系统管理员（sysadmin）不得兼任仓储角色（warehouse）。",
+    ),
+    (
         "finance_operator",
         "finance_lead",
         "职责分离冲突：财务经办（finance_operator）与财务主管（finance_lead）不得兼任。",
+    ),
+    (
+        "auditor",
+        "sysadmin",
+        "职责分离冲突：审计员（auditor）不得兼任系统管理员（sysadmin）。",
+    ),
+    (
+        "auditor",
+        "manager",
+        "职责分离冲突：审计员（auditor）不得兼任业务审批角色（manager）。",
+    ),
+    (
+        "auditor",
+        "finance_lead",
+        "职责分离冲突：审计员（auditor）不得兼任财务主管（finance_lead）。",
+    ),
+    (
+        "auditor",
+        "finance_operator",
+        "职责分离冲突：审计员（auditor）不得兼任财务经办（finance_operator）。",
+    ),
+    (
+        "auditor",
+        "warehouse",
+        "职责分离冲突：审计员（auditor）不得兼任仓储角色（warehouse）。",
+    ),
+    (
+        "auditor",
+        "employee",
+        "职责分离冲突：审计员（auditor）不得兼任普通业务操作角色（employee）。",
     ),
 )
 
@@ -207,10 +254,43 @@ def _utcnow(now: datetime | None = None) -> datetime:
 
 
 def _require_identity_manage(session: Session, principal: Principal) -> None:
+    actor = session.get(Employee, principal.employee_id)
+    if (
+        actor is None
+        or actor.company_id != principal.company_id
+        or actor.status != "active"
+    ):
+        raise MemberLifecycleError(
+            "actor_inactive",
+            "操作人账号不存在、跨组织或非在职状态。",
+            http_status=403,
+        )
+    company = session.get(Company, principal.company_id)
+    if company is None or company.status != "active":
+        raise MemberLifecycleError(
+            "company_inactive",
+            "当前组织未处于激活状态。",
+            http_status=403,
+        )
     if not has_permission(session, principal, *IDENTITY_MANAGE_PERMISSION):
         raise MemberLifecycleError(
             "permission_denied",
             "你无权执行成员或组织管理操作。",
+            http_status=403,
+        )
+
+
+def _lock_company_for_write(session: Session, company_id: int) -> None:
+    """Serialize member & org mutations per company to prevent deadlocks & TOCTOU."""
+    locked = session.scalar(
+        select(Company.id)
+        .where(Company.id == company_id, Company.status == "active")
+        .with_for_update()
+    )
+    if locked is None:
+        raise MemberLifecycleError(
+            "company_inactive",
+            "当前组织未处于激活状态。",
             http_status=403,
         )
 
@@ -236,12 +316,6 @@ def validate_role_set_sod(role_names: Iterable[str]) -> None:
                 http_status=409,
                 details={"conflicting_roles": [left, right]},
             )
-
-
-def _hash_external_id(value: str, *, salt: str) -> str:
-    return hmac.new(
-        salt.encode("utf-8"), value.encode("utf-8"), hashlib.sha256
-    ).hexdigest()
 
 
 def _load_roles_by_name(session: Session, role_names: Iterable[str]) -> dict[str, Role]:
@@ -407,40 +481,62 @@ def _revoke_member_credentials_and_work(
     target: Employee,
     token_reason: str,
     grant_reason: str,
-    binding_hash_salt: str,
     request_id: str | None,
     now: datetime,
 ) -> tuple[int, int, int, int, int]:
     """Atomically revoke active tokens, bindings, delegations, grants, and queued tasks."""
-    # 1. Revoke active Hub tokens via hub_tokens.revoke_token (preserves audit contract)
-    active_tokens = session.scalars(
-        select(HubToken)
-        .where(
-            HubToken.company_id == target.company_id,
-            HubToken.employee_id == target.id,
-            HubToken.revoked_at.is_(None),
-            HubToken.expires_at > now,
-        )
-        .order_by(HubToken.token_id)
-    ).all()
-    revoked_tokens = 0
-    for tok in active_tokens:
-        try:
-            revoke_token(
-                session,
-                principal=principal,
-                token_id=tok.token_id,
-                reason=token_reason,
-                now=now,
-                request_id=request_id,
-            )
-            revoked_tokens += 1
-        except HubTokenRejectedError as exc:
-            if exc.code in {"already_revoked", "expired"}:
-                continue
-            raise
+    gov_principal = resolve_employee_principal(session, principal.employee_id)
+    actor_principal_id = gov_principal.principal_id
 
-    # 2. Revoke active channel bindings (salted hash only in audit)
+    # 1. Revoke active Hub tokens via hub_tokens.revoke_token (bounded re-query
+    #    closes rotate_token races without taking out-of-order locks).
+    revoked_token_ids: list[int] = []
+    for _ in range(10):
+        active_tokens = session.scalars(
+            select(HubToken)
+            .where(
+                HubToken.company_id == target.company_id,
+                HubToken.employee_id == target.id,
+                HubToken.revoked_at.is_(None),
+                HubToken.expires_at > now,
+            )
+            .order_by(HubToken.token_id)
+        ).all()
+        if not active_tokens:
+            break
+        saw_already_revoked = False
+        for tok in active_tokens:
+            try:
+                revoke_token(
+                    session,
+                    principal=principal,
+                    token_id=tok.token_id,
+                    reason=token_reason,
+                    now=now,
+                    request_id=request_id,
+                )
+                revoked_token_ids.append(tok.token_id)
+            except HubTokenRejectedError as exc:
+                if exc.code == "already_revoked":
+                    saw_already_revoked = True
+                    continue
+                if exc.code == "expired":
+                    continue
+                raise MemberLifecycleError(
+                    exc.code,
+                    f"成员凭据令牌撤销失败（{exc.code}）。",
+                    http_status=409,
+                ) from exc
+        if not saw_already_revoked:
+            break
+
+    session.flush()
+    for tid in revoked_token_ids:
+        halt_tasks_for_revoked_token(
+            session, token_id=tid, actor=gov_principal, now=now
+        )
+
+    # 2. Revoke active channel bindings (salted hash via canonical channel_routing helper)
     active_bindings = session.scalars(
         select(EmployeeChannelBinding)
         .where(
@@ -450,9 +546,19 @@ def _revoke_member_credentials_and_work(
         .order_by(EmployeeChannelBinding.id)
         .with_for_update()
     ).all()
-    revoked_bindings = 0
+    revoked_binding_ids: list[int] = []
     for binding in active_bindings:
         binding.status = "revoked"
+        details: dict[str, Any] = {
+            "channel_type": binding.channel_type,
+            "status": "revoked",
+            "reason": token_reason,
+        }
+        ext_hash = hash_channel_identity(
+            binding.channel_type, binding.external_user_id
+        )
+        if ext_hash is not None:
+            details["external_user_id_hash"] = ext_hash
         record_event(
             session,
             actor_id=principal.employee_id,
@@ -460,16 +566,15 @@ def _revoke_member_credentials_and_work(
             resource_type="employee_channel_binding",
             resource_id=str(target.id),
             request_id=request_id,
-            details={
-                "channel_type": binding.channel_type,
-                "external_user_id_hash": _hash_external_id(
-                    binding.external_user_id, salt=binding_hash_salt
-                ),
-                "status": "revoked",
-                "reason": token_reason,
-            },
+            details=details,
         )
-        revoked_bindings += 1
+        revoked_binding_ids.append(binding.id)
+
+    session.flush()
+    for bid in revoked_binding_ids:
+        halt_tasks_for_unbound_channel(
+            session, channel_binding_id=bid, actor=gov_principal, now=now
+        )
 
     # 3. Revoke active governance delegations (as delegator or delegatee)
     active_delegations = session.scalars(
@@ -492,26 +597,36 @@ def _revoke_member_credentials_and_work(
         dlg.reason = grant_reason
         revoked_delegations += 1
 
-    # 4. Revoke active execution grants for this employee
-    actor_principal_id = f"prin_emp_{principal.employee_id}"
-    active_grants = session.scalars(
-        select(ExecutionGrant)
-        .where(
-            ExecutionGrant.company_id == target.company_id,
-            ExecutionGrant.subject_employee_id == target.id,
-            ExecutionGrant.status == "active",
-        )
-        .order_by(ExecutionGrant.id)
-        .with_for_update()
-    ).all()
+    # 4. Revoke active execution grants for this employee via governance.grants.revoke_grant
+    active_grant_ids = list(
+        session.scalars(
+            select(ExecutionGrant.grant_id)
+            .where(
+                ExecutionGrant.company_id == target.company_id,
+                ExecutionGrant.subject_employee_id == target.id,
+                ExecutionGrant.status == "active",
+            )
+            .order_by(ExecutionGrant.id)
+            .with_for_update()
+        ).all()
+    )
     revoked_grant_ids: list[str] = []
-    for grant in active_grants:
-        grant.status = "revoked"
-        grant.usable = False
-        grant.revoked_at = now
-        grant.revoked_by_principal_id = actor_principal_id
-        grant.revocation_reason = grant_reason
-        revoked_grant_ids.append(grant.grant_id)
+    for gid in active_grant_ids:
+        try:
+            revoke_grant(
+                session,
+                grant_id=gid,
+                reason_code="identity_disabled",
+                principal=gov_principal,
+                now=now,
+            )
+            revoked_grant_ids.append(gid)
+        except GovernanceError as exc:
+            if exc.reason_code in {"grant_consumed", "grant_expired"}:
+                continue
+            raise
+
+    revoked_grant_set = set(revoked_grant_ids)
 
     # Sync Task.grant_status for any task holding a revoked grant
     if revoked_grant_ids:
@@ -521,10 +636,11 @@ def _revoke_member_credentials_and_work(
                 Task.company_id == target.company_id,
                 Task.grant_id.in_(revoked_grant_ids),
             )
+            .order_by(Task.id)
             .with_for_update()
         ).all()
         for task in linked_tasks:
-            if task.grant_status == "active":
+            if task.grant_status != "consumed":
                 task.grant_status = "revoked"
 
     # 5. Cancel un-dispatched queued tasks (attempt == 0) belonging to target
@@ -544,11 +660,54 @@ def _revoke_member_credentials_and_work(
     ).all()
     cancelled_tasks = 0
     for task in queued_tasks:
+        if task.grant_id is not None:
+            if task.grant_id not in revoked_grant_set:
+                try:
+                    existing_grant = session.scalar(
+                        select(ExecutionGrant.status).where(
+                            ExecutionGrant.grant_id == task.grant_id
+                        )
+                    )
+                    if existing_grant == "active":
+                        revoke_grant(
+                            session,
+                            grant_id=task.grant_id,
+                            reason_code="identity_disabled",
+                            principal=gov_principal,
+                            now=now,
+                        )
+                        revoked_grant_ids.append(task.grant_id)
+                        revoked_grant_set.add(task.grant_id)
+                except GovernanceError as exc:
+                    if exc.reason_code not in {
+                        "grant_consumed",
+                        "grant_expired",
+                        "grant_missing",
+                    }:
+                        raise
+            if task.grant_status != "consumed":
+                task.grant_status = "revoked"
+
+        unreleased_leases = session.scalars(
+            select(TaskLease)
+            .where(
+                TaskLease.task_id == task.task_id,
+                TaskLease.released_at.is_(None),
+            )
+            .order_by(TaskLease.id)
+            .with_for_update()
+        ).all()
+        for lease in unreleased_leases:
+            acquired = (
+                lease.acquired_at.replace(tzinfo=UTC)
+                if lease.acquired_at.tzinfo is None
+                else lease.acquired_at.astimezone(UTC)
+            )
+            lease.released_at = max(now, acquired)
+
         task.state = "cancelled"
         task.stop_confirmed = True
         task.completed_at = now
-        if task.grant_id is not None and task.grant_status == "active":
-            task.grant_status = "revoked"
         task.state_revision += 1
         event_id = f"evt_{secrets.token_hex(12)}"
         task.last_event_id = event_id
@@ -568,8 +727,8 @@ def _revoke_member_credentials_and_work(
 
     session.flush()
     return (
-        revoked_tokens,
-        revoked_bindings,
+        len(revoked_token_ids),
+        len(revoked_binding_ids),
         len(revoked_grant_ids),
         revoked_delegations,
         cancelled_tasks,
@@ -588,9 +747,12 @@ def create_member(
     manager_id: int | None = None,
     role_names: Iterable[str] = (),
     request_id: str | None = None,
+    _company_locked: bool = False,
 ) -> Employee:
     """Create a single active member in ``principal.company_id``."""
     _require_identity_manage(session, principal)
+    if not _company_locked:
+        _lock_company_for_write(session, principal.company_id)
     normalized_no = normalize_employee_no(employee_no)
 
     duplicate = session.scalar(
@@ -649,6 +811,19 @@ def create_member(
     return employee
 
 
+def _validate_batch_rows_shape(rows: list[Mapping[str, Any]]) -> None:
+    if not isinstance(rows, list) or not all(isinstance(r, Mapping) for r in rows):
+        raise MemberLifecycleError(
+            "invalid_import_payload", "导入数据格式无效。", http_status=422
+        )
+    if len(rows) > MAX_BATCH_IMPORT_ROWS:
+        raise MemberLifecycleError(
+            "batch_too_large",
+            f"单次批量导入最多支持 {MAX_BATCH_IMPORT_ROWS} 行。",
+            http_status=422,
+        )
+
+
 def precheck_batch_import(
     session: Session,
     principal: Principal,
@@ -657,6 +832,7 @@ def precheck_batch_import(
 ) -> BatchImportPreview:
     """Validate batch import rows without mutating the database."""
     _require_identity_manage(session, principal)
+    _validate_batch_rows_shape(rows)
 
     existing_employees = session.scalars(
         select(Employee).where(Employee.company_id == principal.company_id)
@@ -666,7 +842,9 @@ def precheck_batch_import(
     departments = session.scalars(
         select(Department).where(Department.company_id == principal.company_id)
     ).all()
-    dept_by_name = {d.name.strip().lower(): d.id for d in departments}
+    dept_ids_by_name: dict[str, list[int]] = {}
+    for d in departments:
+        dept_ids_by_name.setdefault(d.name.strip().lower(), []).append(d.id)
 
     all_roles = {r.name for r in session.scalars(select(Role)).all()}
 
@@ -689,8 +867,10 @@ def precheck_batch_import(
         raw_roles = raw.get("roles") or []
         if isinstance(raw_roles, str):
             role_list = [r.strip() for r in re.split(r"[,;|]+", raw_roles) if r.strip()]
-        else:
+        elif isinstance(raw_roles, Iterable):
             role_list = [str(r).strip() for r in raw_roles if str(r).strip()]
+        else:
+            role_list = []
         unique_roles = tuple(sorted(set(role_list)))
 
         if not raw_no or EMPLOYEE_NO_PATTERN.fullmatch(raw_no) is None:
@@ -698,16 +878,22 @@ def precheck_batch_import(
         else:
             low = raw_no.lower()
             if low in existing_by_lower:
-                errors.append(f"员工号 {raw_no} 已存在（状态：{existing_by_lower[low].status}）")
+                errors.append(
+                    f"员工号 {raw_no} 已存在（状态：{existing_by_lower[low].status}）"
+                )
             elif low in seen_in_batch:
                 errors.append(f"员工号 {raw_no} 在本批次内重复")
             seen_in_batch.add(low)
 
         resolved_dept_id: int | None = None
         if dept_name:
-            resolved_dept_id = dept_by_name.get(dept_name.lower())
-            if resolved_dept_id is None:
+            matched_ids = dept_ids_by_name.get(dept_name.lower(), [])
+            if not matched_ids:
                 errors.append(f"部门不存在：{dept_name}")
+            elif len(matched_ids) > 1:
+                errors.append(f"部门名称存在重名歧义：{dept_name}")
+            else:
+                resolved_dept_id = matched_ids[0]
 
         resolved_mgr_id: int | None = None
         manager_from_batch = False
@@ -788,6 +974,37 @@ def precheck_batch_import(
                 updated_previews.append(p)
         previews = updated_previews
 
+    # Fixed-point pass: invalidate any row whose intra-batch manager row is invalid
+    while True:
+        valid_batch_nos = {p.employee_no.lower() for p in previews if p.valid}
+        changed = False
+        next_previews: list[BatchRowPreview] = []
+        for p in previews:
+            if (
+                p.valid
+                and p.manager_from_batch
+                and p.manager_employee_no.lower() not in valid_batch_nos
+            ):
+                changed = True
+                next_previews.append(
+                    BatchRowPreview(
+                        row_number=p.row_number,
+                        employee_no=p.employee_no,
+                        department_name=p.department_name,
+                        manager_employee_no=p.manager_employee_no,
+                        roles=p.roles,
+                        resolved_department_id=p.resolved_department_id,
+                        resolved_manager_id=p.resolved_manager_id,
+                        manager_from_batch=p.manager_from_batch,
+                        errors=p.errors + ("批次内直属上级行未通过校验",),
+                    )
+                )
+            else:
+                next_previews.append(p)
+        previews = next_previews
+        if not changed:
+            break
+
     return BatchImportPreview(rows=tuple(previews))
 
 
@@ -801,12 +1018,14 @@ def commit_batch_import(
 ) -> BatchImportResult:
     """Commit batch-imported members inside the caller's transaction."""
     _require_identity_manage(session, principal)
+    _validate_batch_rows_shape(rows)
     if mode not in {"all_or_nothing", "skip_invalid"}:
         raise MemberLifecycleError(
             "invalid_import_mode",
             "导入模式只允许 all_or_nothing 或 skip_invalid。",
             http_status=422,
         )
+    _lock_company_for_write(session, principal.company_id)
     preview = precheck_batch_import(session, principal, rows=rows)
     if not preview.rows:
         raise MemberLifecycleError(
@@ -838,6 +1057,7 @@ def commit_batch_import(
             manager_id=r.resolved_manager_id if not r.manager_from_batch else None,
             role_names=r.roles,
             request_id=request_id,
+            _company_locked=True,
         )
         created_by_lower[emp.employee_no.lower()] = emp
         created_ids.append(emp.id)
@@ -894,6 +1114,7 @@ def update_member(
 ) -> Employee:
     """Update department, manager, and optionally roles for an existing member."""
     _require_identity_manage(session, principal)
+    _lock_company_for_write(session, principal.company_id)
     target = session.scalar(
         select(Employee)
         .where(
@@ -1024,6 +1245,7 @@ def change_member_role(
             "invalid_role_action", "允许的操作只有 grant 与 revoke。", http_status=422
         )
 
+    _lock_company_for_write(session, principal.company_id)
     target = session.scalar(
         select(Employee)
         .where(
@@ -1192,7 +1414,6 @@ def get_member_impact(
             select(func.count())
             .select_from(ExpenseClaim)
             .where(
-                ExpenseClaim.company_id == principal.company_id,
                 ExpenseClaim.employee_id == target.id,
                 ExpenseClaim.status == "submitted",
             )
@@ -1219,7 +1440,6 @@ def disable_member(
     employee_id: int,
     *,
     reason: str = "",
-    binding_hash_salt: str = "",
     request_id: str | None = None,
     now: datetime | None = None,
 ) -> DisableSummary:
@@ -1233,6 +1453,7 @@ def disable_member(
             http_status=409,
         )
 
+    _lock_company_for_write(session, principal.company_id)
     target = session.scalar(
         select(Employee)
         .where(
@@ -1271,7 +1492,6 @@ def disable_member(
         target=target,
         token_reason="member_disabled",
         grant_reason="member_disabled",
-        binding_hash_salt=binding_hash_salt,
         request_id=request_id,
         now=current,
     )
@@ -1314,6 +1534,7 @@ def restore_member(
 ) -> Employee:
     """Restore an ``inactive`` member to ``active`` WITHOUT reviving credentials."""
     _require_identity_manage(session, principal)
+    _lock_company_for_write(session, principal.company_id)
     target = session.scalar(
         select(Employee)
         .where(
@@ -1363,7 +1584,6 @@ def remove_member(
     confirm_employee_no: str,
     reason: str,
     handover_manager_id: int | None = None,
-    binding_hash_salt: str = "",
     request_id: str | None = None,
     now: datetime | None = None,
 ) -> RemoveSummary:
@@ -1384,6 +1604,7 @@ def remove_member(
             "reason_required", "离职移除必须填写原因说明。", http_status=422
         )
 
+    _lock_company_for_write(session, principal.company_id)
     target = session.scalar(
         select(Employee)
         .where(
@@ -1421,6 +1642,7 @@ def remove_member(
         .with_for_update()
     ).all()
 
+    effective_handover_manager_id: int | None = None
     reassigned_reports = 0
     if direct_reports:
         if handover_manager_id is None:
@@ -1436,9 +1658,25 @@ def remove_member(
                 http_status=422,
             )
         _validate_active_manager(session, principal.company_id, handover_manager_id)
+        effective_handover_manager_id = handover_manager_id
+
+        inherited_manager_id: int | None = None
+        if target.manager_id is not None:
+            target_mgr = session.get(Employee, target.manager_id)
+            if (
+                target_mgr is not None
+                and target_mgr.company_id == principal.company_id
+                and target_mgr.status == "active"
+            ):
+                inherited_manager_id = target_mgr.id
+
         for report in direct_reports:
             if report.id == handover_manager_id:
-                report.manager_id = target.manager_id
+                report.manager_id = (
+                    inherited_manager_id
+                    if inherited_manager_id != report.id
+                    else None
+                )
             else:
                 _check_manager_cycle(
                     session,
@@ -1464,7 +1702,6 @@ def remove_member(
         target=target,
         token_reason="member_removed",
         grant_reason="member_removed",
-        binding_hash_salt=binding_hash_salt,
         request_id=request_id,
         now=current,
     )
@@ -1479,7 +1716,7 @@ def remove_member(
         details={
             "employee_no": target.employee_no,
             "reason": cleaned_reason[:200],
-            "handover_manager_id": handover_manager_id,
+            "handover_manager_id": effective_handover_manager_id,
             "reassigned_reports": reassigned_reports,
             "revoked_tokens": revoked_tokens,
             "revoked_bindings": revoked_bindings,
@@ -1491,7 +1728,7 @@ def remove_member(
     session.flush()
     return RemoveSummary(
         employee_id=target.id,
-        handover_manager_id=handover_manager_id,
+        handover_manager_id=effective_handover_manager_id,
         reassigned_reports=reassigned_reports,
         revoked_tokens=revoked_tokens,
         revoked_bindings=revoked_bindings,
@@ -1521,6 +1758,7 @@ def create_department(
             "部门名称不能为空且不超过 100 个字符。",
             http_status=422,
         )
+    _lock_company_for_write(session, principal.company_id)
     _validate_department(session, principal.company_id, parent_id)
 
     duplicate_stmt = select(Department.id).where(
@@ -1569,6 +1807,14 @@ def update_department(
 ) -> Department:
     """Rename or reparent a department with cycle detection."""
     _require_identity_manage(session, principal)
+    cleaned_name = (name or "").strip()
+    if not cleaned_name or len(cleaned_name) > 100:
+        raise MemberLifecycleError(
+            "invalid_department_name",
+            "部门名称不能为空且不超过 100 个字符。",
+            http_status=422,
+        )
+    _lock_company_for_write(session, principal.company_id)
     dept = session.scalar(
         select(Department)
         .where(
@@ -1580,13 +1826,6 @@ def update_department(
     if dept is None:
         raise MemberLifecycleError(
             "department_not_found", "目标部门不存在或不属于当前组织。", http_status=404
-        )
-    cleaned_name = (name or "").strip()
-    if not cleaned_name or len(cleaned_name) > 100:
-        raise MemberLifecycleError(
-            "invalid_department_name",
-            "部门名称不能为空且不超过 100 个字符。",
-            http_status=422,
         )
     if parent_id is not None:
         _validate_department(session, principal.company_id, parent_id)
@@ -1644,6 +1883,7 @@ def delete_department(
 ) -> None:
     """Delete an empty department (0 members of any status and 0 child departments)."""
     _require_identity_manage(session, principal)
+    _lock_company_for_write(session, principal.company_id)
     dept = session.scalar(
         select(Department)
         .where(

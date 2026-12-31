@@ -12,21 +12,21 @@ from __future__ import annotations
 import csv
 import io
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
 
-from fastapi import APIRouter, Depends, Form, Request
+from fastapi import APIRouter, Depends, Form
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.admin_auth import (
     AdminForbidden,
-    configured_token,
     get_admin_principal,
 )
 from app.api.deps import get_request_id
@@ -42,6 +42,7 @@ from app.identity.hub_tokens import (
     revoke_token,
 )
 from app.identity.member_lifecycle import (
+    MAX_BATCH_IMPORT_ROWS,
     MemberLifecycleError,
     commit_batch_import,
     create_department,
@@ -69,7 +70,14 @@ _env = Environment(
     lstrip_blocks=True,
 )
 
+_MAX_BIGINT = (1 << 63) - 1
 _READ_SCOPES_WIDEST_FIRST: tuple[str, ...] = ("company", "team", "authorized", "own")
+
+_SECURITY_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store, max-age=0",
+    "Pragma": "no-cache",
+    "Referrer-Policy": "no-referrer",
+}
 
 _HUB_TOKEN_ERROR_MESSAGES: dict[str, str] = {
     "permission_denied": "无权操作 Hub 令牌。",
@@ -77,9 +85,9 @@ _HUB_TOKEN_ERROR_MESSAGES: dict[str, str] = {
     "revoker_inactive": "操作人账号非在职状态。",
     "principal_mismatch": "主体组织信息不匹配。",
     "company_inactive": "当前组织未处于激活状态。",
-    "target_not_found": "目标成员不存在。",
+    "target_not_found": "目标成员不存在或不属于当前组织。",
     "target_inactive": "目标成员非在职状态，禁止签发令牌。",
-    "cross_company_target": "禁止跨组织签发令牌。",
+    "cross_company_target": "目标成员不存在或不属于当前组织。",
     "invalid_ttl": f"TTL 必须在 {MIN_TTL_SECONDS} 秒至 {MAX_TTL_SECONDS} 秒（30 天）之间。",
     "invalid_scopes": "范围（scopes）格式无效：需为 1–32 项小写标识符（如 hub.read, hub.write）。",
     "invalid_revocation_reason": "撤销原因必须为小写字母/数字/下划线短标识（且不能为 rotated）。",
@@ -94,7 +102,9 @@ def _render(
     template_name: str, *, status_code: int = 200, **context: object
 ) -> HTMLResponse:
     html = _env.get_template(template_name).render(**context)
-    return HTMLResponse(content=html, status_code=status_code)
+    return HTMLResponse(
+        content=html, status_code=status_code, headers=_SECURITY_HEADERS
+    )
 
 
 @contextmanager
@@ -197,13 +207,30 @@ def _require_identity_manage(
         )
 
 
+def _parse_positive_int(raw: str) -> int | None:
+    cleaned = (raw or "").strip()
+    if not cleaned or not cleaned.isascii() or not cleaned.isdigit():
+        return None
+    val = int(cleaned)
+    if val < 1 or val > _MAX_BIGINT:
+        return None
+    return val
+
+
 def _parse_optional_int(raw: str) -> int | None:
     cleaned = (raw or "").strip()
     if not cleaned:
         return None
-    if cleaned.isdigit():
-        return int(cleaned)
-    raise MemberLifecycleError("invalid_id", "标识参数必须为正整数。", http_status=422)
+    val = _parse_positive_int(cleaned)
+    if val is None:
+        raise MemberLifecycleError(
+            "invalid_id", "标识参数必须为有效的正整数。", http_status=422
+        )
+    return val
+
+
+def _escape_like(raw: str) -> str:
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _error_page(
@@ -220,6 +247,24 @@ def _error_page(
         **_page_context(session, principal, title="操作未完成", active_nav="employees"),
         heading="操作未通过校验",
         detail=exc.message,
+        back_url=back_url,
+        back_label=back_label,
+    )
+
+
+def _conflict_page(
+    session: Session,
+    principal: Principal,
+    *,
+    back_url: str = "/admin/employees",
+    back_label: str = "返回成员管理",
+) -> HTMLResponse:
+    return _render(
+        "message.html",
+        status_code=409,
+        **_page_context(session, principal, title="数据冲突", active_nav="employees"),
+        heading="数据发生并发冲突或唯一性冲突",
+        detail="目标数据已被并发修改或违反唯一性约束，请刷新页面后重试。",
         back_url=back_url,
         back_label=back_label,
     )
@@ -252,6 +297,12 @@ def _parse_batch_csv(csv_text: str) -> list[dict[str, object]]:
                 "roles": roles_str,
             }
         )
+        if len(rows) > MAX_BATCH_IMPORT_ROWS:
+            raise MemberLifecycleError(
+                "batch_too_large",
+                f"单次批量导入最多支持 {MAX_BATCH_IMPORT_ROWS} 行。",
+                http_status=422,
+            )
     return rows
 
 
@@ -281,10 +332,12 @@ def employees_list(
     stmt = select(Employee).where(Employee.company_id == principal.company_id)
     if status in {"active", "inactive", "left"}:
         stmt = stmt.where(Employee.status == status)
-    if department_id and department_id.strip().isdigit():
-        stmt = stmt.where(Employee.department_id == int(department_id.strip()))
+    parsed_dept_filter = _parse_positive_int(department_id or "")
+    if parsed_dept_filter is not None:
+        stmt = stmt.where(Employee.department_id == parsed_dept_filter)
     if q and q.strip():
-        stmt = stmt.where(Employee.employee_no.ilike(f"%{q.strip()}%"))
+        escaped_q = _escape_like(q.strip())
+        stmt = stmt.where(Employee.employee_no.ilike(f"%{escaped_q}%", escape="\\"))
 
     employees = session.scalars(stmt.order_by(Employee.id)).all()
     all_company_employees = session.scalars(
@@ -381,7 +434,7 @@ def employees_list(
         status_counts=status_counts,
         q_filter=q or "",
         status_filter=status or "",
-        department_filter=department_id or "",
+        department_filter=str(parsed_dept_filter) if parsed_dept_filter else "",
         notice=notice or "",
     )
 
@@ -418,6 +471,8 @@ def employee_create(
             )
     except MemberLifecycleError as exc:
         return _error_page(session, principal, exc)
+    except IntegrityError:
+        return _conflict_page(session, principal)
     return RedirectResponse(url="/admin/employees?notice=created", status_code=303)
 
 
@@ -462,8 +517,17 @@ def employee_import_precheck(
         attempted_action="batch_import_precheck",
         request_id=request_id,
     )
-    parsed_rows = _parse_batch_csv(csv_text)
-    preview = precheck_batch_import(session, principal, rows=parsed_rows)
+    try:
+        parsed_rows = _parse_batch_csv(csv_text)
+        preview = precheck_batch_import(session, principal, rows=parsed_rows)
+    except MemberLifecycleError as exc:
+        return _error_page(
+            session,
+            principal,
+            exc,
+            back_url="/admin/employees/import",
+            back_label="返回批量导入",
+        )
     return _render(
         "employee_import.html",
         **_page_context(
@@ -491,23 +555,24 @@ def employee_import_commit(
         request_id=request_id,
     )
     try:
-        parsed = json.loads(rows_json or "[]")
-        if not isinstance(parsed, list):
+        try:
+            parsed = json.loads(rows_json or "[]")
+        except json.JSONDecodeError as exc:
+            raise MemberLifecycleError(
+                "invalid_import_payload", "导入数据 JSON 解析失败。", http_status=422
+            ) from exc
+        if not isinstance(parsed, list) or not all(
+            isinstance(item, Mapping) for item in parsed
+        ):
             raise MemberLifecycleError(
                 "invalid_import_payload", "导入数据格式无效。", http_status=422
             )
-    except json.JSONDecodeError:
-        return _error_page(
-            session,
-            principal,
-            MemberLifecycleError(
-                "invalid_import_payload", "导入数据 JSON 解析失败。", http_status=422
-            ),
-            back_url="/admin/employees/import",
-            back_label="返回批量导入",
-        )
-
-    try:
+        if len(parsed) > MAX_BATCH_IMPORT_ROWS:
+            raise MemberLifecycleError(
+                "batch_too_large",
+                f"单次批量导入最多支持 {MAX_BATCH_IMPORT_ROWS} 行。",
+                http_status=422,
+            )
         with _unit_of_work(session):
             commit_batch_import(
                 session,
@@ -521,6 +586,13 @@ def employee_import_commit(
             session,
             principal,
             exc,
+            back_url="/admin/employees/import",
+            back_label="返回批量导入",
+        )
+    except IntegrityError:
+        return _conflict_page(
+            session,
+            principal,
             back_url="/admin/employees/import",
             back_label="返回批量导入",
         )
@@ -573,6 +645,13 @@ def employee_edit_form(
         )
         .order_by(Employee.id)
     ).all()
+    active_manager_ids = {m.id for m in active_managers}
+    inactive_current_manager: Employee | None = None
+    if target.manager_id is not None and target.manager_id not in active_manager_ids:
+        mgr = session.get(Employee, target.manager_id)
+        if mgr is not None and mgr.company_id == principal.company_id:
+            inactive_current_manager = mgr
+
     all_roles = session.scalars(select(Role).order_by(Role.id)).all()
     current_role_ids = set(
         session.scalars(
@@ -590,6 +669,7 @@ def employee_edit_form(
         target=target,
         departments=departments,
         active_managers=active_managers,
+        inactive_current_manager=inactive_current_manager,
         all_roles=all_roles,
         current_role_ids=current_role_ids,
     )
@@ -630,6 +710,8 @@ def employee_edit_submit(
             )
     except MemberLifecycleError as exc:
         return _error_page(session, principal, exc)
+    except IntegrityError:
+        return _conflict_page(session, principal)
     return RedirectResponse(url="/admin/employees?notice=updated", status_code=303)
 
 
@@ -656,11 +738,12 @@ def employee_disable_submit(
                 principal,
                 employee_id,
                 reason=reason,
-                binding_hash_salt=configured_token() or "",
                 request_id=request_id,
             )
     except MemberLifecycleError as exc:
         return _error_page(session, principal, exc)
+    except IntegrityError:
+        return _conflict_page(session, principal)
     return RedirectResponse(url="/admin/employees?notice=disabled", status_code=303)
 
 
@@ -691,6 +774,8 @@ def employee_restore_submit(
             )
     except MemberLifecycleError as exc:
         return _error_page(session, principal, exc)
+    except IntegrityError:
+        return _conflict_page(session, principal)
     return RedirectResponse(url="/admin/employees?notice=restored", status_code=303)
 
 
@@ -764,7 +849,6 @@ def employee_remove_submit(
                 confirm_employee_no=confirm_employee_no,
                 reason=reason,
                 handover_manager_id=mgr_id,
-                binding_hash_salt=configured_token() or "",
                 request_id=request_id,
             )
     except MemberLifecycleError as exc:
@@ -772,6 +856,13 @@ def employee_remove_submit(
             session,
             principal,
             exc,
+            back_url=f"/admin/employees/{employee_id}/remove",
+            back_label="返回离职移交确认",
+        )
+    except IntegrityError:
+        return _conflict_page(
+            session,
+            principal,
             back_url=f"/admin/employees/{employee_id}/remove",
             back_label="返回离职移交确认",
         )
@@ -874,6 +965,13 @@ def department_create_submit(
             back_url="/admin/departments",
             back_label="返回部门管理",
         )
+    except IntegrityError:
+        return _conflict_page(
+            session,
+            principal,
+            back_url="/admin/departments",
+            back_label="返回部门管理",
+        )
     return RedirectResponse(url="/admin/departments?notice=created", status_code=303)
 
 
@@ -913,6 +1011,13 @@ def department_edit_submit(
             back_url="/admin/departments",
             back_label="返回部门管理",
         )
+    except IntegrityError:
+        return _conflict_page(
+            session,
+            principal,
+            back_url="/admin/departments",
+            back_label="返回部门管理",
+        )
     return RedirectResponse(url="/admin/departments?notice=updated", status_code=303)
 
 
@@ -942,6 +1047,13 @@ def department_delete_submit(
             back_url="/admin/departments",
             back_label="返回部门管理",
         )
+    except IntegrityError:
+        return _conflict_page(
+            session,
+            principal,
+            back_url="/admin/departments",
+            back_label="返回部门管理",
+        )
     return RedirectResponse(url="/admin/departments?notice=deleted", status_code=303)
 
 
@@ -960,11 +1072,16 @@ def _render_tokens_page(
     status_code: int = 200,
 ) -> HTMLResponse:
     now = datetime.now(UTC)
+    stmt = select(HubToken).where(HubToken.company_id == principal.company_id)
+    if status_filter == "active":
+        stmt = stmt.where(HubToken.revoked_at.is_(None), HubToken.expires_at > now)
+    elif status_filter == "revoked":
+        stmt = stmt.where(HubToken.revoked_at.is_not(None))
+    elif status_filter == "expired":
+        stmt = stmt.where(HubToken.revoked_at.is_(None), HubToken.expires_at <= now)
+
     tokens = session.scalars(
-        select(HubToken)
-        .where(HubToken.company_id == principal.company_id)
-        .order_by(HubToken.token_id.desc())
-        .limit(200)
+        stmt.order_by(HubToken.token_id.desc()).limit(200)
     ).all()
 
     employees = session.scalars(
@@ -988,8 +1105,6 @@ def _render_tokens_page(
             derived_status = "expired"
         else:
             derived_status = "active"
-        if status_filter and derived_status != status_filter:
-            continue
         rows.append(
             {
                 "token": tok,
@@ -1034,10 +1149,11 @@ def tokens_list(
         attempted_action="list",
         request_id=request_id,
     )
+    valid_status = status if status in {"active", "revoked", "expired"} else ""
     return _render_tokens_page(
         session,
         principal,
-        status_filter=status or "",
+        status_filter=valid_status,
         notice=notice or "",
     )
 
@@ -1058,7 +1174,9 @@ def tokens_issue(
         attempted_action="issue",
         request_id=request_id,
     )
-    if not employee_id.strip().isdigit() or not ttl_seconds.strip().isdigit():
+    emp_id = _parse_positive_int(employee_id)
+    ttl_val = _parse_positive_int(ttl_seconds)
+    if emp_id is None or ttl_val is None:
         return _render_tokens_page(
             session,
             principal,
@@ -1068,22 +1186,48 @@ def tokens_issue(
     scope_list = [s.strip() for s in scopes.replace("\n", ",").split(",") if s.strip()]
     try:
         with _unit_of_work(session):
+            # Lock target employee scoped to principal.company_id so concurrent
+            # disable_member/remove_member serializes AND missing/foreign targets
+            # return a uniform 404 without leaking cross-company existence/status.
+            target_emp = session.scalar(
+                select(Employee)
+                .where(
+                    Employee.id == emp_id,
+                    Employee.company_id == principal.company_id,
+                )
+                .with_for_update()
+            )
+            if target_emp is None:
+                raise HubTokenRejectedError("target_not_found")
             issued = issue_token(
                 session,
                 principal=principal,
-                employee_id=int(employee_id.strip()),
+                employee_id=target_emp.id,
                 scopes=scope_list,
-                ttl=int(ttl_seconds.strip()),
+                ttl=ttl_val,
                 request_id=request_id,
             )
     except HubTokenRejectedError as exc:
+        if exc.code in {"target_not_found", "cross_company_target"}:
+            status_code = 404
+        elif exc.code in {"invalid_ttl", "invalid_scopes"}:
+            status_code = 422
+        else:
+            status_code = 409
         return _render_tokens_page(
             session,
             principal,
             error_message=_HUB_TOKEN_ERROR_MESSAGES.get(
                 exc.code, f"令牌签发被拒绝（{exc.code}）。"
             ),
-            status_code=422 if exc.code in {"invalid_ttl", "invalid_scopes"} else 409,
+            status_code=status_code,
+        )
+    except IntegrityError:
+        return _render_tokens_page(
+            session,
+            principal,
+            error_message="令牌签发发生并发冲突，请刷新后重试。",
+            status_code=409,
         )
 
     return _render_tokens_page(
@@ -1128,5 +1272,12 @@ def tokens_revoke(
                 exc.code, f"令牌撤销被拒绝（{exc.code}）。"
             ),
             status_code=404 if exc.code == "unknown_token" else 409,
+        )
+    except IntegrityError:
+        return _render_tokens_page(
+            session,
+            principal,
+            error_message="令牌撤销发生并发冲突，请刷新后重试。",
+            status_code=409,
         )
     return RedirectResponse(url="/admin/tokens?notice=revoked", status_code=303)

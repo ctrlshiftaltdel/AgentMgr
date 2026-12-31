@@ -19,8 +19,16 @@
     </select>
 
     <label for="edit_manager_id">直属上级（仅在职成员，后端校验防环）</label>
+    {% if inactive_current_manager %}
+    <div class="err" style="margin:6px 0">
+      提示：当前直属上级 #{{ inactive_current_manager.id }} {{ inactive_current_manager.employee_no }} 处于非在职状态（{{ inactive_current_manager.status }}）。保存前请改选在职直属上级，或显式选择「（无直属上级）」清空。
+    </div>
+    {% endif %}
     <select id="edit_manager_id" name="manager_id">
-      <option value="">（无直属上级）</option>
+      {% if inactive_current_manager %}
+      <option value="{{ inactive_current_manager.id }}" selected>#{{ inactive_current_manager.id }} {{ inactive_current_manager.employee_no }}（当前非在职：{{ inactive_current_manager.status }}，需重新指定）</option>
+      {% endif %}
+      <option value="" {{ 'selected' if target.manager_id is none else '' }}>（无直属上级）</option>
       {% for mgr in active_managers %}
       <option value="{{ mgr.id }}" {{ 'selected' if target.manager_id == mgr.id else '' }}>#{{ mgr.id }} {{ mgr.employee_no }}</option>
       {% endfor %}

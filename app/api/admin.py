@@ -45,8 +45,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -57,6 +55,7 @@ from fastapi import APIRouter, Depends, FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.admin_auth import (
@@ -95,6 +94,7 @@ from app.identity.authorization import (
     has_permission,
     visible_employee_ids,
 )
+from app.identity.channel_routing import hash_channel_identity
 from app.identity.member_lifecycle import (
     MemberLifecycleError,
     change_member_role,
@@ -153,10 +153,30 @@ _env = Environment(
 # --- 渲染与事务辅助 -----------------------------------------------------------
 
 
+_MAX_BIGINT = (1 << 63) - 1
+_SECURITY_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store, max-age=0",
+    "Pragma": "no-cache",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+def _parse_positive_int(raw: str) -> int | None:
+    cleaned = (raw or "").strip()
+    if not cleaned or not cleaned.isascii() or not cleaned.isdigit():
+        return None
+    val = int(cleaned)
+    if val < 1 or val > _MAX_BIGINT:
+        return None
+    return val
+
+
 def _render(template_name: str, *, status_code: int = 200, **context: object) -> HTMLResponse:
     """渲染模板为 HTML 响应；页面内容绝不含内部细节。"""
     html = _env.get_template(template_name).render(**context)
-    return HTMLResponse(content=html, status_code=status_code)
+    return HTMLResponse(
+        content=html, status_code=status_code, headers=_SECURITY_HEADERS
+    )
 
 
 @contextmanager
@@ -295,12 +315,23 @@ def _require_or_forbidden(
         )
 
 
-def _external_id_hash(value: str) -> str:
-    """渠道用户 ID 的加盐哈希（以内部令牌为盐），审计里只存它而非明文。"""
-    token = configured_token() or ""
-    return hmac.new(
-        token.encode("utf-8"), value.encode("utf-8"), hashlib.sha256
-    ).hexdigest()
+def _binding_audit_details(
+    channel_type: str,
+    external_user_id: str,
+    *,
+    status: str,
+    verified_at: datetime | None = None,
+) -> dict[str, object]:
+    details: dict[str, object] = {
+        "channel_type": channel_type,
+        "status": status,
+    }
+    ext_hash = hash_channel_identity(channel_type, external_user_id)
+    if ext_hash is not None:
+        details["external_user_id_hash"] = ext_hash
+    if verified_at is not None:
+        details["verified_at"] = verified_at.isoformat()
+    return details
 
 
 def _employee_label(employee: Employee | None) -> str:
@@ -476,7 +507,7 @@ def dashboard(
         "active_requests": 0,
         "active_tasks": 0,
     }
-    if ctx["nav_identity"] or ctx["nav_bindings"]:
+    if ctx["nav_identity"]:
         platform_metrics["total_members"] = int(
             session.scalar(
                 select(func.count())
@@ -516,18 +547,6 @@ def dashboard(
             )
             or 0
         )
-        platform_metrics["active_bindings"] = int(
-            session.scalar(
-                select(func.count())
-                .select_from(EmployeeChannelBinding)
-                .join(Employee, Employee.id == EmployeeChannelBinding.employee_id)
-                .where(
-                    Employee.company_id == principal.company_id,
-                    EmployeeChannelBinding.status == "active",
-                )
-            )
-            or 0
-        )
         platform_metrics["published_services"] = int(
             session.scalar(
                 select(func.count())
@@ -549,7 +568,7 @@ def dashboard(
                 .select_from(HubRequest)
                 .where(
                     HubRequest.company_id == principal.company_id,
-                    HubRequest.status.in_(("accepted", "planning", "running", "awaiting_input")),
+                    HubRequest.status.in_(("accepted", "awaiting_input", "in_progress")),
                 )
             )
             or 0
@@ -561,6 +580,19 @@ def dashboard(
                 .where(
                     Task.company_id == principal.company_id,
                     Task.state.in_(TASK_ACTIVE_STATES),
+                )
+            )
+            or 0
+        )
+    if ctx["nav_bindings"]:
+        platform_metrics["active_bindings"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(EmployeeChannelBinding)
+                .join(Employee, Employee.id == EmployeeChannelBinding.employee_id)
+                .where(
+                    Employee.company_id == principal.company_id,
+                    EmployeeChannelBinding.status == "active",
                 )
             )
             or 0
@@ -863,6 +895,16 @@ def employee_role_change(
             back_url="/admin/employees",
             back_label="返回成员管理",
         )
+    except IntegrityError:
+        return _render(
+            "message.html",
+            status_code=409,
+            **_page_context(session, principal, title="数据冲突", active_nav="employees"),
+            heading="角色变更发生并发冲突",
+            detail="目标成员的角色记录已被并发修改，请刷新页面后重试。",
+            back_url="/admin/employees",
+            back_label="返回成员管理",
+        )
 
     return RedirectResponse(url="/admin/employees", status_code=303)
 
@@ -959,10 +1001,11 @@ def bindings_change(
     return _render(
         "message.html",
         status_code=422,
-        title="校验失败",
+        **_page_context(session, principal, title="校验失败", active_nav="bindings"),
         heading="无法识别的绑定操作",
         detail="允许的操作只有 bind 与 unbind。",
-        principal=principal,
+        back_url="/admin/bindings",
+        back_label="返回渠道绑定",
     )
 
 
@@ -975,87 +1018,128 @@ def _bind_channel(
     external_user_id: str,
     request_id: str | None,
 ) -> Response:
-    """把 ``(channel_type, external_user_id)`` 绑定到目标在职员工（同公司内幂等）。"""
-    if not employee_id.strip().isdigit() or not channel_type.strip() or not external_user_id.strip():
+    """把 ``(channel_type, external_user_id)`` 绑定到目标在职员工（同公司内安全绑定）。"""
+    emp_id = _parse_positive_int(employee_id)
+    cleaned_channel = channel_type.strip()
+    cleaned_external = external_user_id.strip()
+    if emp_id is None or not cleaned_channel or not cleaned_external:
         return _render(
             "message.html",
             status_code=422,
-            title="校验失败",
+            **_page_context(session, principal, title="校验失败", active_nav="bindings"),
             heading="绑定参数不完整",
-            detail="需要员工、渠道类型与渠道用户 ID。",
-            principal=principal,
+            detail="需要有效的员工、渠道类型与渠道用户 ID。",
+            back_url="/admin/bindings",
+            back_label="返回渠道绑定",
         )
-    target = session.get(Employee, int(employee_id))
-    if target is None or target.company_id != principal.company_id:
-        return _render(
-            "message.html",
-            status_code=404,
-            title="未找到",
-            heading="未找到该员工",
-            detail="目标员工不存在或不属于当前公司。",
-            principal=principal,
-        )
-    if target.status != "active":
+
+    try:
+        with _unit_of_work(session):
+            target = session.scalar(
+                select(Employee)
+                .where(
+                    Employee.id == emp_id,
+                    Employee.company_id == principal.company_id,
+                )
+                .with_for_update()
+            )
+            if target is None:
+                return _render(
+                    "message.html",
+                    status_code=404,
+                    **_page_context(session, principal, title="未找到", active_nav="bindings"),
+                    heading="未找到该员工",
+                    detail="目标员工不存在或不属于当前公司。",
+                    back_url="/admin/bindings",
+                    back_label="返回渠道绑定",
+                )
+            if target.status != "active":
+                return _render(
+                    "message.html",
+                    status_code=409,
+                    **_page_context(session, principal, title="状态不允许", active_nav="bindings"),
+                    heading="非在职成员不可绑定渠道",
+                    detail="只能为在职（active）成员建立或激活渠道身份绑定。",
+                    back_url="/admin/bindings",
+                    back_label="返回渠道绑定",
+                )
+
+            existing = session.scalar(
+                select(EmployeeChannelBinding)
+                .where(
+                    EmployeeChannelBinding.channel_type == cleaned_channel,
+                    EmployeeChannelBinding.external_user_id == cleaned_external,
+                )
+                .with_for_update()
+            )
+            if existing is not None:
+                existing_owner = session.get(Employee, existing.employee_id)
+                if (
+                    existing_owner is None
+                    or existing_owner.company_id != principal.company_id
+                ):
+                    return _render(
+                        "message.html",
+                        status_code=409,
+                        **_page_context(session, principal, title="绑定冲突", active_nav="bindings"),
+                        heading="渠道标识已被其他组织占用",
+                        detail="禁止跨组织接管或覆盖渠道身份绑定。",
+                        back_url="/admin/bindings",
+                        back_label="返回渠道绑定",
+                    )
+                if existing.status == "active" and existing.employee_id != target.id:
+                    return _render(
+                        "message.html",
+                        status_code=409,
+                        **_page_context(session, principal, title="绑定冲突", active_nav="bindings"),
+                        heading="渠道标识已绑定到其他在职成员",
+                        detail="该渠道标识当前处于激活状态并归属其他成员，请先显式解绑后再重新绑定。",
+                        back_url="/admin/bindings",
+                        back_label="返回渠道绑定",
+                    )
+
+            # 管理员在受权后台执行绑定本身**就是**核验行为（W0-2 §4.2 步骤 3：绑定由
+            # 系统管理员在最小管理后台维护）。因此写入 verified_at，使该绑定对
+            # app.identity.channel_routing.resolve_principal 成为「已核验」而可解析；
+            # 否则解析器会按「未验证」fail closed，后台建出的绑定将无法认证任何人。
+            verified_at = datetime.now(timezone.utc)
+            if existing is None:
+                session.add(
+                    EmployeeChannelBinding(
+                        employee_id=target.id,
+                        channel_type=cleaned_channel,
+                        external_user_id=cleaned_external,
+                        status="active",
+                        verified_at=verified_at,
+                    )
+                )
+            else:
+                existing.employee_id = target.id
+                existing.status = "active"
+                existing.verified_at = verified_at
+            record_event(
+                session,
+                actor_id=principal.employee_id,
+                action="channel_binding.bind",
+                resource_type="employee_channel_binding",
+                resource_id=str(target.id),
+                request_id=request_id,
+                details=_binding_audit_details(
+                    cleaned_channel,
+                    cleaned_external,
+                    status="active",
+                    verified_at=verified_at,
+                ),
+            )
+    except IntegrityError:
         return _render(
             "message.html",
             status_code=409,
-            title="状态不允许",
-            heading="非在职成员不可绑定渠道",
-            detail="只能为在职（active）成员建立或激活渠道身份绑定。",
-            principal=principal,
-        )
-
-    existing = session.scalar(
-        select(EmployeeChannelBinding).where(
-            EmployeeChannelBinding.channel_type == channel_type.strip(),
-            EmployeeChannelBinding.external_user_id == external_user_id.strip(),
-        )
-    )
-    if existing is not None:
-        existing_owner = session.get(Employee, existing.employee_id)
-        if existing_owner is None or existing_owner.company_id != principal.company_id:
-            return _render(
-                "message.html",
-                status_code=409,
-                title="绑定冲突",
-                heading="渠道标识已被其他组织占用",
-                detail="禁止跨组织接管或覆盖渠道身份绑定。",
-                principal=principal,
-            )
-
-    with _unit_of_work(session):
-        # 管理员在受权后台执行绑定本身**就是**核验行为（W0-2 §4.2 步骤 3：绑定由
-        # 系统管理员在最小管理后台维护）。因此写入 verified_at，使该绑定对
-        # app.identity.channel_routing.resolve_principal 成为「已核验」而可解析；
-        # 否则解析器会按「未验证」fail closed，后台建出的绑定将无法认证任何人。
-        verified_at = datetime.now(timezone.utc)
-        if existing is None:
-            session.add(
-                EmployeeChannelBinding(
-                    employee_id=target.id,
-                    channel_type=channel_type.strip(),
-                    external_user_id=external_user_id.strip(),
-                    status="active",
-                    verified_at=verified_at,
-                )
-            )
-        else:
-            existing.employee_id = target.id
-            existing.status = "active"
-            existing.verified_at = verified_at
-        record_event(
-            session,
-            actor_id=principal.employee_id,
-            action="channel_binding.bind",
-            resource_type="employee_channel_binding",
-            resource_id=str(target.id),
-            request_id=request_id,
-            details={
-                "channel_type": channel_type.strip(),
-                "external_user_id_hash": _external_id_hash(external_user_id.strip()),
-                "status": "active",
-                "verified_at": verified_at.isoformat(),
-            },
+            **_page_context(session, principal, title="绑定冲突", active_nav="bindings"),
+            heading="渠道绑定发生并发冲突",
+            detail="该渠道标识可能已被并发绑定，请刷新页面后重试。",
+            back_url="/admin/bindings",
+            back_label="返回渠道绑定",
         )
     return RedirectResponse(url="/admin/bindings", status_code=303)
 
@@ -1068,50 +1152,69 @@ def _unbind_channel(
     request_id: str | None,
 ) -> Response:
     """把本组织的某条绑定置为 ``revoked``（不物理删除，保留审计价值）。"""
-    if not binding_id.strip().isdigit():
+    bid = _parse_positive_int(binding_id)
+    if bid is None:
         return _render(
             "message.html",
             status_code=422,
-            title="校验失败",
+            **_page_context(session, principal, title="校验失败", active_nav="bindings"),
             heading="绑定参数不完整",
             detail="解绑需要有效的绑定 ID。",
-            principal=principal,
+            back_url="/admin/bindings",
+            back_label="返回渠道绑定",
         )
-    binding = session.get(EmployeeChannelBinding, int(binding_id))
-    if binding is None:
-        return _render(
-            "message.html",
-            status_code=404,
-            title="未找到",
-            heading="未找到该绑定",
-            detail="请求的渠道绑定不存在。",
-            principal=principal,
-        )
-    owner = session.get(Employee, binding.employee_id)
-    if owner is None or owner.company_id != principal.company_id:
-        return _render(
-            "message.html",
-            status_code=404,
-            title="未找到",
-            heading="未找到该绑定",
-            detail="请求的渠道绑定不存在或不属于当前组织。",
-            principal=principal,
-        )
+    try:
+        with _unit_of_work(session):
+            binding = session.scalar(
+                select(EmployeeChannelBinding)
+                .where(EmployeeChannelBinding.id == bid)
+                .with_for_update()
+            )
+            if binding is None:
+                return _render(
+                    "message.html",
+                    status_code=404,
+                    **_page_context(session, principal, title="未找到", active_nav="bindings"),
+                    heading="未找到该绑定",
+                    detail="请求的渠道绑定不存在。",
+                    back_url="/admin/bindings",
+                    back_label="返回渠道绑定",
+                )
+            owner = session.get(Employee, binding.employee_id)
+            if owner is None or owner.company_id != principal.company_id:
+                return _render(
+                    "message.html",
+                    status_code=404,
+                    **_page_context(session, principal, title="未找到", active_nav="bindings"),
+                    heading="未找到该绑定",
+                    detail="请求的渠道绑定不存在或不属于当前组织。",
+                    back_url="/admin/bindings",
+                    back_label="返回渠道绑定",
+                )
 
-    with _unit_of_work(session):
-        binding.status = "revoked"
-        record_event(
-            session,
-            actor_id=principal.employee_id,
-            action="channel_binding.unbind",
-            resource_type="employee_channel_binding",
-            resource_id=str(binding.employee_id),
-            request_id=request_id,
-            details={
-                "channel_type": binding.channel_type,
-                "external_user_id_hash": _external_id_hash(binding.external_user_id),
-                "status": "revoked",
-            },
+            binding.status = "revoked"
+            record_event(
+                session,
+                actor_id=principal.employee_id,
+                action="channel_binding.unbind",
+                resource_type="employee_channel_binding",
+                resource_id=str(binding.employee_id),
+                request_id=request_id,
+                details=_binding_audit_details(
+                    binding.channel_type,
+                    binding.external_user_id,
+                    status="revoked",
+                ),
+            )
+    except IntegrityError:
+        return _render(
+            "message.html",
+            status_code=409,
+            **_page_context(session, principal, title="解绑冲突", active_nav="bindings"),
+            heading="解绑发生并发冲突",
+            detail="该绑定状态已被并发修改，请刷新页面后重试。",
+            back_url="/admin/bindings",
+            back_label="返回渠道绑定",
         )
     return RedirectResponse(url="/admin/bindings", status_code=303)
 

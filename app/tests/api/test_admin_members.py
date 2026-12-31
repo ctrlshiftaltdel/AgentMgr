@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -24,8 +24,27 @@ from app.governance.models import (
 from app.identity.authorization import Principal
 from app.identity.hub_tokens import issue_token
 from app.identity.models import EmployeeChannelBinding, EmployeeRole, HubToken, Role
-from app.tasks.models import Task
+from app.tasks.models import Task, TaskLease
 from app.tests.api.conftest import TOKEN_ENV, World
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_governance_and_token_tables(
+    engine: Engine, world: World
+) -> Iterator[None]:
+    """Truncate tables with RESTRICT FKs or BEFORE DELETE triggers before ``world`` teardown."""
+    yield
+    with Session(engine) as session:
+        session.execute(
+            text(
+                "TRUNCATE TABLE "
+                "task_events, task_leases, tasks, "
+                "execution_grants, governance_decisions, governance_delegations, "
+                "hub_tokens, employee_channel_bindings "
+                "CASCADE"
+            )
+        )
+        session.commit()
 
 
 @pytest.fixture()
@@ -92,6 +111,8 @@ def test_platform_console_dashboard_and_rbac(
     _login(admin_client, world.sysadmin.employee_no)
     resp = admin_client.get("/admin")
     assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-store, max-age=0"
+    assert resp.headers.get("referrer-policy") == "no-referrer"
     assert "AgentMgr 控制台" in resp.text
     assert "在职成员" in resp.text
     assert "有效 Hub 令牌" in resp.text
@@ -163,13 +184,18 @@ def test_create_member_uniqueness_and_sod(
     assert dup.status_code == 409
     assert "已存在" in dup.text
 
-    # SoD conflict (sysadmin + manager) rejected with 409
-    sod = admin_client.post(
-        "/admin/employees/create",
-        data={"employee_no": "E-SOD-01", "roles": ["sysadmin", "manager"]},
-    )
-    assert sod.status_code == 409
-    assert "职责分离" in sod.text
+    # SoD conflicts rejected with 409
+    for conflict_roles in (
+        ["sysadmin", "manager"],
+        ["sysadmin", "warehouse"],
+        ["auditor", "employee"],
+    ):
+        sod = admin_client.post(
+            "/admin/employees/create",
+            data={"employee_no": "E-SOD-01", "roles": conflict_roles},
+        )
+        assert sod.status_code == 409, conflict_roles
+        assert "职责分离" in sod.text
 
 
 # --- 3. Batch import precheck & commit ---------------------------------------
@@ -193,13 +219,21 @@ def test_batch_import_precheck_and_commit(
             "E-IMP-02,平台工程部,E-IMP-01,employee",
             f"{world.claimant.employee_no},平台工程部,,employee",  # duplicate
             "E-IMP-BAD,不存在部门,,sysadmin;manager",  # bad dept + SoD
+            "E-IMP-DEP,平台工程部,E-IMP-BAD,employee",  # depends on invalid row
         ]
     )
     pre = admin_client.post(
         "/admin/employees/import/precheck", data={"csv_text": csv_payload}
     )
     assert pre.status_code == 200
-    assert "通过 2 行 / 异常 2 行" in pre.text
+    assert "通过 2 行 / 异常 3 行" in pre.text
+
+    # Malformed non-dict JSON payload must return 422, not 500
+    bad_json = admin_client.post(
+        "/admin/employees/import/commit",
+        data={"rows_json": "[1, 2, 3]", "mode": "all_or_nothing"},
+    )
+    assert bad_json.status_code == 422
 
     rows = [
         {
@@ -215,9 +249,15 @@ def test_batch_import_precheck_and_commit(
             "roles": "employee",
         },
         {
-            "employee_no": world.claimant.employee_no,
-            "department_name": "平台工程部",
+            "employee_no": "E-IMP-BAD",
+            "department_name": "不存在部门",
             "manager_employee_no": "",
+            "roles": "employee",
+        },
+        {
+            "employee_no": "E-IMP-DEP",
+            "department_name": "平台工程部",
+            "manager_employee_no": "E-IMP-BAD",
             "roles": "employee",
         },
     ]
@@ -229,7 +269,7 @@ def test_batch_import_precheck_and_commit(
     )
     assert reject_all.status_code == 422
 
-    # skip_invalid commits valid rows and links intra-batch manager
+    # skip_invalid commits valid rows, links intra-batch manager, and skips E-IMP-DEP
     ok = admin_client.post(
         "/admin/employees/import/commit",
         data={"rows_json": json.dumps(rows), "mode": "skip_invalid"},
@@ -249,8 +289,15 @@ def test_batch_import_precheck_and_commit(
                 Employee.employee_no == "E-IMP-02",
             )
         )
+        dep = session.scalar(
+            select(Employee).where(
+                Employee.company_id == world.company.id,
+                Employee.employee_no == "E-IMP-DEP",
+            )
+        )
         assert e1 is not None and e2 is not None
         assert e2.manager_id == e1.id
+        assert dep is None
 
     assert _audit_actions(engine, "identity.member.batch_imported")
 
@@ -301,7 +348,7 @@ def test_disable_revokes_credentials_and_restore_does_not_revive(
     now = datetime.now(UTC)
 
     # Seed active HubToken, active ChannelBinding, active Delegation,
-    # active ExecutionGrant, and an un-dispatched queued Task for world.claimant.
+    # active ExecutionGrant, expired ExecutionGrant + queued Task with lease.
     with Session(engine) as session:
         admin_principal = Principal(
             employee_id=world.sysadmin.id, company_id=world.company.id
@@ -414,11 +461,23 @@ def test_disable_revokes_credentials_and_restore_does_not_revive(
             grant_status="active",
         )
         session.add(queued_task)
+        session.flush()
+
+        lease = TaskLease(
+            task_id=queued_task.task_id,
+            worker_id="worker-test-1",
+            fencing_token=1,
+            acquired_at=now - timedelta(seconds=10),
+            lease_expires_at=now + timedelta(minutes=5),
+            released_at=None,
+        )
+        session.add(lease)
         session.commit()
         binding_id = binding.id
         dlg_id = dlg.id
         grant_pk = grant.id
         task_pk = queued_task.id
+        lease_pk = lease.id
 
     # Disable member
     dis = admin_client.post(
@@ -440,6 +499,11 @@ def test_disable_revokes_credentials_and_restore_does_not_revive(
         assert g_row is not None and g_row.status == "revoked" and g_row.usable is False
         t_row = session.get(Task, task_pk)
         assert t_row is not None and t_row.state == "cancelled" and t_row.stop_confirmed
+        assert t_row.grant_status == "revoked"
+        l_row = session.get(TaskLease, lease_pk)
+        assert l_row is not None and l_row.released_at is not None
+
+    assert _audit_actions(engine, "governance.grant.revoked")
 
     # Restore member: status becomes active, but NOTHING revoked is revived!
     res = admin_client.post(
@@ -617,13 +681,20 @@ def test_department_crud_cycle_and_empty_delete(
     assert _audit_actions(engine, "identity.department.deleted")
 
 
-# --- 8. Hub Token management UI ----------------------------------------------
+# --- 8. Hub Token management UI & input hardening ----------------------------
 
 
 def test_hub_tokens_issue_and_revoke_ui(
     admin_client: TestClient, engine: Engine, world: World
 ) -> None:
     _login(admin_client, world.sysadmin.employee_no)
+
+    # Unicode superscript digit must be rejected with 422 (never 500)
+    bad_num = admin_client.post(
+        "/admin/tokens/issue",
+        data={"employee_id": "²", "scopes": "hub.read", "ttl_seconds": "3600"},
+    )
+    assert bad_num.status_code == 422
 
     issued_resp = admin_client.post(
         "/admin/tokens/issue",
@@ -634,6 +705,9 @@ def test_hub_tokens_issue_and_revoke_ui(
         },
     )
     assert issued_resp.status_code == 200
+    assert issued_resp.headers.get("cache-control") == "no-store, max-age=0"
+    assert issued_resp.headers.get("pragma") == "no-cache"
+    assert issued_resp.headers.get("referrer-policy") == "no-referrer"
     assert "新令牌已签发" in issued_resp.text
 
     with Session(engine) as session:
@@ -655,7 +729,7 @@ def test_hub_tokens_issue_and_revoke_ui(
         assert tok is not None and tok.revoked_at is not None
 
 
-# --- 9. Cross-company isolation (bindings & members) -------------------------
+# --- 9. Cross-company isolation & active-binding conflict --------------------
 
 
 def test_cross_company_isolation_for_bindings_and_members(
@@ -702,6 +776,50 @@ def test_cross_company_isolation_for_bindings_and_members(
         },
     )
     assert hijack.status_code == 409
+
+    # Same-company active binding cannot be silently stolen without unbind (409)
+    bind1 = admin_client.post(
+        "/admin/bindings",
+        data={
+            "action": "bind",
+            "employee_id": str(world.claimant.id),
+            "channel_type": "nextcloud",
+            "external_user_id": "nc-shared-conflict-01",
+        },
+    )
+    assert bind1.status_code == 303
+    steal = admin_client.post(
+        "/admin/bindings",
+        data={
+            "action": "bind",
+            "employee_id": str(world.manager.id),
+            "channel_type": "nextcloud",
+            "external_user_id": "nc-shared-conflict-01",
+        },
+    )
+    assert steal.status_code == 409
+
+    # Cross-company token issue returns identical 404 as nonexistent target (no oracle)
+    cross_tok = admin_client.post(
+        "/admin/tokens/issue",
+        data={
+            "employee_id": str(other_admin_id),
+            "scopes": "hub.read",
+            "ttl_seconds": "3600",
+        },
+    )
+    missing_tok = admin_client.post(
+        "/admin/tokens/issue",
+        data={
+            "employee_id": "999999999",
+            "scopes": "hub.read",
+            "ttl_seconds": "3600",
+        },
+    )
+    assert cross_tok.status_code == 404
+    assert missing_tok.status_code == 404
+    assert "目标成员不存在或不属于当前组织。" in cross_tok.text
+    assert "目标成员不存在或不属于当前组织。" in missing_tok.text
 
     # Company 1 cannot disable company 2's employee (404)
     cross_disable = admin_client.post(
