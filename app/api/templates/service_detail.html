@@ -38,30 +38,98 @@
 </div>
 
 {% if diagnostics is defined and diagnostics %}
+{% set active_caps = cap_rows | rejectattr("capability.lifecycle_status", "equalto", "REMOVED") | list %}
+{% set published_caps = active_caps | selectattr("capability.lifecycle_status", "equalto", "PUBLISHED") | list %}
+{% set actionable_caps = active_caps | rejectattr("is_shared") | selectattr("capability.lifecycle_status", "in", ["REGISTERED", "VERIFIED"]) | list %}
+{% set links_allowed = not is_shared and service.lifecycle_status not in ["SUSPENDED", "REMOVED"] %}
+{% set service_pending = service.lifecycle_status in ["REGISTERED", "VERIFIED"] %}
+{% set service_done = service.lifecycle_status == "PUBLISHED" %}
+{% set capability_done = active_caps | length > 0 and published_caps | length == active_caps | length %}
+{% set company_done = company_bound %}
+{% set policy_done = catalog_policy is not none and catalog_policy["status"] == "published" %}
+{% if actionable_caps %}
+{% set capability_link = "#capabilities" %}
+{% elif not cap_rows and is_catalog_read %}
+{% set capability_link = "/admin/services" %}
+{% else %}
+{% set capability_link = none %}
+{% endif %}
+{% set guide_steps = [
+  {"key": "service", "label": "服务", "done": service_done,
+   "detail": "先校验服务，再人工发布。当前状态：" ~ lifecycle_labels.get(service.lifecycle_status, service.lifecycle_status) ~ "。",
+   "link": "#service-actions" if service_pending else none, "link_label": "前往服务操作"},
+  {"key": "capability", "label": "能力", "done": capability_done,
+   "detail": "能力需单独校验和发布，发布服务不会带动能力。已发布 " ~ published_caps | length ~ " / " ~ active_caps | length ~ " 项。",
+   "link": capability_link, "link_label": "前往能力"},
+  {"key": "company", "label": "适用公司", "done": company_done,
+   "detail": "服务和每项能力都须发布至当前组织。",
+   "link": "#service-actions" if service_pending else ("#capabilities" if actionable_caps else none), "link_label": "前往发布操作"},
+  {"key": "policy", "label": "策略", "done": policy_done,
+   "detail": "配套策略须人工审核后发布。" if is_catalog_read else "本页无法自动判断该服务的策略，请在策略版本页人工核对。",
+   "link": "/admin/governance-console?tab=policies", "link_label": "核对策略版本"},
+] %}
+<div class="card">
+  <h2>接入向导</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>项目</th><th>进度</th><th>说明</th><th>下一步</th></tr></thead>
+      <tbody>
+        {% for step in guide_steps %}
+        <tr data-guide-step="{{ step.key }}" data-guide-status="{{ "done" if step.done else "todo" }}">
+          <td>{{ step.label }}</td>
+          <td><span class="badge {{ "active" if step.done else "inactive" }}">{{ "已完成" if step.done else "未完成" }}</span></td>
+          <td>{{ step.detail }}</td>
+          <td>{% if links_allowed and not step.done and step.link %}<a class="btn secondary sm" data-guide-next="{{ step.key }}" href="{{ step.link }}">{{ step.link_label }}</a>{% else %}<span class="muted">—</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if is_shared %}
+  <p class="muted">多组织共享服务仅供查看，向导不提供操作链接。</p>
+  {% elif service.lifecycle_status == "SUSPENDED" %}
+  <p class="muted">服务已停用，向导不提供操作链接。请先核对停用原因和恢复条件。</p>
+  {% elif service.lifecycle_status == "REMOVED" %}
+  <p class="muted">服务已退役，无法继续接入。</p>
+  {% endif %}
+</div>
+
 <div class="card">
   <h2>当前组织的可见性</h2>
   <p><span class="badge {{ "active" if diagnostics["visible"] else "inactive" }}">{{ "目录检查通过" if diagnostics["visible"] else "目录检查未通过" }}</span></p>
+  {% if diagnostics["items"] | selectattr("handler_status", "equalto", "missing") | list %}
+  <div class="warn">有能力在本后台进程缺少运行处理函数。目录检查通过不代表可以执行。</div>
+  {% endif %}
   <div class="table-wrap">
     <table>
-      <thead><tr><th>能力</th><th>目录检查</th><th>原因与说明</th></tr></thead>
+      <thead><tr><th>能力</th><th>目录检查</th><th>原因与说明</th><th>操作声明与处理函数（本后台进程）</th></tr></thead>
       <tbody>
         {% for entry in diagnostics["items"] %}
-        <tr>
+        <tr data-operation-status="{{ entry.operation_status }}" data-handler-status="{{ entry.handler_status }}">
           <td class="mono wrap-anywhere">{{ entry.hub_tool_name or entry.tool_contract_id }}@{{ entry.version }}</td>
           <td><span class="badge {{ "active" if entry.visible else "inactive" }}">{{ "通过" if entry.visible else "不可见" }}</span></td>
           <td>{{ entry.message }}{% if entry.code %} <span class="mono muted">{{ entry.code }}</span>{% endif %}</td>
+          <td>
+            {% if entry.handler_status == "not_applicable" %}
+            <span class="muted">不适用</span>
+            {% else %}
+            <div>{{ "操作已声明" if entry.operation_status == "declared" else "操作未声明" }}</div>
+            <div>{{ "已装配运行处理函数" if entry.handler_status == "present" else "缺少运行处理函数，请联系部署维护人员" }}</div>
+            {% endif %}
+          </td>
         </tr>
         {% else %}
-        <tr><td colspan="3" class="muted">尚无可检查的能力。</td></tr>
+        <tr><td colspan="4" class="muted">尚无可检查的能力。</td></tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
   <p class="muted">{{ diagnostics["note"] }}</p>
+  <p class="muted" data-acceptance-boundary>以上检查运行在后台管理进程，结果不代表 Hub 进程在线、部署了相同版本或能够执行。请用普通员工身份实际调用 Hub 完成验收。</p>
 </div>
 {% endif %}
 
-<div class="card">
+<div class="card" id="policy">
   <h2>发布步骤与配套策略</h2>
   <ol class="steps">
     <li>校验服务，再校验能力。</li>
@@ -114,7 +182,7 @@
 </div>
 
 {% if not is_shared and service.lifecycle_status != 'REMOVED' %}
-<div class="card">
+<div class="card" id="service-actions">
   <h2>服务生命周期操作</h2>
   <div class="actions-bar" style="margin-bottom:12px">
     {% if service.lifecycle_status == 'REGISTERED' %}
@@ -176,7 +244,7 @@
 </div>
 {% endif %}
 
-<div class="card">
+<div class="card" id="capabilities">
   <h2>已注册能力列表（{{ cap_rows | length }}）</h2>
   <div class="table-wrap">
     <table>

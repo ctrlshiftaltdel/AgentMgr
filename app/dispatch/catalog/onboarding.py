@@ -33,6 +33,7 @@ from app.dispatch.catalog.service import (
     register_capability,
     register_service,
 )
+from app.dispatch.registry import default_connector_registry
 
 __all__ = [
     "OnboardingConflict",
@@ -260,6 +261,29 @@ _DIAGNOSTIC_MESSAGES: dict[str, str] = {
 }
 
 
+def _runtime_diagnostics(
+    service: DispatchService, capability: DispatchCapability
+) -> dict[str, str]:
+    """Declared operation and handler presence in this process only."""
+
+    if service.driver_kind != "internal_in_process":
+        return {
+            "operation_status": "not_applicable",
+            "handler_status": "not_applicable",
+        }
+    registry = default_connector_registry()
+    adapter_id = service.internal_adapter_id or ""
+    version = service.internal_adapter_version or ""
+    declared = registry.has_operation(
+        adapter_id, version, capability.internal_operation or ""
+    )
+    handler = registry.get_handler(adapter_id, version)
+    return {
+        "operation_status": "declared" if declared else "undeclared",
+        "handler_status": "missing" if handler is None else "present",
+    }
+
+
 def capability_diagnostics(
     session: Session,
     *,
@@ -267,7 +291,7 @@ def capability_diagnostics(
     service: DispatchService,
     capabilities: list[DispatchCapability],
 ) -> list[dict[str, object]]:
-    """Catalog gate result per capability for the current company (read-only)."""
+    """Catalog gate and runtime wiring per capability (read-only)."""
 
     items: list[dict[str, object]] = []
     for capability in capabilities:
@@ -291,6 +315,7 @@ def capability_diagnostics(
                 "message": "目录检查通过。"
                 if code is None
                 else _DIAGNOSTIC_MESSAGES.get(code, "目录检查未通过。"),
+                **_runtime_diagnostics(service, capability),
             }
         )
     return items
