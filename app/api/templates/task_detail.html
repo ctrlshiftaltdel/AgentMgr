@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="actions-bar" style="margin-bottom:12px">
+  <a class="btn secondary sm" href="/admin/tasks">← 返回任务列表</a>
+</div>
+
+<h1>任务详情 · <span class="mono">{{ task.task_id }}</span></h1>
+
+{% if notice %}
+<div class="ok">任务处置操作已执行（{{ notice }}）。</div>
+{% endif %}
+
+<div class="card">
+  <h2>任务状态与责任归属</h2>
+  <div class="table-wrap">
+    <table>
+      <tbody>
+        <tr><th>Task ID</th><td class="mono">{{ task.task_id }}</td><th>状态 / 版本</th><td class="mono"><span class="badge neutral">{{ task.state }}</span> · rev {{ task.state_revision }}</td></tr>
+        <tr><th>摘要</th><td colspan="3">{{ task.summary or '—' }}</td></tr>
+        <tr><th>发起主体</th><td class="mono">{{ task.requester_principal_id }}</td><th>责任主体</th><td class="mono">{{ task.owner_principal_id or '—' }}（{{ task.owner_account_status }}）</td></tr>
+        <tr><th>执行模式</th><td class="mono">{{ task.execution_mode }}</td><th>调度模式</th><td class="mono">{{ task.dispatch_mode }}</td></tr>
+        <tr><th>尝试次数</th><td class="mono">{{ task.attempt }} / {{ task.max_attempts }}</td><th>停止已确认</th><td>{{ '是' if task.stop_confirmed else '否' }}</td></tr>
+        <tr><th>关联决策</th><td class="mono">{{ task.decision_id or '—' }}</td><th>关联授权</th><td class="mono">{{ task.grant_id or '—' }}（{{ task.grant_status or '—' }}）</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if not is_terminal %}
+<div class="card">
+  <h2>安全运维处置</h2>
+  <div class="actions-bar">
+    <form class="inline" method="post" action="/admin/tasks/{{ task.task_id }}/cancel">
+      <input type="hidden" name="expected_revision" value="{{ task.state_revision }}">
+      <button class="btn danger-outline" type="submit">请求取消任务（Cancel）</button>
+    </form>
+    <form class="inline" method="post" action="/admin/tasks/{{ task.task_id }}/escalate">
+      <input type="hidden" name="expected_revision" value="{{ task.state_revision }}">
+      <input type="text" name="reason_code" value="admin_escalated" placeholder="升级原因代码">
+      <button class="btn secondary" type="submit">升级人工处理（Escalate）</button>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>执行尝试（Attempts，{{ attempts | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>#</th><th>状态</th><th>副作用结论</th><th>停止确认</th><th>错误码</th><th>开始 / 结束</th></tr></thead>
+      <tbody>
+        {% for a in attempts %}
+        <tr>
+          <td class="mono">{{ a.attempt_number }}</td>
+          <td><span class="badge neutral">{{ a.state }}</span></td>
+          <td class="mono">{{ a.side_effect_conclusion }}</td>
+          <td>{{ '是' if a.stop_confirmed else '否' }}</td>
+          <td class="mono">{{ a.error_code or '—' }}</td>
+          <td class="mono">{{ a.started_at }} / {{ a.ended_at or '进行中' }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="muted">暂无执行尝试记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h2>关联授权（{{ grants | length }}）与确认记录（{{ confirmations | length }}）</h2>
+  {% if grants %}
+  <div class="table-wrap" style="margin-bottom:12px">
+    <table>
+      <thead><tr><th>Grant ID</th><th>状态</th><th>消费模式</th><th>过期时间</th></tr></thead>
+      <tbody>
+        {% for g in grants %}
+        <tr>
+          <td class="mono">{{ g.grant_id }}</td>
+          <td><span class="badge {{ 'active' if g.status == 'active' else 'neutral' }}">{{ g.status }}</span></td>
+          <td class="mono">{{ g.consumption_mode }}</td>
+          <td class="mono">{{ g.expires_at }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% if confirmations %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Confirmation ID</th><th>用途</th><th>状态</th><th>过期时间</th></tr></thead>
+      <tbody>
+        {% for c in confirmations %}
+        <tr>
+          <td class="mono">{{ c.confirmation_id }}</td>
+          <td class="mono">{{ c.purpose }}</td>
+          <td><span class="badge neutral">{{ c.status }}</span></td>
+          <td class="mono">{{ c.expires_at }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% if not grants and not confirmations %}
+  <p class="muted">暂无关联执行授权或确认记录。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>状态事件轨迹（最新 {{ events | length }} 条）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Seq</th><th>Event ID</th><th>事件类型</th><th>状态迁移</th><th>操作主体</th><th>时间</th></tr></thead>
+      <tbody>
+        {% for e in events %}
+        <tr>
+          <td class="mono">{{ e.sequence }}</td>
+          <td class="mono">{{ e.event_id }}</td>
+          <td class="mono">{{ e.event_type }}</td>
+          <td class="mono">{{ e.from_state or '∅' }} → {{ e.to_state }}</td>
+          <td class="mono">{{ e.actor_principal_id }}</td>
+          <td class="mono">{{ e.created_at }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="muted">暂无状态事件。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

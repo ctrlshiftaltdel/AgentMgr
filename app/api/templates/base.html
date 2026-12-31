@@ -126,6 +126,15 @@
         {% endif %}
       </div>
       {% endif %}
+      {% if nav_identity %}
+      <div class="nav-group">
+        <div class="nav-label">服务与运行时</div>
+        <a href="/admin/services" class="{{ 'active' if active_nav == 'services' else '' }}">服务治理</a>
+        <a href="/admin/requests" class="{{ 'active' if active_nav == 'requests' else '' }}">请求与计划</a>
+        <a href="/admin/tasks" class="{{ 'active' if active_nav == 'tasks' else '' }}">任务执行</a>
+        <a href="/admin/governance-console" class="{{ 'active' if active_nav == 'governance' else '' }}">策略与授权</a>
+      </div>
+      {% endif %}
       {% if nav_audit %}
       <div class="nav-group">
         <div class="nav-label">审计与合规</div>

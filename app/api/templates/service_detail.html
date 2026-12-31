@@ -1,0 +1,149 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="actions-bar" style="margin-bottom:12px">
+  <a class="btn secondary sm" href="/admin/services">← 返回服务列表</a>
+</div>
+
+<h1>服务详情 · <span class="mono">{{ service.service_key }}</span></h1>
+
+{% if notice %}
+<div class="ok">操作已成功完成（{{ notice }}）。</div>
+{% endif %}
+
+{% if is_shared %}
+<div class="warn">该服务已发布至 {{ bound_company_count }} 个组织（跨组织共享服务）。单组织后台仅可查看，禁止直接变更生命周期或健康状态。</div>
+{% endif %}
+
+<div class="card">
+  <h2>基础信息与契约</h2>
+  <div class="table-wrap">
+    <table>
+      <tbody>
+        <tr><th>服务 ID / Key</th><td class="mono">#{{ service.id }} · {{ service.service_key }}</td><th>名称</th><td>{{ service.name }}</td></tr>
+        <tr><th>生命周期状态</th><td><span class="badge {{ 'active' if service.lifecycle_status == 'PUBLISHED' else 'neutral' }}">{{ service.lifecycle_status }}</span></td><th>健康状态</th><td><span class="badge {{ 'active' if service.health_status == 'healthy' else 'inactive' }}">{{ service.health_status }}</span></td></tr>
+        <tr><th>传输协议 / 驱动</th><td class="mono">{{ service.transport_protocol }} / {{ service.driver_kind }}</td><th>认证模式</th><td class="mono">{{ service.auth_mode }}</td></tr>
+        <tr><th>端点 URL</th><td class="mono">{{ service.endpoint_url or '（进程内适配器）' }}</td><th>契约哈希</th><td class="mono">{{ service.contract_hash }}</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if not is_shared %}
+<div class="card">
+  <h2>服务生命周期操作</h2>
+  <div class="actions-bar" style="margin-bottom:12px">
+    {% if service.lifecycle_status == 'REGISTERED' %}
+    <form class="inline" method="post" action="/admin/services/{{ service.id }}/verify">
+      <button class="btn" type="submit">校验服务（Verify）</button>
+    </form>
+    {% endif %}
+    {% if service.lifecycle_status == 'VERIFIED' %}
+    <form class="inline" method="post" action="/admin/services/{{ service.id }}/publish">
+      <input type="hidden" name="expected_contract_hash" value="{{ service.contract_hash }}">
+      <button class="btn" type="submit">发布至当前组织（Publish）</button>
+    </form>
+    {% endif %}
+    {% if service.lifecycle_status == 'PUBLISHED' %}
+    <form class="inline" method="post" action="/admin/services/{{ service.id }}/suspend">
+      <input type="text" name="reason" placeholder="暂停原因" value="admin_suspended">
+      <button class="btn danger-outline" type="submit">暂停服务（Suspend）</button>
+    </form>
+    {% endif %}
+    {% if service.lifecycle_status == 'SUSPENDED' %}
+    <form class="inline" method="post" action="/admin/services/{{ service.id }}/resume">
+      <input type="hidden" name="observed_contract_hash" value="{{ service.contract_hash }}">
+      <button class="btn" type="submit">恢复服务（Resume）</button>
+    </form>
+    {% endif %}
+    {% if service.lifecycle_status != 'REMOVED' %}
+    <form class="inline" method="post" action="/admin/services/{{ service.id }}/remove">
+      <button class="btn danger" type="submit">退役移除（Remove）</button>
+    </form>
+    {% endif %}
+  </div>
+
+  <h3>更新健康状态</h3>
+  <form method="post" action="/admin/services/{{ service.id }}/health" class="form-row">
+    <div class="form-field">
+      <label for="health_status">健康状态</label>
+      <select id="health_status" name="health_status">
+        {% for hs in health_statuses %}
+        <option value="{{ hs }}" {{ 'selected' if service.health_status == hs else '' }}>{{ hs }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="health_reason">变更说明</label>
+      <input id="health_reason" name="reason" type="text" value="admin_health_update">
+    </div>
+    <button class="btn secondary" type="submit">更新健康状态</button>
+  </form>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>已注册能力列表（{{ cap_rows | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Tool Contract</th>
+          <th>生命周期</th>
+          <th>契约哈希</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in cap_rows %}
+        {% set cap = item.capability %}
+        <tr>
+          <td class="mono">#{{ cap.id }}</td>
+          <td class="mono">{{ cap.tool_contract_id }}@{{ cap.tool_contract_version }}</td>
+          <td><span class="badge {{ 'active' if cap.lifecycle_status == 'PUBLISHED' else 'neutral' }}">{{ cap.lifecycle_status }}</span></td>
+          <td class="mono">{{ cap.tool_contract_hash[:16] }}…</td>
+          <td>
+            {% if is_shared or item.is_shared %}
+            <span class="muted">共享能力受保护</span>
+            {% else %}
+            <div class="actions-bar">
+              {% if cap.lifecycle_status == 'REGISTERED' %}
+              <form class="inline" method="post" action="/admin/services/{{ service.id }}/capabilities/{{ cap.id }}/verify">
+                <button class="btn secondary sm" type="submit">Verify</button>
+              </form>
+              {% endif %}
+              {% if cap.lifecycle_status == 'VERIFIED' %}
+              <form class="inline" method="post" action="/admin/services/{{ service.id }}/capabilities/{{ cap.id }}/publish">
+                <input type="hidden" name="expected_contract_hash" value="{{ cap.tool_contract_hash }}">
+                <button class="btn sm" type="submit">Publish</button>
+              </form>
+              {% endif %}
+              {% if cap.lifecycle_status == 'PUBLISHED' %}
+              <form class="inline" method="post" action="/admin/services/{{ service.id }}/capabilities/{{ cap.id }}/suspend">
+                <input type="hidden" name="reason" value="admin_suspended">
+                <button class="btn danger-outline sm" type="submit">Suspend</button>
+              </form>
+              {% endif %}
+              {% if cap.lifecycle_status == 'SUSPENDED' %}
+              <form class="inline" method="post" action="/admin/services/{{ service.id }}/capabilities/{{ cap.id }}/resume">
+                <input type="hidden" name="observed_contract_hash" value="{{ cap.tool_contract_hash }}">
+                <button class="btn sm" type="submit">Resume</button>
+              </form>
+              {% endif %}
+              {% if cap.lifecycle_status != 'REMOVED' %}
+              <form class="inline" method="post" action="/admin/services/{{ service.id }}/capabilities/{{ cap.id }}/remove">
+                <button class="btn danger sm" type="submit">Remove</button>
+              </form>
+              {% endif %}
+            </div>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" class="muted">该服务下暂无已注册能力。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

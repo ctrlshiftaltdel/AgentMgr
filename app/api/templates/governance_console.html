@@ -1,0 +1,243 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>策略与授权治理</h1>
+
+{% if notice %}
+<div class="ok">治理操作已完成（{{ notice }}）。</div>
+{% endif %}
+
+<div class="actions-bar" style="margin-bottom:16px">
+  <a class="btn {{ '' if active_tab == 'policies' else 'secondary' }}" href="/admin/governance-console?tab=policies">策略版本</a>
+  <a class="btn {{ '' if active_tab == 'grants' else 'secondary' }}" href="/admin/governance-console?tab=grants">执行授权（Grants）</a>
+  <a class="btn {{ '' if active_tab == 'decisions' else 'secondary' }}" href="/admin/governance-console?tab=decisions">PDP 决策记录</a>
+  <a class="btn {{ '' if active_tab == 'delegations' else 'secondary' }}" href="/admin/governance-console?tab=delegations">委派授权</a>
+  <a class="btn {{ '' if active_tab == 'service_identities' else 'secondary' }}" href="/admin/governance-console?tab=service_identities">服务身份</a>
+</div>
+
+{% if active_tab == 'policies' %}
+<div class="card">
+  <h2>策略版本管理（{{ policy_rows | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Policy Set</th>
+          <th>版本</th>
+          <th>状态</th>
+          <th>内容哈希</th>
+          <th>发布时间</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in policy_rows %}
+        <tr>
+          <td class="mono">#{{ p.id }}</td>
+          <td class="mono">{{ p.policy_set_id }}</td>
+          <td class="mono">{{ p.version }}</td>
+          <td>
+            <span class="badge {{ 'active' if p.status == 'published' else ('inactive' if p.status == 'draft' else 'neutral') }}">
+              {{ p.status }}
+            </span>
+          </td>
+          <td class="mono">{{ p.content_hash[:20] }}…</td>
+          <td class="mono">{{ p.published_at or '—' }}</td>
+          <td>
+            {% if p.status == 'draft' %}
+            <form class="inline" method="post" action="/admin/governance-console/policies/{{ p.id }}/publish">
+              <button class="btn sm" type="submit">发布该版本</button>
+            </form>
+            {% elif p.status == 'retired' %}
+            <form class="inline" method="post" action="/admin/governance-console/policies/{{ p.policy_set_id }}/rollback">
+              <input type="hidden" name="target_version" value="{{ p.version }}">
+              <button class="btn secondary sm" type="submit">回滚到此版本</button>
+            </form>
+            {% else %}
+            <span class="muted">当前生效</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="muted">当前组织暂无策略版本记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% elif active_tab == 'grants' %}
+<div class="card">
+  <h2>执行授权（Execution Grants，{{ grant_rows | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Grant ID</th>
+          <th>关联任务</th>
+          <th>主体</th>
+          <th>执行模式</th>
+          <th>状态</th>
+          <th>过期时间</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for g in grant_rows %}
+        <tr>
+          <td class="mono">{{ g.grant_id }}</td>
+          <td class="mono"><a href="/admin/tasks/{{ g.task_id }}">{{ g.task_id }}</a></td>
+          <td class="mono">{{ g.subject_type }}:{{ g.subject_id }}</td>
+          <td class="mono">{{ g.execution_mode }}</td>
+          <td>
+            <span class="badge {{ 'active' if g.status == 'active' else ('revoked' if g.status == 'revoked' else 'neutral') }}">
+              {{ g.status }}
+            </span>
+          </td>
+          <td class="mono">{{ g.expires_at }}</td>
+          <td>
+            {% if g.status == 'active' %}
+            <form class="inline" method="post" action="/admin/governance-console/grants/{{ g.grant_id }}/revoke">
+              <select name="reason_code">
+                {% for rc in revocation_reasons %}
+                <option value="{{ rc }}" {{ 'selected' if rc == 'manual_revoke' else '' }}>{{ rc }}</option>
+                {% endfor %}
+              </select>
+              <button class="btn danger-outline sm" type="submit">撤销</button>
+            </form>
+            {% else %}
+            <span class="muted">{{ g.revocation_reason or '—' }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="muted">当前组织暂无执行授权记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% elif active_tab == 'decisions' %}
+<div class="card">
+  <h2>PDP 决策记录（{{ decision_rows | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Decision ID</th>
+          <th>关联任务</th>
+          <th>主体</th>
+          <th>决策类型</th>
+          <th>策略版本</th>
+          <th>原因码</th>
+          <th>评估时间</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for d in decision_rows %}
+        <tr>
+          <td class="mono">{{ d.decision_id }}</td>
+          <td class="mono">{% if d.task_id %}<a href="/admin/tasks/{{ d.task_id }}">{{ d.task_id }}</a>{% else %}—{% endif %}</td>
+          <td class="mono">{{ d.principal_type }}:{{ d.principal_id }}</td>
+          <td>
+            <span class="badge {{ 'active' if d.decision_type == 'allow' else ('revoked' if d.decision_type == 'deny' else 'inactive') }}">
+              {{ d.decision_type }}
+            </span>
+          </td>
+          <td class="mono">{{ d.policy_set_id or '—' }}@{{ d.policy_version or '—' }}</td>
+          <td class="mono">{{ d.reason_codes | join(', ') }}</td>
+          <td class="mono">{{ d.evaluated_at }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="muted">当前组织暂无 PDP 决策记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% elif active_tab == 'delegations' %}
+<div class="card">
+  <h2>委派授权（Delegations，{{ delegation_rows | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>委派人</th>
+          <th>受托人</th>
+          <th>能力范围</th>
+          <th>有效期</th>
+          <th>状态</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in delegation_rows %}
+        {% set dlg = item.delegation %}
+        <tr>
+          <td class="mono">{{ dlg.delegation_id or ('dlg_' ~ dlg.id) }}</td>
+          <td>{{ item.delegator_label }}</td>
+          <td>{{ item.delegatee_label }}</td>
+          <td class="mono">{{ dlg.capabilities | join(', ') }}</td>
+          <td class="mono">{{ dlg.expires_at }}</td>
+          <td>
+            <span class="badge {{ 'active' if dlg.status == 'active' else ('revoked' if dlg.status == 'revoked' else 'neutral') }}">
+              {{ dlg.status }}
+            </span>
+          </td>
+          <td>
+            {% if dlg.status == 'active' %}
+            <form class="inline" method="post" action="/admin/governance-console/delegations/{{ dlg.id }}/revoke">
+              <input type="text" name="reason" value="admin_revoked" placeholder="撤销原因">
+              <button class="btn danger-outline sm" type="submit">撤销委派</button>
+            </form>
+            {% else %}
+            <span class="muted">{{ dlg.reason or '—' }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="muted">当前组织暂无委派记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% elif active_tab == 'service_identities' %}
+<div class="card">
+  <h2>服务身份（Service Identities，{{ service_identity_rows | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>名称</th>
+          <th>责任人</th>
+          <th>绑定角色</th>
+          <th>状态</th>
+          <th>说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in service_identity_rows %}
+        {% set si = item.identity %}
+        <tr>
+          <td class="mono">#{{ si.id }}</td>
+          <td class="mono">{{ si.name }}</td>
+          <td>{{ item.owner_label }}</td>
+          <td class="mono">{{ item.roles | join(', ') if item.roles else '—' }}</td>
+          <td><span class="badge {{ 'active' if si.status == 'active' else 'revoked' }}">{{ si.status }}</span></td>
+          <td>{{ si.description or '—' }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="muted">当前组织暂无服务身份。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
