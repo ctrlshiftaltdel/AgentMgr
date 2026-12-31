@@ -31,6 +31,10 @@
     <h2>已发布服务 / 活跃任务</h2>
     <div class="big">{{ platform_metrics.published_services }} / {{ platform_metrics.active_tasks }}</div>
     <p class="muted">活跃请求 {{ platform_metrics.active_requests }} 条。</p>
+    <div class="actions-bar">
+      <a class="btn secondary sm" href="/admin/services">服务治理</a>
+      <a class="btn secondary sm" href="/admin/tasks">任务执行</a>
+    </div>
   </div>
   {% endif %}
 </div>
@@ -52,6 +56,9 @@
   </div>
   <div class="actions-bar">
     {% if nav_claims %}<a class="btn" href="/admin/claims">查看报销单</a>{% endif %}
+    {% if nav_identity %}<a class="btn secondary" href="/admin/services">服务治理</a>{% endif %}
+    {% if nav_identity %}<a class="btn secondary" href="/admin/requests">请求与计划</a>{% endif %}
+    {% if nav_identity %}<a class="btn secondary" href="/admin/governance-console">策略与授权</a>{% endif %}
     {% if nav_identity %}<a class="btn secondary" href="/admin/employees/import">批量导入成员</a>{% endif %}
     {% if nav_identity %}<a class="btn secondary" href="/admin/departments">管理部门架构</a>{% endif %}
     {% if nav_audit %}<a class="btn secondary" href="/admin/audit">查看审计日志</a>{% endif %}

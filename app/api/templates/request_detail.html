@@ -1,0 +1,158 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="actions-bar" style="margin-bottom:12px">
+  <a class="btn secondary sm" href="{{ back_list_url }}">← 返回请求列表</a>
+</div>
+
+<h1>请求详情 · <span class="mono">{{ hub_req.request_id }}</span></h1>
+
+<div class="card">
+  <h2>请求概览</h2>
+  <div class="table-wrap">
+    <table>
+      <tbody>
+        <tr><th>Request ID</th><td class="mono">{{ hub_req.request_id }}</td><th>状态</th><td><span class="badge neutral">{{ hub_req.status }}</span></td></tr>
+        <tr><th>发起人</th><td>{{ requester_label }}</td><th>来源</th><td class="mono">{{ hub_req.source }}</td></tr>
+        <tr><th>输入版本</th><td class="mono">{{ hub_req.input_revision }}</td><th>计划版本</th><td class="mono">{{ hub_req.plan_revision }}</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h2>执行计划版本（{{ plans | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Plan ID</th>
+          <th>Revision</th>
+          <th>版本状态</th>
+          <th>执行状态</th>
+          <th>步骤数</th>
+          <th>预算上限（步/调/时长）</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in plans %}
+        <tr>
+          <td class="mono">{{ p.plan_id }}</td>
+          <td class="mono">v{{ p.revision }}</td>
+          <td><span class="badge {{ 'active' if p.revision_state == 'active' else 'neutral' }}">{{ p.revision_state }}</span></td>
+          <td><span class="badge neutral">{{ p.status }}</span></td>
+          <td>{{ p.step_count }}</td>
+          <td class="mono">{{ p.budget_max_steps }} / {{ p.budget_max_calls }} / {{ p.budget_max_runtime_seconds }}s</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="muted">暂无关联计划。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h2>在线接力（Online Handoffs，{{ handoffs | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Handoff ID</th>
+          <th>状态</th>
+          <th>步骤 / 工具</th>
+          <th>关联任务</th>
+          <th>过期时间</th>
+          <th>关闭原因</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for h in handoffs %}
+        <tr>
+          <td class="mono">{{ h.handoff_id }}</td>
+          <td><span class="badge {{ 'active' if h.status == 'COMPLETED' else ('inactive' if h.status in ['PENDING', 'BOUND'] else 'revoked') }}">{{ h.status }}</span></td>
+          <td class="mono">{{ h.step_id }} · {{ h.tool_name }}</td>
+          <td class="mono">
+            {% if h.task_id %}<a href="/admin/tasks/{{ h.task_id }}">{{ h.task_id }}</a>{% else %}—{% endif %}
+          </td>
+          <td class="mono">{{ h.expires_at }}</td>
+          <td>{{ h.close_reason or '—' }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="muted">暂无在线接力记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h2>计划步骤与任务绑定（{{ steps | length }} 步骤 / {{ step_tasks | length }} 绑定）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Rev</th>
+          <th>Step ID</th>
+          <th>角色</th>
+          <th>服务 / 能力契约</th>
+          <th>超时</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in steps %}
+        <tr>
+          <td class="mono">v{{ s.revision }}</td>
+          <td class="mono">{{ s.step_id }}</td>
+          <td class="mono">{{ s.call_role }}</td>
+          <td class="mono">{{ s.service_key }} · {{ s.tool_contract_id }}@{{ s.tool_contract_version }}</td>
+          <td class="mono">{{ s.timeout_seconds }}s</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" class="muted">暂无计划步骤。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if step_tasks %}
+  <h3 style="margin-top:14px">步骤任务绑定</h3>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Step ID</th><th>Task ID</th><th>角色</th><th>绑定状态</th></tr></thead>
+      <tbody>
+        {% for st in step_tasks %}
+        <tr>
+          <td class="mono">{{ st.step_id }}</td>
+          <td class="mono"><a href="/admin/tasks/{{ st.task_id }}">{{ st.task_id }}</a></td>
+          <td class="mono">{{ st.call_role }}</td>
+          <td><span class="badge neutral">{{ st.binding_status }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>澄清问题（{{ clarifications | length }}）与预算账本（共 {{ budget_ledger_count }} 条）</h2>
+  {% if clarifications %}
+  <div class="table-wrap" style="margin-bottom:12px">
+    <table>
+      <thead><tr><th>Question ID</th><th>范围</th><th>状态</th><th>内容</th></tr></thead>
+      <tbody>
+        {% for c in clarifications %}
+        <tr>
+          <td class="mono">{{ c.question_id }}</td>
+          <td class="mono">{{ c.scope }}</td>
+          <td><span class="badge neutral">{{ c.status }}</span></td>
+          <td>{{ c.prompt }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无澄清问题记录。</p>
+  {% endif %}
+</div>
+{% endblock %}

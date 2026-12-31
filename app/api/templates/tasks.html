@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>任务执行</h1>
+
+{% if notice %}
+<div class="ok">任务操作已提交（{{ notice }}）。</div>
+{% endif %}
+
+<div class="grid">
+  <div class="card">
+    <h3>活跃任务</h3>
+    <div class="big">{{ active_count }}</div>
+  </div>
+  <div class="card">
+    <h3>需人工接管（needs_human）</h3>
+    <div class="big">{{ needs_human_count }}</div>
+  </div>
+</div>
+
+<div class="card">
+  <form method="get" action="/admin/tasks" class="form-row">
+    <div class="form-field">
+      <label for="q">关键字（task_id / 摘要）</label>
+      <input id="q" name="q" type="text" value="{{ q_filter }}" placeholder="task_...">
+    </div>
+    <div class="form-field">
+      <label for="state">任务状态</label>
+      <select id="state" name="state">
+        <option value="">全部状态</option>
+        {% for st in all_states %}
+        <option value="{{ st }}" {{ 'selected' if state_filter == st else '' }}>{{ st }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="actions-bar">
+      <button class="btn" type="submit">筛选</button>
+      <a class="btn secondary" href="/admin/tasks">重置</a>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>本组织任务列表（{{ task_rows | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Task ID</th>
+          <th>摘要</th>
+          <th>状态</th>
+          <th>版本 / 尝试</th>
+          <th>执行模式 / 调度模式</th>
+          <th>优先级</th>
+          <th>创建时间</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in task_rows %}
+        {% set t = item.task %}
+        <tr>
+          <td class="mono"><a href="{{ item.detail_url }}">{{ t.task_id }}</a></td>
+          <td>{{ t.summary or '—' }}</td>
+          <td>
+            <span class="badge {{ 'active' if t.state == 'succeeded' else ('inactive' if t.state in ['running', 'queued', 'dispatched', 'verifying', 'needs_human'] else ('revoked' if t.state in ['failed', 'denied', 'cancelled', 'timed_out'] else 'neutral')) }}">
+              {{ t.state }}
+            </span>
+          </td>
+          <td class="mono">rev:{{ t.state_revision }} / att:{{ t.attempt }}/{{ t.max_attempts }}</td>
+          <td class="mono">{{ t.execution_mode }} / {{ t.dispatch_mode }}</td>
+          <td>{{ t.priority }}</td>
+          <td class="mono">{{ t.created_at }}</td>
+          <td><a class="btn secondary sm" href="{{ item.detail_url }}">详情与处置</a></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="muted">暂无匹配的任务记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

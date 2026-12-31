@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>请求与计划</h1>
+
+<div class="card">
+  <form method="get" action="/admin/requests" class="form-row">
+    <div class="form-field">
+      <label for="q">关键字（request_id / source）</label>
+      <input id="q" name="q" type="text" value="{{ q_filter }}" placeholder="req_...">
+    </div>
+    <div class="form-field">
+      <label for="status">请求状态</label>
+      <select id="status" name="status">
+        <option value="">全部状态</option>
+        {% for st in statuses %}
+        <option value="{{ st }}" {{ 'selected' if status_filter == st else '' }}>{{ st }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="actions-bar">
+      <button class="btn" type="submit">筛选</button>
+      <a class="btn secondary" href="/admin/requests">重置</a>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>本组织请求记录（{{ rows | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Request ID</th>
+          <th>发起人</th>
+          <th>来源</th>
+          <th>状态</th>
+          <th>输入 / 计划版本</th>
+          <th>计划数 / 在线接力</th>
+          <th>创建时间</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in rows %}
+        {% set req = item.req %}
+        <tr>
+          <td class="mono"><a href="{{ item.detail_url }}">{{ req.request_id }}</a></td>
+          <td>{{ item.requester_label }}</td>
+          <td class="mono">{{ req.source }}</td>
+          <td>
+            <span class="badge {{ 'active' if req.status == 'completed' else ('inactive' if req.status in ['in_progress', 'awaiting_input'] else ('revoked' if req.status in ['failed', 'cancelled'] else 'neutral')) }}">
+              {{ req.status }}
+            </span>
+          </td>
+          <td class="mono">in:{{ req.input_revision }} / plan:{{ req.plan_revision }}</td>
+          <td class="mono">{{ item.plan_count }} / {{ item.handoff_count }}</td>
+          <td class="mono">{{ req.created_at }}</td>
+          <td><a class="btn secondary sm" href="{{ item.detail_url }}">查看计划与接力</a></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="muted">暂无匹配的请求记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

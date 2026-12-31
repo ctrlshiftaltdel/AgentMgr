@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>服务治理</h1>
+
+{% if notice %}
+<div class="ok">服务治理操作已提交（{{ notice }}）。</div>
+{% endif %}
+
+<div class="grid">
+  <div class="card">
+    <h3>已发布</h3>
+    <div class="big">{{ status_counts.PUBLISHED }}</div>
+  </div>
+  <div class="card">
+    <h3>待发布（已校验）</h3>
+    <div class="big">{{ status_counts.VERIFIED }}</div>
+  </div>
+  <div class="card">
+    <h3>已注册</h3>
+    <div class="big">{{ status_counts.REGISTERED }}</div>
+  </div>
+  <div class="card">
+    <h3>已暂停 / 已退役</h3>
+    <div class="big">{{ status_counts.SUSPENDED }} / {{ status_counts.REMOVED }}</div>
+  </div>
+</div>
+
+<div class="card">
+  <form method="get" action="/admin/services" class="form-row">
+    <div class="form-field">
+      <label for="q">关键字（service_key / 名称）</label>
+      <input id="q" name="q" type="text" value="{{ q_filter }}" placeholder="如 billing.service">
+    </div>
+    <div class="form-field">
+      <label for="status">生命周期状态</label>
+      <select id="status" name="status">
+        <option value="">全部状态</option>
+        {% for st in statuses %}
+        <option value="{{ st }}" {{ 'selected' if status_filter == st else '' }}>{{ st }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="actions-bar">
+      <button class="btn" type="submit">筛选</button>
+      <a class="btn secondary" href="/admin/services">重置</a>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>本组织可见服务目录（{{ rows | length }}）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Service Key</th>
+          <th>名称</th>
+          <th>协议 / 驱动</th>
+          <th>生命周期</th>
+          <th>健康状态</th>
+          <th>能力数</th>
+          <th>共享范围</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in rows %}
+        {% set svc = item.service %}
+        <tr>
+          <td class="mono">#{{ svc.id }}</td>
+          <td class="mono"><a href="{{ item.detail_url }}">{{ svc.service_key }}</a></td>
+          <td>{{ svc.name }}</td>
+          <td class="mono">{{ svc.transport_protocol }} / {{ svc.driver_kind }}</td>
+          <td>
+            <span class="badge {{ 'active' if svc.lifecycle_status == 'PUBLISHED' else ('inactive' if svc.lifecycle_status in ['SUSPENDED', 'VERIFIED'] else ('revoked' if svc.lifecycle_status == 'REMOVED' else 'neutral')) }}">
+              {{ svc.lifecycle_status }}
+            </span>
+          </td>
+          <td>
+            <span class="badge {{ 'active' if svc.health_status == 'healthy' else ('inactive' if svc.health_status == 'degraded' else ('revoked' if svc.health_status == 'unhealthy' else 'neutral')) }}">
+              {{ svc.health_status }}
+            </span>
+          </td>
+          <td>{{ item.capability_count }}</td>
+          <td>
+            {% if item.is_shared %}
+            <span class="badge inactive">多组织共享（{{ item.bound_company_count }}）</span>
+            {% else %}
+            <span class="badge neutral">单组织</span>
+            {% endif %}
+          </td>
+          <td><a class="btn secondary sm" href="{{ item.detail_url }}">管理详情</a></td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="9" class="muted">当前组织暂无匹配的服务记录。</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
