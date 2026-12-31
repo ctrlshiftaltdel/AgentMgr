@@ -43,21 +43,40 @@ _NEXT_LINK_RE = re.compile(
 
 
 def _truncate_tables(engine: Engine) -> None:
-    """清空本模块专属的检索验证表。
+    """清空本模块触碰的业务表（与 test_admin_console_batch2 同一隔离模式）。
 
-    ``audit_events`` 日常运行只增不改（BEFORE UPDATE/DELETE 触发器），但行级触发器
-    不拦截 ``TRUNCATE``；``requests`` / ``tasks`` 对 ``companies`` 是 RESTRICT
-    外键，必须在 ``world`` 夹具清理公司之前截断，否则夹具拆除会失败。
+    tasks / requests 被 task_events、plans 等子表以外键引用，单独截断会直接
+    报外键错误；必须按 batch2 的整表清单在同一条 TRUNCATE 里用 CASCADE，让
+    PostgreSQL 自行解析外键图。audit_events 日常只增不改（行级触发器只拦
+    UPDATE/DELETE），TRUNCATE 不触发行级触发器，可以安全清空。
     """
     with Session(engine) as session:
-        session.execute(text("TRUNCATE TABLE tasks, requests, audit_events"))
+        session.execute(
+            text(
+                "TRUNCATE TABLE "
+                "audit_events, online_handoffs, step_outputs, plan_budget_ledger, "
+                "plan_step_tasks, plan_steps, plans, clarification_questions, "
+                "business_operation_tasks, business_operations, requests, "
+                "task_events, task_attempts, task_leases, "
+                "task_confirmations, tasks, "
+                "execution_grants, governance_decisions, governance_delegations, "
+                "governance_policy_versions, service_identity_roles, service_identities, "
+                "dispatch_capability_companies, dispatch_capabilities, "
+                "dispatch_service_companies, dispatch_services "
+                "CASCADE"
+            )
+        )
         session.commit()
 
 
 @pytest.fixture(autouse=True)
 def _isolate_audit_search_tables(engine: Engine, world: World) -> Iterator[None]:
-    """每个用例都从干净的审计账本开始，保证 >200 条计数与跨公司断言精确。"""
-    _truncate_tables(engine)
+    """每个用例结束后清空审计账本与运行时表（与 test_admin_console_batch2 同型）。
+
+    签名声明 world 依赖（与 batch2 一致），保证本清理先于 world 拆除公司执行，
+    避免 requests / tasks 对 companies 的 RESTRICT 使夹具拆除失败；精确计数
+    依赖的是每用例新建的公司与员工，历史账本行对本用例不可见。
+    """
     yield
     _truncate_tables(engine)
 

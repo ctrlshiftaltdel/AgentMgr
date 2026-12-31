@@ -648,15 +648,22 @@ def test_notifications_isolate_companies_and_apply_whitelisted_filters(
             attempt_count=0,
             payload={"task_id": task_a.task_id},
         )
+        # Keep scalars alive: instances expire on commit and detach on close.
+        task_a_id = task_a.task_id
+        task_b_id = task_b.task_id
+        n_a_done_id = n_a_done.id
+        n_a_pending_id = n_a_pending.id
+        n_b_failed_id = n_b_failed.id
+        n_b_foreign_id = n_b_foreign.id
         session.commit()
 
     _login(admin_client, world.sysadmin.employee_no)
     page = admin_client.get("/admin/notifications")
     assert page.status_code == 200
     assert "共 2 条" in page.text
-    assert f'data-notification-id="{n_a_done.id}"' in page.text
-    assert f'data-notification-id="{n_a_pending.id}"' in page.text
-    assert f'data-notification-id="{n_b_failed.id}"' not in page.text
+    assert f'data-notification-id="{n_a_done_id}"' in page.text
+    assert f'data-notification-id="{n_a_pending_id}"' in page.text
+    assert f'data-notification-id="{n_b_failed_id}"' not in page.text
     assert "/admin/tasks/task_notif_a_01" in page.text
     assert "task_notif_b_01" not in page.text
     assert "NOTIF-OTHER-" not in page.text
@@ -666,35 +673,35 @@ def test_notifications_isolate_companies_and_apply_whitelisted_filters(
     )
     assert by_event.status_code == 200
     assert "共 1 条" in by_event.text
-    assert f'data-notification-id="{n_a_pending.id}"' in by_event.text
-    assert f'data-notification-id="{n_a_done.id}"' not in by_event.text
+    assert f'data-notification-id="{n_a_pending_id}"' in by_event.text
+    assert f'data-notification-id="{n_a_done_id}"' not in by_event.text
 
     by_status = admin_client.get(
         "/admin/notifications", params={"delivery_status": "sent"}
     )
     assert "共 1 条" in by_status.text
-    assert f'data-notification-id="{n_a_done.id}"' in by_status.text
+    assert f'data-notification-id="{n_a_done_id}"' in by_status.text
 
     by_recipient = admin_client.get(
         "/admin/notifications", params={"recipient_id": str(world.manager.id)}
     )
     assert "共 1 条" in by_recipient.text
-    assert f'data-notification-id="{n_a_pending.id}"' in by_recipient.text
+    assert f'data-notification-id="{n_a_pending_id}"' in by_recipient.text
 
     by_task = admin_client.get(
-        "/admin/notifications", params={"task_id": task_a.task_id}
+        "/admin/notifications", params={"task_id": task_a_id}
     )
     assert "共 1 条" in by_task.text
-    assert f'data-notification-id="{n_a_done.id}"' in by_task.text
-    assert f'data-notification-id="{n_a_pending.id}"' not in by_task.text
+    assert f'data-notification-id="{n_a_done_id}"' in by_task.text
+    assert f'data-notification-id="{n_a_pending_id}"' not in by_task.text
 
     foreign_task = admin_client.get(
-        "/admin/notifications", params={"task_id": task_b.task_id}
+        "/admin/notifications", params={"task_id": task_b_id}
     )
     assert foreign_task.status_code == 200
     assert "共 0 条" in foreign_task.text
-    assert f'/admin/tasks/{task_b.task_id}' not in foreign_task.text
-    assert f'data-notification-id="{n_b_failed.id}"' not in foreign_task.text
+    assert f'/admin/tasks/{task_b_id}' not in foreign_task.text
+    assert f'data-notification-id="{n_b_failed_id}"' not in foreign_task.text
 
     foreign_recipient = admin_client.get(
         "/admin/notifications",
@@ -729,9 +736,9 @@ def test_notifications_isolate_companies_and_apply_whitelisted_filters(
     page_b = admin_client.get("/admin/notifications")
     assert page_b.status_code == 200
     assert "共 2 条" in page_b.text
-    assert f'data-notification-id="{n_b_failed.id}"' in page_b.text
-    assert f'data-notification-id="{n_b_foreign.id}"' in page_b.text
-    assert f'data-notification-id="{n_a_done.id}"' not in page_b.text
+    assert f'data-notification-id="{n_b_failed_id}"' in page_b.text
+    assert f'data-notification-id="{n_b_foreign_id}"' in page_b.text
+    assert f'data-notification-id="{n_a_done_id}"' not in page_b.text
     assert "/admin/tasks/task_notif_b_01" in page_b.text
     assert "已失败" in page_b.text
     # Company B cannot see company A's task referenced by its own payload.
@@ -789,8 +796,11 @@ def test_notifications_resolve_verified_request_entry_and_hide_foreign(
             attempt_count=0,
             payload={"task_id": task_a.task_id},
         )
-        session.commit()
+        # Keep scalars alive: instances expire on commit and detach on close.
+        n_a_id = n_a.id
+        n_b_id = n_b.id
         task_id = task_a.task_id
+        session.commit()
 
     _login(admin_client, world.sysadmin.employee_no)
     page_a = admin_client.get("/admin/notifications")
@@ -805,8 +815,8 @@ def test_notifications_resolve_verified_request_entry_and_hide_foreign(
     _login(admin_client, other_admin_no)
     page_b = admin_client.get("/admin/notifications")
     assert page_b.status_code == 200
-    assert f'data-notification-id="{n_b.id}"' in page_b.text
-    assert f'data-notification-id="{n_a.id}"' not in page_b.text
+    assert f'data-notification-id="{n_b_id}"' in page_b.text
+    assert f'data-notification-id="{n_a_id}"' not in page_b.text
     assert task_id not in page_b.text
     assert request_id not in page_b.text
     assert f"/admin/tasks/{task_id}" not in page_b.text

@@ -24,6 +24,8 @@ cursor and bigint parameters are ignored instead of failing the request.
 
 from __future__ import annotations
 
+import re
+
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -41,12 +43,6 @@ from app.audit.service import record_event
 from app.db.models.organization import Employee
 from app.db.session import get_session
 from app.identity.authorization import Principal, has_permission
-from app.integrations.wechat.notification_content import (
-    GATE_APPROVAL_REQUIRED,
-    GATE_CONFIRMATION_REQUIRED,
-    GATE_DECIDED,
-    is_valid_task_id,
-)
 from app.plans.models import HubRequest, PlanStepTask
 from app.tasks.models import Task
 from app.workflow.models import Notification
@@ -79,11 +75,30 @@ _DEFAULT_PAGE_SIZE = 50
 _MAX_PAGE_SIZE = 200
 _MAX_BIGINT = (1 << 63) - 1
 
+#: Governance gate event types rendered on this page. String values mirror
+#: the dispatch contract; redeclared locally so the admin console layer
+#: does not import the WeChat integration package.
+_GATE_CONFIRMATION_REQUIRED = "governance.confirmation_required"
+_GATE_APPROVAL_REQUIRED = "governance.approval_required"
+_GATE_DECIDED = "governance.gate_decided"
+
+#: Task id shape, identical to the dispatcher contract (``task_`` prefix,
+#: 4-64 chars of ``[A-Za-z0-9_-]`` with a leading alphanumeric).
+_TASK_ID_RE = re.compile(r"^task_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
+
+
+def _is_valid_task_id(value: object) -> bool:
+    """Whether ``value`` is a well-formed task id (raw input never echoed)."""
+    if not isinstance(value, str):
+        return False
+    return _TASK_ID_RE.fullmatch(value) is not None
+
+
 #: Closed whitelist for event types rendered on the page.
 _EVENT_TYPE_LABELS: dict[str, str] = {
-    GATE_CONFIRMATION_REQUIRED: "确认待处理",
-    GATE_APPROVAL_REQUIRED: "审批待处理",
-    GATE_DECIDED: "门禁已决定",
+    _GATE_CONFIRMATION_REQUIRED: "确认待处理",
+    _GATE_APPROVAL_REQUIRED: "审批待处理",
+    _GATE_DECIDED: "门禁已决定",
 }
 _EVENT_TYPE_UNKNOWN = "未知事件"
 
@@ -411,7 +426,7 @@ def notifications_list(
     parsed_recipient = _parse_positive_int(recipient_id)
     clean_recipient = str(parsed_recipient) if parsed_recipient is not None else ""
     clean_task = (task_id or "").strip()
-    if clean_task and not is_valid_task_id(clean_task):
+    if clean_task and not _is_valid_task_id(clean_task):
         clean_task = ""
 
     eff_page_size = _clamp_page_size(page_size)
@@ -534,7 +549,7 @@ def notifications_list(
         if not isinstance(payload, dict):
             continue
         raw_task_id = payload.get("task_id")
-        if isinstance(raw_task_id, str) and is_valid_task_id(raw_task_id):
+        if isinstance(raw_task_id, str) and _is_valid_task_id(raw_task_id):
             payload_task_ids.add(raw_task_id)
 
     tasks_by_id: dict[str, Task] = {}
