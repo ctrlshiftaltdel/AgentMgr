@@ -49,6 +49,7 @@ from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeRole, Role
 from app.plans.models import (
     ClarificationQuestion,
+    HubRequest,
     OnlineHandoff,
     Plan,
     PlanStep,
@@ -862,15 +863,22 @@ def test_requests_plans_and_handoffs_isolation(
 
     # Scoped requester employee check: list and detail agree and never leak cross-company employee
     with Session(engine) as session:
-        session.execute(
-            text(
-                "UPDATE requests SET requester_employee_id = :eid WHERE request_id = :rid"
-            ),
-            {"eid": other_adm_id, "rid": req_id_str},
+        session.add(
+            HubRequest(
+                request_id="req_b2_mismatch_01",
+                company_id=world.company.id,
+                requester_principal_id=requester_prin,
+                requester_employee_id=other_adm_id,
+                source="nextcloud_talk",
+                idempotency_key="idem_b2_mismatch_01",
+                input_hash="a" * 64,
+                normalized_input={"action": "b2.ops.write"},
+                status="accepted",
+            )
         )
         session.commit()
-    mismatch_lst = admin_client.get("/admin/requests")
-    mismatch_det = admin_client.get(f"/admin/requests/{req_id_str}")
+    mismatch_lst = admin_client.get("/admin/requests", params={"q": "req_b2_mismatch_01"})
+    mismatch_det = admin_client.get("/admin/requests/req_b2_mismatch_01")
     assert mismatch_lst.status_code == 200 and mismatch_det.status_code == 200
     assert "（已删除）" in mismatch_lst.text and "（已删除）" in mismatch_det.text
     assert other_adm_no not in mismatch_lst.text and other_adm_no not in mismatch_det.text
