@@ -35,6 +35,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
+from sqlalchemy.engine import make_url
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BACKUP_PY = REPO_ROOT / "ops" / "backup.py"
@@ -42,7 +43,6 @@ RESTORE_PY = REPO_ROOT / "ops" / "restore.py"
 
 #: 演练专用恢复库：名字必须含 ``restore``，否则 ``--recreate-db`` 会被安全守卫拒绝。
 RESTORE_DB_NAME = "ajaimgr_restore_check"
-RESTORE_DB_URL = f"postgresql+psycopg:///{RESTORE_DB_NAME}"
 
 CRITICAL_TABLES = (
     "companies",
@@ -81,9 +81,10 @@ def run(script: Path, *args: str, env: dict[str, str] | None = None) -> subproce
     )
 
 
-def psql(database: str, sql: str) -> list[list[str]]:
+def psql(db_url: str, sql: str) -> list[list[str]]:
+    libpq_dsn = db_url.replace("postgresql+psycopg://", "postgresql://", 1)
     result = subprocess.run(
-        ["psql", "-X", "-q", "-A", "-t", "-F", "\t", "-d", database, "-c", sql],
+        ["psql", "-X", "-q", "-A", "-t", "-F", "\t", "-d", libpq_dsn, "-c", sql],
         capture_output=True,
         text=True,
         check=False,
@@ -181,10 +182,22 @@ def make_storage_root(root: Path, *, with_credentials: bool = False) -> Path:
 
 
 @pytest.fixture(scope="module")
-def restore_db_url():
-    """演练用恢复库：用完即删（本机角色 agents 有 CREATEDB 权限）。"""
-    yield RESTORE_DB_URL
-    subprocess.run(["dropdb", "--if-exists", RESTORE_DB_NAME], check=False)
+def restore_db_url(test_db_url: str):
+    """演练用恢复库：连接参数跟随测试库（同主机/端口/角色），用完即删。"""
+    source = make_url(test_db_url)
+    query = dict(source.query)
+    host = source.host or query.get("host")
+    port = source.port or query.get("port")
+    target = source.set(database=RESTORE_DB_NAME)
+    yield target.render_as_string(hide_password=False)
+    drop_cmd = ["dropdb", "--if-exists", RESTORE_DB_NAME]
+    if host:
+        drop_cmd += ["-h", str(host)]
+    if port is not None:
+        drop_cmd += ["-p", str(port)]
+    if source.username:
+        drop_cmd += ["-U", source.username]
+    subprocess.run(drop_cmd, check=False)
 
 
 @pytest.fixture(scope="module")
@@ -259,7 +272,7 @@ def test_full_round_trip(backup_archive, restore_db_url, drill, tmp_path):
     # 独立复核：直接查恢复后的数据库，而不是只看工具自己的结论。
     for table in CRITICAL_TABLES:
         expected = manifest["database"]["row_counts"][table]
-        actual = int(psql(RESTORE_DB_NAME, f"SELECT count(*) FROM {table}")[0][0])
+        actual = int(psql(restore_db_url, f"SELECT count(*) FROM {table}")[0][0])
         assert actual == expected, f"{table}: restored={actual} manifest={expected}"
 
     # 独立复核：附件逐个重算 sha256。

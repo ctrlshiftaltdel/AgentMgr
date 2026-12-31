@@ -35,7 +35,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 __all__ = [
     "BACKUP_FORMAT",
@@ -237,6 +237,17 @@ class DbTarget:
         env = dict(os.environ)
         if self.password:
             env["PGPASSWORD"] = self.password
+        # 非 netloc 形式的连接参数（``?host=/dir&port=55432``）也要让
+        # ``createdb``/``dropdb`` 等 CLI 子进程跟随同一目标。
+        host = self.host or self.options.get("host")
+        if host:
+            env["PGHOST"] = unquote(str(host))
+        port = self.port or self.options.get("port")
+        if port is not None:
+            env["PGPORT"] = str(port)
+        user = self.user or self.options.get("user")
+        if user:
+            env["PGUSER"] = unquote(str(user))
         return env
 
     def with_database(self, name: str) -> "DbTarget":
