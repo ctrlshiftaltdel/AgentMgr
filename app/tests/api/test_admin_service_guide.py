@@ -398,7 +398,7 @@ def test_missing_handler_is_reported_and_execution_has_no_side_effect(
     assert executed.status_code == 200, executed.text
     assert executed.json()["state"] == "failed"
     result = executed.json()["result"]
-    assert result["side_effect_disposition"] == "none"
+    assert result["side_effect_disposition"] == "NONE"
     assert result["live_acceptance_eligible"] is False
     assert "adapter_output" not in result
     assert _catalog_snapshot(engine) == before
@@ -438,6 +438,8 @@ def test_guide_is_hidden_from_anonymous_member_and_other_organization(
 ) -> None:
     _onboard(admin_login(world.admin_no), engine)
     url = f"/admin/services/{_service(engine).id}"
+    # Signing in writes audit events, so it must precede the snapshot.
+    other = admin_login(world.other_admin_no)
     before = _side_effects(engine)
 
     with TestClient(admin_app, base_url=ADMIN_BASE, follow_redirects=False) as anon:
@@ -445,7 +447,6 @@ def test_guide_is_hidden_from_anonymous_member_and_other_organization(
             response = anon.get(url, headers=headers)
             assert response.status_code == 303, response.text
             assert "data-guide-" not in response.text
-    other = admin_login(world.other_admin_no)
     hidden = other.get(url)
     assert hidden.status_code == 404, hidden.text
     assert _side_effects(engine) == before

@@ -261,22 +261,48 @@ _DIAGNOSTIC_MESSAGES: dict[str, str] = {
 }
 
 
+def _draft_value(column: str | None, declaration: object, key: str) -> str:
+    """The locked column, else the draft declaration's string, else empty.
+
+    Columns stay NULL until verification.  Draft JSON is untrusted, so only
+    strings are returned.
+    """
+
+    value: object = column
+    if value is None and isinstance(declaration, dict):
+        value = declaration.get(key)
+    return value if isinstance(value, str) else ""
+
+
 def _runtime_diagnostics(
     service: DispatchService, capability: DispatchCapability
 ) -> dict[str, str]:
     """Declared operation and handler presence in this process only."""
 
-    if service.driver_kind != "internal_in_process":
+    declaration = service.declaration
+    driver_kind = _draft_value(service.driver_kind, declaration, "driver_kind")
+    # Same trigger as registration: either field marks a draft as in-process.
+    transport = _draft_value(
+        service.transport_protocol, declaration, "transport_protocol"
+    )
+    if "internal_in_process" not in (driver_kind, transport):
         return {
             "operation_status": "not_applicable",
             "handler_status": "not_applicable",
         }
     registry = default_connector_registry()
-    adapter_id = service.internal_adapter_id or ""
-    version = service.internal_adapter_version or ""
-    declared = registry.has_operation(
-        adapter_id, version, capability.internal_operation or ""
+    adapter_id = _draft_value(
+        service.internal_adapter_id, declaration, "internal_adapter_id"
     )
+    version = _draft_value(
+        service.internal_adapter_version, declaration, "internal_adapter_version"
+    )
+    operation = _draft_value(
+        capability.internal_operation,
+        capability.declaration,
+        "internal_operation",
+    )
+    declared = registry.has_operation(adapter_id, version, operation)
     handler = registry.get_handler(adapter_id, version)
     return {
         "operation_status": "declared" if declared else "undeclared",
