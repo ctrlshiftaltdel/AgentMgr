@@ -1,5 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
+{% set lifecycle_labels = {"REGISTERED": "已注册，待校验", "VERIFIED": "已校验，待人工发布", "PUBLISHED": "已发布", "SUSPENDED": "已停用", "REMOVED": "已退役"} %}
+{% set health_labels = {"healthy": "健康", "degraded": "降级", "unhealthy": "异常", "unknown": "未知"} %}
 <h1>服务治理</h1>
 
 {% if notice %}
@@ -12,7 +14,7 @@
     <div class="big">{{ status_counts.PUBLISHED }}</div>
   </div>
   <div class="card">
-    <h3>待发布（已校验）</h3>
+    <h3>已校验，待发布</h3>
     <div class="big">{{ status_counts.VERIFIED }}</div>
   </div>
   <div class="card">
@@ -20,10 +22,33 @@
     <div class="big">{{ status_counts.REGISTERED }}</div>
   </div>
   <div class="card">
-    <h3>已暂停 / 已退役</h3>
+    <h3>已停用 / 已退役</h3>
     <div class="big">{{ status_counts.SUSPENDED }} / {{ status_counts.REMOVED }}</div>
   </div>
 </div>
+
+{% if onboarding is defined and onboarding %}
+<div class="card">
+  <h2>{% if not rows and not q_filter and not status_filter %}开始接入首个只读服务{% else %}只读服务接入{% endif %}</h2>
+  <p class="wrap-anywhere">{{ onboarding.title }}：<span class="mono">{{ onboarding.tool_contract_id }}@{{ onboarding.version }}</span>，Hub 工具名 <span class="mono">{{ onboarding.hub_tool_name }}</span>。只返回调用者有权看到的服务数和能力数。</p>
+  {% if onboarding.state == "available" %}
+  <ol class="steps">
+    <li>接入：按固定模板注册服务和能力并准备策略草稿，此时尚不可调用。</li>
+    <li>校验：先校验服务，再校验能力。</li>
+    <li>人工发布：先发布服务，再发布能力，发布范围为当前组织。</li>
+    <li>复核：检查调用者的权限，审核并人工发布<a href="/admin/governance-console?tab=policies">策略草稿</a>。</li>
+  </ol>
+  <form method="post" action="{{ onboarding.action_url }}">
+    <button class="btn" type="submit">接入只读服务</button>
+  </form>
+  {% elif onboarding.state == "registered" %}
+  <p>该服务已接入。请在详情页查看校验、发布和可见性状态。</p>
+  {% if onboarding.detail_url %}<a class="btn secondary" href="{{ onboarding.detail_url }}">查看接入详情</a>{% endif %}
+  {% else %}
+  <p class="muted">当前无法使用这个接入入口。请联系平台管理员处理。</p>
+  {% endif %}
+</div>
+{% endif %}
 
 <div class="card">
   <form method="get" action="/admin/services" class="form-row">
@@ -36,7 +61,7 @@
       <select id="status" name="status">
         <option value="">全部状态</option>
         {% for st in statuses %}
-        <option value="{{ st }}" {{ 'selected' if status_filter == st else '' }}>{{ st }}</option>
+        <option value="{{ st }}" {{ 'selected' if status_filter == st else '' }}>{{ lifecycle_labels.get(st, st) }}（{{ st }}）</option>
         {% endfor %}
       </select>
     </div>
@@ -54,7 +79,7 @@
       <thead>
         <tr>
           <th>ID</th>
-          <th>Service Key</th>
+          <th>服务标识</th>
           <th>名称</th>
           <th>协议 / 驱动</th>
           <th>生命周期</th>
@@ -74,18 +99,18 @@
           <td class="mono">{{ svc.transport_protocol }} / {{ svc.driver_kind }}</td>
           <td>
             <span class="badge {{ 'active' if svc.lifecycle_status == 'PUBLISHED' else ('inactive' if svc.lifecycle_status in ['SUSPENDED', 'VERIFIED'] else ('revoked' if svc.lifecycle_status == 'REMOVED' else 'neutral')) }}">
-              {{ svc.lifecycle_status }}
+              {{ lifecycle_labels.get(svc.lifecycle_status, svc.lifecycle_status) }}（{{ svc.lifecycle_status }}）
             </span>
           </td>
           <td>
             <span class="badge {{ 'active' if svc.health_status == 'healthy' else ('inactive' if svc.health_status == 'degraded' else ('revoked' if svc.health_status == 'unhealthy' else 'neutral')) }}">
-              {{ svc.health_status }}
+              {{ health_labels.get(svc.health_status, svc.health_status) }}
             </span>
           </td>
           <td>{{ item.capability_count }}</td>
           <td>
             {% if item.is_shared %}
-            <span class="badge inactive">多组织共享（{{ item.bound_company_count }}）</span>
+            <span class="badge inactive">多组织共享</span>
             {% else %}
             <span class="badge neutral">单组织</span>
             {% endif %}
@@ -94,7 +119,7 @@
         </tr>
         {% else %}
         <tr>
-          <td colspan="9" class="muted">当前组织暂无匹配的服务记录。</td>
+          <td colspan="9" class="muted">{% if q_filter or status_filter %}当前组织暂无匹配的服务记录，可重置筛选后查看。{% else %}当前组织暂无匹配的服务记录。{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
