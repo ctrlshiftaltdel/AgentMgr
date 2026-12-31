@@ -53,6 +53,7 @@ from app.dispatch.catalog.models import (
 from app.dispatch.catalog.onboarding import (
     OnboardingConflict,
     capability_diagnostics,
+    catalog_read_blocker,
     catalog_read_contract,
     catalog_read_state,
     register_catalog_read,
@@ -684,6 +685,9 @@ def service_detail(
             "stale_draft_ids": policy.stale_draft_ids,
             "console_url": _POLICY_CONSOLE_URL,
             "action_url": _ONBOARD_URL,
+            "draft_blocker": catalog_read_blocker(
+                session, company_id=principal.company_id
+            ),
         }
     items = capability_diagnostics(
         session,
@@ -696,6 +700,15 @@ def service_detail(
         "items": items,
         "note": _DIAGNOSTICS_NOTE,
     }
+    active_cap_ids = [c.id for c in capabilities if c.lifecycle_status != "REMOVED"]
+    company_bound = (
+        principal.company_id in companies
+        and bool(active_cap_ids)
+        and all(
+            principal.company_id in cap_companies_map.get(cap_id, set())
+            for cap_id in active_cap_ids
+        )
+    )
 
     return _render(
         "service_detail.html",
@@ -715,6 +728,8 @@ def service_detail(
         q_filter=clean_q,
         notice=notice or "",
         diagnostics=diagnostics,
+        company_bound=company_bound,
+        is_catalog_read=service.service_key == CATALOG_READ_SERVICE_KEY,
         catalog_contract=catalog_contract,
         catalog_policy=catalog_policy,
     )

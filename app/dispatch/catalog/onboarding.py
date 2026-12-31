@@ -33,6 +33,7 @@ from app.dispatch.catalog.service import (
     register_capability,
     register_service,
 )
+from app.dispatch.registry import default_connector_registry
 
 __all__ = [
     "OnboardingConflict",
@@ -166,6 +167,47 @@ def _capability_matches(capability: DispatchCapability) -> bool:
         return False
 
 
+def _service_blocker(
+    session: Session, service: DispatchService | None, company_id: int
+) -> str | None:
+    """Why onboarding must refuse this service row, if it must."""
+
+    if service is None or not _owned_by(session, service, company_id):
+        return "service_unavailable"
+    if service.lifecycle_status == "REMOVED":
+        return "service_removed"
+    if service.lifecycle_status == "SUSPENDED":
+        return "service_suspended"
+    if not _service_matches(service):
+        return "template_mismatch"
+    return None
+
+
+def _capability_blocker(capability: DispatchCapability) -> str | None:
+    """Why onboarding must refuse this capability row, if it must."""
+
+    if capability.lifecycle_status == "REMOVED":
+        return "capability_removed"
+    if capability.lifecycle_status == "SUSPENDED":
+        return "capability_suspended"
+    if not _capability_matches(capability):
+        return "template_mismatch"
+    return None
+
+
+def catalog_read_blocker(session: Session, *, company_id: int) -> str | None:
+    """The conflict onboarding would raise for the current rows (read-only)."""
+
+    service = get_service_by_key(session, template.CATALOG_READ_SERVICE_KEY)
+    if service is None:
+        return None
+    blocker = _service_blocker(session, service, company_id)
+    if blocker is not None:
+        return blocker
+    capability = _find_capability(session, service.id)
+    return None if capability is None else _capability_blocker(capability)
+
+
 def register_catalog_read(
     session: Session, *, actor_id: int, company_id: int
 ) -> OnboardingResult:
@@ -196,14 +238,9 @@ def register_catalog_read(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if service is None or not _owned_by(session, service, company_id):
-        raise OnboardingConflict("service_unavailable")
-    if service.lifecycle_status == "REMOVED":
-        raise OnboardingConflict("service_removed")
-    if service.lifecycle_status == "SUSPENDED":
-        raise OnboardingConflict("service_suspended")
-    if not _service_matches(service):
-        raise OnboardingConflict("template_mismatch")
+    blocker = _service_blocker(session, service, company_id)
+    if blocker is not None:
+        raise OnboardingConflict(blocker)
 
     capability = _find_capability(session, service.id)
     if capability is None:
@@ -217,12 +254,9 @@ def register_catalog_read(
         )
         created = True
     else:
-        if capability.lifecycle_status == "REMOVED":
-            raise OnboardingConflict("capability_removed")
-        if capability.lifecycle_status == "SUSPENDED":
-            raise OnboardingConflict("capability_suspended")
-        if not _capability_matches(capability):
-            raise OnboardingConflict("template_mismatch")
+        blocker = _capability_blocker(capability)
+        if blocker is not None:
+            raise OnboardingConflict(blocker)
 
     return OnboardingResult(service.id, capability.id, created)
 
@@ -260,6 +294,55 @@ _DIAGNOSTIC_MESSAGES: dict[str, str] = {
 }
 
 
+def _draft_value(column: str | None, declaration: object, key: str) -> str:
+    """The locked column, else the draft declaration's string, else empty.
+
+    Columns stay NULL until verification.  Draft JSON is untrusted, so only
+    strings are returned.
+    """
+
+    value: object = column
+    if value is None and isinstance(declaration, dict):
+        value = declaration.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _runtime_diagnostics(
+    service: DispatchService, capability: DispatchCapability
+) -> dict[str, str]:
+    """Declared operation and handler presence in this process only."""
+
+    declaration = service.declaration
+    driver_kind = _draft_value(service.driver_kind, declaration, "driver_kind")
+    # Same trigger as registration: either field marks a draft as in-process.
+    transport = _draft_value(
+        service.transport_protocol, declaration, "transport_protocol"
+    )
+    if "internal_in_process" not in (driver_kind, transport):
+        return {
+            "operation_status": "not_applicable",
+            "handler_status": "not_applicable",
+        }
+    registry = default_connector_registry()
+    adapter_id = _draft_value(
+        service.internal_adapter_id, declaration, "internal_adapter_id"
+    )
+    version = _draft_value(
+        service.internal_adapter_version, declaration, "internal_adapter_version"
+    )
+    operation = _draft_value(
+        capability.internal_operation,
+        capability.declaration,
+        "internal_operation",
+    )
+    declared = registry.has_operation(adapter_id, version, operation)
+    handler = registry.get_handler(adapter_id, version)
+    return {
+        "operation_status": "declared" if declared else "undeclared",
+        "handler_status": "missing" if handler is None else "present",
+    }
+
+
 def capability_diagnostics(
     session: Session,
     *,
@@ -267,7 +350,7 @@ def capability_diagnostics(
     service: DispatchService,
     capabilities: list[DispatchCapability],
 ) -> list[dict[str, object]]:
-    """Catalog gate result per capability for the current company (read-only)."""
+    """Catalog gate and runtime wiring per capability (read-only)."""
 
     items: list[dict[str, object]] = []
     for capability in capabilities:
@@ -291,6 +374,7 @@ def capability_diagnostics(
                 "message": "目录检查通过。"
                 if code is None
                 else _DIAGNOSTIC_MESSAGES.get(code, "目录检查未通过。"),
+                **_runtime_diagnostics(service, capability),
             }
         )
     return items
