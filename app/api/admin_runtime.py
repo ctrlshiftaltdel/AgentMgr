@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NoReturn
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -38,6 +39,7 @@ from app.plans.models import (
     PlanStep,
     PlanStepTask,
 )
+from app.tasks._service.core import _ESCALATABLE_STATES
 from app.tasks.errors import TaskError, TaskStateConflict
 from app.tasks.models import (
     TASK_ACTIVE_STATES,
@@ -47,7 +49,6 @@ from app.tasks.models import (
     TaskAttempt,
     TaskConfirmation,
     TaskEvent,
-    TaskLease,
 )
 from app.tasks.service import escalate_task, request_cancel
 
@@ -78,6 +79,60 @@ _REQUEST_STATUSES: tuple[str, ...] = (
     "failed",
     "cancelled",
 )
+
+
+def _build_requests_list_url(*, status: str | None = None, q: str | None = None) -> str:
+    params: dict[str, str] = {}
+    if status and status in _REQUEST_STATUSES:
+        params["status"] = status
+    if q and q.strip():
+        params["q"] = q.strip()
+    if not params:
+        return "/admin/requests"
+    return f"/admin/requests?{urlencode(params)}"
+
+
+def _build_request_detail_url(
+    req_id: str, *, status: str | None = None, q: str | None = None
+) -> str:
+    params: dict[str, str] = {}
+    if status and status in _REQUEST_STATUSES:
+        params["status"] = status
+    if q and q.strip():
+        params["q"] = q.strip()
+    if not params:
+        return f"/admin/requests/{req_id}"
+    return f"/admin/requests/{req_id}?{urlencode(params)}"
+
+
+def _build_tasks_list_url(*, state: str | None = None, q: str | None = None) -> str:
+    params: dict[str, str] = {}
+    if state and state in TASK_STATES:
+        params["state"] = state
+    if q and q.strip():
+        params["q"] = q.strip()
+    if not params:
+        return "/admin/tasks"
+    return f"/admin/tasks?{urlencode(params)}"
+
+
+def _build_task_detail_url(
+    task_id: str,
+    *,
+    state: str | None = None,
+    q: str | None = None,
+    notice: str | None = None,
+) -> str:
+    params: dict[str, str] = {}
+    if notice:
+        params["notice"] = notice
+    if state and state in TASK_STATES:
+        params["state"] = state
+    if q and q.strip():
+        params["q"] = q.strip()
+    if not params:
+        return f"/admin/tasks/{task_id}"
+    return f"/admin/tasks/{task_id}?{urlencode(params)}"
 
 
 def _render(
@@ -245,11 +300,14 @@ def requests_list(
         request_id=request_id,
     )
 
+    clean_status = status if status in _REQUEST_STATUSES else ""
+    clean_q = q.strip() if q and q.strip() else ""
+
     stmt = select(HubRequest).where(HubRequest.company_id == principal.company_id)
-    if status in _REQUEST_STATUSES:
-        stmt = stmt.where(HubRequest.status == status)
-    if q and q.strip():
-        escaped = _escape_like(q.strip())
+    if clean_status:
+        stmt = stmt.where(HubRequest.status == clean_status)
+    if clean_q:
+        escaped = _escape_like(clean_q)
         stmt = stmt.where(
             HubRequest.request_id.ilike(f"%{escaped}%", escape="\\")
             | HubRequest.source.ilike(f"%{escaped}%", escape="\\")
@@ -257,7 +315,11 @@ def requests_list(
 
     items = session.scalars(stmt.order_by(HubRequest.id.desc()).limit(200)).all()
     req_row_ids = [r.id for r in items]
-    emp_ids = {r.requester_employee_id for r in items if r.requester_employee_id is not None}
+    emp_ids = {
+        r.requester_employee_id
+        for r in items
+        if r.requester_employee_id is not None
+    }
 
     emp_by_id: dict[int, Employee] = {}
     if emp_ids:
@@ -299,6 +361,9 @@ def requests_list(
             else r.requester_principal_id,
             "plan_count": plan_counts.get(r.id, 0),
             "handoff_count": handoff_counts.get(r.id, 0),
+            "detail_url": _build_request_detail_url(
+                r.request_id, status=clean_status, q=clean_q
+            ),
         }
         for r in items
     ]
@@ -308,14 +373,16 @@ def requests_list(
         **_page_context(session, principal, title="请求与计划", active_nav="requests"),
         rows=rows,
         statuses=_REQUEST_STATUSES,
-        status_filter=status or "",
-        q_filter=q or "",
+        status_filter=clean_status,
+        q_filter=clean_q,
     )
 
 
 @router.get("/requests/{req_id}", response_class=HTMLResponse)
 def request_detail(
     req_id: str,
+    status: str | None = None,
+    q: str | None = None,
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
@@ -328,6 +395,10 @@ def request_detail(
         attempted_action="read",
         request_id=request_id,
     )
+
+    clean_status = status if status in _REQUEST_STATUSES else ""
+    clean_q = q.strip() if q and q.strip() else ""
+    back_list_url = _build_requests_list_url(status=clean_status, q=clean_q)
 
     hub_req = session.scalar(
         select(HubRequest).where(
@@ -344,7 +415,7 @@ def request_detail(
             heading="未找到该请求",
             detail="目标请求不存在或不属于当前组织。",
             active_nav="requests",
-            back_url="/admin/requests",
+            back_url=back_list_url,
             back_label="返回请求与计划",
         )
 
@@ -377,15 +448,17 @@ def request_detail(
         )
         .order_by(PlanStepTask.id.desc())
     ).all()
-    budget_ledger = session.scalars(
-        select(PlanBudgetLedger)
-        .where(
-            PlanBudgetLedger.company_id == principal.company_id,
-            PlanBudgetLedger.request_id == hub_req.id,
+    budget_ledger_count = int(
+        session.scalar(
+            select(func.count())
+            .select_from(PlanBudgetLedger)
+            .where(
+                PlanBudgetLedger.company_id == principal.company_id,
+                PlanBudgetLedger.request_id == hub_req.id,
+            )
         )
-        .order_by(PlanBudgetLedger.id.desc())
-        .limit(100)
-    ).all()
+        or 0
+    )
     clarifications = session.scalars(
         select(ClarificationQuestion)
         .where(
@@ -418,9 +491,10 @@ def request_detail(
         plans=plans,
         steps=steps,
         step_tasks=step_tasks,
-        budget_ledger=budget_ledger,
+        budget_ledger_count=budget_ledger_count,
         clarifications=clarifications,
         handoffs=handoffs,
+        back_list_url=back_list_url,
     )
 
 
@@ -444,17 +518,29 @@ def tasks_list(
         request_id=request_id,
     )
 
+    clean_state = state if state in TASK_STATES else ""
+    clean_q = q.strip() if q and q.strip() else ""
+
     stmt = select(Task).where(Task.company_id == principal.company_id)
-    if state in TASK_STATES:
-        stmt = stmt.where(Task.state == state)
-    if q and q.strip():
-        escaped = _escape_like(q.strip())
+    if clean_state:
+        stmt = stmt.where(Task.state == clean_state)
+    if clean_q:
+        escaped = _escape_like(clean_q)
         stmt = stmt.where(
             Task.task_id.ilike(f"%{escaped}%", escape="\\")
             | Task.summary.ilike(f"%{escaped}%", escape="\\")
         )
 
     tasks = session.scalars(stmt.order_by(Task.id.desc()).limit(200)).all()
+    task_rows = [
+        {
+            "task": t,
+            "detail_url": _build_task_detail_url(
+                t.task_id, state=clean_state, q=clean_q
+            ),
+        }
+        for t in tasks
+    ]
     active_count = int(
         session.scalar(
             select(func.count())
@@ -481,10 +567,10 @@ def tasks_list(
     return _render(
         "tasks.html",
         **_page_context(session, principal, title="任务执行", active_nav="tasks"),
-        tasks=tasks,
+        task_rows=task_rows,
         all_states=TASK_STATES,
-        state_filter=state or "",
-        q_filter=q or "",
+        state_filter=clean_state,
+        q_filter=clean_q,
         active_count=active_count,
         needs_human_count=needs_human_count,
         notice=notice or "",
@@ -494,6 +580,8 @@ def tasks_list(
 @router.get("/tasks/{task_id}", response_class=HTMLResponse)
 def task_detail(
     task_id: str,
+    state: str | None = None,
+    q: str | None = None,
     notice: str | None = None,
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
@@ -507,6 +595,10 @@ def task_detail(
         attempted_action="read",
         request_id=request_id,
     )
+
+    clean_state = state if state in TASK_STATES else ""
+    clean_q = q.strip() if q and q.strip() else ""
+    back_list_url = _build_tasks_list_url(state=clean_state, q=clean_q)
 
     task = session.scalar(
         select(Task).where(
@@ -523,7 +615,7 @@ def task_detail(
             heading="未找到该任务",
             detail="目标任务不存在或不属于当前组织。",
             active_nav="tasks",
-            back_url="/admin/tasks",
+            back_url=back_list_url,
             back_label="返回任务列表",
         )
 
@@ -532,6 +624,14 @@ def task_detail(
         .where(TaskAttempt.task_id == task.task_id)
         .order_by(TaskAttempt.attempt_number.desc())
     ).all()
+    event_total_count = int(
+        session.scalar(
+            select(func.count())
+            .select_from(TaskEvent)
+            .where(TaskEvent.task_id == task.task_id)
+        )
+        or 0
+    )
     events = session.scalars(
         select(TaskEvent)
         .where(TaskEvent.task_id == task.task_id)
@@ -543,12 +643,6 @@ def task_detail(
         .where(TaskConfirmation.task_id == task.task_id)
         .order_by(TaskConfirmation.id.desc())
     ).all()
-    leases = session.scalars(
-        select(TaskLease)
-        .where(TaskLease.task_id == task.task_id)
-        .order_by(TaskLease.fencing_token.desc())
-        .limit(20)
-    ).all()
     grants = session.scalars(
         select(ExecutionGrant)
         .where(
@@ -557,6 +651,11 @@ def task_detail(
         )
         .order_by(ExecutionGrant.id.desc())
     ).all()
+
+    can_cancel = (
+        task.state not in TASK_TERMINAL_STATES and task.state != "cancel_requested"
+    )
+    can_escalate = task.state in _ESCALATABLE_STATES
 
     return _render(
         "task_detail.html",
@@ -567,12 +666,16 @@ def task_detail(
             active_nav="tasks",
         ),
         task=task,
-        is_terminal=task.state in TASK_TERMINAL_STATES,
+        can_cancel=can_cancel,
+        can_escalate=can_escalate,
         attempts=attempts,
         events=events,
+        event_total_count=event_total_count,
         confirmations=confirmations,
-        leases=leases,
         grants=grants,
+        back_list_url=back_list_url,
+        state_filter=clean_state,
+        q_filter=clean_q,
         notice=notice or "",
     )
 
@@ -581,6 +684,8 @@ def task_detail(
 def task_cancel_submit(
     task_id: str,
     expected_revision: str = Form(default=""),
+    return_state: str = Form(default=""),
+    return_q: str = Form(default=""),
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
@@ -594,6 +699,12 @@ def task_cancel_submit(
         request_id=request_id,
     )
 
+    clean_state = return_state if return_state in TASK_STATES else ""
+    clean_q = return_q.strip() if return_q and return_q.strip() else ""
+    back_detail_url = _build_task_detail_url(
+        task_id, state=clean_state, q=clean_q
+    )
+
     parsed_rev: int | None = None
     if expected_revision.strip():
         parsed_rev = _parse_non_negative_int(expected_revision)
@@ -605,10 +716,11 @@ def task_cancel_submit(
                 title="校验失败",
                 heading="版本号参数无效",
                 detail="expected_revision 必须为非负整数。",
-                back_url=f"/admin/tasks/{task_id}",
+                back_url=back_detail_url,
                 back_label="返回任务详情",
             )
 
+    resulting_state = "cancel_requested"
     try:
         with _unit_of_work(session):
             task = session.scalar(
@@ -628,7 +740,7 @@ def task_cancel_submit(
                     title="未找到任务",
                     heading="未找到该任务",
                     detail="目标任务不存在或不属于当前组织。",
-                    back_url="/admin/tasks",
+                    back_url=_build_tasks_list_url(state=clean_state, q=clean_q),
                     back_label="返回任务列表",
                 )
             gov_principal = resolve_employee_principal(
@@ -636,7 +748,7 @@ def task_cancel_submit(
                 principal.employee_id,
                 identity_assurance="verified_session",
             )
-            request_cancel(
+            updated = request_cancel(
                 session,
                 task_id=task.task_id,
                 actor=gov_principal,
@@ -644,6 +756,7 @@ def task_cancel_submit(
                     parsed_rev if parsed_rev is not None else task.state_revision
                 ),
             )
+            resulting_state = updated.state
     except TaskStateConflict:
         return _message_page(
             session,
@@ -652,7 +765,7 @@ def task_cancel_submit(
             title="状态冲突",
             heading="任务状态不允许取消或版本已变化",
             detail="请刷新任务详情确认当前状态后重试。",
-            back_url=f"/admin/tasks/{task_id}",
+            back_url=back_detail_url,
             back_label="返回任务详情",
         )
     except (TaskError, GovernanceError) as exc:
@@ -664,7 +777,7 @@ def task_cancel_submit(
             title="操作被拒绝",
             heading="任务取消操作未通过校验",
             detail=f"任务取消被系统拒绝（{code}）。",
-            back_url=f"/admin/tasks/{task_id}",
+            back_url=back_detail_url,
             back_label="返回任务详情",
         )
     except IntegrityError:
@@ -675,11 +788,17 @@ def task_cancel_submit(
             title="并发冲突",
             heading="任务发生并发修改",
             detail="请刷新任务详情后重试。",
-            back_url=f"/admin/tasks/{task_id}",
+            back_url=back_detail_url,
             back_label="返回任务详情",
         )
 
-    return RedirectResponse(url=f"/admin/tasks/{task_id}?notice=cancelled", status_code=303)
+    notice_value = "cancelled" if resulting_state == "cancelled" else "cancel_requested"
+    return RedirectResponse(
+        url=_build_task_detail_url(
+            task_id, state=clean_state, q=clean_q, notice=notice_value
+        ),
+        status_code=303,
+    )
 
 
 @router.post("/tasks/{task_id}/escalate")
@@ -687,6 +806,8 @@ def task_escalate_submit(
     task_id: str,
     reason_code: str = Form(default="admin_escalated"),
     expected_revision: str = Form(default=""),
+    return_state: str = Form(default=""),
+    return_q: str = Form(default=""),
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
@@ -700,6 +821,12 @@ def task_escalate_submit(
         request_id=request_id,
     )
 
+    clean_state = return_state if return_state in TASK_STATES else ""
+    clean_q = return_q.strip() if return_q and return_q.strip() else ""
+    back_detail_url = _build_task_detail_url(
+        task_id, state=clean_state, q=clean_q
+    )
+
     cleaned_reason = reason_code.strip()
     if not cleaned_reason or len(cleaned_reason) > 64:
         return _message_page(
@@ -709,7 +836,7 @@ def task_escalate_submit(
             title="校验失败",
             heading="升级原因无效",
             detail="请提供 1–64 字符的有效升级原因代码。",
-            back_url=f"/admin/tasks/{task_id}",
+            back_url=back_detail_url,
             back_label="返回任务详情",
         )
 
@@ -724,7 +851,7 @@ def task_escalate_submit(
                 title="校验失败",
                 heading="版本号参数无效",
                 detail="expected_revision 必须为非负整数。",
-                back_url=f"/admin/tasks/{task_id}",
+                back_url=back_detail_url,
                 back_label="返回任务详情",
             )
 
@@ -747,7 +874,7 @@ def task_escalate_submit(
                     title="未找到任务",
                     heading="未找到该任务",
                     detail="目标任务不存在或不属于当前组织。",
-                    back_url="/admin/tasks",
+                    back_url=_build_tasks_list_url(state=clean_state, q=clean_q),
                     back_label="返回任务列表",
                 )
             gov_principal = resolve_employee_principal(
@@ -772,7 +899,7 @@ def task_escalate_submit(
             title="状态冲突",
             heading="任务状态不允许升级人工处理或版本已变化",
             detail="请刷新任务详情确认当前状态后重试。",
-            back_url=f"/admin/tasks/{task_id}",
+            back_url=back_detail_url,
             back_label="返回任务详情",
         )
     except (TaskError, GovernanceError) as exc:
@@ -784,7 +911,7 @@ def task_escalate_submit(
             title="操作被拒绝",
             heading="任务升级操作未通过校验",
             detail=f"任务升级被系统拒绝（{code}）。",
-            back_url=f"/admin/tasks/{task_id}",
+            back_url=back_detail_url,
             back_label="返回任务详情",
         )
     except IntegrityError:
@@ -795,8 +922,13 @@ def task_escalate_submit(
             title="并发冲突",
             heading="任务发生并发修改",
             detail="请刷新任务详情后重试。",
-            back_url=f"/admin/tasks/{task_id}",
+            back_url=back_detail_url,
             back_label="返回任务详情",
         )
 
-    return RedirectResponse(url=f"/admin/tasks/{task_id}?notice=escalated", status_code=303)
+    return RedirectResponse(
+        url=_build_task_detail_url(
+            task_id, state=clean_state, q=clean_q, notice="escalated"
+        ),
+        status_code=303,
+    )

@@ -1,7 +1,10 @@
 """Integration tests for Admin Console V3 Batch 2 (Issue #212):
-- Service & Capability catalog governance (fail-closed visibility + shared-service 409 guard)
-- Requests, Plans, Online Handoffs, and Tasks (list/detail + cancel/escalate)
-- Governance Console (Policies publish/rollback, Grants revoke, Decisions, Delegations revoke, Service Identities)
+- Service & Capability catalog governance (fail-closed visibility, drift resume
+  fail-closed verification, REMOVED UI guards, shared-service 409 guard)
+- Requests, Plans, Online Handoffs, and Tasks (valid ORM/FK/CHECK fixtures,
+  two-phase vs immediate cancel semantics, escalate eligibility, filter round-trip)
+- Governance Console (Policies publish/rollback, Grants revoke + pagination >200,
+  Decisions, Delegations revoke, Service Identities)
 - RBAC fail-closed (403 + admin.deny) and security headers
 """
 
@@ -11,13 +14,21 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.api.admin_services import get_contract_observer, get_egress_resolver
 from app.audit.models import AuditEvent
 from app.db.models.organization import Company, Employee
+from app.dispatch.catalog.lifecycle import (
+    detect_capability_drift,
+    detect_service_drift,
+    verify_capability,
+    verify_service,
+)
 from app.dispatch.catalog.models import (
     DispatchCapability,
     DispatchService,
@@ -37,14 +48,44 @@ from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeRole, Role
 from app.plans.models import (
     ClarificationQuestion,
-    HubRequest,
     OnlineHandoff,
     Plan,
     PlanStep,
     PlanStepTask,
 )
+from app.plans.service import (
+    register_or_get_request,
+    register_or_resolve_business_operation,
+)
 from app.tasks.models import Task, TaskEvent
 from app.tests.api.conftest import TOKEN_ENV, World
+
+
+class _FakeContractObserver:
+    """Configurable test observer for trusted contract-hash observations."""
+
+    def __init__(self) -> None:
+        self.service_hashes: dict[int, str | None] = {}
+        self.capability_hashes: dict[int, str | None] = {}
+
+    def observe_service(
+        self, session: Session, service: DispatchService
+    ) -> str | None:
+        del session
+        return self.service_hashes.get(service.id)
+
+    def observe_capability(
+        self,
+        session: Session,
+        service: DispatchService,
+        capability: DispatchCapability,
+    ) -> str | None:
+        del session, service
+        return self.capability_hashes.get(capability.id)
+
+
+def _stub_egress_resolver(_host: str) -> list[str]:
+    return ["203.0.113.10"]
 
 
 @pytest.fixture(autouse=True)
@@ -57,7 +98,8 @@ def _cleanup_batch2_tables(engine: Engine, world: World) -> Iterator[None]:
                 "TRUNCATE TABLE "
                 "online_handoffs, step_outputs, plan_budget_ledger, "
                 "plan_step_tasks, plan_steps, plans, clarification_questions, "
-                "requests, task_events, task_attempts, task_leases, "
+                "business_operation_tasks, business_operations, requests, "
+                "task_events, task_attempts, task_leases, "
                 "task_confirmations, tasks, "
                 "execution_grants, governance_decisions, governance_delegations, "
                 "governance_policy_versions, service_identity_roles, service_identities, "
@@ -70,14 +112,19 @@ def _cleanup_batch2_tables(engine: Engine, world: World) -> Iterator[None]:
 
 
 @pytest.fixture()
-def admin_client(
-    api_token: str, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[TestClient]:
+def admin_app(api_token: str, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     monkeypatch.setenv(TOKEN_ENV, api_token)
     from app.api.app import create_app
 
+    app = create_app()
+    app.dependency_overrides[get_egress_resolver] = lambda: _stub_egress_resolver
+    return app
+
+
+@pytest.fixture()
+def admin_client(admin_app: FastAPI) -> Iterator[TestClient]:
     with TestClient(
-        create_app(), base_url="http://127.0.0.1:8000", follow_redirects=False
+        admin_app, base_url="http://127.0.0.1:8000", follow_redirects=False
     ) as test_client:
         yield test_client
 
@@ -220,11 +267,11 @@ def test_batch2_rbac_navigation_and_security_headers(
         assert len(denies) >= 4
 
 
-# --- 2. Service & Capability Governance + Shared Service Protection ----------
+# --- 2. Service & Capability Governance, Drift Fail-Closed & Shared Guard ----
 
 
-def test_service_and_capability_lifecycle_and_isolation(
-    admin_client: TestClient, engine: Engine, world: World
+def test_service_and_capability_lifecycle_drift_and_isolation(
+    admin_app: FastAPI, admin_client: TestClient, engine: Engine, world: World
 ) -> None:
     other_co_id, _other_adm_id, other_adm_no = _create_second_company(engine)
 
@@ -233,19 +280,24 @@ def test_service_and_capability_lifecycle_and_isolation(
             session,
             _sample_service_decl("b2.billing"),
             actor_id=world.sysadmin.id,
-            resolver=lambda _host: ["203.0.113.10"],
         )
         cap = register_capability(
             session,
-            svc.id,
+            service_id=svc.id,
             tool_contract_id="b2.billing.ping",
             tool_contract_version="1.0.0",
             declaration=_sample_capability_decl(),
             actor_id=world.sysadmin.id,
         )
+        retired_svc = register_service(
+            session,
+            _sample_service_decl("b2.retired"),
+            actor_id=world.sysadmin.id,
+        )
         session.commit()
         svc_id = svc.id
         cap_id = cap.id
+        retired_svc_id = retired_svc.id
 
     # Company 2 cannot see or mutate Company 1's unbound registered service (404)
     _login(admin_client, other_adm_no)
@@ -255,15 +307,28 @@ def test_service_and_capability_lifecycle_and_isolation(
     assert admin_client.get(f"/admin/services/{svc_id}").status_code == 404
     assert admin_client.post(f"/admin/services/{svc_id}/verify").status_code == 404
 
-    # Company 1 runs full service + capability lifecycle
+    # Company 1 runs lifecycle with filter round-trip containing spaces
     admin_client.cookies.clear()
     _login(admin_client, world.sysadmin.employee_no)
-    lst = admin_client.get("/admin/services")
-    assert lst.status_code == 200
-    assert "b2.billing" in lst.text
+    filtered_lst = admin_client.get(
+        "/admin/services", params={"status": "REGISTERED", "q": "Service b2.billing"}
+    )
+    assert filtered_lst.status_code == 200
+    assert "b2.billing" in filtered_lst.text
+    assert (
+        f"/admin/services/{svc_id}?status=REGISTERED&amp;q=Service+b2.billing"
+        in filtered_lst.text
+    )
 
-    # Service: verify -> publish -> health -> suspend -> resume
-    assert admin_client.post(f"/admin/services/{svc_id}/verify").status_code == 303
+    verify_resp = admin_client.post(
+        f"/admin/services/{svc_id}/verify",
+        data={"return_status": "REGISTERED", "return_q": "Service b2.billing"},
+    )
+    assert verify_resp.status_code == 303
+    assert verify_resp.headers["location"] == (
+        f"/admin/services/{svc_id}?notice=verify&status=REGISTERED&q=Service+b2.billing"
+    )
+
     assert admin_client.post(f"/admin/services/{svc_id}/publish").status_code == 303
     assert (
         admin_client.post(
@@ -280,7 +345,6 @@ def test_service_and_capability_lifecycle_and_isolation(
         == 422
     )
 
-    # Capability: verify -> publish -> suspend -> resume -> remove
     assert (
         admin_client.post(
             f"/admin/services/{svc_id}/capabilities/{cap_id}/verify"
@@ -293,25 +357,160 @@ def test_service_and_capability_lifecycle_and_isolation(
         ).status_code
         == 303
     )
+
+    # --- High 1: Service contract drift -> fail-closed resume ---
+    drifted_svc_hash = "e" * 64
+    with Session(engine) as session:
+        locked_svc_row = session.get(DispatchService, svc_id)
+        assert locked_svc_row is not None and locked_svc_row.contract_hash is not None
+        locked_svc_hash = locked_svc_row.contract_hash
+        detect_service_drift(
+            session, svc_id, observed_contract_hash=drifted_svc_hash
+        )
+        session.commit()
+
+    drift_detail = admin_client.get(f"/admin/services/{svc_id}")
+    assert drift_detail.status_code == 200
+    assert "contract_drift" in drift_detail.text
+    assert drifted_svc_hash in drift_detail.text
+    assert 'name="observed_contract_hash"' not in drift_detail.text
+
+    # (a) Default NullContractObserver -> 409 even if caller posts a forged form hash
+    res_missing = admin_client.post(
+        f"/admin/services/{svc_id}/resume",
+        data={"observed_contract_hash": locked_svc_hash},
+    )
+    assert res_missing.status_code == 409
+    with Session(engine) as session:
+        s_row = session.get(DispatchService, svc_id)
+        assert s_row is not None and s_row.lifecycle_status == "SUSPENDED"
+        assert (
+            session.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.action == "dispatch.service.resumed",
+                    AuditEvent.resource_id == "b2.billing",
+                )
+            ).all()
+            == []
+        )
+
+    # (b) Observer reports drifted hash -> 409, stays SUSPENDED, no resumed audit
+    fake_observer = _FakeContractObserver()
+    fake_observer.service_hashes[svc_id] = drifted_svc_hash
+    admin_app.dependency_overrides[get_contract_observer] = lambda: fake_observer
+
+    res_mismatch = admin_client.post(f"/admin/services/{svc_id}/resume")
+    assert res_mismatch.status_code == 409
+    with Session(engine) as session:
+        s_row = session.get(DispatchService, svc_id)
+        assert s_row is not None and s_row.lifecycle_status == "SUSPENDED"
+        assert (
+            session.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.action == "dispatch.service.resumed",
+                    AuditEvent.resource_id == "b2.billing",
+                )
+            ).all()
+            == []
+        )
+
+    # (c) Observer reports restored locked hash -> 303, PUBLISHED, drift cleared + audit
+    fake_observer.service_hashes[svc_id] = locked_svc_hash
+    res_ok = admin_client.post(f"/admin/services/{svc_id}/resume")
+    assert res_ok.status_code == 303
+    with Session(engine) as session:
+        s_row = session.get(DispatchService, svc_id)
+        assert s_row is not None
+        assert s_row.lifecycle_status == "PUBLISHED"
+        assert s_row.observed_contract_hash is None
+        assert s_row.suspension_reason is None
+        resumed_evts = session.scalars(
+            select(AuditEvent).where(
+                AuditEvent.action == "dispatch.service.resumed",
+                AuditEvent.resource_id == "b2.billing",
+            )
+        ).all()
+        assert len(resumed_evts) == 1
+        assert resumed_evts[0].details["observed_contract_hash"] == locked_svc_hash
+
+    # --- High 1: Capability contract drift -> fail-closed resume ---
+    drifted_cap_hash = "f" * 64
+    with Session(engine) as session:
+        locked_cap_row = session.get(DispatchCapability, cap_id)
+        assert (
+            locked_cap_row is not None and locked_cap_row.tool_contract_hash is not None
+        )
+        locked_cap_hash = locked_cap_row.tool_contract_hash
+        detect_capability_drift(
+            session, cap_id, observed_contract_hash=drifted_cap_hash
+        )
+        session.commit()
+
+    # (a) Missing observation -> 409
+    fake_observer.capability_hashes[cap_id] = None
     assert (
         admin_client.post(
-            f"/admin/services/{svc_id}/capabilities/{cap_id}/suspend",
-            data={"reason": "maintenance"},
+            f"/admin/services/{svc_id}/capabilities/{cap_id}/resume",
+            data={"observed_contract_hash": locked_cap_hash},
         ).status_code
-        == 303
+        == 409
     )
+    # (b) Mismatched observation -> 409
+    fake_observer.capability_hashes[cap_id] = drifted_cap_hash
+    assert (
+        admin_client.post(
+            f"/admin/services/{svc_id}/capabilities/{cap_id}/resume"
+        ).status_code
+        == 409
+    )
+    with Session(engine) as session:
+        c_row = session.get(DispatchCapability, cap_id)
+        assert c_row is not None and c_row.lifecycle_status == "SUSPENDED"
+        assert (
+            session.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.action == "dispatch.capability.resumed",
+                )
+            ).all()
+            == []
+        )
+
+    # (c) Restored observation -> 303 + audit
+    fake_observer.capability_hashes[cap_id] = locked_cap_hash
     assert (
         admin_client.post(
             f"/admin/services/{svc_id}/capabilities/{cap_id}/resume"
         ).status_code
         == 303
     )
+    with Session(engine) as session:
+        c_row = session.get(DispatchCapability, cap_id)
+        assert c_row is not None
+        assert c_row.lifecycle_status == "PUBLISHED"
+        assert c_row.observed_contract_hash is None
+        cap_resumed = session.scalars(
+            select(AuditEvent).where(
+                AuditEvent.action == "dispatch.capability.resumed",
+            )
+        ).all()
+        assert len(cap_resumed) == 1
+        assert cap_resumed[0].details["observed_contract_hash"] == locked_cap_hash
+
+    # Remove capability -> REMOVED
     assert (
         admin_client.post(
             f"/admin/services/{svc_id}/capabilities/{cap_id}/remove"
         ).status_code
         == 303
     )
+
+    # REMOVED service hides health update form
+    assert (
+        admin_client.post(f"/admin/services/{retired_svc_id}/remove").status_code == 303
+    )
+    retired_det = admin_client.get(f"/admin/services/{retired_svc_id}")
+    assert retired_det.status_code == 200
+    assert f"/admin/services/{retired_svc_id}/health" not in retired_det.text
 
     with Session(engine) as session:
         refreshed_svc = session.get(DispatchService, svc_id)
@@ -349,59 +548,185 @@ def test_requests_plans_and_handoffs_isolation(
 ) -> None:
     _other_co_id, _other_adm_id, other_adm_no = _create_second_company(engine)
     now = datetime.now(UTC)
-    sha = "sha256:" + "b" * 64
+    plan_sha = "sha256:" + "b" * 64
+    intent_sha = "sha256:" + "d" * 64
+    task_sha = "sha256:" + "e" * 64
+    requester_prin = f"prin_emp_{world.claimant.id}"
 
     with Session(engine) as session:
-        req = HubRequest(
-            request_id="req_b2_test_001",
+        svc = register_service(
+            session,
+            _sample_service_decl("b2.ops"),
+            actor_id=world.sysadmin.id,
+        )
+        verify_service(
+            session,
+            svc.id,
+            actor_id=world.sysadmin.id,
+            resolver=_stub_egress_resolver,
+        )
+        cap_preview = register_capability(
+            session,
+            service_id=svc.id,
+            tool_contract_id="b2.ops.write.preview",
+            tool_contract_version="1.0.0",
+            declaration=_sample_capability_decl(),
+            actor_id=world.sysadmin.id,
+        )
+        cap_preview = verify_capability(
+            session,
+            cap_preview.id,
+            actor_id=world.sysadmin.id,
+            resolver=_stub_egress_resolver,
+        )
+        cap_write = register_capability(
+            session,
+            service_id=svc.id,
+            tool_contract_id="b2.ops.write",
+            tool_contract_version="1.0.0",
+            declaration=_sample_capability_decl(),
+            actor_id=world.sysadmin.id,
+        )
+        cap_write = verify_capability(
+            session,
+            cap_write.id,
+            actor_id=world.sysadmin.id,
+            resolver=_stub_egress_resolver,
+        )
+        assert cap_preview.tool_contract_hash is not None
+        assert cap_write.tool_contract_hash is not None
+
+        req_reg = register_or_get_request(
+            session,
             company_id=world.company.id,
-            requester_principal_id=f"prin_emp_{world.claimant.id}",
+            requester_principal_id=requester_prin,
             requester_employee_id=world.claimant.id,
             source="nextcloud_talk",
-            status="in_progress",
-            input_revision=1,
-            plan_revision=1,
+            idempotency_key="idem_b2_req_001",
+            normalized_input={"action": "b2.ops.write", "id": "1"},
+            now=now,
         )
-        session.add(req)
+        req = req_reg.request
+        req.status = "in_progress"
         session.flush()
+
+        op_res = register_or_resolve_business_operation(
+            session,
+            company_id=world.company.id,
+            service_id=svc.id,
+            business_domain="ops",
+            action="b2.ops.write",
+            business_content={"id": "1"},
+            natural_id="nat_b2_op_001",
+            first_request_id=req.id,
+            now=now,
+        )
+        op = op_res.operation
 
         plan = Plan(
             plan_id="plan_b2_test_001",
             company_id=world.company.id,
             request_id=req.id,
             revision=1,
-            input_revision=1,
-            plan_hash=sha,
-            requester_principal_id=req.requester_principal_id,
-            owner_principal_id=req.requester_principal_id,
+            input_revision=req.input_revision,
+            plan_hash=plan_sha,
+            canonical_plan={"steps": 2},
+            requester_principal_id=requester_prin,
+            requester_employee_id=world.claimant.id,
+            owner_principal_id=requester_prin,
+            owner_employee_id=world.claimant.id,
             budget_max_steps=5,
             budget_max_calls=10,
             budget_max_runtime_seconds=300,
-            step_count=1,
+            step_count=2,
             revision_state="active",
             status="running",
+            activated_at=now,
+            created_at=now,
+            updated_at=now,
         )
         session.add(plan)
         session.flush()
 
-        step = PlanStep(
+        preview_step = PlanStep(
             plan_row_id=plan.id,
             company_id=world.company.id,
             request_id=req.id,
             plan_id=plan.plan_id,
             revision=1,
-            step_id="step_1",
-            step_order=1,
-            action_id="act_1",
-            call_role="read",
-            service_key="b2.billing",
-            tool_contract_id="b2.billing.ping",
-            tool_contract_version="1.0.0",
+            step_id="step_preview",
+            step_order=0,
+            action_id="b2.ops.write",
+            call_role="preview",
+            service_id=svc.id,
+            capability_id=cap_preview.id,
+            service_key=svc.service_key,
+            tool_contract_id=cap_preview.tool_contract_id,
+            tool_contract_version=cap_preview.tool_contract_version,
+            tool_contract_hash=cap_preview.tool_contract_hash,
+            operation_id=op.id,
+            operation_key=op.operation_key,
+            operation_fingerprint=op.operation_fingerprint,
             depends_on=[],
+            resource_scope={"scope_type": "self"},
+            argument_template={"id": "1"},
+            allowed_input_fields=[],
+            allowed_output_fields=[],
+            completion_condition={"criterion": "verified"},
             estimated_calls=1,
             timeout_seconds=30,
+            created_at=now,
         )
-        session.add(step)
+        write_step = PlanStep(
+            plan_row_id=plan.id,
+            company_id=world.company.id,
+            request_id=req.id,
+            plan_id=plan.plan_id,
+            revision=1,
+            step_id="step_write",
+            step_order=1,
+            action_id="b2.ops.write",
+            call_role="primary_write",
+            service_id=svc.id,
+            capability_id=cap_write.id,
+            service_key=svc.service_key,
+            tool_contract_id=cap_write.tool_contract_id,
+            tool_contract_version=cap_write.tool_contract_version,
+            tool_contract_hash=cap_write.tool_contract_hash,
+            operation_id=op.id,
+            operation_key=op.operation_key,
+            operation_fingerprint=op.operation_fingerprint,
+            depends_on=["step_preview"],
+            resource_scope={"scope_type": "self"},
+            argument_template={"id": "1"},
+            allowed_input_fields=[],
+            allowed_output_fields=[],
+            completion_condition={"criterion": "verified"},
+            estimated_calls=1,
+            timeout_seconds=30,
+            created_at=now,
+        )
+        session.add_all([preview_step, write_step])
+        session.flush()
+
+        step_task = Task(
+            company_id=world.company.id,
+            task_id="task_b2_handoff_01",
+            idempotency_key="idem_b2_handoff_01",
+            request_hash=task_sha,
+            correlation_id="corr_b2_handoff_01",
+            requester_principal_id=requester_prin,
+            requester_employee_id=world.claimant.id,
+            owner_principal_id=requester_prin,
+            owner_employee_id=world.claimant.id,
+            owner_account_status="active",
+            summary="Batch2 handoff step task",
+            state="queued",
+            state_revision=1,
+            attempt=0,
+            record_completeness="complete",
+        )
+        session.add(step_task)
         session.flush()
 
         session.add(
@@ -409,22 +734,28 @@ def test_requests_plans_and_handoffs_isolation(
                 company_id=world.company.id,
                 request_id=req.id,
                 plan_row_id=plan.id,
-                step_row_id=step.id,
-                step_id=step.step_id,
-                task_id="task_b2_handoff_01",
-                call_role="read",
+                plan_id=plan.plan_id,
+                revision=1,
+                step_row_id=write_step.id,
+                step_id=write_step.step_id,
+                task_id=step_task.task_id,
+                call_role="primary_write",
                 binding_status="active",
             )
         )
         session.add(
             ClarificationQuestion(
-                question_id="clar_b2_test_01",
+                question_id="clarq_b2_test_01",
                 company_id=world.company.id,
                 request_id=req.id,
+                requester_principal_id=requester_prin,
+                requester_employee_id=world.claimant.id,
                 scope="plan",
                 plan_revision=1,
-                step_id=step.step_id,
+                step_id=write_step.step_id,
                 prompt="请确认目标日期",
+                field_schema={"target_date": {"type": "string"}},
+                allowed_fields=["target_date"],
                 status="pending",
                 issued_at=now,
                 expires_at=now + timedelta(hours=1),
@@ -437,40 +768,58 @@ def test_requests_plans_and_handoffs_isolation(
                 company_id=world.company.id,
                 request_id=req.id,
                 plan_row_id=plan.id,
-                step_row_id=step.id,
+                step_row_id=write_step.id,
+                preview_step_row_id=preview_step.id,
+                employee_id=world.claimant.id,
+                operation_id=op.id,
                 plan_id=plan.plan_id,
                 revision=1,
-                step_id=step.step_id,
-                tool_name="b2.billing.ping",
-                task_id="task_b2_handoff_01",
+                step_id=write_step.step_id,
+                requester_principal_id=requester_prin,
+                tool_name="b2.ops.write",
+                object_version="v1",
+                intent_hash=intent_sha,
                 evidence_refs=[],
+                created_at=now,
                 expires_at=now + timedelta(minutes=15),
+                updated_at=now,
             )
         )
         session.commit()
+        req_id_str = req.request_id
 
     _login(admin_client, world.sysadmin.employee_no)
-    lst = admin_client.get("/admin/requests")
+    lst = admin_client.get(
+        "/admin/requests", params={"status": "in_progress", "q": "nextcloud_talk"}
+    )
     assert lst.status_code == 200
-    assert "req_b2_test_001" in lst.text
+    assert req_id_str in lst.text
+    assert (
+        f"/admin/requests/{req_id_str}?status=in_progress&amp;q=nextcloud_talk"
+        in lst.text
+    )
 
-    det = admin_client.get("/admin/requests/req_b2_test_001")
+    det = admin_client.get(
+        f"/admin/requests/{req_id_str}",
+        params={"status": "in_progress", "q": "nextcloud_talk"},
+    )
     assert det.status_code == 200
     assert "plan_b2_test_001" in det.text
     assert "hof_b2_test_001" in det.text
-    assert "clar_b2_test_01" in det.text
+    assert "clarq_b2_test_01" in det.text
     assert "task_b2_handoff_01" in det.text
+    assert "/admin/requests?status=in_progress&amp;q=nextcloud_talk" in det.text
 
     # Cross-company admin gets 404 and does not see Company 1's request
     admin_client.cookies.clear()
     _login(admin_client, other_adm_no)
     other_lst = admin_client.get("/admin/requests")
     assert other_lst.status_code == 200
-    assert "req_b2_test_001" not in other_lst.text
-    assert admin_client.get("/admin/requests/req_b2_test_001").status_code == 404
+    assert req_id_str not in other_lst.text
+    assert admin_client.get(f"/admin/requests/{req_id_str}").status_code == 404
 
 
-# --- 4. Tasks Execution, Cancel, Escalate & Isolation ------------------------
+# --- 4. Tasks Execution, Cancel (Two-Phase vs Immediate), Escalate -----------
 
 
 def test_tasks_cancel_escalate_and_isolation(
@@ -478,21 +827,39 @@ def test_tasks_cancel_escalate_and_isolation(
 ) -> None:
     _other_co_id, _other_adm_id, other_adm_no = _create_second_company(engine)
     sha = "sha256:" + "c" * 64
+    prin = f"prin_emp_{world.claimant.id}"
 
     with Session(engine) as session:
-        t_cancel = Task(
+        t_queued = Task(
             company_id=world.company.id,
-            task_id="task_b2_cancel_01",
-            idempotency_key="idem_b2_cancel_01",
+            task_id="task_b2_queued_01",
+            idempotency_key="idem_b2_queued_01",
             request_hash=sha,
-            correlation_id="corr_b2_cancel_01",
-            requester_principal_id=f"prin_emp_{world.claimant.id}",
+            correlation_id="corr_b2_queued_01",
+            requester_principal_id=prin,
             requester_employee_id=world.claimant.id,
-            owner_principal_id=f"prin_emp_{world.claimant.id}",
+            owner_principal_id=prin,
             owner_employee_id=world.claimant.id,
             owner_account_status="active",
-            summary="Batch2 cancel test task",
+            summary="Batch2 alpha beta queued task",
             state="queued",
+            state_revision=1,
+            attempt=0,
+            record_completeness="complete",
+        )
+        t_await = Task(
+            company_id=world.company.id,
+            task_id="task_b2_await_01",
+            idempotency_key="idem_b2_await_01",
+            request_hash=sha,
+            correlation_id="corr_b2_await_01",
+            requester_principal_id=prin,
+            requester_employee_id=world.claimant.id,
+            owner_principal_id=prin,
+            owner_employee_id=world.claimant.id,
+            owner_account_status="active",
+            summary="Batch2 awaiting confirmation task",
+            state="awaiting_confirmation",
             state_revision=1,
             attempt=0,
             record_completeness="complete",
@@ -503,9 +870,9 @@ def test_tasks_cancel_escalate_and_isolation(
             idempotency_key="idem_b2_escalate_01",
             request_hash=sha,
             correlation_id="corr_b2_escalate_01",
-            requester_principal_id=f"prin_emp_{world.claimant.id}",
+            requester_principal_id=prin,
             requester_employee_id=world.claimant.id,
-            owner_principal_id=f"prin_emp_{world.claimant.id}",
+            owner_principal_id=prin,
             owner_employee_id=world.claimant.id,
             owner_account_status="active",
             summary="Batch2 escalate test task",
@@ -514,17 +881,17 @@ def test_tasks_cancel_escalate_and_isolation(
             attempt=0,
             record_completeness="complete",
         )
-        session.add_all([t_cancel, t_esc])
+        session.add_all([t_queued, t_await, t_esc])
         session.flush()
         session.add(
             TaskEvent(
-                task_id=t_cancel.task_id,
-                event_id="evt_b2_cancel_01",
+                task_id=t_queued.task_id,
+                event_id="evt_b2_queued_01",
                 event_type="task.queued",
                 sequence=1,
                 from_state="evaluated",
                 to_state="queued",
-                actor_principal_id=f"prin_emp_{world.claimant.id}",
+                actor_principal_id=prin,
                 payload={},
             )
         )
@@ -532,8 +899,8 @@ def test_tasks_cancel_escalate_and_isolation(
 
     # Cross-company admin gets 404 on detail, cancel, and escalate
     _login(admin_client, other_adm_no)
-    assert admin_client.get("/admin/tasks/task_b2_cancel_01").status_code == 404
-    assert admin_client.post("/admin/tasks/task_b2_cancel_01/cancel").status_code == 404
+    assert admin_client.get("/admin/tasks/task_b2_queued_01").status_code == 404
+    assert admin_client.post("/admin/tasks/task_b2_queued_01/cancel").status_code == 404
     assert (
         admin_client.post(
             "/admin/tasks/task_b2_escalate_01/escalate",
@@ -542,37 +909,84 @@ def test_tasks_cancel_escalate_and_isolation(
         == 404
     )
 
-    # Company 1 admin cancels t_cancel and escalates t_esc
+    # Company 1 admin filters tasks with spaces in q and checks detail link preservation
     admin_client.cookies.clear()
     _login(admin_client, world.sysadmin.employee_no)
-    lst = admin_client.get("/admin/tasks")
-    assert lst.status_code == 200
-    assert "task_b2_cancel_01" in lst.text
-    assert "task_b2_escalate_01" in lst.text
-
-    det = admin_client.get("/admin/tasks/task_b2_cancel_01")
-    assert det.status_code == 200
-    assert "evt_b2_cancel_01" in det.text
-
-    res_cancel = admin_client.post(
-        "/admin/tasks/task_b2_cancel_01/cancel", data={"expected_revision": "1"}
+    lst = admin_client.get(
+        "/admin/tasks", params={"state": "queued", "q": "alpha beta"}
     )
-    assert res_cancel.status_code == 303
+    assert lst.status_code == 200
+    assert "task_b2_queued_01" in lst.text
+    assert "task_b2_escalate_01" not in lst.text
+    assert (
+        "/admin/tasks/task_b2_queued_01?state=queued&amp;q=alpha+beta" in lst.text
+    )
 
+    det = admin_client.get("/admin/tasks/task_b2_queued_01")
+    assert det.status_code == 200
+    assert "evt_b2_queued_01" in det.text
+
+    # Medium 1: cancelling a queued task transitions to cancel_requested (two-phase)
+    res_cancel_queued = admin_client.post(
+        "/admin/tasks/task_b2_queued_01/cancel",
+        data={
+            "expected_revision": "1",
+            "return_state": "queued",
+            "return_q": "alpha beta",
+        },
+    )
+    assert res_cancel_queued.status_code == 303
+    assert res_cancel_queued.headers["location"] == (
+        "/admin/tasks/task_b2_queued_01?notice=cancel_requested&state=queued&q=alpha+beta"
+    )
+    after_queued = admin_client.get(res_cancel_queued.headers["location"])
+    assert after_queued.status_code == 200
+    assert "已提交取消请求" in after_queued.text
+    assert "任务已直接取消" not in after_queued.text
+    assert "/admin/tasks/task_b2_queued_01/cancel" not in after_queued.text
+
+    # Medium 1: cancelling an awaiting_confirmation task transitions immediately to cancelled
+    res_cancel_await = admin_client.post(
+        "/admin/tasks/task_b2_await_01/cancel", data={"expected_revision": "1"}
+    )
+    assert res_cancel_await.status_code == 303
+    assert res_cancel_await.headers["location"] == (
+        "/admin/tasks/task_b2_await_01?notice=cancelled"
+    )
+    after_await = admin_client.get(res_cancel_await.headers["location"])
+    assert after_await.status_code == 200
+    assert "任务已直接取消" in after_await.text
+
+    # Escalate queued task -> needs_human; escalate form hidden on needs_human
     res_esc = admin_client.post(
         "/admin/tasks/task_b2_escalate_01/escalate",
         data={"reason_code": "ops_review", "expected_revision": "1"},
     )
     assert res_esc.status_code == 303
+    after_esc = admin_client.get(res_esc.headers["location"])
+    assert after_esc.status_code == 200
+    assert "/admin/tasks/task_b2_escalate_01/escalate" not in after_esc.text
+    assert "/admin/tasks/task_b2_escalate_01/cancel" in after_esc.text
 
     with Session(engine) as session:
-        tc = session.scalar(select(Task).where(Task.task_id == "task_b2_cancel_01"))
+        tq = session.scalar(select(Task).where(Task.task_id == "task_b2_queued_01"))
+        ta = session.scalar(select(Task).where(Task.task_id == "task_b2_await_01"))
         te = session.scalar(select(Task).where(Task.task_id == "task_b2_escalate_01"))
-        assert tc is not None and tc.state == "cancelled"
+        assert tq is not None and tq.state == "cancel_requested"
+        assert tq.stop_confirmed is False
+        cancel_req_evts = session.scalars(
+            select(TaskEvent).where(
+                TaskEvent.task_id == "task_b2_queued_01",
+                TaskEvent.event_type == "task.cancel_requested",
+            )
+        ).all()
+        assert len(cancel_req_evts) == 1
+        assert ta is not None and ta.state == "cancelled"
+        assert ta.stop_confirmed is True
         assert te is not None and te.state == "needs_human"
 
 
-# --- 5. Governance Console: Policies, Grants, Decisions, Delegations, SvcId --
+# --- 5. Governance Console: Policies, Grants (>200 Pagination), Delegations --
 
 
 def test_governance_console_policies_grants_delegations_and_isolation(
@@ -618,7 +1032,8 @@ def test_governance_console_policies_grants_delegations_and_isolation(
         session.add(dec)
         session.flush()
 
-        grant = ExecutionGrant(
+        # Seed oldest grant first, then 205 newer grants so oldest falls beyond row 200
+        oldest_grant = ExecutionGrant(
             company_id=world.company.id,
             grant_id="grnt_b2_console_01",
             idempotency_key="idem_grnt_b2_01",
@@ -649,7 +1064,44 @@ def test_governance_console_policies_grants_delegations_and_isolation(
             status="active",
             usable=True,
         )
-        session.add(grant)
+        session.add(oldest_grant)
+        session.flush()
+
+        extra_grants = [
+            ExecutionGrant(
+                company_id=world.company.id,
+                grant_id=f"grnt_b2_page_{idx:03d}",
+                idempotency_key=f"idem_grnt_b2_page_{idx:03d}",
+                decision_id=dec.decision_id,
+                decision_revision=1,
+                decision_hash=sha,
+                decision_purpose="initial_execution",
+                decision_type="allow",
+                correlation_id="corr_b2_console_01",
+                task_id="task_b2_console_01",
+                task_revision=1,
+                task_idempotency_key=f"idem_task_b2_page_{idx:03d}",
+                subject_type="person",
+                subject_id=f"prin_emp_{world.claimant.id}",
+                subject_employee_id=world.claimant.id,
+                execution_mode="advisory",
+                capabilities=["demo.read@1.0.0"],
+                resource_scope={},
+                policy_set_id="polset_b2_demo",
+                policy_version="1.0.0",
+                policy_content_hash=sha,
+                tool_contract_version="1.0.0",
+                issued_at=now,
+                expires_at=now + timedelta(hours=1),
+                budget={"max_calls": 1},
+                usage={},
+                consumption_mode="single_use",
+                status="active",
+                usable=True,
+            )
+            for idx in range(1, 206)
+        ]
+        session.add_all(extra_grants)
 
         dlg = GovernanceDelegation(
             company_id=world.company.id,
@@ -705,13 +1157,13 @@ def test_governance_console_policies_grants_delegations_and_isolation(
         == 404
     )
 
-    # Company 1 admin views all 5 tabs and executes publish, rollback, revoke
+    # Company 1 admin views all 5 tabs and verifies >200 pagination on grants
     admin_client.cookies.clear()
     _login(admin_client, world.sysadmin.employee_no)
 
     for tab, needle in (
         ("policies", "polset_b2_demo"),
-        ("grants", "grnt_b2_console_01"),
+        ("grants", "grnt_b2_page_205"),
         ("decisions", "gdec_b2_console_01"),
         ("delegations", "dlg_b2_console_01"),
         ("service_identities", "svc_b2_connector"),
@@ -719,6 +1171,18 @@ def test_governance_console_policies_grants_delegations_and_isolation(
         page = admin_client.get(f"/admin/governance-console?tab={tab}")
         assert page.status_code == 200, tab
         assert needle in page.text, tab
+
+    # Medium 2: Navigate to page 5 of grants (206 total, 50/page -> row 206 reachable)
+    grants_p1 = admin_client.get("/admin/governance-console?tab=grants&page=1&page_size=50")
+    assert grants_p1.status_code == 200
+    assert "本页 50 条 / 共 206 条" in grants_p1.text
+    assert "第 1 / 5 页" in grants_p1.text
+    assert "grnt_b2_console_01" not in grants_p1.text
+
+    grants_p5 = admin_client.get("/admin/governance-console?tab=grants&page=5&page_size=50")
+    assert grants_p5.status_code == 200
+    assert "第 5 / 5 页" in grants_p5.text
+    assert "grnt_b2_console_01" in grants_p5.text
 
     # Publish v1.1.0, then rollback to v1.0.0
     assert (
@@ -750,20 +1214,21 @@ def test_governance_console_policies_grants_delegations_and_isolation(
         )
         assert v1_row is not None and v1_row.status == "retired"
 
-    # Invalid grant revocation reason -> 422; valid -> 303
+    # Invalid grant revocation reason -> 422; valid on page 5 -> 303 preserving page
     assert (
         admin_client.post(
             "/admin/governance-console/grants/grnt_b2_console_01/revoke",
-            data={"reason_code": "not_a_valid_reason"},
+            data={"reason_code": "not_a_valid_reason", "page": "5", "page_size": "50"},
         ).status_code
         == 422
     )
-    assert (
-        admin_client.post(
-            "/admin/governance-console/grants/grnt_b2_console_01/revoke",
-            data={"reason_code": "manual_revoke"},
-        ).status_code
-        == 303
+    revoke_p5 = admin_client.post(
+        "/admin/governance-console/grants/grnt_b2_console_01/revoke",
+        data={"reason_code": "manual_revoke", "page": "5", "page_size": "50"},
+    )
+    assert revoke_p5.status_code == 303
+    assert revoke_p5.headers["location"] == (
+        "/admin/governance-console?tab=grants&page=5&notice=grant_revoked"
     )
     with Session(engine) as session:
         g_row = session.scalar(

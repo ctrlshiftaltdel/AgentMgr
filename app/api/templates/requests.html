@@ -44,7 +44,7 @@
         {% for item in rows %}
         {% set req = item.req %}
         <tr>
-          <td class="mono"><a href="/admin/requests/{{ req.request_id }}">{{ req.request_id }}</a></td>
+          <td class="mono"><a href="{{ item.detail_url }}">{{ req.request_id }}</a></td>
           <td>{{ item.requester_label }}</td>
           <td class="mono">{{ req.source }}</td>
           <td>
@@ -55,7 +55,7 @@
           <td class="mono">in:{{ req.input_revision }} / plan:{{ req.plan_revision }}</td>
           <td class="mono">{{ item.plan_count }} / {{ item.handoff_count }}</td>
           <td class="mono">{{ req.created_at }}</td>
-          <td><a class="btn secondary sm" href="/admin/requests/{{ req.request_id }}">查看计划与接力</a></td>
+          <td><a class="btn secondary sm" href="{{ item.detail_url }}">查看计划与接力</a></td>
         </tr>
         {% else %}
         <tr><td colspan="8" class="muted">暂无匹配的请求记录。</td></tr>

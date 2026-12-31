@@ -40,7 +40,7 @@
 </div>
 
 <div class="card">
-  <h2>本组织任务列表（{{ tasks | length }}）</h2>
+  <h2>本组织任务列表（{{ task_rows | length }}）</h2>
   <div class="table-wrap">
     <table>
       <thead>
@@ -56,9 +56,10 @@
         </tr>
       </thead>
       <tbody>
-        {% for t in tasks %}
+        {% for item in task_rows %}
+        {% set t = item.task %}
         <tr>
-          <td class="mono"><a href="/admin/tasks/{{ t.task_id }}">{{ t.task_id }}</a></td>
+          <td class="mono"><a href="{{ item.detail_url }}">{{ t.task_id }}</a></td>
           <td>{{ t.summary or '—' }}</td>
           <td>
             <span class="badge {{ 'active' if t.state == 'succeeded' else ('inactive' if t.state in ['running', 'queued', 'dispatched', 'verifying', 'needs_human'] else ('revoked' if t.state in ['failed', 'denied', 'cancelled', 'timed_out'] else 'neutral')) }}">
@@ -69,7 +70,7 @@
           <td class="mono">{{ t.execution_mode }} / {{ t.dispatch_mode }}</td>
           <td>{{ t.priority }}</td>
           <td class="mono">{{ t.created_at }}</td>
-          <td><a class="btn secondary sm" href="/admin/tasks/{{ t.task_id }}">详情与处置</a></td>
+          <td><a class="btn secondary sm" href="{{ item.detail_url }}">详情与处置</a></td>
         </tr>
         {% else %}
         <tr><td colspan="8" class="muted">暂无匹配的任务记录。</td></tr>

@@ -16,7 +16,7 @@
 
 {% if active_tab == 'policies' %}
 <div class="card">
-  <h2>策略版本管理（{{ policy_rows | length }}）</h2>
+  <h2>策略版本管理（本页 {{ page_count }} 条 / 共 {{ total_count }} 条）</h2>
   <div class="table-wrap">
     <table>
       <thead>
@@ -46,11 +46,15 @@
           <td>
             {% if p.status == 'draft' %}
             <form class="inline" method="post" action="/admin/governance-console/policies/{{ p.id }}/publish">
+              <input type="hidden" name="page" value="{{ page }}">
+              <input type="hidden" name="page_size" value="{{ page_size }}">
               <button class="btn sm" type="submit">发布该版本</button>
             </form>
             {% elif p.status == 'retired' %}
             <form class="inline" method="post" action="/admin/governance-console/policies/{{ p.policy_set_id }}/rollback">
               <input type="hidden" name="target_version" value="{{ p.version }}">
+              <input type="hidden" name="page" value="{{ page }}">
+              <input type="hidden" name="page_size" value="{{ page_size }}">
               <button class="btn secondary sm" type="submit">回滚到此版本</button>
             </form>
             {% else %}
@@ -68,7 +72,7 @@
 
 {% elif active_tab == 'grants' %}
 <div class="card">
-  <h2>执行授权（Execution Grants，{{ grant_rows | length }}）</h2>
+  <h2>执行授权（Execution Grants，本页 {{ page_count }} 条 / 共 {{ total_count }} 条）</h2>
   <div class="table-wrap">
     <table>
       <thead>
@@ -98,6 +102,8 @@
           <td>
             {% if g.status == 'active' %}
             <form class="inline" method="post" action="/admin/governance-console/grants/{{ g.grant_id }}/revoke">
+              <input type="hidden" name="page" value="{{ page }}">
+              <input type="hidden" name="page_size" value="{{ page_size }}">
               <select name="reason_code">
                 {% for rc in revocation_reasons %}
                 <option value="{{ rc }}" {{ 'selected' if rc == 'manual_revoke' else '' }}>{{ rc }}</option>
@@ -120,7 +126,7 @@
 
 {% elif active_tab == 'decisions' %}
 <div class="card">
-  <h2>PDP 决策记录（{{ decision_rows | length }}）</h2>
+  <h2>PDP 决策记录（本页 {{ page_count }} 条 / 共 {{ total_count }} 条）</h2>
   <div class="table-wrap">
     <table>
       <thead>
@@ -159,7 +165,7 @@
 
 {% elif active_tab == 'delegations' %}
 <div class="card">
-  <h2>委派授权（Delegations，{{ delegation_rows | length }}）</h2>
+  <h2>委派授权（Delegations，本页 {{ page_count }} 条 / 共 {{ total_count }} 条）</h2>
   <div class="table-wrap">
     <table>
       <thead>
@@ -190,6 +196,8 @@
           <td>
             {% if dlg.status == 'active' %}
             <form class="inline" method="post" action="/admin/governance-console/delegations/{{ dlg.id }}/revoke">
+              <input type="hidden" name="page" value="{{ page }}">
+              <input type="hidden" name="page_size" value="{{ page_size }}">
               <input type="text" name="reason" value="admin_revoked" placeholder="撤销原因">
               <button class="btn danger-outline sm" type="submit">撤销委派</button>
             </form>
@@ -208,7 +216,7 @@
 
 {% elif active_tab == 'service_identities' %}
 <div class="card">
-  <h2>服务身份（Service Identities，{{ service_identity_rows | length }}）</h2>
+  <h2>服务身份（Service Identities，本页 {{ page_count }} 条 / 共 {{ total_count }} 条）</h2>
   <div class="table-wrap">
     <table>
       <thead>
@@ -240,4 +248,14 @@
   </div>
 </div>
 {% endif %}
+
+<div class="actions-bar" style="margin-top:12px">
+  <span class="muted">第 {{ page }} / {{ total_pages }} 页（每页 {{ page_size }} 条，本页 {{ page_count }} 条 / 共 {{ total_count }} 条）</span>
+  {% if prev_url %}
+  <a class="btn secondary sm" href="{{ prev_url }}">← 上一页</a>
+  {% endif %}
+  {% if next_url %}
+  <a class="btn secondary sm" href="{{ next_url }}">下一页 →</a>
+  {% endif %}
+</div>
 {% endblock %}

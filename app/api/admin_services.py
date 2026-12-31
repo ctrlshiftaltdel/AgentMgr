@@ -12,7 +12,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, Protocol
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -28,6 +29,7 @@ from app.audit.service import record_event
 from app.db.models.organization import Employee
 from app.db.session import get_session
 from app.dispatch.catalog.contract import HEALTH_STATUSES
+from app.dispatch.catalog.egress import EgressResolver
 from app.dispatch.catalog.errors import CatalogError
 from app.dispatch.catalog.lifecycle import (
     publish_capability,
@@ -50,7 +52,13 @@ from app.dispatch.catalog.models import (
 )
 from app.identity.authorization import Principal, has_permission
 
-__all__ = ["router"]
+__all__ = [
+    "ContractObserver",
+    "NullContractObserver",
+    "get_contract_observer",
+    "get_egress_resolver",
+    "router",
+]
 
 router = APIRouter(tags=["admin-services"])
 
@@ -78,16 +86,102 @@ _LIFECYCLE_STATUSES: tuple[str, ...] = (
 )
 
 _CATALOG_ERROR_MESSAGES: dict[str, str] = {
+    "not_found": "未找到该服务或能力，或不属于当前组织。",
     "service_not_found": "未找到该服务或不属于当前组织。",
     "capability_not_found": "未找到该能力或不属于当前服务。",
+    "invalid_transition": "当前生命周期状态不允许执行该操作。",
     "invalid_state_transition": "当前生命周期状态不允许执行该操作。",
+    "contract_mismatch": "契约哈希校验不一致，拒绝发布或恢复。",
+    "approval_hash_mismatch": "审批契约哈希不一致，拒绝发布。",
     "contract_hash_mismatch": "契约哈希校验不一致，拒绝发布或恢复。",
-    "service_not_published": "所属服务尚未发布，无法发布该能力。",
+    "invalid_observed_contract": "观测到的契约哈希缺失或格式无效，拒绝恢复。",
+    "service_not_verified": "所属服务尚未通过技术校验，无法校验该能力。",
+    "service_not_published": "所属服务尚未发布，无法发布或恢复该能力。",
+    "service_removed": "该服务已退役移除，无法继续执行此操作。",
     "capability_already_published": "该能力已处于发布状态。",
     "service_already_published": "该服务已处于发布状态。",
+    "tool_name_conflict": "同一组织内存在冲突的工具名或契约版本，拒绝发布或恢复。",
+    "tool_mapping_invalid": "工具映射配置无效或占用了保留命名空间。",
     "invalid_health_status": "健康状态取值无效。",
     "invalid_declaration": "声明内容未通过校验。",
 }
+
+
+class ContractObserver(Protocol):
+    """Trusted observation adapter that supplies fresh live contract hashes."""
+
+    def observe_service(
+        self, session: Session, service: DispatchService
+    ) -> str | None: ...
+
+    def observe_capability(
+        self,
+        session: Session,
+        service: DispatchService,
+        capability: DispatchCapability,
+    ) -> str | None: ...
+
+
+class NullContractObserver:
+    """Fail-closed default observer when no trusted live probe adapter is bound."""
+
+    def observe_service(
+        self, session: Session, service: DispatchService
+    ) -> str | None:
+        del session, service
+        return None
+
+    def observe_capability(
+        self,
+        session: Session,
+        service: DispatchService,
+        capability: DispatchCapability,
+    ) -> str | None:
+        del session, service, capability
+        return None
+
+
+_DEFAULT_CONTRACT_OBSERVER = NullContractObserver()
+
+
+def get_contract_observer() -> ContractObserver:
+    """FastAPI dependency returning the trusted contract observation adapter."""
+    return _DEFAULT_CONTRACT_OBSERVER
+
+
+def get_egress_resolver() -> EgressResolver | None:
+    """FastAPI dependency returning an optional egress resolver override."""
+    return None
+
+
+def _build_services_list_url(*, status: str | None = None, q: str | None = None) -> str:
+    params: dict[str, str] = {}
+    if status and status in _LIFECYCLE_STATUSES:
+        params["status"] = status
+    if q and q.strip():
+        params["q"] = q.strip()
+    if not params:
+        return "/admin/services"
+    return f"/admin/services?{urlencode(params)}"
+
+
+def _build_service_detail_url(
+    service_id: int,
+    *,
+    status: str | None = None,
+    q: str | None = None,
+    notice: str | None = None,
+) -> str:
+    params: dict[str, str] = {}
+    if notice:
+        params["notice"] = notice
+    if status and status in _LIFECYCLE_STATUSES:
+        params["status"] = status
+    if q and q.strip():
+        params["q"] = q.strip()
+    if not params:
+        return f"/admin/services/{service_id}"
+    return f"/admin/services/{service_id}?{urlencode(params)}"
 
 
 def _render(
@@ -226,14 +320,20 @@ def _message_page(
 
 
 def _catalog_error_status(code: str) -> int:
-    if code in {"service_not_found", "capability_not_found"}:
+    if code in {"not_found", "service_not_found", "capability_not_found"}:
         return 404
     if code in {
+        "invalid_transition",
         "invalid_state_transition",
+        "contract_mismatch",
+        "approval_hash_mismatch",
         "contract_hash_mismatch",
+        "service_not_verified",
         "service_not_published",
+        "service_removed",
         "capability_already_published",
         "service_already_published",
+        "tool_name_conflict",
     }:
         return 409
     return 422
@@ -294,6 +394,7 @@ def _lock_and_authorize_service_write(
     *,
     request_id: str | None,
     attempted_action: str,
+    back_detail_url: str,
 ) -> tuple[DispatchService | None, HTMLResponse | None]:
     """Lock service row, re-verify actor active/permission, check visibility and shared-service guard."""
     actor = session.scalar(
@@ -352,7 +453,7 @@ def _lock_and_authorize_service_write(
             title="跨组织共享服务保护",
             heading="禁止单组织管理员修改多组织共享服务",
             detail="该服务已发布至多个组织，为避免影响其他组织运行，禁止在单组织后台直接变更其生命周期或健康状态。",
-            back_url=f"/admin/services/{service.id}",
+            back_url=back_detail_url,
             back_label="返回服务详情",
         )
 
@@ -379,11 +480,14 @@ def services_list(
         request_id=request_id,
     )
 
+    clean_status = status if status in _LIFECYCLE_STATUSES else ""
+    clean_q = q.strip() if q and q.strip() else ""
+
     stmt = select(DispatchService)
-    if status in _LIFECYCLE_STATUSES:
-        stmt = stmt.where(DispatchService.lifecycle_status == status)
-    if q and q.strip():
-        escaped = _escape_like(q.strip())
+    if clean_status:
+        stmt = stmt.where(DispatchService.lifecycle_status == clean_status)
+    if clean_q:
+        escaped = _escape_like(clean_q)
         stmt = stmt.where(
             DispatchService.service_key.ilike(f"%{escaped}%", escape="\\")
             | DispatchService.name.ilike(f"%{escaped}%", escape="\\")
@@ -429,6 +533,9 @@ def services_list(
                 "capability_count": cap_counts.get(svc.id, 0),
                 "is_shared": any(cid != principal.company_id for cid in bound_companies),
                 "bound_company_count": len(bound_companies),
+                "detail_url": _build_service_detail_url(
+                    svc.id, status=clean_status, q=clean_q
+                ),
             }
         )
 
@@ -438,8 +545,8 @@ def services_list(
         rows=rows,
         status_counts=status_counts,
         statuses=_LIFECYCLE_STATUSES,
-        status_filter=status or "",
-        q_filter=q or "",
+        status_filter=clean_status,
+        q_filter=clean_q,
         notice=notice or "",
     )
 
@@ -447,6 +554,8 @@ def services_list(
 @router.get("/services/{service_id}", response_class=HTMLResponse)
 def service_detail(
     service_id: int,
+    status: str | None = None,
+    q: str | None = None,
     notice: str | None = None,
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
@@ -461,6 +570,10 @@ def service_detail(
         request_id=request_id,
     )
 
+    clean_status = status if status in _LIFECYCLE_STATUSES else ""
+    clean_q = q.strip() if q and q.strip() else ""
+    back_list_url = _build_services_list_url(status=clean_status, q=clean_q)
+
     service = session.get(DispatchService, service_id)
     if service is None:
         return _message_page(
@@ -470,6 +583,7 @@ def service_detail(
             title="未找到服务",
             heading="未找到该服务",
             detail="目标服务不存在或不属于当前组织。",
+            back_url=back_list_url,
         )
     visible, companies = _is_service_visible(session, service, principal.company_id)
     if not visible:
@@ -480,6 +594,7 @@ def service_detail(
             title="未找到服务",
             heading="未找到该服务",
             detail="目标服务不存在或不属于当前组织。",
+            back_url=back_list_url,
         )
 
     is_shared = any(cid != principal.company_id for cid in companies)
@@ -524,6 +639,9 @@ def service_detail(
         bound_company_count=len(companies),
         cap_rows=cap_rows,
         health_statuses=sorted(HEALTH_STATUSES),
+        back_list_url=back_list_url,
+        status_filter=clean_status,
+        q_filter=clean_q,
         notice=notice or "",
     )
 
@@ -538,11 +656,20 @@ def service_lifecycle_action(
     reason: str = Form(default=""),
     health_status: str = Form(default=""),
     expected_contract_hash: str = Form(default=""),
-    observed_contract_hash: str = Form(default=""),
+    return_status: str = Form(default=""),
+    return_q: str = Form(default=""),
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
+    observer: ContractObserver = Depends(get_contract_observer),
+    resolver: EgressResolver | None = Depends(get_egress_resolver),
 ) -> Response:
+    clean_status = return_status if return_status in _LIFECYCLE_STATUSES else ""
+    clean_q = return_q.strip() if return_q and return_q.strip() else ""
+    back_detail_url = _build_service_detail_url(
+        service_id, status=clean_status, q=clean_q
+    )
+
     if action not in {"verify", "publish", "suspend", "resume", "remove", "health"}:
         return _message_page(
             session,
@@ -551,7 +678,7 @@ def service_lifecycle_action(
             title="无效操作",
             heading="不支持的服务治理操作",
             detail="允许的操作包括：verify、publish、suspend、resume、remove、health。",
-            back_url=f"/admin/services/{service_id}",
+            back_url=back_detail_url,
             back_label="返回服务详情",
         )
 
@@ -572,12 +699,18 @@ def service_lifecycle_action(
                 service_id,
                 request_id=request_id,
                 attempted_action=action,
+                back_detail_url=back_detail_url,
             )
             if error_resp is not None or service is None:
                 return error_resp  # type: ignore[return-value]
 
             if action == "verify":
-                verify_service(session, service.id, actor_id=principal.employee_id)
+                verify_service(
+                    session,
+                    service.id,
+                    actor_id=principal.employee_id,
+                    resolver=resolver,
+                )
             elif action == "publish":
                 publish_service(
                     session,
@@ -595,12 +728,24 @@ def service_lifecycle_action(
                     reason=reason.strip() or "admin_suspended",
                 )
             elif action == "resume":
+                fresh_observed = observer.observe_service(session, service)
+                if fresh_observed is None:
+                    return _message_page(
+                        session,
+                        principal,
+                        status_code=409,
+                        title="无法恢复服务",
+                        heading="缺少可信契约观测结果",
+                        detail="未从可信观测适配器获取到最新的服务契约哈希，系统已按 fail-closed 原则保持暂停状态。",
+                        back_url=back_detail_url,
+                        back_label="返回服务详情",
+                    )
                 resume_service(
                     session,
                     service.id,
                     actor_id=principal.employee_id,
-                    observed_contract_hash=observed_contract_hash.strip()
-                    or service.contract_hash,
+                    observed_contract_hash=fresh_observed,
+                    resolver=resolver,
                 )
             elif action == "remove":
                 remove_service(session, service.id, actor_id=principal.employee_id)
@@ -614,7 +759,7 @@ def service_lifecycle_action(
                         title="校验失败",
                         heading="健康状态取值无效",
                         detail="允许的健康状态为：healthy、degraded、unhealthy、unknown。",
-                        back_url=f"/admin/services/{service.id}",
+                        back_url=back_detail_url,
                         back_label="返回服务详情",
                     )
                 update_service_health(
@@ -634,7 +779,7 @@ def service_lifecycle_action(
             detail=_CATALOG_ERROR_MESSAGES.get(
                 exc.code, f"服务治理操作被拒绝（{exc.code}）。"
             ),
-            back_url=f"/admin/services/{service_id}",
+            back_url=back_detail_url,
             back_label="返回服务详情",
         )
     except IntegrityError:
@@ -645,12 +790,15 @@ def service_lifecycle_action(
             title="数据冲突",
             heading="服务状态发生并发冲突",
             detail="目标服务已被并发修改，请刷新页面后重试。",
-            back_url=f"/admin/services/{service_id}",
+            back_url=back_detail_url,
             back_label="返回服务详情",
         )
 
     return RedirectResponse(
-        url=f"/admin/services/{service_id}?notice={action}", status_code=303
+        url=_build_service_detail_url(
+            service_id, status=clean_status, q=clean_q, notice=action
+        ),
+        status_code=303,
     )
 
 
@@ -664,11 +812,20 @@ def capability_lifecycle_action(
     action: str,
     reason: str = Form(default=""),
     expected_contract_hash: str = Form(default=""),
-    observed_contract_hash: str = Form(default=""),
+    return_status: str = Form(default=""),
+    return_q: str = Form(default=""),
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
+    observer: ContractObserver = Depends(get_contract_observer),
+    resolver: EgressResolver | None = Depends(get_egress_resolver),
 ) -> Response:
+    clean_status = return_status if return_status in _LIFECYCLE_STATUSES else ""
+    clean_q = return_q.strip() if return_q and return_q.strip() else ""
+    back_detail_url = _build_service_detail_url(
+        service_id, status=clean_status, q=clean_q
+    )
+
     if action not in {"verify", "publish", "suspend", "resume", "remove"}:
         return _message_page(
             session,
@@ -677,7 +834,7 @@ def capability_lifecycle_action(
             title="无效操作",
             heading="不支持的能力治理操作",
             detail="允许的操作包括：verify、publish、suspend、resume、remove。",
-            back_url=f"/admin/services/{service_id}",
+            back_url=back_detail_url,
             back_label="返回服务详情",
         )
 
@@ -698,6 +855,7 @@ def capability_lifecycle_action(
                 service_id,
                 request_id=request_id,
                 attempted_action=f"capability.{action}",
+                back_detail_url=back_detail_url,
             )
             if error_resp is not None or service is None:
                 return error_resp  # type: ignore[return-value]
@@ -719,7 +877,7 @@ def capability_lifecycle_action(
                     title="未找到能力",
                     heading="未找到该能力",
                     detail="目标能力不存在或不属于当前服务。",
-                    back_url=f"/admin/services/{service.id}",
+                    back_url=back_detail_url,
                     back_label="返回服务详情",
                 )
 
@@ -739,12 +897,17 @@ def capability_lifecycle_action(
                     title="跨组织共享能力保护",
                     heading="禁止单组织管理员修改多组织共享能力",
                     detail="该能力已发布至多个组织，禁止在单组织后台直接变更其生命周期。",
-                    back_url=f"/admin/services/{service.id}",
+                    back_url=back_detail_url,
                     back_label="返回服务详情",
                 )
 
             if action == "verify":
-                verify_capability(session, cap.id, actor_id=principal.employee_id)
+                verify_capability(
+                    session,
+                    cap.id,
+                    actor_id=principal.employee_id,
+                    resolver=resolver,
+                )
             elif action == "publish":
                 publish_capability(
                     session,
@@ -762,12 +925,23 @@ def capability_lifecycle_action(
                     reason=reason.strip() or "admin_suspended",
                 )
             elif action == "resume":
+                fresh_observed = observer.observe_capability(session, service, cap)
+                if fresh_observed is None:
+                    return _message_page(
+                        session,
+                        principal,
+                        status_code=409,
+                        title="无法恢复能力",
+                        heading="缺少可信契约观测结果",
+                        detail="未从可信观测适配器获取到最新的能力契约哈希，系统已按 fail-closed 原则保持暂停状态。",
+                        back_url=back_detail_url,
+                        back_label="返回服务详情",
+                    )
                 resume_capability(
                     session,
                     cap.id,
                     actor_id=principal.employee_id,
-                    observed_contract_hash=observed_contract_hash.strip()
-                    or cap.tool_contract_hash,
+                    observed_contract_hash=fresh_observed,
                 )
             elif action == "remove":
                 remove_capability(session, cap.id, actor_id=principal.employee_id)
@@ -781,7 +955,7 @@ def capability_lifecycle_action(
             detail=_CATALOG_ERROR_MESSAGES.get(
                 exc.code, f"能力治理操作被拒绝（{exc.code}）。"
             ),
-            back_url=f"/admin/services/{service_id}",
+            back_url=back_detail_url,
             back_label="返回服务详情",
         )
     except IntegrityError:
@@ -792,10 +966,13 @@ def capability_lifecycle_action(
             title="数据冲突",
             heading="能力状态发生并发冲突",
             detail="目标能力已被并发修改，请刷新页面后重试。",
-            back_url=f"/admin/services/{service_id}",
+            back_url=back_detail_url,
             back_label="返回服务详情",
         )
 
     return RedirectResponse(
-        url=f"/admin/services/{service_id}?notice=cap_{action}", status_code=303
+        url=_build_service_detail_url(
+            service_id, status=clean_status, q=clean_q, notice=f"cap_{action}"
+        ),
+        status_code=303,
     )

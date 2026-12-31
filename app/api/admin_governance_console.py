@@ -13,11 +13,12 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from jinja2 import Environment, FileSystemLoader, select_autoescape
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -67,6 +68,34 @@ _VALID_TABS: tuple[str, ...] = (
     "delegations",
     "service_identities",
 )
+
+_DEFAULT_PAGE_SIZE = 50
+_MAX_PAGE_SIZE = 200
+
+
+def _clamp_page(raw: int) -> int:
+    return max(1, raw)
+
+
+def _clamp_page_size(raw: int) -> int:
+    return max(1, min(_MAX_PAGE_SIZE, raw))
+
+
+def _build_console_url(
+    *,
+    tab: str,
+    page: int = 1,
+    page_size: int = _DEFAULT_PAGE_SIZE,
+    notice: str | None = None,
+) -> str:
+    params: dict[str, str | int] = {"tab": tab}
+    if page > 1:
+        params["page"] = page
+    if page_size != _DEFAULT_PAGE_SIZE:
+        params["page_size"] = page_size
+    if notice:
+        params["notice"] = notice
+    return f"/admin/governance-console?{urlencode(params)}"
 
 
 def _render(
@@ -187,6 +216,8 @@ def _message_page(
     heading: str,
     detail: str,
     tab: str = "policies",
+    page: int = 1,
+    page_size: int = _DEFAULT_PAGE_SIZE,
 ) -> HTMLResponse:
     return _render(
         "message.html",
@@ -194,7 +225,7 @@ def _message_page(
         **_page_context(session, principal, title=title, active_nav="governance"),
         heading=heading,
         detail=detail,
-        back_url=f"/admin/governance-console?tab={tab}",
+        back_url=_build_console_url(tab=tab, page=page, page_size=page_size),
         back_label="返回策略与授权治理",
     )
 
@@ -205,6 +236,8 @@ def _message_page(
 @router.get("/governance-console", response_class=HTMLResponse)
 def governance_console_view(
     tab: str = "policies",
+    page: int = 1,
+    page_size: int = _DEFAULT_PAGE_SIZE,
     notice: str | None = None,
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
@@ -220,12 +253,65 @@ def governance_console_view(
 
     active_tab = tab if tab in _VALID_TABS else "policies"
     company_id = principal.company_id
+    eff_page_size = _clamp_page_size(page_size)
+    req_page = _clamp_page(page)
 
     policy_rows: list[GovernancePolicyVersion] = []
     grant_rows: list[ExecutionGrant] = []
     decision_rows: list[GovernanceDecisionRecord] = []
     delegation_rows: list[dict[str, object]] = []
     service_identity_rows: list[dict[str, object]] = []
+    total_count = 0
+
+    if active_tab == "policies":
+        total_count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(GovernancePolicyVersion)
+                .where(GovernancePolicyVersion.company_id == company_id)
+            )
+            or 0
+        )
+    elif active_tab == "grants":
+        total_count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(ExecutionGrant)
+                .where(ExecutionGrant.company_id == company_id)
+            )
+            or 0
+        )
+    elif active_tab == "decisions":
+        total_count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(GovernanceDecisionRecord)
+                .where(GovernanceDecisionRecord.company_id == company_id)
+            )
+            or 0
+        )
+    elif active_tab == "delegations":
+        total_count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(GovernanceDelegation)
+                .where(GovernanceDelegation.company_id == company_id)
+            )
+            or 0
+        )
+    elif active_tab == "service_identities":
+        total_count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(ServiceIdentity)
+                .where(ServiceIdentity.company_id == company_id)
+            )
+            or 0
+        )
+
+    total_pages = max(1, (total_count + eff_page_size - 1) // eff_page_size)
+    eff_page = min(req_page, total_pages)
+    offset = (eff_page - 1) * eff_page_size
 
     if active_tab == "policies":
         policy_rows = list(
@@ -236,33 +322,40 @@ def governance_console_view(
                     GovernancePolicyVersion.policy_set_id.asc(),
                     GovernancePolicyVersion.id.desc(),
                 )
-                .limit(200)
+                .offset(offset)
+                .limit(eff_page_size)
             ).all()
         )
+        page_count = len(policy_rows)
     elif active_tab == "grants":
         grant_rows = list(
             session.scalars(
                 select(ExecutionGrant)
                 .where(ExecutionGrant.company_id == company_id)
                 .order_by(ExecutionGrant.id.desc())
-                .limit(200)
+                .offset(offset)
+                .limit(eff_page_size)
             ).all()
         )
+        page_count = len(grant_rows)
     elif active_tab == "decisions":
         decision_rows = list(
             session.scalars(
                 select(GovernanceDecisionRecord)
                 .where(GovernanceDecisionRecord.company_id == company_id)
                 .order_by(GovernanceDecisionRecord.id.desc())
-                .limit(200)
+                .offset(offset)
+                .limit(eff_page_size)
             ).all()
         )
+        page_count = len(decision_rows)
     elif active_tab == "delegations":
         delegations = session.scalars(
             select(GovernanceDelegation)
             .where(GovernanceDelegation.company_id == company_id)
             .order_by(GovernanceDelegation.id.desc())
-            .limit(200)
+            .offset(offset)
+            .limit(eff_page_size)
         ).all()
         emp_ids = {d.delegator_employee_id for d in delegations} | {
             d.delegatee_employee_id
@@ -313,12 +406,14 @@ def governance_console_view(
                     "delegatee_label": delegatee_label,
                 }
             )
-    elif active_tab == "service_identities":
+        page_count = len(delegation_rows)
+    else:
         identities = session.scalars(
             select(ServiceIdentity)
             .where(ServiceIdentity.company_id == company_id)
             .order_by(ServiceIdentity.id.desc())
-            .limit(200)
+            .offset(offset)
+            .limit(eff_page_size)
         ).all()
         owner_ids = {s.owner_employee_id for s in identities}
         owner_map = {
@@ -352,6 +447,18 @@ def governance_console_view(
                     "roles": sorted(roles_by_si.get(si.id, [])),
                 }
             )
+        page_count = len(service_identity_rows)
+
+    prev_url = (
+        _build_console_url(tab=active_tab, page=eff_page - 1, page_size=eff_page_size)
+        if eff_page > 1
+        else ""
+    )
+    next_url = (
+        _build_console_url(tab=active_tab, page=eff_page + 1, page_size=eff_page_size)
+        if eff_page < total_pages
+        else ""
+    )
 
     return _render(
         "governance_console.html",
@@ -365,6 +472,13 @@ def governance_console_view(
         delegation_rows=delegation_rows,
         service_identity_rows=service_identity_rows,
         revocation_reasons=sorted(GRANT_REVOCATION_REASONS),
+        page=eff_page,
+        page_size=eff_page_size,
+        page_count=page_count,
+        total_count=total_count,
+        total_pages=total_pages,
+        prev_url=prev_url,
+        next_url=next_url,
         notice=notice or "",
     )
 
@@ -375,6 +489,8 @@ def governance_console_view(
 @router.post("/governance-console/policies/{policy_version_id}/publish")
 def policy_publish_submit(
     policy_version_id: int,
+    page: int = Form(default=1),
+    page_size: int = Form(default=_DEFAULT_PAGE_SIZE),
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
@@ -387,6 +503,9 @@ def policy_publish_submit(
         attempted_action="publish",
         request_id=request_id,
     )
+
+    eff_page = _clamp_page(page)
+    eff_page_size = _clamp_page_size(page_size)
 
     try:
         with _unit_of_work(session):
@@ -405,6 +524,8 @@ def policy_publish_submit(
                     heading="未找到该策略版本",
                     detail="目标策略版本不存在或不属于当前组织。",
                     tab="policies",
+                    page=eff_page,
+                    page_size=eff_page_size,
                 )
             gov_principal = resolve_employee_principal(
                 session,
@@ -425,6 +546,8 @@ def policy_publish_submit(
             heading="策略发布未通过校验",
             detail=f"策略发布被系统拒绝（{exc.reason_code}）。",
             tab="policies",
+            page=eff_page,
+            page_size=eff_page_size,
         )
     except IntegrityError:
         return _message_page(
@@ -435,10 +558,17 @@ def policy_publish_submit(
             heading="策略版本发生并发修改",
             detail="请刷新页面后重试。",
             tab="policies",
+            page=eff_page,
+            page_size=eff_page_size,
         )
 
     return RedirectResponse(
-        url="/admin/governance-console?tab=policies&notice=published",
+        url=_build_console_url(
+            tab="policies",
+            page=eff_page,
+            page_size=eff_page_size,
+            notice="published",
+        ),
         status_code=303,
     )
 
@@ -447,6 +577,8 @@ def policy_publish_submit(
 def policy_rollback_submit(
     policy_set_id: str,
     target_version: str = Form(default=""),
+    page: int = Form(default=1),
+    page_size: int = Form(default=_DEFAULT_PAGE_SIZE),
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
@@ -460,6 +592,9 @@ def policy_rollback_submit(
         request_id=request_id,
     )
 
+    eff_page = _clamp_page(page)
+    eff_page_size = _clamp_page_size(page_size)
+
     cleaned_target = target_version.strip()
     if not cleaned_target:
         return _message_page(
@@ -470,6 +605,8 @@ def policy_rollback_submit(
             heading="缺少目标版本号",
             detail="回滚操作必须指定有效的语义化目标版本号（例如 1.0.0）。",
             tab="policies",
+            page=eff_page,
+            page_size=eff_page_size,
         )
 
     try:
@@ -489,6 +626,8 @@ def policy_rollback_submit(
                     heading="未找到目标回滚版本",
                     detail="目标策略集或版本不存在或不属于当前组织。",
                     tab="policies",
+                    page=eff_page,
+                    page_size=eff_page_size,
                 )
             gov_principal = resolve_employee_principal(
                 session,
@@ -510,6 +649,8 @@ def policy_rollback_submit(
             heading="策略回滚未通过校验",
             detail=f"策略回滚被系统拒绝（{exc.reason_code}）。",
             tab="policies",
+            page=eff_page,
+            page_size=eff_page_size,
         )
     except IntegrityError:
         return _message_page(
@@ -520,10 +661,17 @@ def policy_rollback_submit(
             heading="策略版本发生并发修改",
             detail="请刷新页面后重试。",
             tab="policies",
+            page=eff_page,
+            page_size=eff_page_size,
         )
 
     return RedirectResponse(
-        url="/admin/governance-console?tab=policies&notice=rolled_back",
+        url=_build_console_url(
+            tab="policies",
+            page=eff_page,
+            page_size=eff_page_size,
+            notice="rolled_back",
+        ),
         status_code=303,
     )
 
@@ -535,6 +683,8 @@ def policy_rollback_submit(
 def grant_revoke_submit(
     grant_id: str,
     reason_code: str = Form(default="manual_revoke"),
+    page: int = Form(default=1),
+    page_size: int = Form(default=_DEFAULT_PAGE_SIZE),
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
@@ -548,6 +698,9 @@ def grant_revoke_submit(
         request_id=request_id,
     )
 
+    eff_page = _clamp_page(page)
+    eff_page_size = _clamp_page_size(page_size)
+
     cleaned_reason = reason_code.strip() or "manual_revoke"
     if cleaned_reason not in GRANT_REVOCATION_REASONS:
         return _message_page(
@@ -558,6 +711,8 @@ def grant_revoke_submit(
             heading="撤销原因代码无效",
             detail="请从系统预定义的授权撤销原因列表中选择。",
             tab="grants",
+            page=eff_page,
+            page_size=eff_page_size,
         )
 
     try:
@@ -580,6 +735,8 @@ def grant_revoke_submit(
                     heading="未找到该执行授权",
                     detail="目标执行授权不存在或不属于当前组织。",
                     tab="grants",
+                    page=eff_page,
+                    page_size=eff_page_size,
                 )
             gov_principal = resolve_employee_principal(
                 session,
@@ -601,6 +758,8 @@ def grant_revoke_submit(
             heading="执行授权撤销未通过校验",
             detail=f"授权撤销被系统拒绝（{exc.reason_code}）。",
             tab="grants",
+            page=eff_page,
+            page_size=eff_page_size,
         )
     except IntegrityError:
         return _message_page(
@@ -611,10 +770,17 @@ def grant_revoke_submit(
             heading="授权状态发生并发修改",
             detail="请刷新页面后重试。",
             tab="grants",
+            page=eff_page,
+            page_size=eff_page_size,
         )
 
     return RedirectResponse(
-        url="/admin/governance-console?tab=grants&notice=grant_revoked",
+        url=_build_console_url(
+            tab="grants",
+            page=eff_page,
+            page_size=eff_page_size,
+            notice="grant_revoked",
+        ),
         status_code=303,
     )
 
@@ -626,6 +792,8 @@ def grant_revoke_submit(
 def delegation_revoke_submit(
     delegation_row_id: int,
     reason: str = Form(default="admin_revoked"),
+    page: int = Form(default=1),
+    page_size: int = Form(default=_DEFAULT_PAGE_SIZE),
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
@@ -639,6 +807,9 @@ def delegation_revoke_submit(
         request_id=request_id,
     )
 
+    eff_page = _clamp_page(page)
+    eff_page_size = _clamp_page_size(page_size)
+
     cleaned_reason = reason.strip() or "admin_revoked"
     if len(cleaned_reason) > 200:
         return _message_page(
@@ -649,6 +820,8 @@ def delegation_revoke_submit(
             heading="撤销说明过长",
             detail="撤销原因长度不得超过 200 个字符。",
             tab="delegations",
+            page=eff_page,
+            page_size=eff_page_size,
         )
 
     try:
@@ -691,6 +864,8 @@ def delegation_revoke_submit(
                     heading="未找到该委派授权",
                     detail="目标委派记录不存在或不属于当前组织。",
                     tab="delegations",
+                    page=eff_page,
+                    page_size=eff_page_size,
                 )
             if delegation.status != "active":
                 return _message_page(
@@ -701,6 +876,8 @@ def delegation_revoke_submit(
                     heading="仅可撤销处于激活状态的委派",
                     detail=f"当前委派状态为 {delegation.status}，无法重复撤销。",
                     tab="delegations",
+                    page=eff_page,
+                    page_size=eff_page_size,
                 )
 
             now = datetime.now(UTC)
@@ -730,9 +907,16 @@ def delegation_revoke_submit(
             heading="委派记录发生并发修改",
             detail="请刷新页面后重试。",
             tab="delegations",
+            page=eff_page,
+            page_size=eff_page_size,
         )
 
     return RedirectResponse(
-        url="/admin/governance-console?tab=delegations&notice=delegation_revoked",
+        url=_build_console_url(
+            tab="delegations",
+            page=eff_page,
+            page_size=eff_page_size,
+            notice="delegation_revoked",
+        ),
         status_code=303,
     )

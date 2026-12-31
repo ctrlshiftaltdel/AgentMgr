@@ -69,7 +69,7 @@
         {% set svc = item.service %}
         <tr>
           <td class="mono">#{{ svc.id }}</td>
-          <td class="mono"><a href="/admin/services/{{ svc.id }}">{{ svc.service_key }}</a></td>
+          <td class="mono"><a href="{{ item.detail_url }}">{{ svc.service_key }}</a></td>
           <td>{{ svc.name }}</td>
           <td class="mono">{{ svc.transport_protocol }} / {{ svc.driver_kind }}</td>
           <td>
@@ -90,7 +90,7 @@
             <span class="badge neutral">单组织</span>
             {% endif %}
           </td>
-          <td><a class="btn secondary sm" href="/admin/services/{{ svc.id }}">管理详情</a></td>
+          <td><a class="btn secondary sm" href="{{ item.detail_url }}">管理详情</a></td>
         </tr>
         {% else %}
         <tr>

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="actions-bar" style="margin-bottom:12px">
-  <a class="btn secondary sm" href="/admin/requests">← 返回请求列表</a>
+  <a class="btn secondary sm" href="{{ back_list_url }}">← 返回请求列表</a>
 </div>
 
 <h1>请求详情 · <span class="mono">{{ hub_req.request_id }}</span></h1>
@@ -134,7 +134,7 @@
 </div>
 
 <div class="card">
-  <h2>澄清问题（{{ clarifications | length }}）与预算账本（{{ budget_ledger | length }}）</h2>
+  <h2>澄清问题（{{ clarifications | length }}）与预算账本（共 {{ budget_ledger_count }} 条）</h2>
   {% if clarifications %}
   <div class="table-wrap" style="margin-bottom:12px">
     <table>
