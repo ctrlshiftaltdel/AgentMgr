@@ -1,17 +1,60 @@
 {% extends "base.html" %}
 {% block content %}
 <h1>仪表盘</h1>
+
+{% if nav_identity or nav_bindings %}
 <div class="grid">
+  {% if nav_identity %}
   <div class="card">
-    <h2>可见报销单</h2>
-    <div class="big">{{ claim_count }}</div>
-    <p class="muted">按你的数据范围过滤后的报销单总数。</p>
+    <h2>在职成员</h2>
+    <div class="big">{{ platform_metrics.active_members }}</div>
+    <p class="muted">组织总成员 {{ platform_metrics.total_members }}，部门 {{ platform_metrics.departments }} 个。</p>
+    <a class="btn secondary sm" href="/admin/employees">管理成员</a>
   </div>
   <div class="card">
-    <h2>待办审批</h2>
-    <div class="big">{{ pending_approvals }}</div>
-    <p class="muted">你可审批（团队范围、非本人）的待处理报销单数。</p>
+    <h2>有效 Hub 令牌</h2>
+    <div class="big">{{ platform_metrics.active_tokens }}</div>
+    <p class="muted">未撤销且未过期的 Hub Opaque Token 数量。</p>
+    <a class="btn secondary sm" href="/admin/tokens">令牌管理</a>
+  </div>
+  {% endif %}
+  {% if nav_bindings %}
+  <div class="card">
+    <h2>已激活渠道绑定</h2>
+    <div class="big">{{ platform_metrics.active_bindings }}</div>
+    <p class="muted">本组织当前有效渠道身份映射数。</p>
+    <a class="btn secondary sm" href="/admin/bindings">渠道绑定</a>
+  </div>
+  {% endif %}
+  {% if nav_identity %}
+  <div class="card">
+    <h2>已发布服务 / 活跃任务</h2>
+    <div class="big">{{ platform_metrics.published_services }} / {{ platform_metrics.active_tasks }}</div>
+    <p class="muted">活跃请求 {{ platform_metrics.active_requests }} 条。</p>
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>业务待办与可选接入模块</h2>
+  <div class="grid" style="margin-top:12px;margin-bottom:12px">
+    <div class="card">
+      <h3>可见报销单</h3>
+      <div class="big">{{ claim_count }}</div>
+      <p class="muted">按你的数据范围过滤后的报销单总数。</p>
+    </div>
+    <div class="card">
+      <h3>待办审批</h3>
+      <div class="big">{{ pending_approvals }}</div>
+      <p class="muted">你可审批（团队范围、非本人）的待处理报销单数。</p>
+    </div>
+  </div>
+  <div class="actions-bar">
+    {% if nav_claims %}<a class="btn" href="/admin/claims">查看报销单</a>{% endif %}
+    {% if nav_identity %}<a class="btn secondary" href="/admin/employees/import">批量导入成员</a>{% endif %}
+    {% if nav_identity %}<a class="btn secondary" href="/admin/departments">管理部门架构</a>{% endif %}
+    {% if nav_audit %}<a class="btn secondary" href="/admin/audit">查看审计日志</a>{% endif %}
   </div>
 </div>
-<p><a class="btn" href="/admin/claims">查看报销单</a></p>
 {% endblock %}

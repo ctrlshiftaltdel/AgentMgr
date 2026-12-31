@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px">
+  <h1 style="margin:0">Hub 令牌管理</h1>
+  <a class="btn secondary" href="/admin/employees">返回成员管理</a>
+</div>
+
+{% if error_message %}<div class="err">{{ error_message }}</div>{% endif %}
+{% if notice == 'revoked' %}<div class="ok">令牌已撤销并写入审计日志。</div>{% endif %}
+
+{% if issued_plaintext %}
+<div class="warn">
+  <strong>新令牌已签发（#{{ issued_token_id }}）——明文仅此一次展示，请立即复制保存：</strong>
+  <div class="mono" style="margin-top:8px;padding:10px;background:#fff;border:1px solid #fedf89;border-radius:6px;word-break:break-all">{{ issued_plaintext }}</div>
+  <div class="muted" style="font-size:12px;margin-top:6px">服务端仅存储 SHA-256 摘要，刷新页面后无法找回明文；若遗失请撤销并重新签发。</div>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>签发新 Hub 令牌</h2>
+  <form method="post" action="/admin/tokens/issue">
+    <div class="form-row">
+      <div class="form-field">
+        <label for="tok_employee_id">目标在职成员</label>
+        <select id="tok_employee_id" name="employee_id" required>
+          {% for emp in active_employees %}
+          <option value="{{ emp.id }}">#{{ emp.id }} {{ emp.employee_no }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-field" style="min-width:260px">
+        <label for="tok_scopes">授权范围（逗号分隔小写标识）</label>
+        <input id="tok_scopes" name="scopes" type="text" value="hub.read,hub.write" required>
+      </div>
+      <div class="form-field">
+        <label for="tok_ttl">有效期（秒，{{ min_ttl }}–{{ max_ttl }}）</label>
+        <input id="tok_ttl" name="ttl_seconds" type="number" min="{{ min_ttl }}" max="{{ max_ttl }}" value="86400" required>
+      </div>
+      <div>
+        <button class="btn" type="submit">签发令牌</button>
+      </div>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+    <h2 style="margin:0">组织令牌列表</h2>
+    <div class="actions-bar">
+      <a class="btn secondary sm" href="/admin/tokens">全部</a>
+      <a class="btn secondary sm" href="/admin/tokens?status=active">仅有效</a>
+      <a class="btn secondary sm" href="/admin/tokens?status=revoked">已撤销</a>
+      <a class="btn secondary sm" href="/admin/tokens?status=expired">已过期</a>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Token ID</th>
+          <th>所属成员</th>
+          <th>签发人</th>
+          <th>范围（Scopes）</th>
+          <th>状态</th>
+          <th>过期时间（UTC）</th>
+          <th>撤销原因</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td class="mono">#{{ row.token.token_id }}</td>
+          <td class="mono">{{ row.owner_label }}</td>
+          <td class="mono">{{ row.issuer_label }}</td>
+          <td class="mono">{{ row.token.scopes | join(", ") }}</td>
+          <td><span class="badge {{ row.status }}">{{ row.status }}</span></td>
+          <td class="mono">{{ row.token.expires_at.strftime('%Y-%m-%d %H:%M:%S') }}</td>
+          <td class="mono">{{ row.token.revocation_reason or "—" }}</td>
+          <td>
+            {% if row.status == 'active' %}
+            <form class="inline" method="post" action="/admin/tokens/{{ row.token.token_id }}/revoke">
+              <input type="hidden" name="reason" value="admin_revoked">
+              <button class="btn danger-outline sm" type="submit">撤销</button>
+            </form>
+            {% else %}
+            <span class="muted">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="muted">暂无符合条件的 Hub 令牌。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

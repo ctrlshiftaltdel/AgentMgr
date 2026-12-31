@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card" style="max-width:680px">
+  <h1>编辑 / 转岗：{{ target.employee_no }}</h1>
+  <p class="muted">成员内部 ID（#{{ target.id }}）与员工号（<span class="mono">{{ target.employee_no }}</span>）保持只读稳定，不可修改。</p>
+
+  {% if target.status == 'left' %}
+  <div class="err">该成员已离职（left），不可编辑或转岗。</div>
+  <a class="btn secondary" href="/admin/employees">返回成员管理</a>
+  {% else %}
+  <form method="post" action="/admin/employees/{{ target.id }}/edit">
+    <input type="hidden" name="update_roles" value="1">
+    <label for="edit_department_id">所属部门</label>
+    <select id="edit_department_id" name="department_id">
+      <option value="">（未分配部门）</option>
+      {% for dept in departments %}
+      <option value="{{ dept.id }}" {{ 'selected' if target.department_id == dept.id else '' }}>{{ dept.name }}</option>
+      {% endfor %}
+    </select>
+
+    <label for="edit_manager_id">直属上级（仅在职成员，后端校验防环）</label>
+    {% if inactive_current_manager %}
+    <div class="err" style="margin:6px 0">
+      提示：当前直属上级 #{{ inactive_current_manager.id }} {{ inactive_current_manager.employee_no }} 处于非在职状态（{{ inactive_current_manager.status }}）。保存前请改选在职直属上级，或显式选择「（无直属上级）」清空。
+    </div>
+    {% endif %}
+    <select id="edit_manager_id" name="manager_id">
+      {% if inactive_current_manager %}
+      <option value="{{ inactive_current_manager.id }}" selected>#{{ inactive_current_manager.id }} {{ inactive_current_manager.employee_no }}（当前非在职：{{ inactive_current_manager.status }}，需重新指定）</option>
+      {% endif %}
+      <option value="" {{ 'selected' if target.manager_id is none else '' }}>（无直属上级）</option>
+      {% for mgr in active_managers %}
+      <option value="{{ mgr.id }}" {{ 'selected' if target.manager_id == mgr.id else '' }}>#{{ mgr.id }} {{ mgr.employee_no }}</option>
+      {% endfor %}
+    </select>
+
+    <label>角色配置（受职责分离 SoD 与最后一位 sysadmin 保护）</label>
+    <div class="checkbox-row">
+      {% for role in all_roles %}
+      <label>
+        <input type="checkbox" name="roles" value="{{ role.name }}" {{ 'checked' if role.id in current_role_ids else '' }}>
+        {{ role.name }}（{{ role.description or '' }}）
+      </label>
+      {% endfor %}
+    </div>
+
+    <div class="actions-bar" style="margin-top:16px">
+      <button class="btn" type="submit">保存变更</button>
+      <a class="btn secondary" href="/admin/employees">取消</a>
+    </div>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}
