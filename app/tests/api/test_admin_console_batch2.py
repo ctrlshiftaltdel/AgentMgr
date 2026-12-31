@@ -233,7 +233,7 @@ def test_service_and_capability_lifecycle_and_isolation(
             session,
             _sample_service_decl("b2.billing"),
             actor_id=world.sysadmin.id,
-            resolver=lambda _host: ["93.184.216.34"],
+            resolver=lambda _host: ["203.0.113.10"],
         )
         cap = register_capability(
             session,
