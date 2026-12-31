@@ -47,6 +47,7 @@
 {% set capability_done = active_caps | length > 0 and published_caps | length == active_caps | length %}
 {% set company_done = company_bound %}
 {% set policy_done = catalog_policy is not none and catalog_policy["status"] == "published" %}
+{% set policy_manual = catalog_policy is none or catalog_policy["status"] == "manual_review" %}
 {% if actionable_caps %}
 {% set capability_link = "#capabilities" %}
 {% elif not cap_rows and is_catalog_read %}
@@ -65,7 +66,8 @@
    "detail": "服务和每项能力都须发布至当前组织。",
    "link": "#service-actions" if service_pending else ("#capabilities" if actionable_caps else none), "link_label": "前往发布操作"},
   {"key": "policy", "label": "策略", "done": policy_done,
-   "detail": "配套策略须人工审核后发布。" if is_catalog_read else "本页无法自动判断该服务的策略，请在策略版本页人工核对。",
+   "manual": policy_manual,
+   "detail": "本页未能判断该服务的策略，请在策略版本页人工核对。核对前不能认定服务可执行。" if policy_manual else "配套策略须人工审核后发布。",
    "link": "/admin/governance-console?tab=policies", "link_label": "核对策略版本"},
 ] %}
 <div class="card">
@@ -75,9 +77,9 @@
       <thead><tr><th>项目</th><th>进度</th><th>说明</th><th>下一步</th></tr></thead>
       <tbody>
         {% for step in guide_steps %}
-        <tr data-guide-step="{{ step.key }}" data-guide-status="{{ "done" if step.done else "todo" }}">
+        <tr data-guide-step="{{ step.key }}" data-guide-status="{{ "manual" if step.manual else ("done" if step.done else "todo") }}">
           <td>{{ step.label }}</td>
-          <td><span class="badge {{ "active" if step.done else "inactive" }}">{{ "已完成" if step.done else "未完成" }}</span></td>
+          <td><span class="badge {{ "neutral" if step.manual else ("active" if step.done else "inactive") }}">{{ "需人工核对" if step.manual else ("已完成" if step.done else "未完成") }}</span></td>
           <td>{{ step.detail }}</td>
           <td>{% if links_allowed and not step.done and step.link %}<a class="btn secondary sm" data-guide-next="{{ step.key }}" href="{{ step.link }}">{{ step.link_label }}</a>{% else %}<span class="muted">—</span>{% endif %}</td>
         </tr>
@@ -85,6 +87,7 @@
       </tbody>
     </table>
   </div>
+  <p class="muted">向导进度不代表服务可执行，须通过 Hub 实际调用验收。</p>
   {% if is_shared %}
   <p class="muted">多组织共享服务仅供查看，向导不提供操作链接。</p>
   {% elif service.lifecycle_status == "SUSPENDED" %}
@@ -111,7 +114,7 @@
           <td>{{ entry.message }}{% if entry.code %} <span class="mono muted">{{ entry.code }}</span>{% endif %}</td>
           <td>
             {% if entry.handler_status == "not_applicable" %}
-            <span class="muted">不适用</span>
+            <span class="muted">不适用。本页未核对运行端能否执行。</span>
             {% else %}
             <div>{{ "操作已声明" if entry.operation_status == "declared" else "操作未声明" }}</div>
             <div>{{ "已装配运行处理函数" if entry.handler_status == "present" else "缺少运行处理函数，请联系部署维护人员" }}</div>
