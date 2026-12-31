@@ -70,11 +70,13 @@ from app.api.admin_auth import (
     verify_login,
 )
 from app.api.admin_governance import router as governance_router
+from app.api.admin_members import router as members_router
 from app.api.deps import get_request_id
 from app.audit.models import AuditEvent
 from app.audit.service import record_event
-from app.db.models.organization import Company, Employee
+from app.db.models.organization import Department, Employee
 from app.db.session import get_session
+from app.dispatch.catalog.models import DispatchService, DispatchServiceCompany
 from app.expense.models import ExpenseClaim, ExpenseLine
 from app.expense.service import (
     AuthorizationDeniedError,
@@ -93,7 +95,13 @@ from app.identity.authorization import (
     has_permission,
     visible_employee_ids,
 )
-from app.identity.models import EmployeeChannelBinding, EmployeeRole, Role
+from app.identity.member_lifecycle import (
+    MemberLifecycleError,
+    change_member_role,
+)
+from app.identity.models import EmployeeChannelBinding, HubToken
+from app.plans.models import HubRequest
+from app.tasks.models import TASK_ACTIVE_STATES, Task
 
 __all__ = ["register_admin_exception_handlers", "router"]
 
@@ -101,6 +109,8 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 # 受信治理决策页面（Issue #114）：挂在既有后台路由下（/admin/governance/...），
 # 使用独立签名会话与 Nextcloud OAuth 核验，不依赖后台登录态。
 router.include_router(governance_router)
+# 成员全生命周期、部门与 Hub 令牌管理（Issue #210）。
+router.include_router(members_router)
 
 #: 读取范围由宽到窄的优先级（与 ``app.api.claims`` 一致，最宽者胜出）。
 _READ_SCOPES_WIDEST_FIRST: tuple[str, ...] = ("company", "team", "authorized", "own")
@@ -310,16 +320,22 @@ def _nav(session: Session, principal: Principal) -> dict[str, bool]:
             session, principal, "channel_binding", "manage", "company"
         ),
         "nav_audit": _widest_scope(session, principal, "audit", "read") is not None,
+        "nav_claims": _widest_read_scope(session, principal) is not None,
     }
 
 
 def _page_context(
-    session: Session, principal: Principal, *, title: str
+    session: Session,
+    principal: Principal,
+    *,
+    title: str,
+    active_nav: str = "",
 ) -> dict[str, object]:
     """构造所有已登录页面共用的模板上下文。"""
     employee = session.get(Employee, principal.employee_id)
     context: dict[str, object] = {
         "title": title,
+        "active_nav": active_nav,
         "principal": principal,
         "employee_label": _employee_label(employee),
     }
@@ -434,7 +450,7 @@ def dashboard(
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
 ) -> HTMLResponse:
-    """仪表盘：可见报销单计数与待办审批数（按权限与数据范围计算）。"""
+    """平台控制台总览：按权限展示平台治理指标与可选业务模块待办。"""
     if not any(
         has_permission(session, principal, *perm) for perm in _DASHBOARD_PERMISSIONS
     ):
@@ -444,6 +460,110 @@ def dashboard(
             resource_type="admin_console",
             attempted_action="dashboard",
             request_id=request_id,
+        )
+
+    now = datetime.now(timezone.utc)
+    ctx = _page_context(session, principal, title="仪表盘", active_nav="dashboard")
+
+    # Platform-level governance metrics scoped strictly to principal.company_id
+    platform_metrics: dict[str, int] = {
+        "active_members": 0,
+        "total_members": 0,
+        "departments": 0,
+        "active_tokens": 0,
+        "active_bindings": 0,
+        "published_services": 0,
+        "active_requests": 0,
+        "active_tasks": 0,
+    }
+    if ctx["nav_identity"] or ctx["nav_bindings"]:
+        platform_metrics["total_members"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(Employee)
+                .where(Employee.company_id == principal.company_id)
+            )
+            or 0
+        )
+        platform_metrics["active_members"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(Employee)
+                .where(
+                    Employee.company_id == principal.company_id,
+                    Employee.status == "active",
+                )
+            )
+            or 0
+        )
+        platform_metrics["departments"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(Department)
+                .where(Department.company_id == principal.company_id)
+            )
+            or 0
+        )
+        platform_metrics["active_tokens"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(HubToken)
+                .where(
+                    HubToken.company_id == principal.company_id,
+                    HubToken.revoked_at.is_(None),
+                    HubToken.expires_at > now,
+                )
+            )
+            or 0
+        )
+        platform_metrics["active_bindings"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(EmployeeChannelBinding)
+                .join(Employee, Employee.id == EmployeeChannelBinding.employee_id)
+                .where(
+                    Employee.company_id == principal.company_id,
+                    EmployeeChannelBinding.status == "active",
+                )
+            )
+            or 0
+        )
+        platform_metrics["published_services"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(DispatchService)
+                .join(
+                    DispatchServiceCompany,
+                    DispatchServiceCompany.service_id == DispatchService.id,
+                )
+                .where(
+                    DispatchServiceCompany.company_id == principal.company_id,
+                    DispatchService.lifecycle_status == "PUBLISHED",
+                )
+            )
+            or 0
+        )
+        platform_metrics["active_requests"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(HubRequest)
+                .where(
+                    HubRequest.company_id == principal.company_id,
+                    HubRequest.status.in_(("accepted", "planning", "running", "awaiting_input")),
+                )
+            )
+            or 0
+        )
+        platform_metrics["active_tasks"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(Task)
+                .where(
+                    Task.company_id == principal.company_id,
+                    Task.state.in_(TASK_ACTIVE_STATES),
+                )
+            )
+            or 0
         )
 
     visible = _visible_read_ids(session, principal)
@@ -467,7 +587,8 @@ def dashboard(
 
     return _render(
         "dashboard.html",
-        **_page_context(session, principal, title="仪表盘"),
+        **ctx,
+        platform_metrics=platform_metrics,
         claim_count=claim_count,
         pending_approvals=pending_approvals,
     )
@@ -698,54 +819,7 @@ def claim_finance_review(
     )
 
 
-# --- 页面：员工与角色 ---------------------------------------------------------
-
-
-@router.get("/employees", response_class=HTMLResponse)
-def employees_list(
-    session: Session = Depends(get_session),
-    principal: Principal = Depends(get_admin_principal),
-    request_id: str | None = Depends(get_request_id),
-) -> HTMLResponse:
-    """员工列表与角色授予/撤销（需 ``identity/manage/company``）。"""
-    _require_or_forbidden(
-        session,
-        principal,
-        "identity",
-        "manage",
-        "company",
-        resource_type="identity",
-        attempted_action="manage",
-        request_id=request_id,
-    )
-
-    employees = session.scalars(
-        select(Employee)
-        .where(Employee.company_id == principal.company_id)
-        .order_by(Employee.id)
-    ).all()
-    roles = session.scalars(select(Role).order_by(Role.id)).all()
-    role_names = {role.id: role.name for role in roles}
-    granted = session.scalars(select(EmployeeRole)).all()
-    by_employee: dict[int, list[str]] = {}
-    for link in granted:
-        name = role_names.get(link.role_id)
-        if name is not None:
-            by_employee.setdefault(link.employee_id, []).append(name)
-
-    rows = [
-        {
-            "employee": employee,
-            "roles": sorted(by_employee.get(employee.id, [])),
-        }
-        for employee in employees
-    ]
-    return _render(
-        "employees.html",
-        **_page_context(session, principal, title="员工与角色"),
-        rows=rows,
-        all_roles=[role.name for role in roles],
-    )
+# --- 页面：员工角色快速变更（保留既有 POST 路径，委托给生命周期服务） --------
 
 
 @router.post("/employees/{employee_id}/roles")
@@ -757,7 +831,7 @@ def employee_role_change(
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
 ) -> Response:
-    """授予或撤销某员工的角色，并在同一事务内写审计。"""
+    """授予或撤销某员工的角色（含 SoD 与最后一位 sysadmin 保护），并在同一事务内写审计。"""
     _require_or_forbidden(
         session,
         principal,
@@ -769,61 +843,25 @@ def employee_role_change(
         attempted_action="role_change",
         request_id=request_id,
     )
-
-    if action not in {"grant", "revoke"}:
+    try:
+        with _unit_of_work(session):
+            change_member_role(
+                session,
+                principal,
+                employee_id,
+                role_name=role,
+                action=action,
+                request_id=request_id,
+            )
+    except MemberLifecycleError as exc:
         return _render(
             "message.html",
-            status_code=422,
-            title="校验失败",
-            heading="无法识别的角色操作",
-            detail="允许的操作只有 grant 与 revoke。",
-            principal=principal,
-        )
-
-    target = session.get(Employee, employee_id)
-    if target is None or target.company_id != principal.company_id:
-        return _render(
-            "message.html",
-            status_code=404,
-            title="未找到",
-            heading="未找到该员工",
-            detail="目标员工不存在或不属于当前公司。",
-            principal=principal,
-        )
-
-    role_obj = session.scalar(select(Role).where(Role.name == role))
-    if role_obj is None:
-        return _render(
-            "message.html",
-            status_code=422,
-            title="校验失败",
-            heading="无法识别的角色",
-            detail="请求的角色不在权限目录中。",
-            principal=principal,
-        )
-
-    with _unit_of_work(session):
-        existing = session.get(EmployeeRole, (employee_id, role_obj.id))
-        if action == "grant":
-            if existing is None:
-                session.add(
-                    EmployeeRole(
-                        employee_id=employee_id,
-                        role_id=role_obj.id,
-                        granted_by=principal.employee_id,
-                    )
-                )
-        else:  # revoke
-            if existing is not None:
-                session.delete(existing)
-        record_event(
-            session,
-            actor_id=principal.employee_id,
-            action=f"identity.role_{action}",
-            resource_type="employee_role",
-            resource_id=str(employee_id),
-            request_id=request_id,
-            details={"role": role, "change": action},
+            status_code=exc.http_status,
+            **_page_context(session, principal, title="校验失败", active_nav="employees"),
+            heading="角色变更未通过校验",
+            detail=exc.message,
+            back_url="/admin/employees",
+            back_label="返回成员管理",
         )
 
     return RedirectResponse(url="/admin/employees", status_code=303)
@@ -838,7 +876,7 @@ def bindings_list(
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
 ) -> HTMLResponse:
-    """渠道身份绑定列表（需 ``channel_binding/manage/company``）。"""
+    """渠道身份绑定列表（需 ``channel_binding/manage/company``，严格按公司隔离）。"""
     _require_or_forbidden(
         session,
         principal,
@@ -851,7 +889,10 @@ def bindings_list(
     )
 
     bindings = session.scalars(
-        select(EmployeeChannelBinding).order_by(EmployeeChannelBinding.id)
+        select(EmployeeChannelBinding)
+        .join(Employee, Employee.id == EmployeeChannelBinding.employee_id)
+        .where(Employee.company_id == principal.company_id)
+        .order_by(EmployeeChannelBinding.id)
     ).all()
     rows = [
         {
@@ -862,12 +903,15 @@ def bindings_list(
     ]
     employees = session.scalars(
         select(Employee)
-        .where(Employee.company_id == principal.company_id)
+        .where(
+            Employee.company_id == principal.company_id,
+            Employee.status == "active",
+        )
         .order_by(Employee.id)
     ).all()
     return _render(
         "bindings.html",
-        **_page_context(session, principal, title="渠道绑定"),
+        **_page_context(session, principal, title="渠道绑定", active_nav="bindings"),
         rows=rows,
         employees=[
             {"id": employee.id, "label": _employee_label(employee)}
@@ -931,7 +975,7 @@ def _bind_channel(
     external_user_id: str,
     request_id: str | None,
 ) -> Response:
-    """把 ``(channel_type, external_user_id)`` 绑定到目标员工（幂等）。"""
+    """把 ``(channel_type, external_user_id)`` 绑定到目标在职员工（同公司内幂等）。"""
     if not employee_id.strip().isdigit() or not channel_type.strip() or not external_user_id.strip():
         return _render(
             "message.html",
@@ -951,14 +995,35 @@ def _bind_channel(
             detail="目标员工不存在或不属于当前公司。",
             principal=principal,
         )
+    if target.status != "active":
+        return _render(
+            "message.html",
+            status_code=409,
+            title="状态不允许",
+            heading="非在职成员不可绑定渠道",
+            detail="只能为在职（active）成员建立或激活渠道身份绑定。",
+            principal=principal,
+        )
+
+    existing = session.scalar(
+        select(EmployeeChannelBinding).where(
+            EmployeeChannelBinding.channel_type == channel_type.strip(),
+            EmployeeChannelBinding.external_user_id == external_user_id.strip(),
+        )
+    )
+    if existing is not None:
+        existing_owner = session.get(Employee, existing.employee_id)
+        if existing_owner is None or existing_owner.company_id != principal.company_id:
+            return _render(
+                "message.html",
+                status_code=409,
+                title="绑定冲突",
+                heading="渠道标识已被其他组织占用",
+                detail="禁止跨组织接管或覆盖渠道身份绑定。",
+                principal=principal,
+            )
 
     with _unit_of_work(session):
-        existing = session.scalar(
-            select(EmployeeChannelBinding).where(
-                EmployeeChannelBinding.channel_type == channel_type.strip(),
-                EmployeeChannelBinding.external_user_id == external_user_id.strip(),
-            )
-        )
         # 管理员在受权后台执行绑定本身**就是**核验行为（W0-2 §4.2 步骤 3：绑定由
         # 系统管理员在最小管理后台维护）。因此写入 verified_at，使该绑定对
         # app.identity.channel_routing.resolve_principal 成为「已核验」而可解析；
@@ -1002,7 +1067,7 @@ def _unbind_channel(
     binding_id: str,
     request_id: str | None,
 ) -> Response:
-    """把某条绑定置为 ``revoked``（不物理删除，保留审计价值）。"""
+    """把本组织的某条绑定置为 ``revoked``（不物理删除，保留审计价值）。"""
     if not binding_id.strip().isdigit():
         return _render(
             "message.html",
@@ -1020,6 +1085,16 @@ def _unbind_channel(
             title="未找到",
             heading="未找到该绑定",
             detail="请求的渠道绑定不存在。",
+            principal=principal,
+        )
+    owner = session.get(Employee, binding.employee_id)
+    if owner is None or owner.company_id != principal.company_id:
+        return _render(
+            "message.html",
+            status_code=404,
+            title="未找到",
+            heading="未找到该绑定",
+            detail="请求的渠道绑定不存在或不属于当前组织。",
             principal=principal,
         )
 

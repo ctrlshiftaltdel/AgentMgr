@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px">
+  <h1 style="margin:0">批量导入成员</h1>
+  <a class="btn secondary" href="/admin/employees">返回成员管理</a>
+</div>
+
+<div class="card">
+  <h2>步骤 1：粘贴 CSV 并执行预检</h2>
+  <p class="muted">每行格式：<span class="mono">employee_no,department_name,manager_employee_no,roles</span>（多个角色用 <span class="mono">;</span> 分隔；可包含表头行）。导入不会隐式签发 Hub 令牌或渠道绑定。</p>
+  <form method="post" action="/admin/employees/import/precheck">
+    <label for="csv_text">CSV 内容</label>
+    <textarea id="csv_text" name="csv_text" rows="8" placeholder="employee_no,department_name,manager_employee_no,roles&#10;E-2026-101,研发部,,employee&#10;E-2026-102,研发部,E-2026-101,employee">{{ csv_text }}</textarea>
+    <div class="actions-bar" style="margin-top:12px">
+      <button class="btn" type="submit">执行预检</button>
+    </div>
+  </form>
+</div>
+
+{% if preview %}
+<div class="card">
+  <h2>步骤 2：预检结果（通过 {{ preview.valid_count }} 行 / 异常 {{ preview.error_count }} 行）</h2>
+  <div class="table-wrap" style="margin-bottom:14px">
+    <table>
+      <thead>
+        <tr>
+          <th>行号</th>
+          <th>员工号</th>
+          <th>部门</th>
+          <th>直属上级</th>
+          <th>角色</th>
+          <th>预检结论</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in preview.rows %}
+        <tr>
+          <td class="mono">{{ row.row_number }}</td>
+          <td class="mono">{{ row.employee_no or "—" }}</td>
+          <td>{{ row.department_name or "—" }}</td>
+          <td class="mono">{{ row.manager_employee_no or "—" }}{% if row.manager_from_batch %} <span class="badge neutral">批次内</span>{% endif %}</td>
+          <td>{{ row.roles | join(", ") if row.roles else "—" }}</td>
+          <td>
+            {% if row.valid %}
+            <span class="badge active">通过</span>
+            {% else %}
+            <span class="badge left">异常</span> {{ row.errors | join("；") }}
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="muted">未解析到任何有效数据行。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if preview.valid_count > 0 %}
+  <form method="post" action="/admin/employees/import/commit">
+    <input type="hidden" name="rows_json" value="{{ rows_json }}">
+    <div class="actions-bar">
+      {% if preview.error_count == 0 %}
+      <button class="btn" name="mode" value="all_or_nothing" type="submit">确认全部导入（{{ preview.valid_count }} 行）</button>
+      {% else %}
+      <button class="btn secondary" name="mode" value="skip_invalid" type="submit">跳过异常行，仅导入有效行（{{ preview.valid_count }} 行）</button>
+      <span class="muted">全量事务模式需先修正全部 {{ preview.error_count }} 行异常。</span>
+      {% endif %}
+    </div>
+  </form>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

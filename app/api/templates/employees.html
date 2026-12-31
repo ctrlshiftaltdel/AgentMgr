@@ -1,28 +1,162 @@
 {% extends "base.html" %}
 {% block content %}
-<h1>员工与角色</h1>
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px">
+  <div>
+    <h1 style="margin:0">成员与角色</h1>
+    <div class="muted" style="font-size:13px">
+      总计 {{ status_counts.total }} · 在职 {{ status_counts.active }} · 停用 {{ status_counts.inactive }} · 离职 {{ status_counts.left }}
+    </div>
+  </div>
+  <div class="actions-bar">
+    <a class="btn secondary" href="/admin/departments">部门管理</a>
+    <a class="btn secondary" href="/admin/employees/import">批量导入</a>
+    <a class="btn secondary" href="/admin/tokens">Hub 令牌</a>
+  </div>
+</div>
+
+{% if notice == 'created' %}<div class="ok">已成功新增成员（未隐式签发令牌或渠道绑定）。</div>{% endif %}
+{% if notice == 'imported' %}<div class="ok">批量导入已完成并写入审计日志。</div>{% endif %}
+{% if notice == 'updated' %}<div class="ok">成员信息与角色变更已保存。</div>{% endif %}
+{% if notice == 'disabled' %}<div class="ok">成员已停用，其有效 Hub 令牌、渠道绑定、执行授权与未派发排队任务已原子撤销。</div>{% endif %}
+{% if notice == 'restored' %}<div class="ok">成员已恢复为在职状态（历史已撤销的令牌、绑定与授权未自动复活，需按需重新签发）。</div>{% endif %}
+{% if notice == 'removed' %}<div class="ok">成员已完成移交并逻辑离职（left），历史审计与业务记录已完整保留。</div>{% endif %}
+
 <div class="card">
-  <table>
-    <thead><tr><th>#</th><th>员工号</th><th>状态</th><th>角色</th><th>授予 / 撤销</th></tr></thead>
-    <tbody>
-      {% for row in rows %}
-      <tr>
-        <td>{{ row.employee.id }}</td>
-        <td>{{ row.employee.employee_no }}</td>
-        <td>{{ row.employee.status }}</td>
-        <td>{{ row.roles | join(", ") if row.roles else "—" }}</td>
-        <td>
-          <form class="inline" method="post" action="/admin/employees/{{ row.employee.id }}/roles">
-            <select name="role">
-              {% for role in all_roles %}<option value="{{ role }}">{{ role }}</option>{% endfor %}
-            </select>
-            <button class="btn" name="action" value="grant" type="submit">授予</button>
-            <button class="btn secondary" name="action" value="revoke" type="submit">撤销</button>
-          </form>
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <h2>新增成员</h2>
+  <form method="post" action="/admin/employees/create">
+    <div class="form-row">
+      <div class="form-field">
+        <label for="new_employee_no">员工号（组织内唯一）</label>
+        <input id="new_employee_no" name="employee_no" type="text" placeholder="例如 E-2026-001" required>
+      </div>
+      <div class="form-field">
+        <label for="new_department_id">所属部门</label>
+        <select id="new_department_id" name="department_id">
+          <option value="">（未分配部门）</option>
+          {% for dept in departments %}
+          <option value="{{ dept.id }}">{{ dept.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="new_manager_id">直属上级（在职）</label>
+        <select id="new_manager_id" name="manager_id">
+          <option value="">（无直属上级）</option>
+          {% for mgr in active_managers %}
+          <option value="{{ mgr.id }}">#{{ mgr.id }} {{ mgr.employee_no }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <button class="btn" type="submit">创建成员</button>
+      </div>
+    </div>
+    <div style="margin-top:8px">
+      <span class="muted" style="font-size:12.5px">初始角色（受职责分离 SoD 门禁校验）：</span>
+      <div class="checkbox-row">
+        {% for role in all_roles %}
+        <label><input type="checkbox" name="roles" value="{{ role }}"> {{ role }}</label>
+        {% endfor %}
+      </div>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <form method="get" action="/admin/employees" class="form-row" style="margin-bottom:14px">
+    <div class="form-field">
+      <label for="q">搜索员工号</label>
+      <input id="q" name="q" type="text" value="{{ q_filter }}" placeholder="输入员工号关键词">
+    </div>
+    <div class="form-field">
+      <label for="status_filter">状态</label>
+      <select id="status_filter" name="status">
+        <option value="">全部状态</option>
+        <option value="active" {{ 'selected' if status_filter == 'active' else '' }}>active（在职）</option>
+        <option value="inactive" {{ 'selected' if status_filter == 'inactive' else '' }}>inactive（停用）</option>
+        <option value="left" {{ 'selected' if status_filter == 'left' else '' }}>left（离职）</option>
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="department_filter">部门</label>
+      <select id="department_filter" name="department_id">
+        <option value="">全部部门</option>
+        {% for dept in departments %}
+        <option value="{{ dept.id }}" {{ 'selected' if department_filter == (dept.id|string) else '' }}>{{ dept.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="actions-bar">
+      <button class="btn secondary" type="submit">筛选</button>
+      <a class="btn secondary" href="/admin/employees">重置</a>
+    </div>
+  </form>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>员工号</th>
+          <th>部门</th>
+          <th>直属上级</th>
+          <th>状态</th>
+          <th>角色</th>
+          <th>有效凭证</th>
+          <th>快速角色变更</th>
+          <th>生命周期操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td class="mono">{{ row.employee.id }}</td>
+          <td class="mono"><strong>{{ row.employee.employee_no }}</strong>{% if row.is_self %} <span class="badge neutral">本人</span>{% endif %}</td>
+          <td>{{ row.department_name }}</td>
+          <td class="mono">{{ row.manager_label }}</td>
+          <td><span class="badge {{ row.employee.status }}">{{ row.employee.status }}</span></td>
+          <td>{{ row.roles | join(", ") if row.roles else "—" }}</td>
+          <td class="muted" style="white-space:nowrap">令牌 {{ row.active_tokens }} / 绑定 {{ row.active_bindings }}</td>
+          <td>
+            {% if row.employee.status != 'left' %}
+            <form class="inline" method="post" action="/admin/employees/{{ row.employee.id }}/roles">
+              <select name="role">
+                {% for role in all_roles %}<option value="{{ role }}">{{ role }}</option>{% endfor %}
+              </select>
+              <button class="btn sm" name="action" value="grant" type="submit">授予</button>
+              <button class="btn secondary sm" name="action" value="revoke" type="submit">撤销</button>
+            </form>
+            {% else %}
+            <span class="muted">已离职不可变更</span>
+            {% endif %}
+          </td>
+          <td>
+            <div class="actions-bar">
+              {% if row.employee.status != 'left' %}
+              <a class="btn secondary sm" href="/admin/employees/{{ row.employee.id }}/edit">编辑/转岗</a>
+              {% endif %}
+              {% if row.employee.status == 'active' and not row.is_self %}
+              <form class="inline" method="post" action="/admin/employees/{{ row.employee.id }}/disable">
+                <input type="hidden" name="reason" value="admin_disabled">
+                <button class="btn secondary sm" type="submit">停用</button>
+              </form>
+              {% elif row.employee.status == 'inactive' %}
+              <form class="inline" method="post" action="/admin/employees/{{ row.employee.id }}/restore">
+                <input type="hidden" name="reason" value="admin_restored">
+                <button class="btn sm" type="submit">恢复</button>
+              </form>
+              {% endif %}
+              {% if row.employee.status != 'left' and not row.is_self %}
+              <a class="btn danger-outline sm" href="/admin/employees/{{ row.employee.id }}/remove">离职移交</a>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="9" class="muted">暂无匹配的成员记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </div>
 {% endblock %}

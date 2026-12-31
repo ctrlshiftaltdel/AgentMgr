@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px">
+  <h1 style="margin:0">部门管理</h1>
+  <a class="btn secondary" href="/admin/employees">返回成员管理</a>
+</div>
+
+{% if notice == 'created' %}<div class="ok">部门已创建。</div>{% endif %}
+{% if notice == 'updated' %}<div class="ok">部门信息已更新。</div>{% endif %}
+{% if notice == 'deleted' %}<div class="ok">空部门已删除。</div>{% endif %}
+
+<div class="card">
+  <h2>新建部门</h2>
+  <form method="post" action="/admin/departments/create" class="form-row">
+    <div class="form-field">
+      <label for="dept_name">部门名称</label>
+      <input id="dept_name" name="name" type="text" placeholder="例如：平台工程部" required>
+    </div>
+    <div class="form-field">
+      <label for="dept_parent_id">上级部门</label>
+      <select id="dept_parent_id" name="parent_id">
+        <option value="">（顶级部门）</option>
+        {% for d in departments %}
+        <option value="{{ d.id }}">{{ d.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <button class="btn" type="submit">创建部门</button>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>组织部门列表</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>部门名称</th>
+          <th>上级部门</th>
+          <th>关联成员数</th>
+          <th>子部门数</th>
+          <th>编辑 / 调整上级</th>
+          <th>删除</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td class="mono">{{ row.dept.id }}</td>
+          <td><strong>{{ row.dept.name }}</strong></td>
+          <td>{{ row.parent_name }}</td>
+          <td>{{ row.member_count }}</td>
+          <td>{{ row.child_count }}</td>
+          <td>
+            <form class="inline" method="post" action="/admin/departments/{{ row.dept.id }}/edit">
+              <input name="name" type="text" value="{{ row.dept.name }}" style="width:140px" required>
+              <select name="parent_id">
+                <option value="">（顶级部门）</option>
+                {% for d in departments %}
+                {% if d.id != row.dept.id %}
+                <option value="{{ d.id }}" {{ 'selected' if row.dept.parent_id == d.id else '' }}>{{ d.name }}</option>
+                {% endif %}
+                {% endfor %}
+              </select>
+              <button class="btn secondary sm" type="submit">保存</button>
+            </form>
+          </td>
+          <td>
+            {% if row.member_count == 0 and row.child_count == 0 %}
+            <form class="inline" method="post" action="/admin/departments/{{ row.dept.id }}/delete">
+              <button class="btn danger-outline sm" type="submit">删除</button>
+            </form>
+            {% else %}
+            <span class="muted">非空不可删</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="muted">暂无部门，请先新建部门。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

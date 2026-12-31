@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card" style="max-width:720px">
+  <h1>离职移交与逻辑移除：{{ impact.employee_no }}</h1>
+  <div class="warn">
+    本操作将成员状态置为 <strong>left（逻辑离职，不物理删除）</strong>，并原子撤销其有效 Hub 令牌、渠道绑定、执行授权、委派授权及未派发排队任务。历史审计与业务记录将完整保留，且该成员后续不可恢复。
+  </div>
+
+  <h2>影响评估</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>直属下属</h3>
+      <div class="big">{{ impact.direct_reports | length }}</div>
+      <p class="muted">{% if impact.direct_reports %}必须指定在职接任主管{% else %}无待移交下属{% endif %}</p>
+    </div>
+    <div class="card">
+      <h3>待撤销凭证</h3>
+      <div class="big">{{ impact.active_token_count }} / {{ impact.active_binding_count }}</div>
+      <p class="muted">有效 Hub 令牌 / 渠道绑定</p>
+    </div>
+    <div class="card">
+      <h3>授权与排队任务</h3>
+      <div class="big">{{ impact.active_grant_count }} / {{ impact.queued_task_count }}</div>
+      <p class="muted">活跃 Grant / 未派发排队任务（委派 {{ impact.active_delegation_count }}）</p>
+    </div>
+  </div>
+
+  {% if impact.direct_reports %}
+  <div class="card" style="background:#f9fbfb">
+    <h3>待移交直属下属清单</h3>
+    <ul style="margin:6px 0 0;padding-left:20px">
+      {% for rep in impact.direct_reports %}
+      <li class="mono">#{{ rep.id }} {{ rep.employee_no }}（{{ rep.status }}）</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <form method="post" action="/admin/employees/{{ impact.employee_id }}/remove">
+    {% if impact.direct_reports %}
+    <label for="handover_manager_id">接任主管（必填，仅限同组织在职成员）</label>
+    <select id="handover_manager_id" name="handover_manager_id" required>
+      <option value="">请选择接任主管</option>
+      {% for cand in handover_candidates %}
+      <option value="{{ cand.id }}">#{{ cand.id }} {{ cand.employee_no }}</option>
+      {% endfor %}
+    </select>
+    {% else %}
+    <input type="hidden" name="handover_manager_id" value="">
+    {% endif %}
+
+    <label for="remove_reason">离职原因说明（必填，记入审计日志）</label>
+    <input id="remove_reason" name="reason" type="text" style="width:100%" placeholder="例如：正常离职已完成交接" required>
+
+    <label for="confirm_employee_no">二次确认：请输入目标员工号 <span class="mono">{{ impact.employee_no }}</span></label>
+    <input id="confirm_employee_no" name="confirm_employee_no" type="text" autocomplete="off" placeholder="{{ impact.employee_no }}" required>
+
+    <div class="actions-bar" style="margin-top:16px">
+      <button class="btn danger" type="submit">确认移交并执行离职移除</button>
+      <a class="btn secondary" href="/admin/employees">取消</a>
+    </div>
+  </form>
+</div>
+{% endblock %}
