@@ -37,6 +37,11 @@
   </div>
 </div>
 
+{# 向导与配套策略卡片共用，决定是否可以生成草稿。 #}
+{% set blocked_states = ["SUSPENDED", "REMOVED"] %}
+{% set blocked_capabilities = cap_rows | map(attribute="capability") | selectattr("lifecycle_status", "in", blocked_states) | selectattr("hub_tool_name", "equalto", catalog_contract["hub_tool_name"]) | list if catalog_contract else [] %}
+{% set can_generate_draft = catalog_policy is not none and catalog_policy["status"] == "missing" and service.lifecycle_status not in blocked_states and not blocked_capabilities %}
+
 {% if diagnostics is defined and diagnostics %}
 {% set active_caps = cap_rows | rejectattr("capability.lifecycle_status", "equalto", "REMOVED") | list %}
 {% set published_caps = active_caps | selectattr("capability.lifecycle_status", "equalto", "PUBLISHED") | list %}
@@ -55,20 +60,46 @@
 {% else %}
 {% set capability_link = none %}
 {% endif %}
+{% set capability_detail = "能力需单独校验和发布，发布服务不会带动能力。已发布 " ~ published_caps | length ~ " / " ~ active_caps | length ~ " 项。" %}
+{% if not is_shared and service.lifecycle_status != "REMOVED" and active_caps | rejectattr("is_shared") | selectattr("capability.lifecycle_status", "equalto", "SUSPENDED") | list %}
+{% if service.lifecycle_status == "PUBLISHED" %}
+{% set capability_detail = capability_detail ~ "已停用的能力请在下方“已注册能力列表”对应行点击“恢复”。恢复须取得可信契约观测结果，否则保持停用。" %}
+{% else %}
+{% set capability_detail = capability_detail ~ "已停用的能力须待所属服务恢复为已发布后，才能在下方“已注册能力列表”对应行恢复。" %}
+{% endif %}
+{% endif %}
+{% set policy_link = "/admin/governance-console?tab=policies" %}
+{% set policy_link_label = "核对策略版本" %}
+{% if policy_manual %}
+{% set policy_detail = "本页未能判断该服务的策略，请在策略版本页人工核对。核对前不能认定服务可执行。" %}
+{% elif catalog_policy["status"] == "missing" %}
+{% if can_generate_draft %}
+{% set policy_detail = "尚无有效草稿。请先在本页配套策略处生成草稿，审核后再发布。" %}
+{% set policy_link = "#policy" %}
+{% set policy_link_label = "前往生成草稿" %}
+{% else %}
+{% set policy_detail = "尚无有效草稿。服务或能力处于停用、退役状态，当前不能生成。" %}
+{% set policy_link = none %}
+{% endif %}
+{% elif catalog_policy["status"] == "draft_pending" %}
+{% set policy_detail = "已有有效草稿，须人工审核后发布。" %}
+{% else %}
+{% set policy_detail = "配套策略须人工审核后发布。" %}
+{% endif %}
 {% set guide_steps = [
   {"key": "service", "label": "服务", "done": service_done,
    "detail": "先校验服务，再人工发布。当前状态：" ~ lifecycle_labels.get(service.lifecycle_status, service.lifecycle_status) ~ "。",
    "link": "#service-actions" if service_pending else none, "link_label": "前往服务操作"},
   {"key": "capability", "label": "能力", "done": capability_done,
-   "detail": "能力需单独校验和发布，发布服务不会带动能力。已发布 " ~ published_caps | length ~ " / " ~ active_caps | length ~ " 项。",
+   "detail": capability_detail,
    "link": capability_link, "link_label": "前往能力"},
   {"key": "company", "label": "适用公司", "done": company_done,
    "detail": "服务和每项能力都须发布至当前组织。",
    "link": "#service-actions" if service_pending else ("#capabilities" if actionable_caps else none), "link_label": "前往发布操作"},
   {"key": "policy", "label": "策略", "done": policy_done,
    "manual": policy_manual,
-   "detail": "本页未能判断该服务的策略，请在策略版本页人工核对。核对前不能认定服务可执行。" if policy_manual else "配套策略须人工审核后发布。",
-   "link": "/admin/governance-console?tab=policies", "link_label": "核对策略版本"},
+   "detail": policy_detail,
+   "link": policy_link, "link_label": policy_link_label},
 ] %}
 <div class="card">
   <h2>接入向导</h2>
@@ -100,7 +131,8 @@
 <div class="card">
   <h2>当前组织的可见性</h2>
   <p><span class="badge {{ "active" if diagnostics["visible"] else "inactive" }}">{{ "目录检查通过" if diagnostics["visible"] else "目录检查未通过" }}</span></p>
-  {% if diagnostics["items"] | selectattr("handler_status", "equalto", "missing") | list %}
+  {% set removed_capability_ids = cap_rows | map(attribute="capability") | selectattr("lifecycle_status", "equalto", "REMOVED") | map(attribute="id") | list %}
+  {% if diagnostics["items"] | rejectattr("capability_id", "in", removed_capability_ids) | selectattr("handler_status", "equalto", "missing") | list %}
   <div class="warn">有能力在本后台进程缺少运行处理函数。目录检查通过不代表可以执行。</div>
   {% endif %}
   <div class="table-wrap">
@@ -138,7 +170,7 @@
     <li>校验服务，再校验能力。</li>
     <li>核对本页的展示契约后，人工发布服务，再发布能力。发布范围为当前组织。</li>
     <li>确认调用者的角色权限和令牌范围。目录发布不会授予这些权限。</li>
-    <li>在<a href="/admin/governance-console?tab=policies">策略版本</a>核对配套策略。策略须人工审核后发布。</li>
+    <li>核对配套策略。有效草稿经人工审核后，在<a href="/admin/governance-console?tab=policies">策略版本</a>发布。</li>
   </ol>
   {% if catalog_policy is defined and catalog_policy %}
   <h3 style="margin-top:14px">内置查询的配套策略</h3>
@@ -164,6 +196,11 @@
   </div>
   {% elif catalog_policy["status"] == "missing" %}
   <p><span class="badge neutral">尚无草稿</span></p>
+  {% if can_generate_draft %}
+  <p>请点击下方“生成策略草稿”。生成后审核草稿，再到策略版本页发布。</p>
+  {% else %}
+  <p>服务或能力处于停用、退役状态，当前不能生成草稿。</p>
+  {% endif %}
   {% else %}
   <p><span class="badge revoked">需要人工核对</span> 请先在策略版本页核对现有策略，确认前不要发布。</p>
   {% endif %}
@@ -172,9 +209,7 @@
   <div class="warn">以下草稿已过期，请勿发布：{% for draft_id in catalog_policy["stale_draft_ids"] %}#{{ draft_id }}{{ "" if loop.last else "、" }}{% endfor %}</div>
   {% endif %}
   <div class="actions-bar">
-    {% set blocked_states = ["SUSPENDED", "REMOVED"] %}
-    {% set blocked_capabilities = cap_rows | map(attribute="capability") | selectattr("lifecycle_status", "in", blocked_states) | selectattr("hub_tool_name", "equalto", catalog_contract["hub_tool_name"]) | list %}
-    {% if catalog_policy["status"] == "missing" and service.lifecycle_status not in blocked_states and not blocked_capabilities %}
+    {% if can_generate_draft %}
     <form class="inline" method="post" action="{{ catalog_policy["action_url"] }}">
       <button class="btn" type="submit">生成策略草稿</button>
     </form>

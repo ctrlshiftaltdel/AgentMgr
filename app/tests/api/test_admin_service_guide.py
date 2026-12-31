@@ -27,6 +27,7 @@ from app.dispatch.catalog.models import (
     DispatchService,
     DispatchServiceCompany,
 )
+from app.dispatch.catalog.onboarding import register_catalog_read
 from app.dispatch.catalog.service import register_capability, register_service
 from app.dispatch.internal_query import (
     INTERNAL_QUERY_ADAPTER_ID,
@@ -42,6 +43,7 @@ from app.tests.api.test_admin_console_batch2 import (
 )
 from app.tests.api.test_admin_service_onboarding import (  # noqa: F401 - fixtures
     ADMIN_BASE,
+    ONBOARD_URL,
     OnboardingWorld,
     _assert_no_secrets,
     _bearer,
@@ -51,6 +53,7 @@ from app.tests.api.test_admin_service_onboarding import (  # noqa: F401 - fixtur
     _discovered,
     _execute,
     _onboard,
+    _policy,
     _publish_catalog,
     _publish_policy,
     _service,
@@ -65,7 +68,10 @@ from app.tests.governance.helpers import publish_policy
 
 STEPS = ("service", "capability", "company", "policy")
 POLICY_HREF = "/admin/governance-console?tab=policies"
+POLICY_ANCHOR = "#policy"
 MISSING_HANDLER_TEXT = "缺少运行处理函数"
+TOP_MISSING_HANDLER_WARNING = "有能力在本后台进程缺少运行处理函数"
+STALE_DRAFT_WARNING = "以下草稿已过期，请勿发布："
 ADAPTER_KEY = (INTERNAL_QUERY_ADAPTER_ID, INTERNAL_QUERY_ADAPTER_VERSION)
 
 Login = Callable[[str], TestClient]
@@ -268,6 +274,88 @@ def test_policy_step_stays_open_until_manual_publication(
     assert complete.next_links == {}
 
 
+def test_missing_policy_without_draft_links_to_generation_on_this_page(
+    engine: Engine, world: OnboardingWorld, admin_login: Login
+) -> None:
+    # Setup only: register the catalog rows without the onboarding policy draft.
+    with Session(engine) as session:
+        service_id = register_catalog_read(
+            session, actor_id=world.admin_id, company_id=world.company_id
+        ).service_id
+        session.commit()
+    admin = admin_login(world.admin_no)
+    url = f"/admin/services/{service_id}"
+
+    missing = _view(admin, engine, service_id)
+
+    assert missing.statuses() == _expected()
+    assert missing.next_links["policy"] == POLICY_ANCHOR
+    assert f'action="{ONBOARD_URL}"' in admin.get(url).text
+
+    # The rows already exist; only the policy draft is new.
+    _onboard(admin, engine)
+
+    drafted = _view(admin, engine, service_id)
+    assert drafted.statuses() == _expected()
+    assert drafted.next_links["policy"] == POLICY_HREF
+
+
+def test_only_stale_policy_drafts_link_to_regeneration_on_this_page(
+    engine: Engine, world: OnboardingWorld, admin_login: Login
+) -> None:
+    admin = admin_login(world.admin_no)
+    _onboard(admin, engine)
+    service_id = _service(engine).id
+    url = f"/admin/services/{service_id}"
+    stale_id = _policy(engine).id
+    # Setup only: a newer published baseline outdates the onboarding draft.
+    with Session(engine) as session:
+        publish_policy(
+            session,
+            SimpleNamespace(admin=session.get(Employee, world.admin_id)),
+            policy_set_id=DEFAULT_POLICY_SET_ID,
+            version="1.1.0",
+        )
+        session.commit()
+
+    stale = _view(admin, engine, service_id)
+
+    assert stale.statuses() == _expected()
+    assert stale.next_links["policy"] == POLICY_ANCHOR
+    body = admin.get(url).text
+    assert f"{STALE_DRAFT_WARNING}#{stale_id}" in body
+    assert f'action="{ONBOARD_URL}"' in body
+
+    _onboard(admin, engine)
+
+    # A valid draft now exists alongside the stale one.
+    drafted = _view(admin, engine, service_id)
+    assert drafted.statuses() == _expected()
+    assert drafted.next_links["policy"] == POLICY_HREF
+    assert f"{STALE_DRAFT_WARNING}#{stale_id}" in admin.get(url).text
+
+
+def test_missing_policy_offers_no_generation_link_while_capability_is_suspended(
+    engine: Engine, world: OnboardingWorld, admin_login: Login
+) -> None:
+    with Session(engine) as session:
+        service_id = register_catalog_read(
+            session, actor_id=world.admin_id, company_id=world.company_id
+        ).service_id
+        session.commit()
+    admin = admin_login(world.admin_no)
+    _publish_catalog(admin, engine)
+    assert _capability_action(admin, engine, "suspend").status_code == 303
+
+    page = _view(admin, engine, service_id)
+
+    # The page cannot generate a draft here, so the guide must not send one there.
+    assert page.statuses()["policy"] == "todo"
+    assert "policy" not in page.next_links
+    body = admin.get(f"/admin/services/{service_id}").text
+    assert f'action="{ONBOARD_URL}"' not in body
+
+
 def test_conflicting_policy_is_reported_for_manual_review(
     engine: Engine, world: OnboardingWorld, admin_login: Login
 ) -> None:
@@ -332,6 +420,43 @@ def test_remote_driver_has_no_local_handler_or_known_policy(
 
 
 # --- suspended and retired ----------------------------------------------------
+
+
+def test_suspended_capability_step_explains_recovery(
+    engine: Engine, world: OnboardingWorld, admin_login: Login
+) -> None:
+    admin = admin_login(world.admin_no)
+    _onboard(admin, engine)
+    _publish_catalog(admin, engine)
+    assert _capability_action(admin, engine, "suspend").status_code == 303
+
+    page = _view(admin, engine, _service(engine).id)
+
+    assert page.statuses()["capability"] == "todo"
+    assert "停用" in page.steps["capability"].text
+    assert "恢复" in page.steps["capability"].text
+
+
+def test_retired_capability_does_not_raise_missing_handler_warning(
+    engine: Engine,
+    world: OnboardingWorld,
+    admin_login: Login,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admin = admin_login(world.admin_no)
+    _onboard(admin, engine)
+    _publish_catalog(admin, engine)
+    monkeypatch.delitem(default_connector_registry()._handlers, ADAPTER_KEY)
+    service_id = _service(engine).id
+    url = f"/admin/services/{service_id}"
+    # Control: the same wiring gap is warned about while the capability is live.
+    _view(admin, engine, service_id)
+    assert TOP_MISSING_HANDLER_WARNING in admin.get(url).text
+
+    assert _capability_action(admin, engine, "remove").status_code == 303
+
+    _view(admin, engine, service_id)
+    assert TOP_MISSING_HANDLER_WARNING not in admin.get(url).text
 
 
 @pytest.mark.parametrize("action", ["suspend", "remove"])
