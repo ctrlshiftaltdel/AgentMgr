@@ -58,6 +58,13 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.admin_audit import (
+    build_page_url,
+    build_rows,
+    parse_audit_filters,
+    parse_pagination,
+    search_events,
+)
 from app.api.admin_auth import (
     SESSION_COOKIE_NAME,
     AdminAuthRequired,
@@ -71,8 +78,10 @@ from app.api.admin_auth import (
 from app.api.admin_governance import router as governance_router
 from app.api.admin_governance_console import router as governance_console_router
 from app.api.admin_members import router as members_router
+from app.api.admin_notifications import router as notifications_router
 from app.api.admin_runtime import router as runtime_router
 from app.api.admin_services import router as services_router
+from app.api.admin_status import router as status_router
 from app.api.deps import get_request_id
 from app.audit.models import AuditEvent
 from app.audit.service import record_event
@@ -118,6 +127,10 @@ router.include_router(members_router)
 router.include_router(services_router)
 router.include_router(runtime_router)
 router.include_router(governance_console_router)
+# 通知中心与系统状态只读观测页（Issue #216）：路由规则与 admin_runtime 一致
+# （identity/manage/company 门禁、GET 只读、拒绝写 admin.deny）。
+router.include_router(notifications_router)
+router.include_router(status_router)
 
 #: 读取范围由宽到窄的优先级（与 ``app.api.claims`` 一致，最宽者胜出）。
 _READ_SCOPES_WIDEST_FIRST: tuple[str, ...] = ("company", "team", "authorized", "own")
@@ -1234,19 +1247,28 @@ def _unbind_channel(
 
 @router.get("/audit", response_class=HTMLResponse)
 def audit_list(
+    event_id: str | None = None,
+    actor: str | None = None,
+    action: str | None = None,
+    resource_type: str | None = None,
+    resource_id: str | None = None,
+    created_from: str | None = None,
+    created_to: str | None = None,
+    before_id: str | None = None,
+    page_size: str | None = None,
     session: Session = Depends(get_session),
     principal: Principal = Depends(get_admin_principal),
     request_id: str | None = Depends(get_request_id),
 ) -> HTMLResponse:
-    """审计日志查看：按主体在 ``audit/read`` 下**最宽的** scope 过滤事件。
+    """审计日志检索：按主体在 ``audit/read`` 下**最宽的** scope 过滤事件。
 
-    过滤规则（与 ``app.api.claims`` 同模式，模块级不变量）：
+    可见范围规则（与 ``app.api.claims`` 同模式，模块级不变量，筛选**不得**放宽）：
 
     * 取主体在 ``audit/read`` 下拥有的最宽 scope，优先级
       ``company > team > authorized > own``；一旦命中更宽者即采用，不再考虑更窄者；
     * 用 ``app.identity.authorization.visible_employee_ids(session, principal,
-      scope)`` 解析出该 scope 下可见的员工 ID 集合，只渲染
-      ``AuditEvent.actor_id`` 落在该集合内的事件（按 ``id`` 降序，最多 200 条）；
+      scope)`` 解析出该 scope 下可见的员工 ID 集合，所有查询（含筛选与翻页）
+      都恒定叠加 ``AuditEvent.actor_id`` 落在该集合内这一条件；
     * 主体**没有任何** ``audit/read`` 权限时抛 ``AdminForbidden``（渲染 403 页面，
       不返回任何事件，也不泄露存在性）。
 
@@ -1259,6 +1281,22 @@ def audit_list(
     的原因。待显式授权表落地后，此处的 ``authorized`` 分支才会真正收窄到被授权
     单据范围（对齐 ``app.identity.authorization.visible_employee_ids`` 的占位说明；
     权限目录与 PLAN §9 的对齐属独立任务 W1-13）。
+
+    筛选与翻页（解析、查询、脱敏与关联链接均委托 ``app.api.admin_audit``，
+    避免循环导入）：
+
+    * 支持事件编号、操作主体（工号或员工编号）、动作（转义后的部分匹配）、
+      资源类型与资源标识（精确匹配）、时间窗（``created_from`` / ``created_to``，
+      无时区输入按 UTC 解释，日期形式的「时间至」按当日全天理解）；
+    * 翻页为**键集游标**（``before_id``，``id`` 降序）：审计账本追加式写入，
+      偏移翻页会因新事件插入头部而重复或漏行，游标翻页保持无重复、无遗漏；
+    * 非法输入（非正整数编号、无法解析的时间、找不到的主体等）不报 500：
+      逐条给出中文提示并忽略该条件，其余条件继续生效；
+    * ``details`` 按白名单键展示标量摘要，绝不渲染 JSON 原文；
+    * 请求/任务关联链接只在查看者拥有 ``identity/manage/company`` **且**
+      ``HubRequest`` / ``Task`` 真实记录属于本公司时生成（与对应详情页门禁
+      一致）；``request_id`` 常存 HTTP trace id，验证不到真实记录时只显示
+      纯文本标识，绝不凭任意字符串造链接。
     """
     scope = _widest_scope(session, principal, "audit", "read")
     if scope is None:
@@ -1272,16 +1310,64 @@ def audit_list(
         )
 
     visible = visible_employee_ids(session, principal, scope)
-    events = session.scalars(
-        select(AuditEvent)
-        .where(AuditEvent.actor_id.in_(visible))
-        .order_by(AuditEvent.id.desc())
-        .limit(200)
-    ).all()
+    filters = parse_audit_filters(
+        session,
+        event_id=event_id,
+        actor=actor,
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        created_from=created_from,
+        created_to=created_to,
+    )
+    effective_page_size, cursor, page_errors = parse_pagination(
+        before_id=before_id, page_size=page_size
+    )
+    errors = [*filters.errors, *page_errors]
+    result = search_events(
+        session,
+        visible_ids=visible,
+        filters=filters,
+        page_size=effective_page_size,
+        before_id=cursor,
+    )
+    # 关联链接与对应运行页面同一门禁（identity/manage/company），且必须验证
+    # 本公司真实记录；无权限或无真实记录时只显示纯文本标识。
+    can_open_runtime = has_permission(
+        session, principal, "identity", "manage", "company"
+    )
+    rows = build_rows(
+        session,
+        result.events,
+        can_open_runtime=can_open_runtime,
+        company_id=principal.company_id,
+    )
+    last_id = rows[-1]["id"] if rows else None
+    next_url = (
+        build_page_url(
+            echo=filters.echo,
+            before_id=int(last_id) if last_id is not None else None,
+            page_size=result.page_size,
+        )
+        if result.has_more and last_id is not None
+        else ""
+    )
+    top_url = (
+        build_page_url(echo=filters.echo, page_size=result.page_size)
+        if cursor is not None
+        else ""
+    )
     return _render(
         "audit.html",
-        **_page_context(session, principal, title="审计日志"),
-        events=events,
+        **_page_context(session, principal, title="审计日志", active_nav="audit"),
+        rows=rows,
+        total_count=result.total_count,
+        page_size=result.page_size,
+        form_values=filters.echo,
+        errors=errors,
+        page_size_options=(25, 50, 100, 200),
+        next_url=next_url,
+        top_url=top_url,
     )
 
 

@@ -1,0 +1,142 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>系统状态</h1>
+<p class="muted">
+  本页面只读，仅展示基于可信信号的状态：当前管理进程、服务目录记录、生命周期与本组织投递记录。
+  不进行网络探测，不读取凭据，也不显示环境配置原文；无可靠信号的组件一律显示为「未知」，不推断健康。
+</p>
+
+<div class="grid">
+  {% for card in component_cards %}
+  <div class="card">
+    <h2>{{ card.name }}</h2>
+    <p><span class="badge {{ card.badge }}">{{ card.status_label }}</span></p>
+    <p class="muted">状态来源：{{ card.source }}</p>
+    <p class="muted">最近检查时间（UTC）：{{ card.checked_at }}</p>
+    <p class="muted">{{ card.note }}</p>
+  </div>
+  {% endfor %}
+</div>
+
+<div class="card">
+  <h2>可选渠道投递状态（本组织）</h2>
+  <p class="muted">
+    状态含义：未配置＝本组织无渠道绑定与投递记录；已禁用＝绑定均已解绑；
+    异常＝近 24 小时内存在失败投递；未知＝有绑定或投递，但无可靠信号确认渠道当前状态。
+    更早的失败仅为历史记录，不推断为当前异常；投递记录也只反映历史结果，不代表渠道当前健康。
+    未知渠道类型合并为「未识别渠道」；失败码仅显示系统内置稳定码，其他错误统一显示通用码。
+  </p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>渠道</th>
+          <th>状态</th>
+          <th>状态来源</th>
+          <th>有效绑定</th>
+          <th>已解绑</th>
+          <th>已核验绑定</th>
+          <th>已发送</th>
+          <th>待发送</th>
+          <th>失败</th>
+          <th>最近成功投递（UTC）</th>
+          <th>最近失败（UTC）</th>
+          <th>最近失败码</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in channel_rows %}
+        <tr>
+          <td>{{ row.channel_label }}</td>
+          <td><span class="badge {{ row.status_badge }}">{{ row.status_label }}</span></td>
+          <td class="muted">{{ row.source }}</td>
+          <td>{{ row.active_bindings }}</td>
+          <td>{{ row.revoked_bindings }}</td>
+          <td>{{ row.verified_bindings }}</td>
+          <td>{{ row.sent }}</td>
+          <td>{{ row.pending }}</td>
+          <td>{{ row.failed }}</td>
+          <td class="mono">{{ row.last_sent_at }}</td>
+          <td class="mono">{{ row.last_failed_at }}</td>
+          <td class="mono">{{ row.last_error_code or "—" }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="12" class="muted">本组织暂无渠道绑定与投递记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h2>独立 Hub 令牌生命周期记录（本组织）</h2>
+  <p class="muted">
+    以下仅为令牌签发与撤销记录；独立 Hub 进程状态在本页显示为「未知」，不据此推断健康。
+    页面不展示令牌摘要、范围或任何凭据信息。
+  </p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>有效令牌</th>
+          <th>累计令牌</th>
+          <th>最近签发（UTC）</th>
+          <th>最近撤销（UTC）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>{{ hub_stats.active_tokens }}</td>
+          <td>{{ hub_stats.total_tokens }}</td>
+          <td class="mono">{{ hub_last_issued_at }}</td>
+          <td class="mono">{{ hub_last_revoked_at }}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  {% if hub_stats.total_tokens == 0 %}
+  <p class="muted">本组织暂无 Hub 令牌记录（不代表未部署独立 Hub）。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>服务目录（可见服务，共 {{ service_rows | length }}）</h2>
+  <p class="muted">
+    可见性与服务治理一致；生命周期与健康状态均为目录记录，最近检查时间以目录为准。
+    已禁用（已暂停 / 已退役）服务不展示健康；缺少健康检查时间时一律显示未知。
+    页面不展示服务端点、鉴权方式或声明内容等配置原文。
+  </p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Service Key</th>
+          <th>名称</th>
+          <th>生命周期</th>
+          <th>健康状态（目录记录）</th>
+          <th>健康检查时间（UTC）</th>
+          <th>最近更新（UTC）</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in service_rows %}
+        <tr>
+          <td class="mono">#{{ row.service_id }}</td>
+          <td class="mono">{{ row.service_key }}</td>
+          <td>{{ row.name }}</td>
+          <td><span class="badge {{ row.lifecycle_badge }}">{{ row.lifecycle_label }}</span></td>
+          <td><span class="badge {{ row.health_badge }}">{{ row.health_label }}</span></td>
+          <td class="mono">{{ row.health_checked_at }}</td>
+          <td class="mono">{{ row.updated_at }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="muted">当前组织暂无可见服务记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<p class="muted">页面生成时间（UTC）：{{ generated_at }} · 本页面 GET 只读，不触发投递、探测或状态变更。</p>
+{% endblock %}

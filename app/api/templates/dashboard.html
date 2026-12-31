@@ -40,6 +40,17 @@
 </div>
 {% endif %}
 
+{% if nav_identity %}
+<div class="card">
+  <h2>运行观测</h2>
+  <p class="muted">只读查看通知投递与系统状态。刷新页面不会触发重新投递或健康探测。</p>
+  <div class="actions-bar">
+    <a class="btn secondary" href="/admin/notifications">通知中心</a>
+    <a class="btn secondary" href="/admin/system-status">系统状态</a>
+  </div>
+</div>
+{% endif %}
+
 <div class="card">
   <h2>业务待办与可选接入模块</h2>
   <div class="grid" style="margin-top:12px;margin-bottom:12px">

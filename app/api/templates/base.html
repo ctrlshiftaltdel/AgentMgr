@@ -135,6 +135,13 @@
         <a href="/admin/governance-console" class="{{ 'active' if active_nav == 'governance' else '' }}">策略与授权</a>
       </div>
       {% endif %}
+      {% if nav_identity %}
+      <div class="nav-group">
+        <div class="nav-label">运行观测</div>
+        <a href="/admin/notifications" class="{{ 'active' if active_nav == 'notifications' else '' }}">通知中心</a>
+        <a href="/admin/system-status" class="{{ 'active' if active_nav == 'system_status' else '' }}">系统状态</a>
+      </div>
+      {% endif %}
       {% if nav_audit %}
       <div class="nav-group">
         <div class="nav-label">审计与合规</div>
