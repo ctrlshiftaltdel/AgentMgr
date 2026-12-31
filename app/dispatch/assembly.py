@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from app.dispatch.contracts import InProcessAdapterHandler, InProcessAdapterSpec
 from app.dispatch.fakes.finance import FAKE_FINANCE_SPEC, FakeFinanceAdapter
+from app.dispatch.internal_query import execute_internal_query
 from app.dispatch.registry import ConnectorRegistry
 from app.expense.hub_adapter import (
     INTERNAL_REIMBURSEMENT_SPEC,
@@ -26,13 +27,14 @@ BUILTIN_IN_PROCESS_ADAPTERS: tuple[InProcessAdapterSpec, ...] = (
     InProcessAdapterSpec(
         adapter_id="core.internal_query",
         version="1.0.0",
-        operations=frozenset({"catalog.read", "task.status_read"}),
+        operations=frozenset({"catalog.read"}),
         description="Built-in read-only internal query adapter",
     ),
     INTERNAL_REIMBURSEMENT_SPEC,
 )
 
 _BUILTIN_HANDLERS: dict[tuple[str, str], InProcessAdapterHandler] = {
+    ("core.internal_query", "1.0.0"): execute_internal_query,
     (
         INTERNAL_REIMBURSEMENT_SPEC.adapter_id,
         INTERNAL_REIMBURSEMENT_SPEC.version,

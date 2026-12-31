@@ -178,6 +178,7 @@ _FORBIDDEN_PAYLOAD_KEYS: frozenset[str] = (
 _INTERNAL_OPERATION_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
     "claim.create_and_submit": frozenset({"currency", "lines"}),
     "claim.read": frozenset({"claim_id"}),
+    "catalog.read": frozenset(),
 }
 _INTERNAL_OPERATION_LINE_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
     "claim.create_and_submit": frozenset(
@@ -1328,7 +1329,7 @@ def execute_hub_task(
     * tasks whose ``BusinessOperation`` writer slot or payload fingerprint no
       longer matches.
     """
-    _reverify_hub_actor(session, actor, now=now)
+    _permissions, caller_scopes = _reverify_hub_actor(session, actor, now=now)
     task_preview = _load_company_task(
         session, actor=actor, task_id=task_id, require_mutate=True
     )
@@ -1620,6 +1621,7 @@ def execute_hub_task(
         call_id=call_id,
         request_id=req_id,
         operation_key=locked_op.operation_key,
+        caller_scopes=caller_scopes,
     )
 
     def _normalize_ref(raw_ref: str) -> str:
@@ -1731,7 +1733,7 @@ def execute_hub_task(
 
     normalized_exec_evidence: list[str] = []
     try:
-        with session.begin_nested():
+        with scoped_connector_registry(effective_registry), session.begin_nested():
             executed_spec, exec_result = effective_registry.invoke_with_spec(
                 session,
                 adapter_id=svc_row.internal_adapter_id,

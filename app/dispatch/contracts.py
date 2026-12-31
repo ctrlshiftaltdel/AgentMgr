@@ -603,6 +603,8 @@ class InProcessAdapterContext:
     call_id: str
     request_id: str | None = None
     operation_key: str | None = None
+    #: Live scopes of the caller executing now; it may differ from the submitter's token.
+    caller_scopes: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)

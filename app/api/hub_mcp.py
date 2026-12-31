@@ -15,7 +15,7 @@ Hard invariants:
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -60,6 +60,7 @@ __all__ = [
     "HUB_MCP_TOOLS",
     "build_hub_mcp_server",
     "resolve_callable_hub_capability",
+    "visible_catalog_summary",
 ]
 
 HUB_DISCOVERY_TOOLS: frozenset[str] = frozenset(
@@ -305,6 +306,46 @@ def _visible_entries(
         )
         visible.append((svc_row, cap_row, is_ro))
     return visible
+
+
+def visible_catalog_summary(
+    session: Session,
+    *,
+    actor: HubActor,
+    required_permissions: Sequence[str] = (),
+    registry: ConnectorRegistry | None = None,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """Return counts from the same live projection used by Hub discovery.
+
+    This never issues an unscoped aggregate query: visibility is computed only
+    from the company-scoped rows after live actor, RBAC, scope, and dispatch
+    gate re-verification.
+    """
+
+    live_permissions, live_scopes = _reverify_hub_actor(session, actor, now=now)
+    company_id = actor.company_id
+    if company_id is None:
+        raise ApiError(403, "forbidden", "company scope missing")
+    if required_permissions and not _rbac_allows(
+        list(required_permissions), live_permissions
+    ):
+        raise ApiError(403, "forbidden", "insufficient permissions")
+    if not has_required_scopes(live_scopes, ("hub.read",)):
+        raise ApiError(403, "forbidden", "insufficient token scopes")
+    entries = _visible_entries(
+        session,
+        company_id=company_id,
+        effective_permissions=live_permissions,
+        token_scopes=live_scopes,
+        registry=registry,
+    )
+    return {
+        "service_count": len(
+            {svc_row.service_key for svc_row, _cap_row, _is_ro in entries}
+        ),
+        "capability_count": len(entries),
+    }
 
 
 def resolve_callable_hub_capability(
