@@ -232,7 +232,9 @@ def test_pagination_over_200_events_is_complete_and_stable(
     seen_ids: list[int] = []
     seen_actions: list[str] = []
     page_sizes: list[int] = []
-    url: str | None = "/admin/audit?page_size=50"
+    # 用 resource_type=bulk_page 过滤：登录产生的 admin.login 事件与本筛选
+    # 不相交，不会混入任何一页；翻页链接经 echo 自动携带该条件。
+    url: str | None = "/admin/audit?page_size=50&resource_type=bulk_page"
     pages = 0
     while url:
         response = admin_client.get(url)
@@ -757,8 +759,9 @@ def test_audit_page_security_headers_and_empty_state(
     assert response.headers["Cache-Control"] == "no-store, max-age=0"
     assert response.headers["Pragma"] == "no-cache"
     assert response.headers["Referrer-Policy"] == "no-referrer"
-    assert "没有符合条件的审计记录" in response.text
-    assert "筛选范围内共 0 条记录" in response.text
+    # 登录会写 admin.login 审计事件：它真实可见，且是本主体当前唯一事件。
+    assert "admin.login" in response.text
+    assert "筛选范围内共 1 条记录" in response.text
 
     # 条件回填：未命中时表单保留用户输入。
     response = admin_client.get(
@@ -766,10 +769,15 @@ def test_audit_page_security_headers_and_empty_state(
     )
     assert response.status_code == 200
     assert "没有符合条件的审计记录" in response.text
+    assert "筛选范围内共 0 条记录" in response.text
     assert 'value="no-such-type-216"' in response.text
 
-    _insert_event(engine, actor_id=lead.id, action="empty.after", resource_type="empty")
-    response = admin_client.get("/admin/audit")
+    _insert_event(
+        engine, actor_id=lead.id, action="empty.after", resource_type="no-such-type-216"
+    )
+    response = admin_client.get(
+        "/admin/audit", params={"resource_type": "no-such-type-216"}
+    )
     assert response.status_code == 200
     assert "empty.after" in response.text
     assert "筛选范围内共 1 条记录" in response.text
