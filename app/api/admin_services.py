@@ -53,6 +53,7 @@ from app.dispatch.catalog.models import (
 from app.dispatch.catalog.onboarding import (
     OnboardingConflict,
     capability_diagnostics,
+    catalog_read_blocker,
     catalog_read_contract,
     catalog_read_state,
     register_catalog_read,
@@ -684,6 +685,9 @@ def service_detail(
             "stale_draft_ids": policy.stale_draft_ids,
             "console_url": _POLICY_CONSOLE_URL,
             "action_url": _ONBOARD_URL,
+            "draft_blocker": catalog_read_blocker(
+                session, company_id=principal.company_id
+            ),
         }
     items = capability_diagnostics(
         session,

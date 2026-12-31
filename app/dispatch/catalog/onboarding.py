@@ -167,6 +167,47 @@ def _capability_matches(capability: DispatchCapability) -> bool:
         return False
 
 
+def _service_blocker(
+    session: Session, service: DispatchService | None, company_id: int
+) -> str | None:
+    """Why onboarding must refuse this service row, if it must."""
+
+    if service is None or not _owned_by(session, service, company_id):
+        return "service_unavailable"
+    if service.lifecycle_status == "REMOVED":
+        return "service_removed"
+    if service.lifecycle_status == "SUSPENDED":
+        return "service_suspended"
+    if not _service_matches(service):
+        return "template_mismatch"
+    return None
+
+
+def _capability_blocker(capability: DispatchCapability) -> str | None:
+    """Why onboarding must refuse this capability row, if it must."""
+
+    if capability.lifecycle_status == "REMOVED":
+        return "capability_removed"
+    if capability.lifecycle_status == "SUSPENDED":
+        return "capability_suspended"
+    if not _capability_matches(capability):
+        return "template_mismatch"
+    return None
+
+
+def catalog_read_blocker(session: Session, *, company_id: int) -> str | None:
+    """The conflict onboarding would raise for the current rows (read-only)."""
+
+    service = get_service_by_key(session, template.CATALOG_READ_SERVICE_KEY)
+    if service is None:
+        return None
+    blocker = _service_blocker(session, service, company_id)
+    if blocker is not None:
+        return blocker
+    capability = _find_capability(session, service.id)
+    return None if capability is None else _capability_blocker(capability)
+
+
 def register_catalog_read(
     session: Session, *, actor_id: int, company_id: int
 ) -> OnboardingResult:
@@ -197,14 +238,9 @@ def register_catalog_read(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if service is None or not _owned_by(session, service, company_id):
-        raise OnboardingConflict("service_unavailable")
-    if service.lifecycle_status == "REMOVED":
-        raise OnboardingConflict("service_removed")
-    if service.lifecycle_status == "SUSPENDED":
-        raise OnboardingConflict("service_suspended")
-    if not _service_matches(service):
-        raise OnboardingConflict("template_mismatch")
+    blocker = _service_blocker(session, service, company_id)
+    if blocker is not None:
+        raise OnboardingConflict(blocker)
 
     capability = _find_capability(session, service.id)
     if capability is None:
@@ -218,12 +254,9 @@ def register_catalog_read(
         )
         created = True
     else:
-        if capability.lifecycle_status == "REMOVED":
-            raise OnboardingConflict("capability_removed")
-        if capability.lifecycle_status == "SUSPENDED":
-            raise OnboardingConflict("capability_suspended")
-        if not _capability_matches(capability):
-            raise OnboardingConflict("template_mismatch")
+        blocker = _capability_blocker(capability)
+        if blocker is not None:
+            raise OnboardingConflict(blocker)
 
     return OnboardingResult(service.id, capability.id, created)
 

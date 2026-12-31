@@ -459,6 +459,80 @@ def test_retired_capability_does_not_raise_missing_handler_warning(
     assert TOP_MISSING_HANDLER_WARNING not in admin.get(url).text
 
 
+def test_unverified_retired_capability_offers_no_draft_regeneration(
+    engine: Engine, world: OnboardingWorld, admin_login: Login
+) -> None:
+    admin = admin_login(world.admin_no)
+    _onboard(admin, engine)
+    service_id = _service(engine).id
+    url = f"/admin/services/{service_id}"
+    stale_id = _policy(engine).id
+    assert _capability_action(admin, engine, "remove").status_code == 303
+    retired = _capability(engine)
+    assert retired.lifecycle_status == "REMOVED"
+    assert retired.hub_tool_name is None  # never verified
+    # Setup only: a newer published baseline outdates the onboarding draft.
+    with Session(engine) as session:
+        publish_policy(
+            session,
+            SimpleNamespace(admin=session.get(Employee, world.admin_id)),
+            policy_set_id=DEFAULT_POLICY_SET_ID,
+            version="1.1.0",
+        )
+        session.commit()
+
+    page = _view(admin, engine, service_id)
+    body = admin.get(url).text
+
+    assert f"{STALE_DRAFT_WARNING}#{stale_id}" in body
+    assert page.statuses()["policy"] == "todo"
+    assert "policy" not in page.next_links
+    assert "当前不能生成" in page.steps["policy"].text
+    assert f'action="{ONBOARD_URL}"' not in body
+    # The hidden action would be refused.
+    before = _catalog_snapshot(engine)
+    refused = admin.post(ONBOARD_URL)
+    assert refused.status_code == 409, refused.text
+    assert _catalog_snapshot(engine) == before
+
+
+def test_retired_capability_row_does_not_ask_for_maintenance(
+    engine: Engine,
+    world: OnboardingWorld,
+    admin_login: Login,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admin = admin_login(world.admin_no)
+    _onboard(admin, engine)
+    _publish_catalog(admin, engine)
+    monkeypatch.delitem(default_connector_registry()._handlers, ADAPTER_KEY)
+    service_id = _service(engine).id
+    # Control: a live capability with the same gap asks for maintenance.
+    live = _view(admin, engine, service_id)
+    assert "联系部署维护人员" in live.diagnostics[0].text
+
+    assert _capability_action(admin, engine, "remove").status_code == 303
+
+    retired = _view(admin, engine, service_id)
+    assert "联系部署维护人员" not in retired.diagnostics[0].text
+
+
+def test_suspended_capability_recovery_waits_for_unpublished_service(
+    engine: Engine, world: OnboardingWorld, admin_login: Login
+) -> None:
+    admin = admin_login(world.admin_no)
+    _onboard(admin, engine)
+    _publish_catalog(admin, engine)
+    assert _capability_action(admin, engine, "suspend").status_code == 303
+    assert _service_action(admin, engine, "suspend").status_code == 303
+
+    page = _view(admin, engine, _service(engine).id)
+
+    detail = page.steps["capability"].text
+    assert "须待所属服务恢复为已发布后" in detail
+    assert "点击“恢复”" not in detail
+
+
 @pytest.mark.parametrize("action", ["suspend", "remove"])
 def test_suspended_or_removed_service_offers_no_next_link(
     action: str, engine: Engine, world: OnboardingWorld, admin_login: Login
