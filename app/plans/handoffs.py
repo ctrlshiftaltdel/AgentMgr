@@ -275,13 +275,13 @@ class _HandoffCallGrant:
     tool_name: str
     payload_hash: str
     arguments_hash: str
-    plan_state: str | None = field(default=None, repr=False)
     _session: Session = field(repr=False)
     _transaction: SessionTransaction = field(repr=False)
     _connection: Connection = field(repr=False)
     _db_tx_key: tuple[int, Any] = field(repr=False)
     _nested_tx_ids: tuple[int, ...] = field(repr=False)
     _token: object = field(repr=False)
+    plan_state: str | None = field(default=None, repr=False)
 
 
 # ---------------------------------------------------------------------------
