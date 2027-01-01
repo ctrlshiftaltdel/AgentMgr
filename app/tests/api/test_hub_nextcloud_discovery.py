@@ -13,8 +13,12 @@ import pytest
 from app.api import hub_requests, hub_service
 from app.api.errors import ApiError
 from app.api.mcp import nextcloud_gateway
-from app.governance.nextcloud_tool_ids import per_tool_spec_for_tool
+from app.governance.nextcloud_tool_ids import (
+    per_tool_spec_for_tool,
+    per_tool_specs,
+)
 from app.governance.policies import PolicyDocument, PolicyRule
+from app.integrations.nextcloud_b2.read_projection import READ_PROJECTIONS
 from app.plans.nextcloud_requests import (
     NextcloudRelayConfig,
     configure_nextcloud_relay,
@@ -23,6 +27,7 @@ from app.plans.nextcloud_requests import (
 TOOL = "files_mkdir"
 WRITE = per_tool_spec_for_tool(TOOL)
 PREVIEW = per_tool_spec_for_tool(TOOL, preview=True)
+READ = per_tool_spec_for_tool("files_list")
 SCHEMA = {
     "type": "object",
     "properties": {"path": {"type": "string"}},
@@ -51,19 +56,28 @@ def _row(spec: Any) -> tuple[Any, Any, bool]:
     return _row_with(spec, SCHEMA)
 
 
+def _declaration(schema: dict[str, Any], *, read: bool) -> dict[str, Any]:
+    return {
+        "input_schema": schema,
+        "risk": {"side_effects": ["read_only" if read else "write"]},
+        "confirmation_policy": "none" if read else "confirm",
+        "request_template": {"method": "POST"},
+    }
+
+
 def _row_with(spec: Any, schema: dict[str, Any]) -> tuple[Any, Any, bool]:
-    preview = spec.is_preview
+    read = spec.is_preview or spec.gate_class == "read"
     cap = SimpleNamespace(
         tool_contract_id=spec.contract_id,
         tool_contract_version=spec.version,
         hub_tool_name=spec.hub_tool_name,
         upstream_tool_name=spec.upstream_tool_name,
         mapping_version=spec.mapping_version,
-        risk_level="low" if preview else "medium",
-        confirmation_policy="none" if preview else "confirm",
-        declaration={"input_schema": schema},
+        risk_level="low" if read else "medium",
+        confirmation_policy="none" if read else "confirm",
+        declaration=_declaration(schema, read=read),
     )
-    return SERVICE, cap, preview
+    return SERVICE, cap, read
 
 
 def _policy(*extra: PolicyRule) -> PolicyDocument:
@@ -106,10 +120,9 @@ def _search(
 def test_only_the_authorized_write_row_is_listed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, read, _ = _row(per_tool_spec_for_tool("files_list"))
     result = _search(
         monkeypatch,
-        [_row(WRITE), _row(PREVIEW), (service, read, True)],
+        [_row(WRITE), _row(PREVIEW), _row(READ)],
         _policy(),
     )
     assert [item["tool_contract_id"] for item in result["capabilities"]] == [
@@ -391,3 +404,137 @@ def test_server_owned_keys_cover_the_b2_lists() -> None:
         nextcloud_gateway._FORBIDDEN_IDENTITY_ARGUMENT_KEYS
         | nextcloud_gateway._FORBIDDEN_SCOPE_ARGUMENT_KEYS
     )
+
+
+def _switches(*, relay: bool, read: bool) -> None:
+    configure_nextcloud_relay(
+        NextcloudRelayConfig(
+            enabled=relay,
+            read_enabled=read,
+            base_url="https://relay.example.com",
+        )
+    )
+
+
+def _read_policy(**limits: Any) -> PolicyDocument:
+    return _policy(
+        PolicyRule(rule_id="read", capability=READ.base_capability, **limits)
+    )
+
+
+@pytest.mark.parametrize(
+    ("relay", "read", "listed"),
+    [
+        (False, False, []),
+        (False, True, []),
+        (True, False, [WRITE.contract_id]),
+        (True, True, [WRITE.contract_id, READ.contract_id]),
+    ],
+)
+def test_switches_decide_what_is_listed(
+    monkeypatch: pytest.MonkeyPatch, relay: bool, read: bool, listed: list[str]
+) -> None:
+    _switches(relay=relay, read=read)
+    result = _search(
+        monkeypatch, [_row(WRITE), _row(PREVIEW), _row(READ)], _read_policy()
+    )
+    assert sorted(item["tool_contract_id"] for item in result["capabilities"]) == (
+        sorted(listed)
+    )
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"effect": "deny"},
+        {"required_confirmation": True},
+        {"required_approval": True},
+        {"allowed_connector_ids": frozenset()},
+    ],
+)
+def test_read_the_relay_would_refuse_is_hidden(
+    monkeypatch: pytest.MonkeyPatch, limits: dict[str, Any]
+) -> None:
+    _switches(relay=True, read=True)
+    result = _search(monkeypatch, [_row(READ)], _read_policy(**limits))
+    assert result["capabilities"] == []
+
+
+def test_gated_preview_hides_its_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    policy = _policy(
+        PolicyRule(
+            rule_id="gated",
+            capability=PREVIEW.capability,
+            required_confirmation=True,
+        )
+    )
+    result = _search(monkeypatch, [_row(WRITE), _row(PREVIEW)], policy)
+    assert result["capabilities"] == []
+
+
+@pytest.mark.parametrize(
+    "field", ["hub_tool_name", "upstream_tool_name", "mapping_version"]
+)
+def test_read_with_a_drifted_mapping_is_hidden(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    _switches(relay=True, read=True)
+    entry = _row(READ)
+    setattr(entry[1], field, "synthetic")
+    result = _search(monkeypatch, [entry], _read_policy())
+    assert result["capabilities"] == []
+
+
+def _read_schema(name: str, *, required: bool) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, name: {"type": "string"}},
+        "required": [name] if required else [],
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "name", ["confirm", "confirm_shared", "plan_state", "owner", "resource_scope"]
+)
+def test_read_never_advertises_or_accepts_control_arguments(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    _switches(relay=True, read=True)
+    optional = _row_with(READ, _read_schema(name, required=False))
+    result = _search(monkeypatch, [optional], _read_policy())
+    assert list(result["capabilities"][0]["input_schema"]["properties"]) == ["path"]
+    required = _row_with(READ, _read_schema(name, required=True))
+    assert _search(monkeypatch, [required], _read_policy())["capabilities"] == []
+    with pytest.raises(ApiError) as caught:
+        _submit(monkeypatch, optional, {name: "synthetic"})
+    assert caught.value.status_code == 400
+
+
+def test_read_accepts_declared_business_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _switches(relay=True, read=True)
+    entry = _row_with(READ, NAMED_SCHEMA)
+    result = _search(monkeypatch, [entry], _read_policy())
+    assert result["capabilities"][0]["input_schema"] == NAMED_SCHEMA
+    assert _submit(monkeypatch, entry, {"name": "synthetic"}) == {
+        "name": "synthetic"
+    }
+
+
+@pytest.mark.parametrize("name", ["owner", "execution_mode", "plan_state"])
+def test_plan_arguments_cannot_set_server_owned_names(name: str) -> None:
+    declaration = {"input_schema": _read_schema(name, required=False)}
+    with pytest.raises(ApiError) as caught:
+        hub_requests._check_relay_arguments({name: "synthetic"}, declaration)
+    assert caught.value.status_code == 400
+
+
+def test_every_mapped_read_tool_has_a_result_projection() -> None:
+    reads = {
+        spec.upstream_tool_name
+        for spec in per_tool_specs()
+        if spec.gate_class == "read" and not spec.is_preview
+    }
+    assert reads <= set(READ_PROJECTIONS)

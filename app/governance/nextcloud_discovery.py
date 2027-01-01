@@ -49,6 +49,16 @@ def nextcloud_policy_allows(
     capability = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
     if spec is None or capability not in {spec.capability, spec.base_capability}:
         return False
+    # The one-time read relay matches the row against the pinned map.
+    if (
+        spec.gate_class == "read"
+        and not spec.is_preview
+        and (
+            cap_row.hub_tool_name != spec.hub_tool_name
+            or cap_row.mapping_version != spec.mapping_version
+        )
+    ):
+        return False
     if not per_tool_row_matches(capability, cap_row):
         return False
     # The relay runs under the row's own id: a per-tool row gets its narrowed rule.
@@ -63,6 +73,11 @@ def nextcloud_policy_allows(
     if capability == spec.base_capability and (
         policy.rule_for(spec.capability) != rule
         or policy.hard_deny_for(spec.capability) is not None
+    ):
+        return False
+    # Reads and previews run as read tasks, which cannot wait for a human gate.
+    if (spec.is_preview or spec.gate_class == "read") and (
+        rule.required_confirmation or rule.required_approval
     ):
         return False
     return (
