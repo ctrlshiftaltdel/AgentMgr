@@ -50,6 +50,7 @@ __all__ = [
     "is_expired",
     "latest_for_request",
     "load",
+    "request_cancelled",
     "require_live_origin",
     "result_access_refusal",
     "settle",
@@ -83,6 +84,9 @@ class ReadHandoff:
     task_id: str | None
     result: dict[str, Any] | None
     reason_code: str | None
+    capability_row_id: int
+    #: Set by settle(): the Hub request was already cancelled at that point.
+    request_cancelled: bool = False
 
 
 def _snapshot(row: NextcloudReadHandoff) -> ReadHandoff:
@@ -103,6 +107,7 @@ def _snapshot(row: NextcloudReadHandoff) -> ReadHandoff:
         task_id=row.task_id,
         result=None if row.result is None else dict(row.result),
         reason_code=row.reason_code,
+        capability_row_id=row.capability_row_id,
     )
 
 
@@ -463,7 +468,13 @@ def settle(
         request.status = "completed" if status == "COMPLETED" else "failed"
         request.updated_at = current
     session.flush()
-    return _snapshot(row)
+    return replace(_snapshot(row), request_cancelled=request.status == "cancelled")
+
+
+def request_cancelled(session: Session, *, handoff_id: str) -> bool:
+    """Whether the Hub request is cancelled, waiting for a cancel in progress."""
+    request, _ = _lock_request_then_row(session, handoff_id)
+    return request.status == "cancelled"
 
 
 def cancel(

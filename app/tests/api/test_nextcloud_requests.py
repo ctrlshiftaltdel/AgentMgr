@@ -91,7 +91,11 @@ def _relay_enabled() -> Iterator[None]:
 
 
 def _publish_online_service(
-    session: Session, org: Org, *, with_preview: bool = True
+    session: Session,
+    org: Org,
+    *,
+    with_preview: bool = True,
+    read_permissions: tuple[str, ...] = (),
 ) -> None:
     resolver = FakeResolver()
     admin_id = org.admin.id
@@ -139,7 +143,9 @@ def _publish_online_service(
                     "side_effects": ["write" if writes else "read_only"],
                 },
                 confirmation_policy="confirm" if writes else "none",
-                required_permissions=[],
+                required_permissions=(
+                    list(read_permissions) if upstream == "files_list" else []
+                ),
                 hooks={
                     "idempotency": {"strategy": "key_fields", "fields": ["path"]},
                     "reconciliation": {"strategy": "record_lookup"},
@@ -165,9 +171,16 @@ def _publish_online_service(
         )
 
 
-def _world(session: Session, *, with_preview: bool = True) -> Org:
+def _world(
+    session: Session,
+    *,
+    with_preview: bool = True,
+    read_permissions: tuple[str, ...] = (),
+) -> Org:
     org = make_org(session)
-    _publish_online_service(session, org, with_preview=with_preview)
+    _publish_online_service(
+        session, org, with_preview=with_preview, read_permissions=read_permissions
+    )
     session.commit()
     return org
 

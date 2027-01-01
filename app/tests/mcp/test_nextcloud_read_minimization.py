@@ -6,6 +6,7 @@ isolated test database.
 
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -131,10 +132,13 @@ def test_cancel_after_claim_stores_no_projection(
         monkeypatch.setattr(
             read_relay.connector, "execute_read_call", cancel_during_read
         )
-        _open_relay(browser, body["read"]["url"])
+        opened = _open_relay(browser, body["read"]["url"])
         queried = _get(hub, issued, body["request_id"]).json()
 
     [view] = cancelled
+    assert opened.status_code == 409, opened.text
+    assert opened.headers[RESULT_HEADER] == "request_cancelled"
+    assert "synthetic ok" not in opened.text
     assert view["pending_reconciliation"] == [
         f"{body['read']['handoff_id']}:read_in_flight"
     ]
@@ -146,3 +150,54 @@ def test_cancel_after_claim_stores_no_projection(
         assert row.result is None
         assert row.arguments == {}
     assert _tables_containing(engine, PATH) == []
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["open", "cancelled"])
+def test_unrecorded_read_still_rechecks_cancellation(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    cancel: bool,
+) -> None:
+    _enable_reads(monkeypatch)
+    execute = read_relay.connector.execute_read_call
+
+    def fail_settle(*_args, **_kwargs):
+        raise RuntimeError("synthetic settle failure")
+
+    with _hub_and_relay(engine, session, monkeypatch) as (
+        hub,
+        browser,
+        issued,
+        _upstream,
+        _access_token,
+    ):
+        body = _submit_read(hub, issued, "nc-read-unrecorded")
+
+        async def read_then_maybe_cancel(**kwargs):
+            executed = await execute(**kwargs)
+            if cancel:
+                response = hub.post(
+                    f"/api/v1/requests/{body['request_id']}/cancel",
+                    headers=_auth(issued),
+                )
+                assert response.status_code == 200, response.text
+            return executed
+
+        monkeypatch.setattr(
+            read_relay.connector, "execute_read_call", read_then_maybe_cancel
+        )
+        monkeypatch.setattr(read_relay.read_handoffs, "settle", fail_settle)
+        opened = _open_relay(browser, body["read"]["url"])
+
+    if cancel:
+        assert opened.status_code == 409, opened.text
+        assert opened.headers[RESULT_HEADER] == "request_cancelled"
+        assert "synthetic ok" not in opened.text
+    else:
+        assert opened.status_code == 200, opened.text
+        assert opened.headers[RESULT_HEADER] == "result_not_recorded"
+        assert "synthetic ok" in opened.text
+    with Session(engine) as db:
+        [row] = db.scalars(select(NextcloudReadHandoff)).all()
+        assert (row.status, row.result) == ("CLAIMED", None)
