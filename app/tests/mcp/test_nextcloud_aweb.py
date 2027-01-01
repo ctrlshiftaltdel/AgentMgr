@@ -61,6 +61,14 @@ def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "create_connection", refuse)
 
 
+@pytest.fixture(autouse=True)
+def _app_logging(monkeypatch: pytest.MonkeyPatch) -> None:
+    """迁移里的 fileConfig 会停用已有记录器，重新启用后日志断言才有效。"""
+    for name, logger in list(logging.root.manager.loggerDict.items()):
+        if name.startswith("app.") and isinstance(logger, logging.Logger):
+            monkeypatch.setattr(logger, "disabled", False)
+
+
 class Clock:
     def __init__(self) -> None:
         self.now = 1000.0

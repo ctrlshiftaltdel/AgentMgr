@@ -75,6 +75,7 @@ class _Handoff:
     requester_principal_id: str
     task_id: str | None
     expires_at: datetime
+    preview_expires_at: datetime | None
     preview: _Step
     write: _Step
 
@@ -204,6 +205,11 @@ class NextcloudRelayService:
                 requester_principal_id=row.requester_principal_id,
                 task_id=row.task_id,
                 expires_at=_aware(row.expires_at),
+                preview_expires_at=(
+                    _aware(row.preview_expires_at)
+                    if row.preview_expires_at is not None
+                    else None
+                ),
                 preview=_step(preview),
                 write=_step(write),
             )
@@ -278,6 +284,29 @@ class NextcloudRelayService:
 
     # -- execution -----------------------------------------------------------
 
+    def _release_stale(
+        self, handoff_id: str, *, actor: TrustedActor, preview_state_lost: bool
+    ) -> None:
+        """Expire an unexecutable, never-sent handoff so the Hub can renew it.
+
+        Call only after the identity and origin checks.  A ``TaskError`` means
+        it must not be released; the caller then keeps its original refusal.
+        """
+        with self._factory() as session:
+            try:
+                handoffs.release_stale_handoff(
+                    session,
+                    actor=actor.governance,
+                    handoff_id=handoff_id,
+                    preview_state_lost=preview_state_lost,
+                )
+                session.commit()
+            except TaskError as exc:
+                session.rollback()
+                logger.info("nextcloud relay handoff not released: %s", exc.reason_code)
+                return
+        self._plan_states.pop(handoff_id, None)
+
     async def _run(
         self,
         *,
@@ -307,9 +336,23 @@ class NextcloudRelayService:
             if state == "succeeded":
                 self._plan_states.pop(handoff_id, None)
                 return AWebOutcome(code="completed")
+            expired = (
+                handoff.preview_expires_at is not None
+                and datetime.now(UTC) >= handoff.preview_expires_at
+            )
+            lost = handoff_id not in self._plan_states
+            if expired or lost:
+                # Release only; this request never previews or writes after it.
+                # The user returns to the Hub for a new link.  "Lost" relies on
+                # the single-worker deployment.
+                self._release_stale(
+                    handoff_id, actor=actor, preview_state_lost=not expired
+                )
             if state not in _EXECUTABLE_TASK_STATES:
                 raise AWebRejected("task_not_executable", status_code=409)
-            if handoff_id not in self._plan_states:
+            if expired:
+                raise AWebRejected("grant_expired", status_code=410)
+            if lost:
                 raise AWebRejected("preview_state_lost", status_code=409)
         elif datetime.now(UTC) >= handoff.expires_at:
             raise AWebRejected("grant_expired", status_code=410)
@@ -402,7 +445,10 @@ class NextcloudRelayService:
                 )
             handoff = bound
 
-        _, plan_state = self._plan_states[handoff_id]
+        entry = self._plan_states.get(handoff_id)
+        if entry is None:  # pruned or consumed while this request was awaiting
+            raise AWebRejected("preview_state_lost", status_code=409)
+        _, plan_state = entry
         write_args = dict(handoff.write.arguments)
         write_args["confirm"] = True
         if plan_state is not None:

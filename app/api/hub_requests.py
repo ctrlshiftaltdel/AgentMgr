@@ -730,12 +730,7 @@ def _submit_plan_request(
                 "no proposed step is currently executable",
             )
 
-    if nextcloud_requests.get_nextcloud_relay_config().enabled and any(
-        nextcloud_requests.is_online_nextcloud_capability(
-            entry["driver_kind"], entry["identity"].tool_contract_id
-        )
-        for entry in expansion.resolutions
-    ):
+    if _check_online_plan(session, actor=actor, expansion=expansion, now=now):
         # Marks the request as needing its originating authorization and the
         # dual-name check. Added after input_hash, so replays are unaffected.
         normalized_input["nextcloud_relay"] = {"origin": "plan"}
@@ -835,6 +830,7 @@ def _activate_plan(
                 f"{f['step_id']}:{f['reason_code']}" for f in merged_findings
             ),
         )
+    _check_online_plan(session, actor=actor, expansion=expansion, now=now)
     operation_bindings = _register_plan_operations(
         session,
         req=req,
@@ -888,13 +884,23 @@ def _activate_plan(
         raise _translate_coordinator_error(exc) from exc
     req.status = "in_progress"
     session.flush()
-    return _with_relays(
+    view = _with_relays(
         session,
         actor=actor,
         req=req,
         view=_plan_request_view(session, req=req),
         now=now,
     )
+    # A plan whose handoff cannot be created would never finish: undo it all.
+    for relay in view.get("relays", ()):
+        if relay["status"] == "UNAVAILABLE":
+            session.rollback()
+            raise ApiError(
+                409,
+                "nextcloud_plan_unsupported",
+                f"online handoff cannot be created: {relay['reason_code']}",
+            )
+    return view
 
 
 def _translate_operation_error(exc: Any) -> ApiError:
@@ -1051,6 +1057,53 @@ def get_request(
 # ---------------------------------------------------------------------------
 
 
+def _check_online_plan(
+    session: Session,
+    *,
+    actor: HubActor,
+    expansion: Any,
+    now: datetime | None,
+) -> bool:
+    """Refuse online plans that could never finish; report whether it has any."""
+
+    spec_ids = {spec.step_id for spec in expansion.specs}
+    online = {
+        entry["step_id"]
+        for entry in expansion.resolutions
+        if entry["step_id"] in spec_ids
+        and nextcloud_requests.is_online_nextcloud_capability(
+            entry["driver_kind"], entry["identity"].tool_contract_id
+        )
+    }
+    if not online:
+        return False
+    if not nextcloud_requests.get_nextcloud_relay_config().enabled:
+        raise ApiError(
+            403, "driver_not_supported", "online Nextcloud relay is not enabled"
+        )
+    # The preview is a read and the write a write, both under this origin.
+    _permissions, live_scopes = _live_rbac_window(session, actor, now=now)
+    if not has_required_scopes(live_scopes, ("hub.read", "hub.write")):
+        raise ApiError(403, "forbidden", "insufficient token scopes")
+    reason = nextcloud_requests.unsupported_online_plan(expansion.specs, online)
+    if reason is not None:
+        raise ApiError(422, "nextcloud_plan_unsupported", reason)
+    declarations = {
+        entry["step_id"]: entry["declaration"] for entry in expansion.resolutions
+    }
+    for spec in expansion.specs:
+        _check_relay_arguments(spec.argument_template, declarations[spec.step_id])
+    return True
+
+
+def _check_relay_arguments(arguments: Any, declaration: Any) -> None:
+    reason = nextcloud_requests.find_schema_violation(
+        dict(arguments), (declaration or {}).get("input_schema")
+    )
+    if reason is not None:
+        raise ApiError(422, "invalid_request", reason)
+
+
 def _relay_applies(req: HubRequest) -> bool:
     """Leave every other request untouched while the switch is off."""
 
@@ -1108,6 +1161,7 @@ def _with_relays(
         and has_required_scopes(live_scopes, ("hub.write",))
     )
     relays: list[dict[str, Any]] = []
+    completed_handoff_id: str | None = None
     for write_step, preview_step in pairs:
         try:
             handoff = nextcloud_requests.ensure_relay_handoff(
@@ -1130,6 +1184,8 @@ def _with_relays(
             continue
         if handoff is None:
             continue
+        if handoff.status == "COMPLETED":
+            completed_handoff_id = handoff.handoff_id
         link_allowed = config.enabled and is_requester and open_plan
         reason_code = None
         if link_allowed and handoff.status in {"PENDING", "BOUND"}:
@@ -1157,16 +1213,15 @@ def _with_relays(
         relays.append(entry)
     view["relays"] = relays
     view["direct_access_bypass_possible"] = True
-    # Only a plan made entirely of relay pairs completes from relay state.
+    # The B2 callback normally completes the request; a resubmission repairs a
+    # missed callback.  Queries stay read-only.
     if (
-        (req.normalized_input or {}).get("nextcloud_relay")
-        and len(view.get("steps") or ()) == 2 * len(pairs)
-        and req.status == "in_progress"
-        and relays
-        and all(entry["status"] == "COMPLETED" for entry in relays)
+        create
+        and completed_handoff_id is not None
+        and nextcloud_requests.complete_relay_request(
+            session, handoff_id=completed_handoff_id, now=current
+        )
     ):
-        req.status = "completed"
-        session.flush()
         view["status"] = req.status
     return view
 
@@ -1233,6 +1288,9 @@ def submit_nextcloud_relay_request(
             "nextcloud_relay_unsupported",
             "online relay currently supports previewable write tools only",
         )
+    _permissions, live_scopes = _live_rbac_window(session, actor, now=now)
+    if not has_required_scopes(live_scopes, ("hub.read", "hub.write")):
+        raise ApiError(403, "forbidden", "insufficient token scopes")
     forbidden = nextcloud_requests.find_forbidden_relay_key(payload)
     if forbidden is not None:
         raise ApiError(
@@ -1270,6 +1328,8 @@ def submit_nextcloud_relay_request(
         or preview_cap.mapping_version != cap_row.mapping_version
     ):
         raise ApiError(403, "tool_mapping_invalid", "tool name mapping is incomplete")
+    for capability in (cap_row, preview_cap):
+        _check_relay_arguments(payload, capability.declaration)
 
     steps = nextcloud_requests.static_relay_steps(
         write_hub_tool_name=cap_row.hub_tool_name,

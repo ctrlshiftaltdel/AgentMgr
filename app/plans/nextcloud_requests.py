@@ -10,8 +10,9 @@ The switch is off by default.
 
 from __future__ import annotations
 
+import math
 import os
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -23,19 +24,24 @@ from sqlalchemy.orm import Session
 from app.dispatch.catalog.models import DispatchService
 from app.governance.principal import GovernancePrincipal
 from app.plans import handoffs
-from app.plans.models import OnlineHandoff, Plan, PlanStep
+from app.plans.dag import PlanStepSpec
+from app.plans.models import HubRequest, OnlineHandoff, Plan, PlanStep
 from app.plans.proposals import NormalizedProposalStep
+from app.tasks.errors import TaskError
 
 __all__ = [
     "NextcloudRelayConfig",
+    "complete_relay_request",
     "configure_nextcloud_relay",
     "ensure_relay_handoff",
     "find_forbidden_relay_key",
     "find_relay_steps",
+    "find_schema_violation",
     "get_nextcloud_relay_config",
     "is_online_nextcloud_capability",
     "project_relay",
     "static_relay_steps",
+    "unsupported_online_plan",
 ]
 
 _ENABLED_ENV = "AJAIMGR_HUB_NEXTCLOUD_RELAY_ENABLED"
@@ -125,6 +131,76 @@ def find_forbidden_relay_key(value: Any) -> str | None:
     return None
 
 
+_JSON_TYPES: dict[str, tuple[type, ...]] = {
+    "object": (Mapping,),
+    "array": (list, tuple),
+    "string": (str,),
+    "integer": (int,),
+    "number": (int, float),
+    "boolean": (bool,),
+    "null": (type(None),),
+}
+
+
+def find_schema_violation(value: Any, schema: Any, *, path: str = "payload") -> str | None:
+    """Return why ``value`` violates a catalog ``input_schema``, else ``None``.
+
+    Covers the keyword subset the catalog accepts at registration; ``format``
+    stays an annotation.  A missing or unknown schema is refused.  Messages name
+    the field and never repeat its value.
+    """
+
+    kind = schema.get("type") if isinstance(schema, Mapping) else None
+    expected = _JSON_TYPES.get(kind) if isinstance(kind, str) else None
+    if expected is None:
+        return f"{path} has no usable schema"
+    if not isinstance(value, expected) or (
+        isinstance(value, bool) and kind != "boolean"
+    ):
+        return f"{path} must be of type {kind}"
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"{path} must be finite"
+    if "enum" in schema and not any(
+        type(value) is type(option) and value == option for option in schema["enum"]
+    ):
+        return f"{path} is not one of the allowed values"
+    if kind in {"integer", "number"}:
+        if "minimum" in schema and value < schema["minimum"]:
+            return f"{path} is below the minimum"
+        if "maximum" in schema and value > schema["maximum"]:
+            return f"{path} is above the maximum"
+    elif kind == "string":
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            return f"{path} is too short"
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            return f"{path} is too long"
+    elif kind == "array" and "items" in schema:
+        for index, item in enumerate(value):
+            reason = find_schema_violation(
+                item, schema["items"], path=f"{path}[{index}]"
+            )
+            if reason is not None:
+                return reason
+    elif kind == "object":
+        for name in schema.get("required", ()):
+            if name not in value:
+                return f"{path}.{name} is required"
+        properties = schema.get("properties", {})
+        additional = schema.get("additionalProperties", True)
+        for name, item in value.items():
+            child = properties.get(name)
+            if child is None:
+                if additional is True:
+                    continue
+                if additional is False:
+                    return f"{path} has a field that is not allowed"
+                child = additional
+            reason = find_schema_violation(item, child, path=f"{path}.{name}")
+            if reason is not None:
+                return reason
+    return None
+
+
 def static_relay_steps(
     *,
     write_hub_tool_name: str,
@@ -147,6 +223,48 @@ def static_relay_steps(
             arguments=dict(arguments),
         ),
     ]
+
+
+def unsupported_online_plan(
+    specs: Sequence[PlanStepSpec], online_step_ids: Collection[str]
+) -> str | None:
+    """Explain why a plan with online steps could never finish, else ``None``.
+
+    Only independent ``preview -> write`` pairs are supported: nothing else
+    dispatches an online step or completes the request.
+    """
+
+    if any(spec.step_id not in online_step_ids for spec in specs):
+        return "online Nextcloud steps cannot be combined with other steps"
+    by_id = {spec.step_id: spec for spec in specs}
+    paired: set[str] = set()
+    targets: list[tuple[str, str, str | None]] = []
+    for write in specs:
+        if write.call_role != "primary_write":
+            continue
+        preview = (
+            by_id.get(write.depends_on[0]) if len(write.depends_on) == 1 else None
+        )
+        if (
+            preview is None
+            or preview.step_id in paired
+            or preview.call_role != "preview"
+            or preview.depends_on
+            or preview.service_key != write.service_key
+            or preview.tool_contract_id != f"{write.tool_contract_id}.preview"
+            or dict(preview.argument_template) != dict(write.argument_template)
+        ):
+            return "each online write must depend only on its own matching preview"
+        if find_forbidden_relay_key(write.argument_template) is not None:
+            return "online step arguments must not include control or link keys"
+        target = (write.service_key, write.action_id, write.operation_fingerprint)
+        if target in targets:
+            return "the same online write appears more than once"
+        targets.append(target)
+        paired.update((preview.step_id, write.step_id))
+    if paired != set(by_id):
+        return "online reads, readbacks and unpaired previews are not supported"
+    return None
 
 
 def find_relay_steps(
@@ -213,8 +331,10 @@ def ensure_relay_handoff(
 ) -> OnlineHandoff | None:
     """Return the step's handoff, creating or renewing it only when safe.
 
-    An expired ``PENDING`` handoff is replaced.  ``BOUND``, ``COMPLETED`` and
-    ``CANCELLED`` handoffs are returned untouched.
+    An expired ``PENDING`` handoff is replaced.  An expired ``BOUND`` one is
+    replaced only if ``release_stale_handoff`` accepts it, which requires a
+    waiting, never-sent write.  ``COMPLETED`` and ``CANCELLED`` handoffs are
+    returned untouched.
     """
 
     latest = session.scalar(
@@ -228,10 +348,9 @@ def ensure_relay_handoff(
         .execution_options(populate_existing=True)
     )
     if latest is not None:
-        expired_pending = latest.status == "PENDING" and _is_past(latest, now)
-        if not may_create or not (expired_pending or latest.status == "EXPIRED"):
+        if not may_create:
             return latest
-        if expired_pending:
+        if latest.status == "PENDING" and _is_past(latest, now):
             handoffs.close_handoff(
                 session,
                 actor=actor,
@@ -239,6 +358,19 @@ def ensure_relay_handoff(
                 expired=True,
                 now=now,
             )
+        elif latest.status == "BOUND" and _is_past(latest, now):
+            try:
+                with session.begin_nested():
+                    handoffs.release_stale_handoff(
+                        session,
+                        actor=actor,
+                        handoff_id=latest.handoff_id,
+                        now=now,
+                    )
+            except TaskError:
+                return latest
+        elif latest.status != "EXPIRED":
+            return latest
     if not may_create:
         return None
     return handoffs.create_handoff(
@@ -251,6 +383,63 @@ def ensure_relay_handoff(
         object_version=str(write_step.operation_fingerprint),
         now=now,
     )
+
+
+def complete_relay_request(
+    session: Session, *, handoff_id: str, now: datetime | None = None
+) -> bool:
+    """Advance the Hub request once every relay of its plan has completed.
+
+    Callback for the B2 relay.  Call it after the settle transaction has
+    committed, in a new transaction, and commit.  It is idempotent, never
+    sends anything and returns whether the request is completed.
+    """
+
+    handoff = session.scalar(
+        select(OnlineHandoff)
+        .where(OnlineHandoff.handoff_id == handoff_id)
+        .execution_options(populate_existing=True)
+    )
+    if handoff is None or handoff.status != "COMPLETED":
+        return False
+    # Lock the request first so that sibling callbacks serialize.
+    request = session.scalar(
+        select(HubRequest)
+        .where(
+            HubRequest.id == handoff.request_id,
+            HubRequest.company_id == handoff.company_id,
+        )
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
+    if request is None or "nextcloud_relay" not in (request.normalized_input or {}):
+        return False
+    if request.status == "completed":
+        return True
+    if request.status != "in_progress":
+        return False
+    plan = session.get(Plan, handoff.plan_row_id, populate_existing=True)
+    if plan is None or plan.revision_state != "active":
+        return False
+    step_ids = session.scalars(
+        select(PlanStep.id).where(PlanStep.plan_row_id == plan.id)
+    ).all()
+    pairs = find_relay_steps(session, plan=plan)
+    if not pairs or len(step_ids) != 2 * len(pairs):
+        return False
+    for write, _preview in pairs:
+        status = session.scalar(
+            select(OnlineHandoff.status)
+            .where(OnlineHandoff.step_row_id == write.id)
+            .order_by(OnlineHandoff.id.desc())
+            .limit(1)
+        )
+        if status != "COMPLETED":
+            return False
+    request.status = "completed"
+    request.updated_at = now or datetime.now(UTC)
+    session.flush()
+    return True
 
 
 def project_relay(

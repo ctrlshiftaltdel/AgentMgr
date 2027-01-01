@@ -514,3 +514,128 @@ def test_th40_failed_write_is_sent_once_and_never_replayed(
         _run_write(session, world, handoff_id, write)
 
     assert write.calls == 1
+
+
+# -- 过期与 plan_state 丢失后的释放 ---------------------------------------------
+
+_AFTER_PREVIEW_TTL = _NOW + timedelta(seconds=handoffs.PREVIEW_TTL_SECONDS + 1)
+
+
+def _bound_handoff(session: Session, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], str]:
+    world = _build_world(session, monkeypatch)
+    handoff_id = _create_handoff(session, world)
+    _run_preview(session, world, handoff_id, _preview_forward())
+    return world, handoff_id
+
+
+def _release(
+    session: Session,
+    world: dict[str, Any],
+    handoff_id: str,
+    *,
+    lost: bool = False,
+    now: Any = _NOW,
+) -> Any:
+    released = handoffs.release_stale_handoff(
+        session,
+        actor=world["actor"],
+        handoff_id=handoff_id,
+        preview_state_lost=lost,
+        now=now,
+    )
+    session.commit()
+    return released
+
+
+@pytest.mark.parametrize(
+    ("lost", "now", "close_reason"),
+    [
+        (False, _AFTER_PREVIEW_TTL, "handoff_expired"),
+        (True, _NOW, "preview_state_lost"),
+    ],
+    ids=["preview_ttl", "plan_state_lost"],
+)
+def test_stale_bound_handoff_is_released_and_needs_a_new_preview_and_gate(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    lost: bool,
+    now: Any,
+    close_reason: str,
+) -> None:
+    world, handoff_id = _bound_handoff(session, monkeypatch)
+    _confirm_pending_write(session, world)
+    old_write_id = _tasks(session)[-1].task_id
+
+    released = _release(session, world, handoff_id, lost=lost, now=now)
+
+    assert (released.status, released.close_reason) == ("EXPIRED", close_reason)
+    assert _tasks(session)[-1].state == "cancelled"
+    write = _Forward(ToolCallOutcome(is_error=False, structured_content={}))
+    with pytest.raises((nc.ConnectorRejected, TaskError)):
+        _run_write(session, world, handoff_id, write)
+    assert write.calls == 0
+
+    renewed = handoffs.create_handoff(
+        session,
+        actor=world["actor"],
+        plan_id=world["plan"].plan_id,
+        revision=world["plan"].revision,
+        step_id="step_write",
+        preview_step_id="step_preview",
+        readback_step_id="step_readback",
+        object_version="v1",
+        now=now,
+    )
+    renewed_id = renewed.handoff_id
+    assert renewed_id != handoff_id
+    assert renewed.status == "PENDING" and renewed.task_id is None
+    session.commit()
+    _run_preview(session, world, renewed_id, _preview_forward(), now=now)
+    new_write = _tasks(session)[-1]
+    assert new_write.task_id != old_write_id
+    assert new_write.state in {"awaiting_confirmation", "awaiting_approval", "queued"}
+    pending = session.scalars(
+        select(TaskConfirmation).where(TaskConfirmation.task_id == new_write.task_id)
+    ).all()
+    assert all(row.status == "pending" for row in pending)
+
+
+def test_live_handoff_is_not_released(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, handoff_id = _bound_handoff(session, monkeypatch)
+
+    with pytest.raises(TaskError) as refused:
+        _release(session, world, handoff_id)
+
+    assert refused.value.reason_code == "task_invalid_transition"
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        ToolCallOutcome(is_error=False, structured_content={}),
+        ToolCallOutcome(is_error=True, error_kind="tool_error"),
+    ],
+    ids=["sent", "unknown_result"],
+)
+@pytest.mark.parametrize("lost", [False, True], ids=["ttl", "plan_state_lost"])
+def test_sent_or_unknown_write_is_never_released(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: ToolCallOutcome,
+    lost: bool,
+) -> None:
+    world, handoff_id = _bound_handoff(session, monkeypatch)
+    _confirm_pending_write(session, world)
+    write = _Forward(outcome)
+    _run_write(session, world, handoff_id, write)
+    states = [task.state for task in _tasks(session)]
+
+    with pytest.raises(TaskError) as refused:
+        _release(session, world, handoff_id, lost=lost, now=_AFTER_PREVIEW_TTL)
+    session.rollback()
+
+    assert refused.value.reason_code == "task_active_attempt_unreconciled"
+    assert [task.state for task in _tasks(session)] == states
+    assert write.calls == 1

@@ -130,6 +130,7 @@ __all__ = [
     "authorize_call",
     "bind_write",
     "close_handoff",
+    "release_stale_handoff",
     "create_handoff",
     "finish_preview",
     "lock_handoff",
@@ -4970,6 +4971,7 @@ def close_handoff(
     actor: GovernancePrincipal,
     handoff_id: str,
     expired: bool = False,
+    reason: str | None = None,
     now: datetime | None = None,
 ) -> OnlineHandoff:
     """Safely expire or cancel an online handoff only when zero writes were dispatched."""
@@ -5189,9 +5191,72 @@ def close_handoff(
 
         locked.status = target_status
         locked.closed_at = timestamp
-        locked.close_reason = close_reason
+        locked.close_reason = reason or close_reason
         locked.updated_at = timestamp
         session.flush()
 
     _clear_auth_grant(session, task_ids)
     return locked
+
+
+def release_stale_handoff(
+    session: Session,
+    *,
+    actor: GovernancePrincipal,
+    handoff_id: str,
+    preview_state_lost: bool = False,
+    now: datetime | None = None,
+) -> OnlineHandoff:
+    """Expire a handoff that can no longer be executed and was never sent.
+
+    Stale means past its own deadline, or, for a ``BOUND`` handoff, that the
+    B2 process reports it no longer holds the preview's ``plan_state``
+    (``preview_state_lost``, requester only).  The write task must still be
+    waiting (confirmation, approval or queue): a rejected, failed or cancelled
+    write is left for a human and never re-asked here.  ``close_handoff`` then
+    refuses anything sent, in flight or unknown, cancels the old task and voids
+    its grant and gates.  Nothing is replayed: a new handoff needs a new preview
+    and new confirmation or approval.  Sends nothing upstream.
+    """
+    timestamp = _utcnow(now)
+    locked = _lock_handoff_graph(
+        session,
+        actor=actor,
+        handoff_id=handoff_id,
+        allow_system_recovery=not preview_state_lost,
+    )[0]
+    if locked.status == "EXPIRED":
+        return locked
+    if locked.status == "PENDING":
+        stale = not preview_state_lost and timestamp >= _to_utc(locked.expires_at)
+    elif locked.status == "BOUND":
+        stale = preview_state_lost or (
+            locked.preview_expires_at is not None
+            and timestamp >= _to_utc(locked.preview_expires_at)
+        )
+    else:
+        stale = False
+    if not stale:
+        raise TaskError(
+            "task_invalid_transition",
+            "online handoff is not stale",
+            context={"handoff_id": locked.handoff_id, "status": locked.status},
+        )
+    if locked.status == "BOUND":
+        state = session.scalar(
+            select(Task.state).where(Task.task_id == locked.task_id).with_for_update()
+        )
+        if state not in _ADVANCEABLE_WRITE_STATES:
+            raise TaskError(
+                "task_active_attempt_unreconciled",
+                "only a waiting write task may be released",
+                context={"handoff_id": locked.handoff_id, "state": state},
+            )
+    return close_handoff(
+        session,
+        actor=actor,
+        handoff_id=handoff_id,
+        expired=True,
+        reason="preview_state_lost" if preview_state_lost else None,
+        now=timestamp,
+    )

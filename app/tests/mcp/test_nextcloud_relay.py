@@ -32,8 +32,8 @@ from app.identity.authorization import Principal
 from app.identity.hub_tokens import issue_token, revoke_token
 from app.identity.models import EmployeeChannelBinding
 from app.integrations.nextcloud import NextcloudCredentials
-from app.plans import handoffs
-from app.plans.models import BusinessOperation, PlanBudgetLedger
+from app.plans import handoffs, nextcloud_requests
+from app.plans.models import BusinessOperation, HubRequest, PlanBudgetLedger
 from app.tasks.models import Task, TaskConfirmation
 from app.tests.governance.helpers import make_org
 from app.tests.integrations.nextcloud.fake_upstream import SYNTHETIC_UID
@@ -56,6 +56,14 @@ from app.tests.tasks.conftest import _schema, engine  # noqa: F401 - pytest fixt
 OTHER_COMPANY_UID = "synthetic-other-company"
 MKDIR_ARGS = {"path": "/synthetic-relay-dir"}
 SHARE_ARGS = {"path": "/synthetic/relay.pdf", "with": "user:synthetic-recipient"}
+
+
+@pytest.fixture(autouse=True)
+def _app_logging(_schema: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """迁移里的 fileConfig 会停用已有记录器，重新启用后日志断言才有效。"""
+    for name, logger in list(logging.root.manager.loggerDict.items()):
+        if name.startswith("app.") and isinstance(logger, logging.Logger):
+            monkeypatch.setattr(logger, "disabled", False)
 
 
 @dataclass
@@ -317,6 +325,82 @@ async def test_gated_write_executes_once_and_settles(
             pytest.fail("sensitive value logged", pytrace=False)
 
 
+# --- Hub 请求完成回调 ---------------------------------------------------------
+
+
+def _prepare_completion(relay: Relay, monkeypatch: pytest.MonkeyPatch) -> None:
+    """补齐完成回调的前提。
+
+    现有夹具发布的是 http_template 服务，这里只替换在线服务类型判断。
+    请求状态按 Hub 激活计划后的取值设置。
+    """
+    monkeypatch.setattr(
+        nextcloud_requests,
+        "is_online_nextcloud_capability",
+        lambda _driver_kind, contract_id: contract_id.startswith("nextcloud."),
+    )
+    with Session(relay.engine) as session:
+        session.get(HubRequest, relay.bundle.request_row_id).status = "in_progress"
+        session.commit()
+
+
+def _request_status(relay: Relay) -> str:
+    with Session(relay.engine) as session:
+        return session.get(HubRequest, relay.bundle.request_row_id).status
+
+
+@pytest.mark.anyio
+async def test_completed_write_completes_hub_request(
+    write_world, engine, monkeypatch
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        _prepare_completion(relay, monkeypatch)
+        await relay.run()
+        assert _request_status(relay) == "in_progress"
+        relay.decide()
+
+        assert (await relay.run()).code == "completed"
+
+        assert _request_status(relay) == "completed"
+        assert len(_write_arguments(relay)) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reopen", ["preflight", "run"])
+async def test_failed_completion_callback_is_compensated_without_resend(
+    write_world, engine, monkeypatch, caplog, reopen
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        _prepare_completion(relay, monkeypatch)
+        await relay.run()
+        relay.decide()
+        detail = "synthetic-callback-detail-" + secrets.token_hex(8)
+
+        def fail(*_args: Any, **_kwargs: Any) -> bool:
+            raise RuntimeError(detail)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(nextcloud_relay, "complete_relay_request", fail)
+            assert (await relay.run()).code == "completed"
+
+        assert relay.handoff().status == "COMPLETED"
+        assert _request_status(relay) == "in_progress"
+        assert "completion callback failed: RuntimeError" in caplog.text
+        assert detail not in caplog.text
+        before = relay.snapshot()
+
+        with pytest.raises(AWebRejected) as caught:
+            if reopen == "preflight":
+                await relay.preflight()
+            else:
+                await relay.run()
+
+        assert (caught.value.status_code, caught.value.code) == (410, "handoff_closed")
+        assert _request_status(relay) == "completed"
+        assert relay.snapshot() == before
+        assert len(_write_arguments(relay)) == 1
+
+
 # --- TH-39-4 / 5：身份、企业、停用 --------------------------------------------
 
 
@@ -543,28 +627,50 @@ async def test_th39_8_reopening_keeps_one_binding(write_world, engine, monkeypat
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("loss", ["restart", "ttl"])
-async def test_lost_preview_state_fails_closed(
+@pytest.mark.parametrize("loss", ["restart", "ttl", "db_expiry"])
+async def test_lost_or_expired_preview_releases_handoff_without_write(
     write_world, engine, monkeypatch, loss
 ):
     async with relay_for(engine, write_world, monkeypatch) as relay:
         await relay.run()
         relay.decide()
-        before = relay.snapshot()
+        old_task_id = relay.handoff().task_id
+        tasks_before, calls_before = relay.task_count(), relay.calls()
         service = None
+        expected = (409, "preview_state_lost")
         if loss == "restart":
             service = nextcloud_relay.NextcloudRelayService(
                 relay.service._gateway,
                 session_factory=relay.service._session_factory,
             )
-        else:
+        elif loss == "ttl":
             later = relay.service._clock() + handoffs.PREVIEW_TTL_SECONDS + 1
             relay.service._clock = lambda: later
+        else:
+            # 执行桥与 handoff 层的时间一起后移，Hub 令牌仍有效。
+            shift = timedelta(seconds=handoffs.PREVIEW_TTL_SECONDS + 1)
+            original_utcnow = handoffs._utcnow
 
-        await relay.refused(409, "preview_state_lost", service=service)
+            class Later(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) + shift
 
-        assert relay.snapshot() == before
+            monkeypatch.setattr(nextcloud_relay, "datetime", Later)
+            monkeypatch.setattr(
+                handoffs, "_utcnow", lambda now=None: original_utcnow(now) + shift
+            )
+            expected = (410, "grant_expired")
+
+        await relay.refused(*expected, service=service)
+
+        row = relay.handoff()
+        assert row.status == "EXPIRED"
+        assert row.write_call_id is None
+        assert _task(engine, old_task_id).state == "cancelled"
+        assert (relay.task_count(), relay.calls()) == (tasks_before, calls_before)
         assert _write_arguments(relay) == []
+        await relay.refused(410, "handoff_closed", service=service)
 
 
 # --- 结果未知 -----------------------------------------------------------------
