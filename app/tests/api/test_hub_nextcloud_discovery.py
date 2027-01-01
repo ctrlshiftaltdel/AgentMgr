@@ -337,6 +337,78 @@ def test_other_contracts_keep_name_reserved(
     assert caught.value.status_code == 400
 
 
+def _check_plan(
+    monkeypatch: pytest.MonkeyPatch, arguments: dict[str, Any]
+) -> bool:
+    """Run the online plan check on one step whose schema allows any field."""
+    monkeypatch.setattr(
+        hub_requests,
+        "_live_rbac_window",
+        lambda *a, **k: (frozenset(), frozenset({"hub.read", "hub.write"})),
+    )
+    monkeypatch.setattr(
+        hub_requests.nextcloud_requests,
+        "unsupported_online_plan",
+        lambda *a, **k: None,
+    )
+    expansion = SimpleNamespace(
+        specs=[SimpleNamespace(step_id="write", argument_template=arguments)],
+        resolutions=[
+            {
+                "step_id": "write",
+                "driver_kind": SERVICE.driver_kind,
+                "identity": SimpleNamespace(tool_contract_id=WRITE.contract_id),
+                "capability_name": WRITE.capability,
+                "declaration": {"input_schema": {"type": "object"}},
+            }
+        ],
+    )
+    return hub_requests._check_online_plan(
+        None,
+        actor=SimpleNamespace(company_id=1, employee_id=1),
+        expansion=expansion,
+        now=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"owner": "x"},
+        {"scope_type": "x"},
+        {"Owner": "x"},
+        {"resource_scope": {}},
+        {"nested": {"owner_principal_id": "x"}},
+        {"items": [{"scope_type": "x"}]},
+    ],
+)
+def test_plan_and_single_step_reject_the_same_server_fields(
+    monkeypatch: pytest.MonkeyPatch, arguments: dict[str, Any]
+) -> None:
+    with pytest.raises(ApiError) as single:
+        _submit(monkeypatch, _row_with(WRITE, {"type": "object"}), arguments)
+    with pytest.raises(ApiError) as plan:
+        _check_plan(monkeypatch, arguments)
+    assert (plan.value.status_code, plan.value.code) == (
+        single.value.status_code,
+        single.value.code,
+    )
+    assert plan.value.status_code == 400
+
+
+@pytest.mark.parametrize("key", ["confirm", "plan_state", "handoff_url"])
+def test_plan_rejects_relay_control_fields(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    with pytest.raises(ApiError) as caught:
+        _check_plan(monkeypatch, {"nested": {key: "x"}})
+    assert caught.value.status_code == 400
+
+
+def test_plan_keeps_business_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _check_plan(monkeypatch, {"name": "synthetic", "category": "synthetic"})
+
+
 def test_server_owned_keys_cover_the_b2_lists() -> None:
     assert hub_service._NEXTCLOUD_SERVER_OWNED_KEYS >= (
         nextcloud_gateway._FORBIDDEN_IDENTITY_ARGUMENT_KEYS

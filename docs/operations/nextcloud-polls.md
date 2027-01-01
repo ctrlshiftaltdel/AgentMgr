@@ -44,7 +44,7 @@
 - JSON-RPC 的解析、请求、方法或参数错误。
 - 401、403 和连接配置错误。
 
-直连 B2 上记为 `unknown` 的调用，用完全相同的参数再次调用会返回 `upstream_write_unverified`，不会转发。
+记为 `unknown` 后，同一员工用同一工具、除 `plan_state` 外相同的参数再次直连调用会返回 `upstream_write_unverified`，不会转发。该写入来自接力时返回 `handoff_task_bound`。
 
 遇到 `unknown` 时，先在 Nextcloud 中查看投票是否已经建出，以及选项是否完整，再由有权限的人员按任务核对流程记录结论。核对完成前不要用新请求再建同一个投票。
 

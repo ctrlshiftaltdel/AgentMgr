@@ -1759,12 +1759,22 @@ async def test_upstream_forbidden_after_gate_maps_task_and_preserves_headers(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("refusal", "error_code"),
+    [
+        (
+            {"tool_behaviors": {"files_mkdir": "jsonrpc_error"}},
+            "upstream_jsonrpc_error",
+        ),
+        ({"force_status_by_method": {"tools/call": [403]}}, "upstream_forbidden"),
+    ],
+)
 async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_executes(
-    write_world, engine, monkeypatch
+    write_world, engine, monkeypatch, refusal, error_code
 ):
-    """M1(a)：上游明确拒绝后，同样参数重试 → 新任务 + 新门禁，确认后可执行。"""
+    """M1(a)：上游明确拒绝（未写入）后，同样参数重试 → 新任务 + 新门禁，确认后可执行。"""
     _base_env(monkeypatch)
-    fake = FakeUpstream(tool_behaviors={"files_mkdir": "jsonrpc_error"})
+    fake = FakeUpstream(**refusal)
     adapter = make_adapter(fake)
     app = _app(monkeypatch, adapter)
     args = {"path": "/synthetic-retry-target", "confirm": True}
@@ -1778,11 +1788,15 @@ async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_exec
         )
         failed = await session.call_tool("files_mkdir", args)
         assert failed.is_error is True
-        assert _tool_error_code(failed) == "upstream_jsonrpc_error"
+        assert _tool_error_code(failed) == error_code
         first_task = _task(engine, gate["task_id"])
         assert first_task.state == "failed"
         assert len(_forwarded_calls(fake)) == 1
         fake.tool_behaviors.clear()
+        # 通用错误码靠回执判定标记放行，HTTP 403 靠错误码放行。
+        assert (first_task.result.get("write_not_applied") is True) == (
+            error_code == "upstream_jsonrpc_error"
+        )
 
         # Retry with the identical arguments: the failed task is terminal, so
         # a fresh governed attempt opens its own gate (not a replay error).
@@ -1852,6 +1866,75 @@ async def test_unverified_write_is_unknown_and_the_same_call_is_not_resent(
             assert _tool_error_code(answered) == "upstream_write_unverified"
             assert _task(engine, gate["task_id"]).state == "unknown"
             assert len(_forwarded_calls(fake)) == 1
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("retry_state", ["synthetic-state-a", "synthetic-state-b"])
+async def test_unknown_write_is_never_resent(
+    write_world, engine, monkeypatch, retry_state
+):
+    """§3.1：结果未知后，同一业务调用换预览也不得再写。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream(force_status_by_method={"tools/call": [500]})
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {
+        "path": "/synthetic-unknown-target",
+        "confirm": True,
+        "plan_state": "synthetic-state-a",
+    }
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        assert (await session.call_tool("files_mkdir", args)).is_error is True
+        again = {**args, "plan_state": retry_state}
+        refused = await session.call_tool("files_mkdir", again)
+        assert refused.is_error is True
+        assert _tool_error_code(refused) == "upstream_write_unverified"
+    with Session(engine) as db:
+        assert len(list(db.scalars(select(Task)))) == 1
+    assert len(_forwarded_calls(fake)) == 1
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_gate_from_another_preview_is_stale_after_a_write(
+    write_world, engine, monkeypatch
+):
+    """另一预览下已确认的门禁，不能在同一业务写入后继续使用。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    first = {
+        "path": "/synthetic-stale-gate-target",
+        "confirm": True,
+        "plan_state": "synthetic-state-a",
+    }
+    second = {**first, "plan_state": "synthetic-state-b"}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gates = []
+        for args in (first, second):
+            gate = _tool_json(await session.call_tool("files_mkdir", args))
+            _confirm_on_trusted_page(
+                engine,
+                gate["task_id"],
+                gate["confirmation_id"],
+                employee_id=write_world.org.employee.id,
+            )
+            gates.append(gate)
+        assert gates[0]["task_id"] != gates[1]["task_id"]
+        assert (await session.call_tool("files_mkdir", first)).is_error is False
+        fresh = _tool_json(await session.call_tool("files_mkdir", second))
+        assert fresh["status"] == "awaiting_confirmation"
+        assert fresh["task_id"] not in {gate["task_id"] for gate in gates}
+    assert len(_forwarded_calls(fake)) == 1
     await adapter.aclose()
 
 
