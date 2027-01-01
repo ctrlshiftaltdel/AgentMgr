@@ -133,6 +133,8 @@ def gov_db(gov_engine: Engine):
 @dataclass
 class GovWorld:
     org: Org
+    company_id: int
+    admin_id: int
     policy: PolicyContext
     bindings: dict[str, EmployeeChannelBinding]
     uids: dict[str, str]
@@ -234,6 +236,8 @@ def world(gov_db: Engine) -> GovWorld:
             for role_name, employee in employees.items()
         }
         # Detach plain values for assertions outside the closed session.
+        company_id = org.company.id
+        admin_id = org.admin.id
         binding_ids = {role_name: b.id for role_name, b in bindings.items()}
     binding_proxies = {
         role_name: type("BindingRef", (), {"id": binding_ids[role_name]})()
@@ -241,6 +245,8 @@ def world(gov_db: Engine) -> GovWorld:
     }
     return GovWorld(
         org=org,
+        company_id=company_id,
+        admin_id=admin_id,
         policy=policy,
         bindings=binding_proxies,  # type: ignore[arg-type]
         uids=uids,
@@ -927,8 +933,8 @@ def test_confirmation_page_shows_every_target_or_refuses(
     with Session(gov_db) as session:
         publish_catalog_capabilities(
             session,
-            company_id=world.org.company.id,
-            approver_employee_id=world.org.admin.id,
+            company_id=world.company_id,
+            approver_employee_id=world.admin_id,
             capabilities=(capability,),
         )
         session.commit()
