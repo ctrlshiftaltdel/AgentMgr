@@ -2122,7 +2122,12 @@ class NextcloudGateway:
                 structured_content=outcome.structured_content,
                 is_error=False,
             )
-        if kind == "tool_error":
+        # An unverified tool error still reaches the client with its content.
+        if kind == "tool_error" or (
+            kind == "unknown"
+            and result.outcome is not None
+            and result.outcome.error_kind != "jsonrpc_error"
+        ):
             outcome = result.outcome
             assert outcome is not None
             try:
@@ -2138,7 +2143,7 @@ class NextcloudGateway:
             )
         if kind == "jsonrpc_error":
             raise _tool_error("upstream_jsonrpc_error", "upstream rejected the tool call")
-        # failed / timed_out
+        # failed / timed_out / unknown
         status = result.upstream_status
         if status == 401:
             challenge = result.www_authenticate

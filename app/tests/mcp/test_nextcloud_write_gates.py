@@ -48,19 +48,24 @@ from app.governance.models import ExecutionGrant, GovernanceDecisionRecord
 from app.governance.nextcloud_policy import publish_initial_policy
 from app.governance.pdp import EvaluationRequest, evaluate
 from app.governance.policies import payload_hash
-from app.governance.principal import resolve_employee_principal
+from app.governance.principal import (
+    resolve_employee_principal,
+    system_recovery_principal,
+)
 from app.identity.models import EmployeeChannelBinding
 from app.identity.seed import seed_permission_catalog
 from app.tasks import worker
 from app.tasks.connectors import nextcloud as connector
 from app.tasks.errors import ConfirmationError, TaskError
-from app.tasks.models import Task, TaskConfirmation, TaskEvent
+from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskEvent
 from app.tasks.service import (
     TaskEvidenceVerifier,
+    acquire_recovery_lease,
     confirm_task,
     consume_confirmation,
     create_confirmation,
     deny_task,
+    reconcile_task,
     record_approval,
     satisfy_confirmation,
     start_attempt,
@@ -2691,3 +2696,163 @@ async def test_previous_attempt_ignores_same_named_b1_terminal_task(
             "state": "failed",
         }
     await adapter.aclose()
+
+
+# ---------------------------------------------------------------------------
+# #231 M1：发出后结果未明进入 unknown，只有未写入证明才解除
+# ---------------------------------------------------------------------------
+
+
+async def _confirmed_mkdir(session, engine, write_world, args) -> dict[str, Any]:
+    gate = _tool_json(await session.call_tool("files_mkdir", args))
+    _confirm_on_trusted_page(
+        engine,
+        gate["task_id"],
+        gate["confirmation_id"],
+        employee_id=write_world.org.employee.id,
+    )
+    return gate
+
+
+def _reconcile_failed(engine, world, task_id: str, conclusion: str) -> None:
+    """Reconcile an unknown write through the existing service entry."""
+    recovery = system_recovery_principal(world.org.company.id)
+    with Session(engine) as db:
+        lease = acquire_recovery_lease(db, task_id=task_id, actor=recovery)
+        task = db.scalar(select(Task).where(Task.task_id == task_id))
+        attempt = db.scalar(
+            select(TaskAttempt).where(
+                TaskAttempt.task_id == task_id,
+                TaskAttempt.attempt_number == task.attempt,
+            )
+        )
+        reconcile_task(
+            db,
+            task_id=task_id,
+            actor=recovery,
+            outcome="failed",
+            stop_confirmed=True,
+            evidence_refs=("evidence:synthetic:reconcile",),
+            side_effect_conclusion=conclusion,
+            call_id=attempt.call_id,
+            attempt_number=attempt.attempt_number,
+            worker_id=lease.worker_id,
+            fencing_token=lease.fencing_token,
+        )
+        db.refresh(lease)
+        if lease.released_at is None:
+            worker.release_lease(
+                db,
+                task_id=task_id,
+                worker_id=lease.worker_id,
+                fencing_token=lease.fencing_token,
+            )
+        db.commit()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["server_error", "tool_error"])
+async def test_unverified_write_is_unknown_and_not_resent(
+    write_world, engine, monkeypatch, fault
+):
+    _base_env(monkeypatch)
+    fake = (
+        FakeUpstream(force_status_by_method={"tools/call": [500]})
+        if fault == "server_error"
+        else FakeUpstream(tool_behaviors={"files_mkdir": "is_error"})
+    )
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-unverified-target", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = await _confirmed_mkdir(session, engine, write_world, args)
+        first = await session.call_tool("files_mkdir", args)
+        assert first.is_error is True
+        task = _task(engine, gate["task_id"])
+        assert task.state == "unknown"
+        assert task.stop_confirmed is False
+        assert task.result["error_code"] == "upstream_write_unverified"
+
+        repeat = await session.call_tool("files_mkdir", args)
+        assert _tool_error_code(repeat) == "upstream_write_unverified"
+        assert len(_forwarded_calls(fake)) == 1
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_pre_execution_rejection_can_be_retried_with_a_new_gate(
+    write_world, engine, monkeypatch
+):
+    _base_env(monkeypatch)
+    fake = FakeUpstream(tool_behaviors={"files_mkdir": "jsonrpc_error"})
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-rejected-target", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = await _confirmed_mkdir(session, engine, write_world, args)
+        rejected = await session.call_tool("files_mkdir", args)
+        assert _tool_error_code(rejected) == "upstream_jsonrpc_error"
+        task = _task(engine, gate["task_id"])
+        assert task.state == "failed"
+        assert task.result["write_not_applied"] is True
+
+        retry = _tool_json(await session.call_tool("files_mkdir", args))
+        assert retry["status"] == "awaiting_confirmation"
+        assert retry["task_id"] != gate["task_id"]
+        assert len(_forwarded_calls(fake)) == 1
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("conclusion", ["NONE", "UNKNOWN", "PRESENT"])
+async def test_only_a_proven_unwritten_reconciliation_releases_the_call(
+    write_world, engine, monkeypatch, conclusion
+):
+    _base_env(monkeypatch)
+    fake = FakeUpstream(force_status_by_method={"tools/call": [500]})
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-reconciled-target", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = await _confirmed_mkdir(session, engine, write_world, args)
+        await session.call_tool("files_mkdir", args)
+        _reconcile_failed(engine, write_world, gate["task_id"], conclusion)
+
+        again = await session.call_tool("files_mkdir", args)
+        if conclusion == "NONE":
+            retry = _tool_json(again)
+            assert retry["status"] == "awaiting_confirmation"
+            assert retry["task_id"] != gate["task_id"]
+        else:
+            assert _tool_error_code(again) == "upstream_write_unverified"
+        assert len(_forwarded_calls(fake)) == 1
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize(
+    ("state", "attempt", "result", "blocked"),
+    [
+        # Human decisions can end a sent write without any conclusion.
+        ("failed", 1, {}, True),
+        ("cancelled", 1, {}, True),
+        ("denied", 1, {}, True),
+        # Records written before this change stay blocked.
+        ("timed_out", 1, {"side_effect_conclusion": "UNKNOWN"}, True),
+        (
+            "failed",
+            1,
+            {"side_effect_conclusion": "PRESENT", "error_code": "upstream_forbidden"},
+            True,
+        ),
+        ("failed", 1, {"side_effect_conclusion": "NONE"}, False),
+        ("failed", 1, {"error_code": "upstream_forbidden"}, False),
+        ("failed", 1, {"write_not_applied": True}, False),
+        ("failed", 1, {"plan_changed": True}, False),
+        ("cancelled", 0, {}, False),
+        ("denied", 0, {}, False),
+    ],
+)
+def test_ended_write_is_released_only_with_proof(state, attempt, result, blocked):
+    task = Task(state=state, attempt=attempt, result=result)
+    expected = connector.WRITE_UNVERIFIED_CODE if blocked else None
+    assert connector._unsettled_code(task) == expected  # noqa: SLF001

@@ -629,7 +629,11 @@ class NextcloudRelayService:
         ):
             self._complete_request(handoff_id)
             return AWebOutcome(code="completed")
-        # Includes changed plans and unknown results: never retried here.
+        if written.connector is not None and written.connector.kind == "unknown":
+            raise AWebRejected(
+                "write_result_unknown", status_code=409, write_outcome_unknown=True
+            )
+        # Includes changed plans: never retried here.
         raise AWebRejected(
             "plan_changed" if written.kind == "plan_changed" else "write_not_completed",
             status_code=409,

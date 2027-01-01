@@ -531,7 +531,7 @@ def test_sent_write_stays_reconciling_after_preview_ttl(
 
         executed = _open_relay(browser, relay["url"])
         assert executed.status_code == 409, executed.text
-        assert executed.headers[RESULT_HEADER] == "write_not_completed"
+        assert executed.headers[RESULT_HEADER] == "write_result_unknown"
         _assert_unknown_write_page(executed.text)
         call_id = _handoff(engine).write_call_id
         assert call_id is not None

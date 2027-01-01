@@ -1020,20 +1020,10 @@ async def test_handoff_idempotent_bind_and_safe_close(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("case_name", "fault_factory", "expected_task_state", "expected_error_code"),
+    ("case_name", "fault_factory"),
     [
-        (
-            "timeout",
-            lambda: httpx2.ReadTimeout("synthetic upstream timeout"),
-            "timed_out",
-            "upstream_timeout",
-        ),
-        (
-            "lost-response",
-            lambda: httpx2.RemoteProtocolError("synthetic lost response"),
-            "failed",
-            "upstream_connection_error",
-        ),
+        ("timeout", lambda: httpx2.ReadTimeout("synthetic upstream timeout")),
+        ("lost-response", lambda: httpx2.RemoteProtocolError("synthetic lost response")),
     ],
 )
 async def test_handoff_write_timeout_and_lost_response_stay_bound(
@@ -1042,9 +1032,8 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
     monkeypatch,
     case_name,
     fault_factory,
-    expected_task_state,
-    expected_error_code,
 ):
+    expected_error_code = "upstream_write_unverified"
     _base_env(monkeypatch)
     fake = ConfirmFaultUpstream(confirm_error=fault_factory(), preview_plan_state=None)
     adapter = make_adapter(fake)
@@ -1130,8 +1119,8 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
     # reused after the upstream timeout or lost response.
     expected_stop_ref = f"evidence:nextcloud:stop:{hof.write_call_id}"
     failed_task = _task(engine, hof.task_id)
-    assert failed_task.state == expected_task_state
-    assert failed_task.stop_confirmed is True
+    assert failed_task.state == "unknown"
+    assert failed_task.stop_confirmed is False
     assert failed_task.grant_status == "consumed"
     assert failed_task.grant_id is not None
     with Session(engine) as db:
@@ -1145,13 +1134,13 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
         assert grant.usable is False
         assert grant.consumed_by_call_id == hof.write_call_id
     assert failed_task.result["error_code"] == expected_error_code
-    assert failed_task.result["outcome"] == expected_task_state
-    assert failed_task.result["stop_confirmed"] is True
+    assert failed_task.result["outcome"] == "lost"
+    assert failed_task.result["stop_confirmed"] is False
     assert expected_stop_ref in failed_task.result["evidence_refs"]
-    assert expected_stop_ref in failed_task.result["stop_evidence_refs"]
-    assert failed_task.result["no_side_effects"] is False
+    assert failed_task.result["stop_evidence_refs"] == []
+    assert "no_side_effects" not in failed_task.result
     assert failed_task.result["side_effects_reconciled"] is False
-    assert failed_task.result["side_effect_conclusion"] == "UNKNOWN"
+    assert "side_effect_conclusion" not in failed_task.result
 
     with Session(engine) as db:
         attempt = db.scalar(
@@ -1160,12 +1149,9 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
             .order_by(TaskAttempt.id.desc())
         )
         assert attempt is not None
-        assert attempt.state == expected_task_state
+        assert attempt.ended_at is None
         assert attempt.call_id == hof.write_call_id
-        assert attempt.stop_confirmed is True
-        assert attempt.error_code == expected_error_code
-        assert attempt.side_effect_conclusion == "UNKNOWN"
-        assert expected_stop_ref in (attempt.evidence_refs or ())
+        assert attempt.stop_confirmed is False
 
         leases = list(
             db.scalars(select(TaskLease).where(TaskLease.task_id == hof.task_id))
@@ -1195,7 +1181,7 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("direct_state", ["dispatched", "timed_out"])
+@pytest.mark.parametrize("direct_state", ["dispatched", "unknown"])
 async def test_handoff_refuses_to_bind_beside_unsettled_direct_write(
     write_world, engine, monkeypatch, direct_state
 ):
@@ -1226,9 +1212,9 @@ async def test_handoff_refuses_to_bind_beside_unsettled_direct_write(
                 gate["confirmation_id"],
                 employee_id=write_world.employee_id,
             )
-            if direct_state == "timed_out":
+            if direct_state == "unknown":
                 lost = await direct.call_tool("files_mkdir", write_args)
-                assert _tool_error_code(lost) == "upstream_timeout"
+                assert _tool_error_code(lost) == "upstream_write_unverified"
             else:
                 with Session(engine) as db:
                     actor = resolve_employee_principal(
