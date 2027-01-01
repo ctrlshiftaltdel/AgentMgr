@@ -29,6 +29,7 @@ from app.plans.dag import PlanStepSpec
 from app.plans.models import HubRequest, OnlineHandoff, Plan, PlanStep
 from app.plans.proposals import NormalizedProposalStep
 from app.tasks.errors import TaskError
+from app.tasks.models import Task
 
 __all__ = [
     "NextcloudRelayConfig",
@@ -537,6 +538,29 @@ def project_relay(
         if is_requester:
             failed["handoff_id"] = handoff.handoff_id
         return failed
+    # A write that ended unsent is final: no deadline or link applies to it.
+    closed_state = None
+    if (
+        handoff.status == "BOUND"
+        and handoff.write_call_id is None
+        and session is not None
+    ):
+        closed_state = session.scalar(
+            select(Task.state).where(
+                Task.task_id == handoff.task_id,
+                Task.company_id == handoff.company_id,
+                Task.state.in_(("denied", "cancelled", "timed_out")),
+            )
+        )
+    if closed_state is not None:
+        closed: dict[str, Any] = {
+            "step_id": step_id,
+            "status": closed_state.upper(),
+            "reason_code": f"write_task_{closed_state}",
+        }
+        if is_requester:
+            closed["handoff_id"] = handoff.handoff_id
+        return closed
     # A registered write may have reached the upstream: no deadline ends it.
     sent = handoff.status == "BOUND" and handoff.write_call_id is not None
     expired = not sent and _is_past(handoff, now)

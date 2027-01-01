@@ -4,7 +4,7 @@
   <a class="btn secondary sm" href="/admin/services/{{ service_id }}">← 返回服务详情</a>
 </div>
 <h1>批量发布 Nextcloud 工具</h1>
-<p class="muted">只发布勾选的工具，适用企业只有本企业。本页不修改策略和授权。发布后，现行策略与上游授权已允许的员工即可使用这些工具。</p>
+<p class="muted">只发布勾选的工具，适用企业只有本企业。本页不修改策略和授权。发布后，经 Hub 使用写工具仍需启用在线接力，并具备现行策略与上游授权允许的权限。读工具需独立启用。</p>
 
 {% if error %}<div class="err">{{ error }}</div>{% endif %}
 {% if notice %}<div class="ok">{{ notice }}</div>{% endif %}

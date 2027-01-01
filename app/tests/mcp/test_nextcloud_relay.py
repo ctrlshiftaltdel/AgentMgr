@@ -17,6 +17,7 @@ import secrets
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
@@ -25,8 +26,12 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.api.mcp.nextcloud_gateway import build_nextcloud_gateway
+from app.api.rest.principal import TrustedActor
 from app.db.models.organization import Company, Employee
-from app.governance.principal import resolve_employee_principal
+from app.governance.principal import (
+    resolve_employee_principal,
+    system_recovery_principal,
+)
 from app.identity.authorization import Principal
 from app.identity.hub_tokens import issue_token, revoke_token
 from app.identity.models import EmployeeChannelBinding
@@ -40,9 +45,17 @@ from app.integrations.nextcloud_b2.link_delivery import (
     link_delivery_from_env,
 )
 from app.plans import handoffs, nextcloud_requests
-from app.plans.models import BusinessOperation, HubRequest, PlanBudgetLedger
+from app.plans.models import (
+    BusinessOperation,
+    HubRequest,
+    OnlineHandoff,
+    PlanBudgetLedger,
+)
+from app.security.approval.config import TrustedPageSettings
+from app.security.approval.service import TrustedGovernanceService
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskConfirmation
+from app.tasks.service import record_dispatch_failure, request_cancel
 from app.tests.governance.helpers import make_org
 from app.tests.integrations.nextcloud.fake_upstream import (
     DEFAULT_TOOLS,
@@ -338,6 +351,161 @@ async def test_gated_write_executes_once_and_settles(
         _assert_not_persisted(engine, token, PLAN_OLD)
         if token in caplog.text or PLAN_OLD in caplog.text:
             pytest.fail("sensitive value logged", pytrace=False)
+
+
+# --- 受信页面拒绝审批 ---------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_trusted_page_approval_rejection_settles_without_send(
+    write_world, engine, monkeypatch
+):
+    """审批被拒：请求失败、写占用释放、接力不再可发，上游没有写入。"""
+    async with relay_for(
+        engine,
+        write_world,
+        monkeypatch,
+        tool_name="files_share",
+        contract_id="nextcloud.files.share",
+        args=SHARE_ARGS,
+    ) as relay:
+        assert (await relay.run()).code == "awaiting_confirmation"
+        relay.decide()
+        assert (await relay.run()).code == "awaiting_approval"
+        task_id = relay.handoff().task_id
+        approver_id = _task(engine, task_id).approver_employee_id
+
+        page = TrustedGovernanceService(
+            settings=TrustedPageSettings(
+                authorize_url="https://cloud.example.invalid/apps/mcp/oauth/authorize",
+                token_url="https://cloud.example.invalid/apps/mcp/oauth/token",
+                client_id="synthetic-public-client",
+                redirect_uri="https://agentmgr.example/admin/governance/oauth/callback",
+                session_secret=secrets.token_hex(32),
+            )
+        )
+        with Session(engine) as session:
+            approver = session.get(Employee, approver_id)
+            actor = TrustedActor(
+                identity=Principal(
+                    employee_id=approver.id, company_id=approver.company_id
+                ),
+                governance=resolve_employee_principal(
+                    session, employee_id=approver.id
+                ),
+            )
+            # 身份核验另有用例；这里只替换会话解析，决定与收尾走真实代码。
+            monkeypatch.setattr(
+                page, "_resolve_session", lambda *_args: SimpleNamespace(actor=actor)
+            )
+            csrf = page._csrf_store.issue(
+                {
+                    "employee_id": actor.employee_id,
+                    "action": "approve",
+                    "task_id": task_id,
+                    "confirmation_id": "",
+                },
+                ttl_seconds=60,
+            )
+            result = page.submit_approval(
+                session,
+                task_id=task_id,
+                decision="reject",
+                csrf_token=csrf,
+                session_cookie=None,
+            )
+        assert result.status_code == 303
+
+        row = relay.handoff()
+        assert _task(engine, task_id).state == "denied"
+        assert (row.status, row.write_call_id) == ("BOUND", None)
+        with Session(engine) as session:
+            operation = session.get(BusinessOperation, relay.bundle.operation_id)
+            assert operation.status == "failed_no_side_effects"
+            assert operation.active_writer_task_id is None
+            request = session.get(HubRequest, relay.bundle.request_row_id)
+            assert request.status == "failed"
+            entry = nextcloud_requests.project_relay(
+                config=nextcloud_requests.NextcloudRelayConfig(
+                    enabled=True, base_url="https://agentmgr.example"
+                ),
+                step_id="write",
+                handoff=session.get(OnlineHandoff, row.id),
+                is_requester=True,
+                link_allowed=True,
+                now=datetime.now(UTC),
+            )
+        assert entry == {
+            "step_id": "write",
+            "status": "DENIED",
+            "reason_code": "write_task_denied",
+            "handoff_id": row.handoff_id,
+        }
+
+        before = relay.snapshot()
+        await relay.refused(409, "task_not_executable")
+        assert relay.snapshot() == before
+        assert _write_arguments(relay) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("closed_state", ["cancelled", "timed_out"])
+async def test_closed_unsent_write_has_no_link_and_never_sends(
+    write_world, engine, monkeypatch, closed_state
+):
+    """取消或超时的未发送写入：展示任务终态、不带链接，之后不再发送。"""
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        assert (await relay.run()).code == "awaiting_confirmation"
+        task_id = relay.handoff().task_id
+        if closed_state == "timed_out":
+            # 只有 queued 能在发送前超时。
+            relay.decide()
+        with Session(engine) as session:
+            task = session.scalar(select(Task).where(Task.task_id == task_id))
+            if closed_state == "cancelled":
+                request_cancel(
+                    session,
+                    task_id=task_id,
+                    actor=resolve_employee_principal(
+                        session, employee_id=task.requester_employee_id
+                    ),
+                )
+            else:
+                record_dispatch_failure(
+                    session,
+                    task_id=task_id,
+                    actor=system_recovery_principal(task.company_id),
+                    outcome="deadline_exceeded",
+                )
+            session.commit()
+        assert _task(engine, task_id).state == closed_state
+
+        row = relay.handoff()
+        with Session(engine) as session:
+            handoff = session.get(OnlineHandoff, row.id)
+            # 过了接力期限后仍展示任务终态，不变成 EXPIRED。
+            for now in (datetime.now(UTC), datetime.now(UTC) + timedelta(days=1)):
+                entry = nextcloud_requests.project_relay(
+                    config=nextcloud_requests.NextcloudRelayConfig(
+                        enabled=True, base_url="https://agentmgr.example"
+                    ),
+                    step_id="write",
+                    handoff=handoff,
+                    is_requester=True,
+                    link_allowed=True,
+                    now=now,
+                )
+                assert entry == {
+                    "step_id": "write",
+                    "status": closed_state.upper(),
+                    "reason_code": f"write_task_{closed_state}",
+                    "handoff_id": row.handoff_id,
+                }
+
+        before = relay.snapshot()
+        await relay.refused(409, "task_not_executable")
+        assert relay.snapshot() == before
+        assert _write_arguments(relay) == []
 
 
 # --- Hub 请求完成回调 ---------------------------------------------------------
