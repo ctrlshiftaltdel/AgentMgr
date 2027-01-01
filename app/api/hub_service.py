@@ -65,9 +65,9 @@ from app.dispatch.registry import (
     scoped_connector_registry,
 )
 from app.governance.errors import GovernanceError
-from app.governance.nextcloud_policy import (
-    NEXTCLOUD_CONNECTOR_ID,
-    NEXTCLOUD_POLICY_SET_ID,
+from app.governance.nextcloud_discovery import (
+    active_nextcloud_policy,
+    nextcloud_policy_allows,
 )
 from app.governance.nextcloud_tool_ids import (
     is_per_tool_capability,
@@ -75,10 +75,7 @@ from app.governance.nextcloud_tool_ids import (
 )
 from app.governance.policies import (
     PolicyDocument,
-    get_active,
-    parse_policy_row,
     payload_hash,
-    rule_satisfies_confirmation_policy,
 )
 from app.governance.principal import CLIENT_ASSERTED_IDENTITY_FIELDS
 from app.governance.tool_contract import per_tool_row_matches
@@ -245,6 +242,10 @@ _NEXTCLOUD_SERVER_OWNED_KEYS: frozenset[str] = CLIENT_ASSERTED_IDENTITY_FIELDS |
     "resource_ids",
     "exclude_resource_ids",
 }
+# Control names the B2 one-time read refuses in addition to the ones above.
+_NEXTCLOUD_READ_CONTROL_KEYS: frozenset[str] = frozenset(
+    {"confirm", "confirm_shared", "plan_state"}
+)
 _DECISION_STATES: frozenset[str] = frozenset(
     {"awaiting_confirmation", "awaiting_approval"}
 )
@@ -452,20 +453,23 @@ def _validate_no_forbidden_payload_keys(value: Any, *, path: str = "payload") ->
             _validate_no_forbidden_payload_keys(item, path=f"{path}[{idx}]")
 
 
-def _reject_server_owned_keys(value: Any) -> None:
+def _reject_server_owned_keys(
+    value: Any, *, also: frozenset[str] = frozenset()
+) -> None:
     if isinstance(value, Mapping):
         for raw_key, child in value.items():
             key_str = str(raw_key)
-            if key_str.lower() in _NEXTCLOUD_SERVER_OWNED_KEYS:
+            lowered = key_str.strip().lower()
+            if lowered in _NEXTCLOUD_SERVER_OWNED_KEYS or lowered in also:
                 raise ApiError(
                     400,
                     "invalid_request",
                     f"payload must not include reserved key {key_str!r}",
                 )
-            _reject_server_owned_keys(child)
+            _reject_server_owned_keys(child, also=also)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _reject_server_owned_keys(item)
+            _reject_server_owned_keys(item, also=also)
 
 
 def _nextcloud_business_keys(svc_row: Any, cap_row: Any) -> frozenset[str]:
@@ -757,57 +761,25 @@ def _project_input_schema(
     return result
 
 
-def _active_nextcloud_policy(
-    session: Session, *, company_id: int
-) -> PolicyDocument | None:
-    try:
-        row = get_active(session, NEXTCLOUD_POLICY_SET_ID, company_id=company_id)
-        return None if row is None else parse_policy_row(session, row)
-    except GovernanceError:
+def _nextcloud_input_schema(
+    svc_row: Any, cap_row: Any, *, is_read: bool
+) -> dict[str, Any] | None:
+    """The projected arguments the relay for this row would accept."""
+    schema = _project_input_schema(
+        (cap_row.declaration or {}).get("input_schema"),
+        business_keys=_nextcloud_business_keys(svc_row, cap_row),
+    )
+    if schema is None or schema["type"] != "object":
         return None
-
-
-def _nextcloud_policy_allows(
-    policy: PolicyDocument,
-    cap_row: Any,
-    *,
-    effective_permissions: frozenset[tuple[str, str, str]],
-) -> bool:
-    """Apply the static policy checks of the B2 relay to one catalog row."""
-    spec = per_tool_spec_for_tool(
-        cap_row.upstream_tool_name,
-        preview=cap_row.tool_contract_id.endswith(_PREVIEW_SUFFIX),
-    )
-    capability = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
-    if spec is None or capability not in {spec.capability, spec.base_capability}:
-        return False
-    if not per_tool_row_matches(capability, cap_row):
-        return False
-    # The relay runs under the row's own id: a per-tool row gets its narrowed rule.
-    rule = policy.rule_for(capability)
-    if (
-        rule is None
-        or rule.effect != "allow"
-        or policy.hard_deny_for(capability) is not None
-    ):
-        return False
-    # A shared-id row is refused by B2 when its tool carries extra limits.
-    if capability == spec.base_capability and (
-        policy.rule_for(spec.capability) != rule
-        or policy.hard_deny_for(spec.capability) is not None
-    ):
-        return False
-    return (
-        "governed_resource_access" in rule.allowed_execution_modes
-        and "connector" in rule.allowed_scope_types
-        and (
-            rule.allowed_connector_ids is None
-            or NEXTCLOUD_CONNECTOR_ID in rule.allowed_connector_ids
-        )
-        and cap_row.risk_level in rule.risk_levels
-        and rule_satisfies_confirmation_policy(rule, cap_row.confirmation_policy)
-        and set(rule.required_permissions) <= effective_permissions
-    )
+    if is_read:
+        if _NEXTCLOUD_READ_CONTROL_KEYS.intersection(schema["required"]):
+            return None
+        schema["properties"] = {
+            name: child
+            for name, child in schema["properties"].items()
+            if name.lower() not in _NEXTCLOUD_READ_CONTROL_KEYS
+        }
+    return schema
 
 
 def _discoverable_entries(
@@ -821,9 +793,8 @@ def _discoverable_entries(
     """Visible entries minus Nextcloud rows a Hub caller cannot use.
 
     With the relay switch off no Nextcloud row can be submitted.  With it on,
-    the Hub accepts only online writes that have a matching preview.  Preview
-    rows are internal.  Reads stay hidden until this code has the one-time read
-    submission and read switch of #229.  Hidden rows stay resolvable.
+    writes need a matching preview and one-time reads (#229) also need the read
+    switch.  Preview rows are internal.  Hidden rows stay resolvable.
     """
     entries = _visible_entries(
         session,
@@ -839,7 +810,7 @@ def _discoverable_entries(
     }
     policy: PolicyDocument | None = None
     policy_loaded = False
-    relay_enabled = nextcloud_requests.get_nextcloud_relay_config().enabled
+    config = nextcloud_requests.get_nextcloud_relay_config()
     result: list[tuple[Any, Any, bool]] = []
     for svc_row, cap_row, is_ro in entries:
         if not nextcloud_requests.is_online_nextcloud_capability(
@@ -847,40 +818,39 @@ def _discoverable_entries(
         ):
             result.append((svc_row, cap_row, is_ro))
             continue
-        if (
-            not relay_enabled
-            or is_ro
-            or cap_row.tool_contract_id.endswith(_PREVIEW_SUFFIX)
-        ):
+        if not config.enabled or cap_row.tool_contract_id.endswith(_PREVIEW_SUFFIX):
             continue
-        preview = previews.get(
-            (
-                svc_row.service_key,
-                cap_row.tool_contract_id + _PREVIEW_SUFFIX,
-                cap_row.tool_contract_version,
+        if is_ro:
+            spec = per_tool_spec_for_tool(cap_row.upstream_tool_name)
+            if not config.read_enabled or spec is None or spec.gate_class != "read":
+                continue
+            rows = (cap_row,)
+        else:
+            preview = previews.get(
+                (
+                    svc_row.service_key,
+                    cap_row.tool_contract_id + _PREVIEW_SUFFIX,
+                    cap_row.tool_contract_version,
+                )
             )
-        )
-        if (
-            preview is None
-            or preview.upstream_tool_name != cap_row.upstream_tool_name
-            or preview.mapping_version != cap_row.mapping_version
-        ):
-            continue
+            if (
+                preview is None
+                or preview.upstream_tool_name != cap_row.upstream_tool_name
+                or preview.mapping_version != cap_row.mapping_version
+            ):
+                continue
+            rows = (cap_row, preview)
         if not policy_loaded:
-            policy = _active_nextcloud_policy(session, company_id=company_id)
+            policy = active_nextcloud_policy(session, company_id=company_id)
             policy_loaded = True
         if policy is None:
             continue
         if all(
-            _nextcloud_policy_allows(
+            nextcloud_policy_allows(
                 policy, row, effective_permissions=effective_permissions
             )
-            and _project_input_schema(
-                (row.declaration or {}).get("input_schema"),
-                business_keys=_nextcloud_business_keys(svc_row, row),
-            )
-            is not None
-            for row in (cap_row, preview)
+            and _nextcloud_input_schema(svc_row, row, is_read=is_ro) is not None
+            for row in rows
         ):
             result.append((svc_row, cap_row, is_ro))
     return result
@@ -1015,9 +985,8 @@ def search_hub_capabilities(
         if nextcloud_requests.is_online_nextcloud_capability(
             svc_row.driver_kind, cap_row.tool_contract_id
         ):
-            item["input_schema"] = _project_input_schema(
-                cap_row.declaration.get("input_schema"),
-                business_keys=_nextcloud_business_keys(svc_row, cap_row),
+            item["input_schema"] = _nextcloud_input_schema(
+                svc_row, cap_row, is_read=is_ro
             )
         items.append(item)
         last_key = sort_key
@@ -1091,9 +1060,15 @@ def submit_hub_request(
     if nextcloud_requests.is_online_nextcloud_capability(
         svc_row.driver_kind, cap_row.tool_contract_id
     ):
-        _reject_server_owned_keys(clean_payload)
-    # Online Nextcloud writes are never executed here: they become a static
-    # plan plus an online handoff (#171). Off by default.
+        is_read = contract_declaration_is_read_only(
+            cap_row.declaration, driver_kind=svc_row.driver_kind
+        )
+        _reject_server_owned_keys(
+            clean_payload,
+            also=_NEXTCLOUD_READ_CONTROL_KEYS if is_read else frozenset(),
+        )
+    # Online Nextcloud calls are never executed here: they become an online
+    # handoff (#171 writes, #229 reads). Off by default.
     if (
         nextcloud_requests.is_online_nextcloud_capability(
             svc_row.driver_kind, cap_row.tool_contract_id

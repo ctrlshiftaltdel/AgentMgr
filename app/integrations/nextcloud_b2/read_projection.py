@@ -42,7 +42,8 @@ MAX_TITLE_CHARS = 80
 _WITHHELD = "[withheld]"
 _MASK = "[masked]"
 _SECRET_WORDS = re.compile(
-    r"pass(?:word|wd)|secret|token|api[-_ ]?key|private[-_ ]?key|密码|口令|密钥|令牌",
+    r"pass(?:word|wd)|secret|token|api[-_ ]?key|private[-_ ]?key"
+    r"|密码|口令|密钥|令牌",
     re.IGNORECASE,
 )
 _URL = re.compile(r"[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
