@@ -37,6 +37,7 @@ import httpx2
 import pytest
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -1776,11 +1777,12 @@ async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_exec
             gate["confirmation_id"],
             employee_id=write_world.org.employee.id,
         )
-        failed = await session.call_tool("files_mkdir", args)
-        assert failed.is_error is True
-        assert _tool_error_code(failed) == "upstream_forbidden"
+        # 上游 403 按 HTTP 403 透传，SDK 会话抛异常；错误码从任务记录核对。
+        with pytest.raises(MCPError, match="Server returned an error response"):
+            await session.call_tool("files_mkdir", args)
         first_task = _task(engine, gate["task_id"])
         assert first_task.state == "failed"
+        assert first_task.result["error_code"] == "upstream_forbidden"
         assert len(_forwarded_calls(fake)) == 1
 
         # Retry with the identical arguments: the failed task is terminal, so
@@ -2674,9 +2676,11 @@ async def test_previous_attempt_ignores_same_named_b1_terminal_task(
             first_gate["confirmation_id"],
             employee_id=write_world.org.employee.id,
         )
-        failed = await session.call_tool("files_mkdir", args)
-        assert failed.is_error is True
-        assert _task(engine, first_gate["task_id"]).state == "failed"
+        with pytest.raises(MCPError, match="Server returned an error response"):
+            await session.call_tool("files_mkdir", args)
+        first_task = _task(engine, first_gate["task_id"])
+        assert first_task.state == "failed"
+        assert first_task.result["error_code"] == "upstream_forbidden"
 
         # The B2 terminal predecessor is still reported; the B1 task is not.
         retry_gate = _tool_json(await session.call_tool("files_mkdir", args))
