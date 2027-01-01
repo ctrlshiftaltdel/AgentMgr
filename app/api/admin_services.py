@@ -509,6 +509,7 @@ def _lock_and_authorize_service_write(
 
 @router.get("/services", response_class=HTMLResponse)
 def services_list(
+    request: Request,
     status: str | None = None,
     q: str | None = None,
     notice: str | None = None,
@@ -593,6 +594,9 @@ def services_list(
         q_filter=clean_q,
         notice=notice or "",
         onboarding=_onboarding_context(session, principal.company_id),
+        initial_nextcloud_policy_enabled=getattr(
+            request.app.state, "initial_nextcloud_policy_enabled", False
+        ),
     )
 
 
