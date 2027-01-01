@@ -45,14 +45,14 @@ from app.identity.models import EmployeeChannelBinding
 from app.integrations.nextcloud_b2 import relay as nextcloud_relay
 from app.integrations.nextcloud_b2.factory import AWEB_CALLBACK_PATH, create_relay_app
 from app.plans import handoffs
-from app.plans.models import OnlineHandoff
+from app.plans.models import BusinessOperation, OnlineHandoff
 from app.plans.nextcloud_requests import (
     NextcloudRelayConfig,
     configure_nextcloud_relay,
 )
 from app.security.approval.config import TrustedPageSettings
 from app.security.approval.service import TrustedGovernanceService
-from app.tasks.models import Task, TaskConfirmation
+from app.tasks.models import Task, TaskAttempt, TaskConfirmation
 from app.tests.api.test_nextcloud_requests import (
     PATH,
     _auth,
@@ -380,11 +380,18 @@ def test_hub_submit_to_relay_execution_and_query(
         # 5. Hub 查询看到完成状态，且不再给出链接。
         queried = _get(hub, issued, request_id)
         assert queried.status_code == 200, queried.text
+        # 6. 重开已完成的链接：提示已完成，不要求重提。
+        reopened = browser.get(relay["url"])
+        assert reopened.status_code == 410, reopened.text
+        assert reopened.headers[RESULT_HEADER] == "handoff_completed"
+        assert "该步骤已完成，无需重新提交" in reopened.text
+        assert "原幂等键" not in reopened.text
         responses = [submitted, previewed, executed, queried]
 
     assert queried.json()["status"] == "completed"
     [finished] = queried.json()["relays"]
     assert finished["status"] == "COMPLETED"
+    assert "expires_at" not in finished
     assert "url" not in finished
     assert _handoff(engine).status == "COMPLETED"
     assert _task(engine, handoff.task_id).state == "succeeded"
@@ -486,3 +493,90 @@ def _assert_unknown_write_page(page: str) -> None:
     assert "等待核对" in page
     assert "请求未被接受" not in page
     assert "重新提交原请求" not in page
+
+
+class StaleMkdirUpstream(PreviewPlanUpstream):
+    """确认写入时只返回新计划，上游没有任何写入。"""
+
+    def _tools_call(self, request, response_headers):
+        params = request.get("params") or {}
+        if (params.get("arguments") or {}).get("confirm") is not True:
+            return super()._tools_call(request, response_headers)
+        result = {
+            "isError": False,
+            "content": [{"type": "text", "text": "synthetic new plan"}],
+            "structuredContent": {"requiresConfirmation": True},
+        }
+        return self._result_response(request.get("id"), result, response_headers)
+
+
+def _assert_plan_changed_page(response: Any) -> None:
+    assert response.status_code == 409, response.text
+    assert response.headers[RESULT_HEADER] == "plan_changed"
+    assert "本次未写入" in response.text
+    assert "写入可能已经发生" not in response.text
+    assert "原幂等键" not in response.text
+
+
+def test_plan_change_is_shown_failed_and_stays_blocked(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """已发送且明确未写入：展示失败与核对要求，请求人无法解除阻断。"""
+    with _hub_and_relay(
+        engine, session, monkeypatch, upstream_class=StaleMkdirUpstream
+    ) as (hub, browser, issued, upstream, _access_token):
+        body = _body("nc-plan-changed")
+        submitted = _submit(hub, issued, body)
+        assert submitted.status_code == 200, submitted.text
+        request_id = submitted.json()["request_id"]
+        [relay] = submitted.json()["relays"]
+        _open_relay(browser, relay["url"])
+        task_id = _handoff(engine).task_id
+        with Session(engine) as db:
+            confirmation_id = db.scalars(
+                select(TaskConfirmation.confirmation_id).where(
+                    TaskConfirmation.task_id == task_id,
+                    TaskConfirmation.status == "pending",
+                )
+            ).one()
+        _confirm(browser, task_id, confirmation_id)
+
+        _assert_plan_changed_page(_open_relay(browser, relay["url"]))
+
+        def blocked_facts() -> tuple[Any, ...]:
+            handoff = _handoff(engine)
+            with Session(engine) as db:
+                attempt = db.scalars(
+                    select(TaskAttempt).where(TaskAttempt.task_id == task_id)
+                ).one()
+                operation = db.get(BusinessOperation, handoff.operation_id)
+                return (
+                    handoff.status,
+                    handoff.task_id,
+                    handoff.write_call_id is not None,
+                    attempt.side_effect_conclusion,
+                    operation.status,
+                    operation.active_writer_task_id,
+                )
+
+        before = blocked_facts()
+        assert before == ("BOUND", task_id, True, "UNKNOWN", "in_flight", task_id)
+
+        for response in (
+            _get(hub, issued, request_id),
+            _submit(hub, issued, body),
+        ):
+            assert response.status_code == 200, response.text
+            [entry] = response.json()["relays"]
+            assert entry["status"] == "FAILED"
+            assert entry["reason_code"] == "upstream_plan_changed"
+            assert entry["reconciliation_required"] is True
+            assert entry["handoff_id"] == relay["handoff_id"]
+            assert "url" not in entry
+            assert "expires_at" not in entry
+        _assert_plan_changed_page(browser.get(relay["url"]))
+
+        assert blocked_facts() == before
+        assert len(_forwarded_calls(upstream)) == 2

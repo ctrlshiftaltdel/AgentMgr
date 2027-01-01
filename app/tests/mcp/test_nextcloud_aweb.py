@@ -706,3 +706,21 @@ def test_unknown_write_page_never_invites_resubmission(
     assert "等待核对" in response.text
     assert "请求未被接受" not in response.text
     assert "重新提交原请求" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("status_code", "code", "expected"),
+    [
+        (410, "handoff_completed", "该步骤已完成，无需重新提交"),
+        (410, "handoff_cancelled", "该步骤已取消，重新提交原请求不会恢复"),
+        (409, "plan_changed", "需由授权人员核对后才能解除阻断"),
+    ],
+)
+def test_final_outcome_page_never_invites_resubmitting_the_original(
+    harness: Harness, status_code: int, code: str, expected: str
+) -> None:
+    harness.service.preflight_errors[1] = AWebRejected(code, status_code=status_code)
+    response = harness.browser.get(aweb_handoff_path("hof_synthetic_final"))
+    _assert_result(response, status_code, code)
+    assert expected in response.text
+    assert "原幂等键" not in response.text
