@@ -2726,7 +2726,9 @@ async def test_previous_attempt_ignores_same_named_b1_terminal_task(
         failed = await session.call_tool("files_mkdir", args)
         assert failed.is_error is True
         assert _tool_error_code(failed) == "upstream_jsonrpc_error"
-        assert _task(engine, first_gate["task_id"]).state == "failed"
+        first_task = _task(engine, first_gate["task_id"])
+        assert first_task.state == "failed"
+        assert first_task.result["error_code"] == "upstream_jsonrpc_error"
 
         # The B2 terminal predecessor is still reported; the B1 task is not.
         retry_gate = _tool_json(await session.call_tool("files_mkdir", args))
