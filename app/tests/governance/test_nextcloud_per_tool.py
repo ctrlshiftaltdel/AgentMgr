@@ -61,6 +61,23 @@ def test_duplicate_key_ignores_preview_and_entry_point() -> None:
             None,
         ),
         ("failed", {"side_effect_conclusion": "NONE"}, None),
+        # 带错误标记的回复可能发生在写入之后，缺少判定标记时按未知处理。
+        (
+            "failed",
+            {"side_effect_conclusion": "UNKNOWN", "error_code": "upstream_tool_error"},
+            "upstream_write_unverified",
+        ),
+        (
+            "failed",
+            {
+                "side_effect_conclusion": "UNKNOWN",
+                "error_code": "upstream_tool_error",
+                "write_not_applied": True,
+            },
+            None,
+        ),
+        ("unknown", {"write_not_applied": True}, "upstream_write_unverified"),
+        ("needs_human", {"write_not_applied": True}, "upstream_write_unverified"),
         ("awaiting_confirmation", {}, None),
         ("succeeded", {}, None),
     ],

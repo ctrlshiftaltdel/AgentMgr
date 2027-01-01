@@ -87,6 +87,11 @@ _VALUE_KEYWORDS = {
     "maximum",
     "minLength",
     "maxLength",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "pattern",
+    "minProperties",
 }
 #: Supplied by the governed relay, never by a caller.
 _CONTROL_FIELDS = ("confirm", "plan_state")

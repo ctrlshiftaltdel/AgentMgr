@@ -38,6 +38,12 @@ from app.identity.models import EmployeeChannelBinding
 from app.integrations.nextcloud import NextcloudCredentials
 from app.integrations.nextcloud_b2 import relay as nextcloud_relay
 from app.integrations.nextcloud_b2.aweb import AWebRejected
+from app.integrations.nextcloud_b2.link_delivery import (
+    ENV_LINK_DELIVERY_ENABLED,
+    ENV_LINK_DELIVERY_SANDBOX_URL,
+    ENV_LINK_DELIVERY_TEST_UID,
+    link_delivery_from_env,
+)
 from app.plans import handoffs, nextcloud_requests
 from app.plans.models import (
     BusinessOperation,
@@ -51,7 +57,11 @@ from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskConfirmation
 from app.tasks.service import record_dispatch_failure, request_cancel
 from app.tests.governance.helpers import make_org
-from app.tests.integrations.nextcloud.fake_upstream import SYNTHETIC_UID
+from app.tests.integrations.nextcloud.fake_upstream import (
+    DEFAULT_TOOLS,
+    SYNTHETIC_UID,
+    _tool,
+)
 from app.tests.integrations.nextcloud.helpers import make_adapter
 from app.tests.mcp import test_p4_3_handoff_flow as flow
 from app.tests.mcp.test_nextcloud_write_gates import (
@@ -176,6 +186,7 @@ async def relay_for(
     contract_id: str = "nextcloud.files.create",
     args: dict[str, Any] = MKDIR_ARGS,
     upstream: type = flow.PreviewPlanUpstream,
+    link_delivery: Any = None,
     **upstream_options: Any,
 ):
     _base_env(monkeypatch)
@@ -188,7 +199,9 @@ async def relay_for(
         return Session(engine)
 
     gateway = build_nextcloud_gateway(adapter=adapter, session_factory=sessions)
-    service = nextcloud_relay.NextcloudRelayService(gateway, session_factory=sessions)
+    service = nextcloud_relay.NextcloudRelayService(
+        gateway, session_factory=sessions, link_delivery=link_delivery
+    )
 
     with Session(engine) as session:
         admin = session.get(Employee, world.admin_id)
@@ -569,6 +582,297 @@ async def test_failed_completion_callback_is_compensated_without_resend(
         assert _request_status(relay) == "completed"
         assert relay.snapshot() == before
         assert len(_write_arguments(relay)) == 1
+
+
+# --- 传输链接交付（#233）------------------------------------------------------
+
+_SANDBOX = "https://sandbox.example.invalid"
+_LINK_TOOL_CASES = [
+    ("files_upload", "nextcloud.files.create", {"path": "/synthetic/new.txt"}),
+    ("files_checkout", "nextcloud.files.edit", {"path": "/synthetic/old.txt"}),
+]
+
+
+def _link(kind: str) -> str:
+    return _SANDBOX + "/apps/mcp/checkout/" + "_".join(("ncmcp", "co", kind, "a" * 32))
+
+
+def _link_policy(uid: str = SYNTHETIC_UID) -> Any:
+    return link_delivery_from_env(
+        _SANDBOX + "/apps/mcp/oauth/authorize",
+        {
+            ENV_LINK_DELIVERY_ENABLED: "true",
+            ENV_LINK_DELIVERY_SANDBOX_URL: _SANDBOX,
+            ENV_LINK_DELIVERY_TEST_UID: uid,
+        },
+    )
+
+
+class LinkUpstream(flow.PreviewPlanUpstream):
+    """预览返回计划，确认调用只返回 content 文本 JSON。"""
+
+    def __init__(self, *, document: dict[str, Any], **kwargs: Any) -> None:
+        self.document = document
+        super().__init__(**kwargs)
+
+    def _tools_call(self, request, response_headers):
+        arguments = (request.get("params") or {}).get("arguments") or {}
+        if arguments.get("confirm") is True:
+            result = {
+                "isError": False,
+                "content": [{"type": "text", "text": json.dumps(self.document)}],
+            }
+        else:
+            result = {
+                "isError": False,
+                "content": [{"type": "text", "text": "synthetic preview plan"}],
+                "structuredContent": {
+                    "requiresConfirmation": True,
+                    "plan_state": PLAN_OLD,
+                },
+            }
+        return self._result_response(request.get("id"), result, response_headers)
+
+
+def _link_relay(engine, world, monkeypatch, case, *, document, policy):
+    tool_name, contract_id, args = case
+    return relay_for(
+        engine,
+        world,
+        monkeypatch,
+        tool_name=tool_name,
+        contract_id=contract_id,
+        args=args,
+        upstream=LinkUpstream,
+        link_delivery=policy,
+        document=document,
+        tools=[
+            *DEFAULT_TOOLS,
+            _tool(tool_name, confirm=True, plan_state=True, read_only=False),
+        ],
+    )
+
+
+async def _run_through_gates(relay: Relay) -> Any:
+    for _ in range(4):
+        outcome = await relay.run()
+        if outcome.code.startswith("awaiting_"):
+            relay.decide()
+        elif outcome.code != "preview_ready":
+            return outcome
+    pytest.fail("write never executed", pytrace=False)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", _LINK_TOOL_CASES, ids=lambda case: case[0])
+async def test_issued_link_stays_bound_and_is_never_resent(
+    write_world, engine, monkeypatch, caplog, case
+):
+    caplog.set_level(logging.DEBUG)
+    expiry = "2027-01-01T00:15:00Z"
+    if case[0] == "files_upload":
+        links = [_link("c")]
+        document = {"uploadUrl": links[0], "expiresAt": expiry}
+    else:
+        links = [_link("d"), _link("u")]
+        document = {
+            "download_url": links[0],
+            "upload_url": links[1],
+            "expires_at": expiry,
+        }
+    async with _link_relay(
+        engine,
+        write_world,
+        monkeypatch,
+        case,
+        document=document,
+        policy=_link_policy(),
+    ) as relay:
+        _prepare_completion(relay, monkeypatch)
+
+        outcome = await _run_through_gates(relay)
+
+        assert outcome.code == "link_issued_unverified"
+        assert outcome.links.upload_url == links[-1]
+        row = relay.handoff()
+        assert row.status == "BOUND"
+        assert _task(engine, row.task_id).state == "verifying"
+        assert _request_status(relay) == "in_progress"
+        before = relay.snapshot()
+        for attempt in (relay.preflight, relay.run):
+            with pytest.raises(AWebRejected) as caught:
+                await attempt()
+            assert caught.value.write_outcome_unknown is True
+        assert relay.snapshot() == before
+        assert len(_write_arguments(relay)) == 1
+        _assert_not_persisted(engine, *links)
+        if any(link in caplog.text for link in links):
+            pytest.fail("transfer link logged", pytrace=False)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"requiresSharedConfirmation": True},
+        {"uploadUrl": "https://other.example.invalid/x", "expiresAt": "x"},
+    ],
+)
+async def test_answer_without_valid_link_is_not_success(
+    write_world, engine, monkeypatch, document
+):
+    async with _link_relay(
+        engine,
+        write_world,
+        monkeypatch,
+        _LINK_TOOL_CASES[0],
+        document=document,
+        policy=_link_policy(),
+    ) as relay:
+        with pytest.raises(AWebRejected) as caught:
+            await _run_through_gates(relay)
+
+        assert caught.value.code == "write_result_unknown"
+        assert caught.value.write_outcome_unknown is True
+        row = relay.handoff()
+        assert row.status == "BOUND"
+        assert _task(engine, row.task_id).state == "unknown"
+        before = relay.snapshot()
+        with pytest.raises(AWebRejected):
+            await relay.run()
+        assert relay.snapshot() == before
+        assert len(_write_arguments(relay)) == 1
+
+
+class LinkFaultUpstream(LinkUpstream):
+    """确认调用发出后超时，或返回带错误标记的结果。"""
+
+    def __init__(self, *, fault: str, **kwargs: Any) -> None:
+        self.fault = fault
+        super().__init__(**kwargs)
+
+    def _tools_call(self, request, response_headers):
+        arguments = (request.get("params") or {}).get("arguments") or {}
+        if arguments.get("confirm") is not True:
+            return super()._tools_call(request, response_headers)
+        if self.fault == "timeout":
+            raise httpx2.ReadTimeout("synthetic link write timeout")
+        result = {
+            "isError": True,
+            "content": [{"type": "text", "text": "synthetic link error"}],
+        }
+        return self._result_response(request.get("id"), result, response_headers)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["timeout", "tool_error"])
+@pytest.mark.parametrize("case", _LINK_TOOL_CASES, ids=lambda case: case[0])
+async def test_failed_link_write_is_unknown_and_never_resent(
+    write_world, engine, monkeypatch, case, fault
+):
+    tool_name, contract_id, args = case
+    async with relay_for(
+        engine,
+        write_world,
+        monkeypatch,
+        tool_name=tool_name,
+        contract_id=contract_id,
+        args=args,
+        upstream=LinkFaultUpstream,
+        link_delivery=_link_policy(),
+        document={},
+        fault=fault,
+        tools=[
+            *DEFAULT_TOOLS,
+            _tool(tool_name, confirm=True, plan_state=True, read_only=False),
+        ],
+    ) as relay:
+        with pytest.raises(AWebRejected) as caught:
+            await _run_through_gates(relay)
+
+        assert caught.value.code == "write_result_unknown"
+        assert caught.value.write_outcome_unknown is True
+        row = relay.handoff()
+        assert row.status == "BOUND"
+        assert _task(engine, row.task_id).state == "unknown"
+        before = relay.snapshot()
+        with pytest.raises(AWebRejected):
+            await relay.run()
+        assert relay.snapshot() == before
+        assert len(_write_arguments(relay)) == 1
+
+
+@pytest.mark.anyio
+async def test_other_account_is_refused_at_preflight(write_world, engine, monkeypatch):
+    async with _link_relay(
+        engine,
+        write_world,
+        monkeypatch,
+        _LINK_TOOL_CASES[0],
+        document={},
+        policy=_link_policy("synthetic-dedicated-other"),
+    ) as relay:
+        for attempt in (relay.preflight, relay.run):
+            with pytest.raises(AWebRejected) as caught:
+                await attempt()
+            assert caught.value.code == "link_delivery_account_denied"
+        assert relay.calls() == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool_name", ["files_upload", "files_checkout"])
+async def test_link_tools_are_refused_before_any_issuance(
+    write_world, engine, monkeypatch, tool_name
+):
+    # 拦截只看工具名，两个工具共用已发布的 files.create 契约即可建单。
+    async with relay_for(engine, write_world, monkeypatch, tool_name=tool_name) as relay:
+        before = relay.snapshot()
+
+        for attempt in (relay.preflight, relay.run):
+            with pytest.raises(AWebRejected) as caught:
+                await attempt()
+            assert (caught.value.status_code, caught.value.code) == (
+                403,
+                "link_delivery_not_authorized",
+            )
+            assert caught.value.write_outcome_unknown is False
+
+        assert relay.snapshot() == before
+        assert relay.handoff().status == "PENDING"
+        assert relay.calls() == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reopen", ["preflight", "run"])
+async def test_earlier_link_tool_record_is_not_reported_completed(
+    write_world, engine, monkeypatch, reopen
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        _prepare_completion(relay, monkeypatch)
+        await relay.run()
+        relay.decide()
+
+        def fail(*_args: Any, **_kwargs: Any) -> bool:
+            raise RuntimeError("synthetic callback failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(nextcloud_relay, "complete_relay_request", fail)
+            await relay.run()
+        before = relay.snapshot()
+        # 用已写入的记录模拟拦截生效前留下的数据。
+        monkeypatch.setattr(
+            nextcloud_relay,
+            "LINK_TOOLS",
+            frozenset({"files_mkdir"}),
+        )
+
+        with pytest.raises(AWebRejected) as caught:
+            await getattr(relay, reopen)()
+
+        assert caught.value.code == "link_delivery_not_authorized"
+        assert caught.value.write_outcome_unknown is True
+        assert _request_status(relay) == "in_progress"
+        assert relay.snapshot() == before
 
 
 # --- TH-39-4 / 5：身份、企业、停用 --------------------------------------------

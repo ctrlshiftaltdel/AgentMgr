@@ -63,12 +63,30 @@
 
 `reason` 取值如下。
 
-- `unsupported_schema` 表示入参结构超出目录支持范围，例如 `pattern`、`maxItems`、`anyOf`。
+- `unsupported_schema` 表示入参结构超出目录支持范围，例如 `anyOf`、清单之外的 `pattern` 或联合类型。支持范围见“参数结构与专用参数”。
 - `read_only_mismatch` 表示读工具没有被上游明确标为只读。
 - `unexpected_confirm` 表示读工具出现 `confirm`。
 - `confirm_missing` 表示写工具缺少 `confirm`。
 
-锁定映射按 `operation` 区分读写。`polls_list_links`、`polls_list_votes`、`polls_read_results` 从名称看是查询，映射中却按写类处理。上游若不为它们提供 `confirm`，本功能会以 `confirm_missing` 拒绝登记，需先评审映射。
+锁定映射按上游定义区分读写。三项投票查询按读处理，见[投票工具说明](nextcloud-polls.md)。
+
+## 参数结构与专用参数
+
+在线 Nextcloud 契约的入参支持 `minItems`、`maxItems`、`uniqueItems`、`minProperties` 和 `pattern`，提交时逐项校验。其他服务的契约和所有出参结构不接受这些关键字和联合类型。
+
+- `pattern` 只接受 `^[1-9][0-9]{0,18}$` 和 `^[a-z0-9_]+$`。代码按原文查找内置的匹配器，不编译声明里的字符串。
+- 联合类型只接受 `string|null`、`integer|null`、`boolean|null`、`string|integer`、`string|number|integer`。
+
+下列顶层参数与 Hub 的保留名或敏感词过滤重名，只对所列工具放行。参数类型必须与表中一致，嵌套字段和其他工具仍按原规则拒绝。直接 B2 MCP 入口的过滤规则没有改变。
+
+| 工具 | 参数 | 类型 |
+| --- | --- | --- |
+| `talk_read_messages`、`talk_read_unread`、`talk_reply`、`talk_attach_file`、`talk_quote_file`、`talk_send_batch` | `conversation_token` | string |
+| `tables_share_node` | `permissions` | object |
+| `deck_followup_cards` | `assignee` | string |
+| `mcp_guide` | `tool` | string |
+
+`password` 仍然拒绝。
 
 ## 同一版本内的契约漂移
 

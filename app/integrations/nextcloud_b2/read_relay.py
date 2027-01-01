@@ -24,6 +24,7 @@ from app.api.rest.principal import TrustedActor, resolve_actor_from_nextcloud
 from app.db.session import SessionLocal
 from app.dispatch.catalog.models import DispatchCapability
 from app.governance.errors import GovernanceError
+from app.governance.nextcloud_arguments import scoped_value_names
 from app.governance.nextcloud_catalog import NextcloudCatalogError
 from app.governance.nextcloud_tool_map import (
     UPSTREAM_VERSION,
@@ -188,6 +189,28 @@ class NextcloudReadRelayService:
                 raise _rejected(exc) from None
         return replace(actor, governance=governance)
 
+    @staticmethod
+    def _catalog_permits(session: Session, handoff: Any, actor: TrustedActor) -> bool:
+        """The permissions the catalog row declares now, as Hub queries apply them."""
+        capability = session.get(
+            DispatchCapability, handoff.capability_row_id, populate_existing=True
+        )
+        return capability is not None and _rbac_allows(
+            capability.required_permissions,
+            actor.governance.effective_permissions,
+        )
+
+    def _require_catalog_access(
+        self, handoff: Any, actor: TrustedActor
+    ) -> TrustedActor:
+        """Refuse before going upstream if the roles no longer grant the tool."""
+        actor = self._reload_actor(actor)
+        with self._factory() as session:
+            permitted = self._catalog_permits(session, handoff, actor)
+        if not permitted:
+            raise AWebRejected("capability_not_granted", status_code=409)
+        return actor
+
     def _require_result_access(
         self, handoff: Any, *, actor: TrustedActor, task_id: str | None
     ) -> None:
@@ -199,16 +222,8 @@ class NextcloudReadRelayService:
                     actor=actor.governance,
                     task_id=task_id,
                 )
-                # Hub queries apply the same declared permissions.
-                capability = session.get(
-                    DispatchCapability, handoff.capability_row_id
-                )
-                if refusal is None and (
-                    capability is None
-                    or not _rbac_allows(
-                        capability.required_permissions,
-                        actor.governance.effective_permissions,
-                    )
+                if refusal is None and not self._catalog_permits(
+                    session, handoff, actor
                 ):
                     refusal = "capability_not_granted"
             except _GOVERNED_ERRORS as exc:
@@ -299,14 +314,20 @@ class NextcloudReadRelayService:
         except NextcloudToolMapError:
             raise AWebRejected("tool_contract_mismatch", status_code=409) from None
         if (
-            mapping.operation != "read"
+            mapping.gate_class != "read"
             or mapping.hub_tool_name != handoff.hub_tool_name
             or handoff.upstream_tool_name not in READ_PROJECTIONS
         ):
             raise AWebRejected("tool_contract_mismatch", status_code=409)
+        # The exact per-tool business name is renamed so that only its value is
+        # scanned.  ``_require_published`` checks the row before the read.
+        allowed = scoped_value_names(handoff.capability, handoff.arguments)
         found: set[str] = set()
         b2._find_keys(  # noqa: SLF001
-            handoff.arguments,
+            {
+                (f"scoped:{name}" if name in allowed else name): value
+                for name, value in handoff.arguments.items()
+            },
             b2._FORBIDDEN_IDENTITY_ARGUMENT_KEYS  # noqa: SLF001
             | b2._FORBIDDEN_SCOPE_ARGUMENT_KEYS  # noqa: SLF001
             | _CONTROL_KEYS,
@@ -327,7 +348,7 @@ class NextcloudReadRelayService:
             or tool is None
             or tool.has_confirm
             or entry is None
-            or entry.operation != "read"
+            or not entry.is_read
             or entry.capability != mapping.capability
         ):
             raise AWebRejected("tool_contract_mismatch", status_code=409)
@@ -379,6 +400,9 @@ class NextcloudReadRelayService:
         self._require_open(handoff)
         self._require_live_origin(handoff_id, actor=actor)
         mapping = self._require_read_mapping(handoff)
+        # Before the catalog requests, so a revoked role sends none of them.
+        actor = self._require_catalog_access(handoff, actor)
+        governance = actor.governance
         if (
             self._gateway._call_quota.reserve(  # noqa: SLF001
                 governance.principal_id,
@@ -411,6 +435,9 @@ class NextcloudReadRelayService:
                 forwarded_for=forwarded_for,
             )
 
+        # Again after the catalog requests, right before the read is claimed.
+        actor = self._require_catalog_access(handoff, actor)
+        governance = actor.governance
         self._claim(handoff_id, actor)
         task_id: str | None = None
         reason = "read_not_completed"

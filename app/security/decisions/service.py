@@ -61,7 +61,11 @@ from app.plans.models import (
 )
 from app.plans.service import lock_business_operation_scope, release_operation_writer
 from app.security.approval.store import OneTimeStore, OneTimeStoreFull
-from app.security.approval.summary import build_operation_summary
+from app.security.approval.summary import (
+    TARGETS_REFUSED_DETAIL,
+    TARGETS_REFUSED_HEADING,
+    build_operation_summary,
+)
 from app.security.decisions.config import (
     HubDecisionConfigError,
     HubDecisionSettings,
@@ -1934,6 +1938,20 @@ class HubDecisionService:
         )
         reauth_url = self._safe_auth_url(task_id, confirmation_id, reauth=True)
         summary = build_operation_summary(task)
+
+        # "queued" covers the reissue form of an expired confirmation.
+        if summary.targets_unpresentable and task.state in (
+            "awaiting_confirmation",
+            "awaiting_approval",
+            "queued",
+        ):
+            return _notice(
+                409,
+                TARGETS_REFUSED_HEADING,
+                TARGETS_REFUSED_DETAIL,
+                reason="decision_targets_unpresentable",
+                extra_context=chrome,
+            )
 
         if task.state == "awaiting_confirmation":
             return self._render_confirmation_state(

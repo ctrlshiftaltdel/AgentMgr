@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, object_session
 
 from app.dispatch.catalog.models import DispatchService
+from app.governance.nextcloud_arguments import SAFE_PATTERNS, schema_types
 from app.governance.principal import GovernancePrincipal
 from app.plans import handoffs
 from app.plans.dag import PlanStepSpec
@@ -36,6 +37,7 @@ __all__ = [
     "configure_nextcloud_relay",
     "ensure_relay_handoff",
     "find_forbidden_relay_key",
+    "is_explicit_empty",
     "find_relay_steps",
     "find_schema_violation",
     "get_nextcloud_relay_config",
@@ -151,6 +153,35 @@ _JSON_TYPES: dict[str, tuple[type, ...]] = {
 }
 
 
+def is_explicit_empty(value: Any, schema: Any) -> bool:
+    """Whether a null or blank argument is a value the contract declares.
+
+    Such a value is sent as it stands instead of being asked for.  A blank
+    string counts only when the schema lists it in ``enum``.
+    """
+
+    if value is None:
+        return "null" in (schema_types(schema) or ())
+    if isinstance(value, str) and not value.strip():
+        return value in (schema.get("enum") or ()) if schema_types(schema) else False
+    return False
+
+
+def _equality_key(value: Any) -> Any:
+    """JSON Schema equality: ``1 == 1.0``, but ``true`` differs from ``1``."""
+
+    if isinstance(value, bool):
+        return ("boolean", value)
+    if isinstance(value, Mapping):
+        return (
+            "object",
+            frozenset((key, _equality_key(item)) for key, item in value.items()),
+        )
+    if isinstance(value, (list, tuple)):
+        return ("array", tuple(_equality_key(item) for item in value))
+    return ("scalar", value)
+
+
 def find_schema_violation(value: Any, schema: Any, *, path: str = "payload") -> str | None:
     """Return why ``value`` violates a catalog ``input_schema``, else ``None``.
 
@@ -159,14 +190,21 @@ def find_schema_violation(value: Any, schema: Any, *, path: str = "payload") -> 
     the field and never repeat its value.
     """
 
-    kind = schema.get("type") if isinstance(schema, Mapping) else None
-    expected = _JSON_TYPES.get(kind) if isinstance(kind, str) else None
-    if expected is None:
+    types = schema_types(schema)
+    if types is None:
         return f"{path} has no usable schema"
-    if not isinstance(value, expected) or (
-        isinstance(value, bool) and kind != "boolean"
-    ):
-        return f"{path} must be of type {kind}"
+    # Sorted so that "integer" is tried before "number".
+    kind = next(
+        (
+            name
+            for name in sorted(types)
+            if isinstance(value, _JSON_TYPES[name])
+            and (name == "boolean" or not isinstance(value, bool))
+        ),
+        None,
+    )
+    if kind is None:
+        return f"{path} must be of type {' or '.join(types)}"
     if isinstance(value, float) and not math.isfinite(value):
         return f"{path} must be finite"
     if "enum" in schema and not any(
@@ -183,14 +221,28 @@ def find_schema_violation(value: Any, schema: Any, *, path: str = "payload") -> 
             return f"{path} is too short"
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             return f"{path} is too long"
-    elif kind == "array" and "items" in schema:
-        for index, item in enumerate(value):
+        if "pattern" in schema:
+            pattern = SAFE_PATTERNS.get(schema["pattern"])
+            if pattern is None or pattern.fullmatch(value) is None:
+                return f"{path} does not match the required format"
+    elif kind == "array":
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            return f"{path} has too few items"
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            return f"{path} has too many items"
+        for index, item in enumerate(value if "items" in schema else ()):
             reason = find_schema_violation(
                 item, schema["items"], path=f"{path}[{index}]"
             )
             if reason is not None:
                 return reason
+        if schema.get("uniqueItems") and len(
+            {_equality_key(item) for item in value}
+        ) != len(value):
+            return f"{path} has duplicate items"
     elif kind == "object":
+        if "minProperties" in schema and len(value) < schema["minProperties"]:
+            return f"{path} has too few fields"
         for name in schema.get("required", ()):
             if name not in value:
                 return f"{path}.{name} is required"

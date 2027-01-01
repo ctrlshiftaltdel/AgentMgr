@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from app.api import hub_requests
 from app.api.admin_governance import get_governance_service
+from app.api.mcp import nextcloud_gateway
 from app.api.rest.principal import TrustedActor
 from app.db.models.organization import Employee
 from app.dispatch.catalog import (
@@ -497,6 +498,73 @@ def test_page_uses_the_roles_held_when_it_is_returned(
         assert opened.headers[RESULT_HEADER] == code
         assert "synthetic ok" not in opened.text
         assert (row.status, row.reason_code, row.result) == ("FAILED", code, None)
+
+
+@pytest.mark.parametrize(
+    ("during_catalog", "catalog_requests"),
+    [
+        pytest.param(False, 0, id="before_open"),
+        pytest.param(True, 1, id="during_catalog"),
+    ],
+)
+def test_role_revoked_before_the_read_never_reads_upstream(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    during_catalog: bool,
+    catalog_requests: int,
+) -> None:
+    monkeypatch.setenv(ENABLE_NEXTCLOUD_AWEB_READ_ENV, "true")
+    employee_ids: list[int] = []
+    built: list[bool] = []
+
+    def build_world(db: Session) -> Org:
+        number = ROLE_PERMISSION_NUMBERS["employee"][0]
+        permission = "/".join(permission_by_number(number).key)
+        org = _world(db, read_permissions=(permission,))
+        employee_ids.append(org.employee.id)
+        return org
+
+    def revoke_roles() -> None:
+        with Session(engine) as db:
+            _remove_roles(db, db.get(Employee, employee_ids[0]))
+            db.commit()
+
+    build_session = nextcloud_gateway.NextcloudGateway._build_session
+
+    async def observed_build_session(self, **kwargs):
+        view = await build_session(self, **kwargs)
+        built.append(True)
+        if during_catalog:
+            revoke_roles()
+        return view
+
+    monkeypatch.setattr(
+        nextcloud_gateway.NextcloudGateway,
+        "_build_session",
+        observed_build_session,
+    )
+    with _hub_and_relay(
+        engine, session, monkeypatch, build_world=build_world
+    ) as (hub, browser, issued, upstream, _access_token):
+        configure_nextcloud_relay(
+            NextcloudRelayConfig(enabled=True, base_url=ORIGIN, read_enabled=True)
+        )
+        submitted = _submit(
+            hub, issued, _body("nc-read-unread", tool="nextcloud.files.list")
+        ).json()
+        if not during_catalog:
+            revoke_roles()
+        opened = _open_relay(browser, submitted["read"]["url"])
+
+    assert opened.status_code == 409, opened.text
+    assert opened.headers[RESULT_HEADER] == "capability_not_granted"
+    assert len(built) == catalog_requests
+    assert _forwarded_calls(upstream) == []
+    with Session(engine) as db:
+        [row] = db.scalars(select(NextcloudReadHandoff)).all()
+        assert row.status == "PENDING"
+        assert db.scalars(select(Task)).all() == []
 
 
 def _per_tool_world(session: Session) -> Org:

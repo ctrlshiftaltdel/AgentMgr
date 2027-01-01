@@ -72,7 +72,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -89,7 +89,7 @@ from app.dispatch.contracts import (
     SanitizedEvidence,
     SideEffectDisposition,
 )
-from app.governance import nextcloud_tool_map
+from app.governance import nextcloud_tool_map as tool_map
 from app.governance.errors import GovernanceError
 from app.governance.models import GovernanceDecisionRecord
 from app.governance.nextcloud_catalog import (
@@ -98,6 +98,7 @@ from app.governance.nextcloud_catalog import (
     resolve_consumed_grant_keys,
 )
 from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
+from app.governance.nextcloud_targets import decision_targets
 from app.governance.policies import (
     PolicyDocument,
     PolicyRule,
@@ -122,6 +123,8 @@ from app.security.approval.links import trusted_decision_path
 from app.tasks import worker
 from app.tasks._service.execution_ops import _start_attempt_impl
 from app.tasks._service.verification_ops import _recheck_execution_impl
+from app.tasks.connectors.nextcloud_poll_receipts import POLL_DONE_STATUS, Verdict
+from app.tasks.connectors.nextcloud_receipts import judge_write_receipt
 from app.tasks.errors import TaskError
 from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskConfirmation, TaskEvent
 from app.tasks.sealed_payload import STORED_PAYLOAD_HASH_KEY, seal_payload
@@ -207,21 +210,25 @@ EVENT_GATE_DECIDED = "governance.gate_decided"
 #: §3.5 第 1 条: nothing was written, a fresh plan was returned).
 PLAN_CHANGED_CODE = "upstream_plan_changed"
 
-#: A confirmed write whose effect cannot be proven either way (same code as #234).
+#: Writes that only the Hub's per-tool relay may run (#233).  The direct B2
+#: entry refuses them.
+HUB_RELAY_ONLY_TOOLS = frozenset({"polls_create_poll"})
+#: A confirmed write whose effect cannot be proven either way.
 WRITE_UNVERIFIED_CODE = "upstream_write_unverified"
-#: These upstream errors prove that the write itself was never accepted.
+#: The upstream answered without an error flag but wrote nothing.
+WRITE_REFUSED_CODE = "upstream_write_refused"
+#: Errors after dispatch that still prove the write did not happen.
 _NOT_SENT_ERROR_CODES = frozenset(
     {"upstream_unauthorized", "upstream_forbidden", "upstream_config_invalid"}
 )
+#: Direct-upload tools hand out transfer links.  Their successful answers are
+#: judged by the link check; errors follow the ordinary write rules.
+_DIRECT_UPLOAD_TOOLS = frozenset({"files_upload", "files_checkout"})
 #: Ended attempts with these codes are proven to have written nothing.
-_NO_WRITE_ERROR_CODES = _NOT_SENT_ERROR_CODES | {
-    "upstream_write_refused",
-    PLAN_CHANGED_CODE,
-}
-#: Result flag of an attempt the upstream rejected before running the tool.
+_NO_WRITE_ERROR_CODES = _NOT_SENT_ERROR_CODES | {WRITE_REFUSED_CODE, PLAN_CHANGED_CODE}
+#: Task result flag for a receipt that proves nothing was written.  Needed where
+#: the refusal keeps a generic error code that may also follow a write.
 _NOT_WRITTEN_RESULT_KEY = "write_not_applied"
-#: JSON-RPC codes raised before a tool runs (same set as #234).
-_PRE_EXECUTION_CODES = frozenset({-32700, -32600, -32601, -32602})
 
 
 @dataclass(frozen=True)
@@ -856,6 +863,8 @@ async def execute_read_call(
     factory = session_factory or SessionLocal
     prepared: PreparedReadCall | None = None
     rejection: ConnectorRejected | None = None
+    if tool_name in HUB_RELAY_ONLY_TOOLS:
+        raise ConnectorRejected("policy_denied")
     protocol_error: Exception | None = None
     with factory() as session:
         try:
@@ -992,9 +1001,10 @@ def _record_upstream_error(
 ) -> ConnectorOutcome:
     """Record ``execution.timed_out`` / ``execution.failed`` and release the lease."""
     kind = "timed_out" if timed_out else "failed"
-    # A sent write without proof of refusal stays open for reconciliation.
+    # Only a refusal that proves nothing was created may stay a failure.
     unknown = (
-        _is_confirmed_write(prepared) and error_code not in _NOT_SENT_ERROR_CODES
+        _is_confirmed_write(prepared)
+        and error_code not in _NOT_SENT_ERROR_CODES
     )
     if unknown:
         kind, error_code = "unknown", WRITE_UNVERIFIED_CODE
@@ -1098,17 +1108,17 @@ def _record_tool_outcome_in_session(
         else:
             error_code = "upstream_tool_error"
             kind = "tool_error"
-    # A tool error may follow the write, so only a pre-execution rejection
-    # proves that nothing was written.
-    refused = (
-        is_tool_error
-        and outcome.error_kind == "jsonrpc_error"
-        and outcome.jsonrpc_code in _PRE_EXECUTION_CODES
-    )
-    unknown = is_tool_error and not refused and _is_confirmed_write(prepared)
+    verdict = _write_verdict(prepared, outcome)
+    unknown = verdict == "uncertain"
     if unknown:
         kind, error_code = "unknown", WRITE_UNVERIFIED_CODE
-    if is_tool_error:
+    elif verdict == "refused" and not is_tool_error:
+        kind, error_code = "tool_error", WRITE_REFUSED_CODE
+    # A reply passed back to the client must not look like success.  Poll
+    # replies stay exactly as the upstream sent them.
+    if verdict in ("refused", "uncertain") and prepared.tool_name not in POLL_DONE_STATUS:
+        outcome = replace(outcome, is_error=True)
+    if kind != "completed":
         updated = record_attempt_result(
             session,
             task_id=prepared.task_id,
@@ -1124,12 +1134,13 @@ def _record_tool_outcome_in_session(
             boundary=B2_BOUNDARY,
             now=now,
         )
-        if refused and _is_confirmed_write(prepared):
+        if verdict == "refused":
             updated.result = {
                 **dict(updated.result or {}),
                 _NOT_WRITTEN_RESULT_KEY: True,
             }
-            # Releasing the lease reloads the task, so persist the flag first.
+            # Production sessions do not autoflush, and releasing the lease
+            # reloads the task.
             session.flush()
     else:
         updated = record_attempt_result(
@@ -1300,6 +1311,15 @@ def build_write_call_plan(
         "connector_ids": [B2_CONNECTOR_ID],
         "data_classifications": list(config.data_classifications),
     }
+    targets = decision_targets(
+        capability=capability, tool_name=tool_name, arguments=args
+    )
+    if targets.verified and not targets.presentable:
+        # No values in the message: it reaches MCP clients and logs.
+        raise ConnectorRejected(
+            "invalid_arguments",
+            message="send targets cannot be shown in full for a decision",
+        )
     try:
         content_digest = payload_hash(
             {
@@ -1719,6 +1739,12 @@ def _open_write_task_impl(
                 # A gate opened before a later write of this call is stale.
                 if not _written_since(session, actor=actor, plan=plan, task=latest):
                     return latest, effective, False
+            if latest.state in {"unknown", "needs_human"}:
+                # The earlier send may have taken effect: a person reconciles it.
+                raise ConnectorRejected(
+                    WRITE_UNVERIFIED_CODE,
+                    message="an earlier attempt has an unverified result",
+                )
             if latest.state in _B2_IN_FLIGHT_STATES:
                 raise ConnectorRejected(
                     "task_in_flight",
@@ -2557,13 +2583,24 @@ def _is_new_plan_outcome(outcome: ToolCallOutcome) -> bool:
 
 
 def _is_confirmed_write(prepared: PreparedReadCall) -> bool:
-    """Whether this call is a confirmed (non-preview) write."""
-    entry = nextcloud_tool_map.tool_map().get(prepared.tool_name)
+    """A confirmed (non-preview) write whose result this module judges."""
+    name = prepared.tool_name
     return (
-        entry is not None
-        and entry[1] != "read"
+        name in tool_map.tool_map()
+        and not tool_map.is_read_tool(name)
         and not prepared.capability.split("@", 1)[0].endswith(".preview")
     )
+
+
+def _write_verdict(
+    prepared: PreparedReadCall, outcome: ToolCallOutcome
+) -> Verdict | None:
+    """The receipt verdict of a confirmed write; ``None`` for any other call."""
+    if not _is_confirmed_write(prepared):
+        return None
+    if prepared.tool_name in _DIRECT_UPLOAD_TOOLS and not outcome.is_error:
+        return None
+    return judge_write_receipt(prepared.tool_name, outcome)
 
 
 def _new_plan_state(outcome: ToolCallOutcome) -> str | None:
@@ -2754,6 +2791,8 @@ async def execute_write_call(
     and its outcome recorded.  Every refusal before forwarding is audited in
     its own transaction and raised with a stable code.
     """
+    if tool_name in HUB_RELAY_ONLY_TOOLS:
+        raise ConnectorRejected("policy_denied")
     factory = session_factory or SessionLocal
     timestamp = now or datetime.now(UTC)
     plan = build_write_call_plan(
@@ -3011,7 +3050,7 @@ def connector_outcome_to_execution_result(
         reason_code = outcome.error_code or "upstream_timeout"
     else:
         category = ConnectorOutcomeCategory.FAILED
-        if read_only or outcome.error_code == PLAN_CHANGED_CODE:
+        if read_only or outcome.error_code in {PLAN_CHANGED_CODE, WRITE_REFUSED_CODE}:
             disposition = SideEffectDisposition.NONE
         else:
             # Non-read-only failures without explicit pre-write proof (e.g.

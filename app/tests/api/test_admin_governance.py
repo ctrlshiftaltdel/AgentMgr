@@ -133,6 +133,8 @@ def gov_db(gov_engine: Engine):
 @dataclass
 class GovWorld:
     org: Org
+    company_id: int
+    admin_id: int
     policy: PolicyContext
     bindings: dict[str, EmployeeChannelBinding]
     uids: dict[str, str]
@@ -234,6 +236,8 @@ def world(gov_db: Engine) -> GovWorld:
             for role_name, employee in employees.items()
         }
         # Detach plain values for assertions outside the closed session.
+        company_id = org.company.id
+        admin_id = org.admin.id
         binding_ids = {role_name: b.id for role_name, b in bindings.items()}
     binding_proxies = {
         role_name: type("BindingRef", (), {"id": binding_ids[role_name]})()
@@ -241,6 +245,8 @@ def world(gov_db: Engine) -> GovWorld:
     }
     return GovWorld(
         org=org,
+        company_id=company_id,
+        admin_id=admin_id,
         policy=policy,
         bindings=binding_proxies,  # type: ignore[arg-type]
         uids=uids,
@@ -263,9 +269,10 @@ def _create_task(
     channel_binding: dict[str, Any] | None = None,
     sla: dict[str, Any] | None = None,
     drop_binding: bool = False,
+    tool_key: str = "tool",
 ) -> tuple[str, str | None]:
     payload = {
-        "tool": tool,
+        tool_key: tool,
         "confirm": True,
         "plan_state": SYNTHETIC_PLAN_STATE,
         "arguments": {
@@ -340,6 +347,7 @@ def _confirm_task(
     channel_binding: dict[str, Any] | None = None,
     arguments: dict[str, Any] | None = None,
     drop_binding: bool = False,
+    tool_key: str = "tool",
 ) -> tuple[str, str]:
     task_id, confirmation_id = _create_task(
         engine,
@@ -352,6 +360,7 @@ def _confirm_task(
         channel_binding=channel_binding,
         sla={"confirmation_channel": "web"},
         drop_binding=drop_binding,
+        tool_key=tool_key,
     )
     assert confirmation_id is not None
     return task_id, confirmation_id
@@ -910,6 +919,63 @@ def test_positive_confirmation_flow_summary_prompt_and_audit(
         if event["action"].startswith("governance.trusted_page.")
     ]
     assert page_actions == [AUDIT_IDENTITY_VERIFIED]
+
+
+@pytest.mark.parametrize("count", [5, 151])
+def test_confirmation_page_shows_every_target_or_refuses(
+    harness: Harness,
+    world: GovWorld,
+    gov_db: Engine,
+    caplog: pytest.LogCaptureFixture,
+    count: int,
+) -> None:
+    capability = "nextcloud.talk.create@1.4.0"
+    with Session(gov_db) as session:
+        publish_catalog_capabilities(
+            session,
+            company_id=world.company_id,
+            approver_employee_id=world.admin_id,
+            capabilities=(capability,),
+        )
+        session.commit()
+    participants = [f"synthetic-target-{index:03d}" for index in range(count)]
+    task_id, confirmation_id = _confirm_task(
+        gov_db,
+        world,
+        key=f"targets_{count}",
+        capability=capability,
+        tool="talk_create_group",
+        tool_key="tool_name",
+        arguments={"participants": participants},
+    )
+    caplog.set_level(logging.DEBUG)
+    _complete_flow(
+        harness,
+        harness.client,
+        world,
+        task_id=task_id,
+        confirmation_id=confirmation_id,
+        actor="requester",
+    )
+    page = harness.client.get(
+        f"/admin/governance/tasks/{task_id}?confirmation_id={confirmation_id}"
+    )
+
+    if count == 5:
+        assert page.status_code == 200
+        assert all(f">{value}</li>" in page.text for value in participants)
+        confirmed = _post_confirm(
+            harness.client, task_id, confirmation_id, _csrf_token(page.text)
+        )
+        assert confirmed.status_code == 303, confirmed.text
+    else:
+        assert page.status_code == 409
+        assert "无法完整展示发送对象" in page.text
+        assert "synthetic-target-" not in page.text
+        assert _CSRF_RE.search(page.text) is None
+        assert _task_state(gov_db, task_id)["state"] == "awaiting_confirmation"
+    assert "synthetic-target-" not in caplog.text
+    assert "synthetic-target-" not in json.dumps(_audit_events(gov_db), default=str)
 
 
 def test_accountable_owner_can_satisfy_confirmation_bound_to_owner_binding(

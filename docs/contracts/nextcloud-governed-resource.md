@@ -228,7 +228,7 @@ MCP 客户端                 同源反向代理/AgentMgr B2                上�
 
 | 件 | 落点 | 内容 |
 |---|---|---|
-| 离线静态映射 | `app/governance/nextcloud_tool_map.py` | 上游 v1.4.0 的 176 条工具定义（`工具名 → (module, operation, grantAnyOf)`，按工具名排序）＋ `GrantCatalog::CATALOG` 授权键封闭词汇（19 个授权模块）。只含事实数据，不含上游代码或文案（上游是 AGPL-3.0）。来源与升级复核步骤见该模块 docstring |
+| 离线静态映射 | `app/governance/nextcloud_tool_map.py` | 上游 v1.4.0 的 177 条工具定义（`工具名 → (module, operation, grantAnyOf)`，按工具名排序）＋ `GrantCatalog::CATALOG` 授权键封闭词汇（19 个授权模块）。只含事实数据，不含上游代码或文案（上游是 AGPL-3.0）。来源与升级复核步骤见该模块 docstring |
 | 目录生成与一致性校验 | `app/governance/nextcloud_catalog.py` | `build_catalog(tools, upstream_version)`：纯函数，输入是 #109 `list_tools` 结果与 `handshake_info` 版本；上游发布了映射外工具 → 稳定错误码 `nextcloud_tool_unmapped` fail closed；映射内未发布的工具不进目录；`has_confirm` 写工具另生成 `*.preview` 能力；版本非 semver → `nextcloud_version_invalid`；`resolve_consumed_grant_keys` 按入参解析实际消费的授权键（`files_share`/`files_unshare`：`with="link"` → `files.link`，人/组 → `files.share`；单一备选敏感读直接取该键），供 #113 写审计元数据 |
 | `mcp_guide` 抽查 | `app/governance/nextcloud_catalog.py::verify_guide_text` | 解析单工具 guide 文本的 `Module: … Grant operation: …` 行并与映射比对，不一致返回 `consistent=False` 的报告（供运维核对与升级复核；行缺失按不一致处理） |
 | 初始策略文档与发布 | `app/governance/nextcloud_policy.py` | `initial_policy_document()` 是数据（§2 的 v1.0.0 本体）；`publish_initial_policy(session, principal)` 经服务层 `create_draft` + `publish` 发布并写审计；**不在应用启动时自动发布**，`polset_default` 行为不变 |

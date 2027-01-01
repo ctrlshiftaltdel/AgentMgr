@@ -113,7 +113,11 @@ from app.security.approval.session import (
     verify_session_token,
 )
 from app.security.approval.store import OneTimeStore, OneTimeStoreFull
-from app.security.approval.summary import build_operation_summary
+from app.security.approval.summary import (
+    TARGETS_REFUSED_DETAIL,
+    TARGETS_REFUSED_HEADING,
+    build_operation_summary,
+)
 from app.security.decisions.service import (
     _finalize_operation_and_requests,
     _lock_task_for_decision,
@@ -986,6 +990,18 @@ class TrustedGovernanceService:
                 reminder=True,
             )
         summary = build_operation_summary(task)
+
+        if summary.targets_unpresentable and task.state in (
+            "awaiting_confirmation",
+            "awaiting_approval",
+        ):
+            return _notice(
+                409,
+                TARGETS_REFUSED_HEADING,
+                TARGETS_REFUSED_DETAIL,
+                reason="decision_targets_unpresentable",
+                reminder=True,
+            )
 
         if task.state == "awaiting_confirmation":
             denial = confirmation_eligibility(actor, task)

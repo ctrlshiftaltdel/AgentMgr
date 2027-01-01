@@ -22,6 +22,10 @@
 * 键名命中敏感词（token / secret / password / credential / auth / cookie /
   session / signature / verifier / private / key / ``plan_state`` 等）时，
   值一律显示为占位符（``plan_state`` 显示「（已提供，不展示）」）；
+* 例外是发送对象（会话、收件人、参与人等）：仅对
+  :mod:`app.governance.nextcloud_targets` 核实过工具与能力的调用，完整列在
+  ``targets`` 中，不截断、不省略。无法完整展示时
+  ``targets_unpresentable`` 为真，页面不得提供批准或确认入口；
 * 字符串值压成单行并截断到 80 字符；列表 / 映射只展示条目数与少量标量或键名；
 * 最多展示 12 个参数，其余只计数；键名截断到 48 字符；
 * 模板侧仍启用 Jinja 自动转义，本模块不生成 HTML。
@@ -31,12 +35,26 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
+from app.governance.nextcloud_targets import DecisionTargets, decision_targets
 from app.tasks.models import Task
 
-__all__ = ["MAX_PARAMETERS_SHOWN", "OperationSummary", "build_operation_summary"]
+__all__ = [
+    "MAX_PARAMETERS_SHOWN",
+    "TARGETS_REFUSED_DETAIL",
+    "TARGETS_REFUSED_HEADING",
+    "OperationSummary",
+    "build_operation_summary",
+]
+
+TARGETS_REFUSED_HEADING = "无法完整展示发送对象"
+TARGETS_REFUSED_DETAIL = (
+    "该操作的发送对象过多或无法准确展示，本页不接受批准或确认。"
+    "请缩小发送范围后重新发起。"
+)
+_SEE_TARGETS = "见「发送对象」"
 
 #: 页面最多展示的参数条数。
 MAX_PARAMETERS_SHOWN = 12
@@ -60,8 +78,11 @@ class OperationSummary:
     tool_name: str | None
     operation_category: str | None
     capability: str | None
-    parameters: tuple[tuple[str, str], ...]
+    parameters: tuple[tuple[str, str], ...] = field(repr=False)
     omitted_parameters: int
+    #: 仅供受信决策页渲染；不进 repr，避免随异常或日志带出。
+    targets: tuple[tuple[str, tuple[str, ...]], ...] = field(default=(), repr=False)
+    targets_unpresentable: bool = False
 
 
 def _text(value: str, limit: int) -> str:
@@ -254,6 +275,16 @@ def build_operation_summary(task: Task) -> OperationSummary:
     capabilities = list(task.requested_capabilities or [])
     capability = capabilities[0] if capabilities else None
     auth_tool = _authoritative_tool_name(task, capability)
+    # Read exactly what will be sent: the top-level call stored with the task.
+    targets = (
+        decision_targets(
+            capability=capability,
+            tool_name=payload.get("tool_name"),
+            arguments=payload.get("arguments"),
+        )
+        if len(capabilities) == 1
+        else DecisionTargets()
+    )
 
     if _is_hub_task(task):
         # Hub tasks MUST render authoritative server-side metadata and the full
@@ -282,6 +313,11 @@ def build_operation_summary(task: Task) -> OperationSummary:
             else:
                 rows = []
 
+    if targets.fields:
+        rows = [
+            (key, _SEE_TARGETS if key in targets.argument_names else value)
+            for key, value in rows
+        ]
     omitted = max(0, len(rows) - MAX_PARAMETERS_SHOWN)
     return OperationSummary(
         tool_name=tool_name,
@@ -289,4 +325,6 @@ def build_operation_summary(task: Task) -> OperationSummary:
         capability=_text(capability, _MAX_VALUE_LENGTH) if capability else None,
         parameters=tuple(rows[:MAX_PARAMETERS_SHOWN]),
         omitted_parameters=omitted,
+        targets=targets.fields,
+        targets_unpresentable=not targets.presentable,
     )

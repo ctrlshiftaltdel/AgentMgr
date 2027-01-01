@@ -284,7 +284,13 @@ def create(
     session.add(row)
     request.status = "in_progress"
     request.updated_at = current
-    session.flush()
+    try:
+        session.flush()
+    except SQLAlchemyError:
+        # Statement parameters and driver details carry the call arguments.
+        raise TaskError(
+            "task_guard_rejected", "read handoff could not be recorded"
+        ) from None
     return _snapshot(row)
 
 
