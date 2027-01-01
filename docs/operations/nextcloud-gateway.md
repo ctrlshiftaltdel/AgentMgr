@@ -51,6 +51,8 @@ A-Web 还需要：
 接力限制：预览值只存进程内存，网关必须单进程，否则另一个进程会把有效接力判为丢失。预览后进程重启或超过 300 秒未完成确认，该接力不能继续执行。发起人重新打开原链接时，B2 释放从未发送的旧接力并拒绝本次请求；Hub 查询是只读的，只显示 EXPIRED、不带链接；发起人须用原幂等键和原内容重新提交原请求，取得新链接后重新预览并确认或审批。写入已发送、结果未知，或写任务已被拒绝、失败、取消的接力不释放。写入已发送且尚未结清的接力，超过预览期限后 Hub 查询仍显示 RECONCILING（待对账），不带链接；授权页面提示可能已经写入、请勿重复提交并等待核对。首版没有读回验证。
 接力还要求 Hub 令牌同时具有 `hub.read` 与 `hub.write`、上游版本为 1.4.0、`AJAIMGR_NEXTCLOUD_B2_DATA_CLASSIFICATIONS` 保持默认的 `public,internal,confidential`。
 
+**撤销后取消旧请求**：接力请求绑定发起时使用的 Hub 令牌。该令牌撤销或过期后，换用新令牌不会改变旧请求的绑定；旧请求未取消时，重提相同内容仍会返回它。发起人须用具有 `hub.write` 的有效令牌调用 `hub.requests.cancel` 取消旧请求，再用新幂等键发起新请求。取消不能撤回已经发出的写入；写入结果未知时，先完成核对再决定是否重新发起。
+
 ### 1.2 只读工具的独立调用
 
 真实上游的只读工具经 B2 MCP 端点调用：客户端连接 `/apps/mcp/`，携带用户自己的 Nextcloud 凭据，不带 `X-AgentMgr-Handoff-Id`，`tools/list` 后直接 `tools/call`。可见工具是上游已发布工具与公司生效策略的交集，每次调用都经治理与审计。A-Web 开关不影响这条路径。
@@ -146,10 +148,36 @@ server {
     # /apps/mcp/api/* 继续由既有 Nextcloud 配置处理，不改动。
 }
 
-# B) 受信决策页面（<agentmgr-host>）：只路由受信页与后台需要的路径到网关。
-#    例如 location /admin/governance/ { proxy_pass http://127.0.0.1:<gateway-port>; ... }
-#    同样原样转发 Host 与路径、设置 X-Forwarded-Proto https、追加 X-Forwarded-For。
+# B) 受信决策页面与 A-Web 接力（<agentmgr-host>）：只路由需要的路径到网关。
+#    网关对所有路径校验 Host，AJAIMGR_B2_ALLOWED_HOSTS 须同时包含 <agentmgr-host>。
+server {
+    server_name <agentmgr-host>;
+    # ... 既有 TLS 配置 ...
+
+    # OAuth 回调的查询串含授权码。access_log 与 error_log 都会记录请求行，两者都要关闭。
+    location /admin/governance/ {
+        access_log off;
+        error_log /dev/null crit;
+        proxy_pass http://127.0.0.1:<gateway-port>;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    # 仅在启用 A-Web 时添加。
+    location /aweb/nextcloud/ {
+        access_log off;
+        error_log /dev/null crit;
+        proxy_pass http://127.0.0.1:<gateway-port>;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 330s;
+    }
+}
 ```
+
+上述回调请求经过的其它代理层（CDN、负载均衡、外层反向代理）同样不得记录查询串。
 
 内部上游入口示意（**形态 #117 确定，未验证**）：
 
