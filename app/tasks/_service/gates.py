@@ -17,13 +17,13 @@ from app.governance.policies import (
     DUAL_GATE_ORDER_APPROVE_THEN_CONFIRM,
     get_active,
     parse_policy_row,
-    payload_hash,
 )
 from app.governance.principal import GovernancePrincipal, resolve_principal
 from app.tasks.auth_source import is_task_auth_source_live
 from app.tasks.contracts import resolve_task_contract
 from app.tasks.errors import ConfirmationError, OwnerError, TaskError, TaskStateConflict
 from app.tasks.models import Task, TaskConfirmation
+from app.tasks.sealed_payload import bound_payload_hash
 from app.tasks.state_machine import is_terminal
 from app.workflow.models import ApprovalStep, WorkflowInstance
 from app.workflow.service import StepAlreadyDecidedError, record_decision
@@ -138,11 +138,10 @@ def create_confirmation(
                 context={"task_id": task.task_id},
             )
         channel_binding = derived
-    value = dict(payload) if payload is not None else dict(task.payload or {})
     row = TaskConfirmation(
         confirmation_id=_new_id("conf_"),
         task_id=task.task_id,
-        payload_hash=payload_hash(value),
+        payload_hash=bound_payload_hash(task, payload),
         purpose=purpose,
         status="pending",
         issued_at=timestamp,
@@ -273,7 +272,9 @@ def satisfy_confirmation(
             "the confirmation TTL has elapsed",
             context={"confirmation_id": confirmation_id},
         )
-    supplied_hash = payload_hash(dict(payload)) if payload is not None else task.payload_hash
+    supplied_hash = (
+        bound_payload_hash(task, payload) if payload is not None else task.payload_hash
+    )
     if supplied_hash != row.payload_hash or task.payload_hash != row.payload_hash:
         raise ConfirmationError(
             "payload_hash_mismatch",

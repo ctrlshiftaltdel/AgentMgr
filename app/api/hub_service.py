@@ -64,6 +64,7 @@ from app.dispatch.registry import (
 from app.governance.errors import GovernanceError
 from app.governance.policies import payload_hash
 from app.identity.approver_resolution import resolve_approver
+from app.plans import nextcloud_requests
 from app.plans.errors import PlanError
 from app.plans.execution import (
     lock_plan_business_operation_context,
@@ -724,6 +725,35 @@ def submit_hub_request(
         registry=registry,
         now=now,
     )
+    # Online Nextcloud writes are never executed here: they become a static
+    # plan plus an online handoff (#171). Off by default.
+    if (
+        nextcloud_requests.is_online_nextcloud_capability(
+            svc_row.driver_kind, cap_row.tool_contract_id
+        )
+        and nextcloud_requests.get_nextcloud_relay_config().enabled
+    ):
+        if operation_key is not None or natural_id is not None:
+            raise ApiError(
+                422,
+                "invalid_request",
+                "online relay derives the business key on the server",
+            )
+        from app.api.hub_requests import submit_nextcloud_relay_request
+
+        return submit_nextcloud_relay_request(
+            session,
+            actor=actor,
+            svc_row=svc_row,
+            cap_row=cap_row,
+            idempotency_key=clean_idem,
+            payload=clean_payload,
+            summary=summary,
+            source=source,
+            registry=registry,
+            now=now,
+            normalized_extra=normalized_extra,
+        )
     if svc_row.driver_kind != "internal_in_process":
         raise ApiError(
             403,
