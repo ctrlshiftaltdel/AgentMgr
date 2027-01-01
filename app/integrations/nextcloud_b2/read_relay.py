@@ -362,6 +362,7 @@ class NextcloudReadRelayService:
         try:
             executed = await connector.execute_read_call(
                 actor=governance,
+                seal_arguments=True,
                 capability=handoff.capability,
                 tool_name=handoff.upstream_tool_name,
                 arguments=arguments,

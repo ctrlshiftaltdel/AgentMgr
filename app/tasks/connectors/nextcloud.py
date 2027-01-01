@@ -597,6 +597,7 @@ def _create_read_task(
     config: B2ConnectorConfig,
     upstream_version: str | None = None,
     now: datetime | None = None,
+    seal_arguments: bool = False,
 ) -> Task:
     """Create and PDP-gate one governed read/preview task (must be queued)."""
     policy = _active_policy(session, company_id=actor.company_id)
@@ -636,32 +637,56 @@ def _create_read_task(
             "Write operations",
         ],
     }
-    task = submit_task(
-        session,
-        requester=actor,
-        idempotency_key=_idempotency_key(call_id),
-        goal=goal,
-        owner=actor,
-        executor=actor,
-        assignee=actor,
-        approver=None,
-        summary=goal["summary"],
-        priority="normal",
-        execution_mode=B2_EXECUTION_MODE,
-        dispatch_mode="online",
-        resource_scope=scope,
-        requested_capabilities=(capability,),
-        policy_set_id=NEXTCLOUD_POLICY_SET_ID,
-        payload=payload,
-        max_attempts=1,
-        retry_budget=0,
-        retry_safe=True,
-        max_calls=max_calls,
-        max_runtime_seconds=max_runtime_seconds,
-        client_task_ref=call_id,
-        correlation_id="corr_" + uuid.uuid4().hex[:24],
-        now=now,
-    )
+    def _seal_before_insert(pending: Session, *_: object) -> None:
+        # Swap before the INSERT so the arguments never reach the database.
+        # payload_hash keeps covering the complete payload.
+        stored = {
+            **payload,
+            "arguments": {"sealed": _arguments_hash(arguments)},
+        }
+        for obj in pending.new:
+            if (
+                isinstance(obj, Task)
+                and obj.idempotency_key == _idempotency_key(call_id)
+            ):
+                obj.payload = stored
+                obj.result = {
+                    **dict(obj.result or {}),
+                    STORED_PAYLOAD_HASH_KEY: payload_hash(stored),
+                }
+
+    if seal_arguments:
+        event.listen(session, "before_flush", _seal_before_insert)
+    try:
+        task = submit_task(
+            session,
+            requester=actor,
+            idempotency_key=_idempotency_key(call_id),
+            goal=goal,
+            owner=actor,
+            executor=actor,
+            assignee=actor,
+            approver=None,
+            summary=goal["summary"],
+            priority="normal",
+            execution_mode=B2_EXECUTION_MODE,
+            dispatch_mode="online",
+            resource_scope=scope,
+            requested_capabilities=(capability,),
+            policy_set_id=NEXTCLOUD_POLICY_SET_ID,
+            payload=payload,
+            max_attempts=1,
+            retry_budget=0,
+            retry_safe=True,
+            max_calls=max_calls,
+            max_runtime_seconds=max_runtime_seconds,
+            client_task_ref=call_id,
+            correlation_id="corr_" + uuid.uuid4().hex[:24],
+            now=now,
+        )
+    finally:
+        if seal_arguments:
+            event.remove(session, "before_flush", _seal_before_insert)
     if task.state != "queued":
         raise ConnectorRejected(_open_gate_code(task, session))
     if not task.grant_id or not task.decision_id:
@@ -796,6 +821,7 @@ def prepare_read_call(
     config: B2ConnectorConfig,
     upstream_version: str | None = None,
     now: datetime | None = None,
+    seal_arguments: bool = False,
 ) -> PreparedReadCall:
     """Create, gate, claim, dispatch and recheck one governed read task.
 
@@ -813,6 +839,7 @@ def prepare_read_call(
         config=config,
         upstream_version=upstream_version,
         now=now,
+        seal_arguments=seal_arguments,
     )
     return _dispatch_read_task(
         session,
@@ -837,8 +864,13 @@ async def execute_read_call(
     upstream_version: str | None = None,
     session_factory: Callable[[], Session] | None = None,
     now: datetime | None = None,
+    seal_arguments: bool = False,
 ) -> ConnectorOutcome:
-    """Run one governed read call through the full B2 PEP pipeline."""
+    """Run one governed read call through the full B2 PEP pipeline.
+
+    ``seal_arguments`` keeps a digest in the task row in place of the
+    arguments.  Only callers that never rebuild the call from the task may set it.
+    """
     factory = session_factory or SessionLocal
     prepared: PreparedReadCall | None = None
     rejection: ConnectorRejected | None = None
@@ -855,6 +887,7 @@ async def execute_read_call(
                 config=config,
                 upstream_version=upstream_version,
                 now=now,
+                seal_arguments=seal_arguments,
             )
             session.commit()
         except ConnectorRejected as exc:
