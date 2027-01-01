@@ -1845,7 +1845,7 @@ async def execute_handoff_write(
             payload_hash=effective_plan.payload_hash,
         )
     outcome = forwarded
-    if nc._is_new_plan_outcome(outcome):  # noqa: SLF001
+    if nc._is_new_plan_outcome(prepared.tool_name, outcome):  # noqa: SLF001
         return _record_handoff_plan_changed(
             factory,
             prepared,

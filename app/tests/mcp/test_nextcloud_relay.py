@@ -1032,6 +1032,93 @@ async def test_th39_9_revocation_during_preview_blocks_binding(
         assert relay.handoff().status != "COMPLETED"
 
 
+class StructuredLinkUpstream(LinkUpstream):
+    """确认调用返回指定的文本与 structuredContent。"""
+
+    def _tools_call(self, request, response_headers):
+        arguments = (request.get("params") or {}).get("arguments") or {}
+        if arguments.get("confirm") is not True:
+            return super()._tools_call(request, response_headers)
+        result = {
+            "isError": False,
+            "content": [{"type": "text", "text": self.document["text"]}],
+            "structuredContent": self.document["structured"],
+        }
+        return self._result_response(request.get("id"), result, response_headers)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "link_fields",
+        "mirrored_link_fields",
+        "link_in_message",
+        "queued",
+        "text_link_structured_plan",
+        "text_plan_structured_link",
+    ],
+)
+@pytest.mark.parametrize("case", _LINK_TOOL_CASES, ids=lambda case: case[0])
+async def test_structured_confirmation_with_traces_is_unknown_and_never_resent(
+    write_world, engine, monkeypatch, case, shape
+):
+    expiry = "2027-01-01T00:15:00Z"
+    if case[0] == "files_upload":
+        links = [_link("c")]
+        issued = {"uploadUrl": links[0], "expiresAt": expiry}
+    else:
+        links = [_link("d"), _link("u")]
+        issued = {
+            "download_url": links[0],
+            "upload_url": links[1],
+            "expires_at": expiry,
+        }
+    plan = {"requiresConfirmation": True, "plan_state": PLAN_NEW}
+    linked = {**plan, **issued}
+    prose = "synthetic plan"
+    text_value, structured = {
+        "link_fields": (prose, linked),
+        "mirrored_link_fields": (json.dumps(linked), linked),
+        "link_in_message": (prose, {**plan, "message": "use " + links[-1]}),
+        "queued": (prose, {**plan, "status": "queued"}),
+        "text_link_structured_plan": (json.dumps(issued), plan),
+        "text_plan_structured_link": (json.dumps(plan), linked),
+    }[shape]
+    tool_name, contract_id, args = case
+    async with relay_for(
+        engine,
+        write_world,
+        monkeypatch,
+        tool_name=tool_name,
+        contract_id=contract_id,
+        args=args,
+        upstream=StructuredLinkUpstream,
+        link_delivery=_link_policy(),
+        document={"text": text_value, "structured": structured},
+        tools=[
+            *DEFAULT_TOOLS,
+            _tool(tool_name, confirm=True, plan_state=True, read_only=False),
+        ],
+    ) as relay:
+        with pytest.raises(AWebRejected) as caught:
+            await _run_through_gates(relay)
+
+        assert caught.value.code == "write_result_unknown"
+        assert caught.value.write_outcome_unknown is True
+        row = relay.handoff()
+        assert row.status == "BOUND"
+        task = _task(engine, row.task_id)
+        assert task.state == "unknown"
+        assert "plan_changed" not in task.result
+        before = relay.snapshot()
+        with pytest.raises(AWebRejected):
+            await relay.run()
+        assert relay.snapshot() == before
+        assert len(_write_arguments(relay)) == 1
+        _assert_not_persisted(engine, *links)
+
+
 # --- TH-39-6 / 8：摘要漂移与重复绑定 ------------------------------------------
 
 

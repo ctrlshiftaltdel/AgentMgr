@@ -123,14 +123,11 @@ from app.security.approval.links import trusted_decision_path
 from app.tasks import worker
 from app.tasks._service.execution_ops import _start_attempt_impl
 from app.tasks._service.verification_ops import _recheck_execution_impl
-from app.tasks.connectors.nextcloud_link_receipts import (
-    mentions_transfer_link,
-    parse_transfer_links,
-)
+from app.tasks.connectors.nextcloud_link_receipts import parse_transfer_links
 from app.tasks.connectors.nextcloud_poll_receipts import POLL_DONE_STATUS, Verdict
 from app.tasks.connectors.nextcloud_receipts import (
+    is_untouched_plan,
     judge_write_receipt,
-    receipt_contradicts,
 )
 from app.tasks.errors import TaskError
 from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskConfirmation, TaskEvent
@@ -2583,18 +2580,24 @@ def _reopen_for_new_plan(
     return task, gate, effective
 
 
-def _is_new_plan_outcome(outcome: ToolCallOutcome) -> bool:
+def _is_new_plan_outcome(tool_name: str, outcome: ToolCallOutcome) -> bool:
     """Whether an upstream confirm result is a fresh plan envelope (no write).
 
     Observed upstream fact (W3-38 §3.8): a preview plan envelope always carries
     ``structuredContent.requiresConfirmation = true``; a confirm call whose
     state went stale writes nothing and returns such a plan instead
     (``PlanChanged``).  A successful write result never carries that flag.
+    An envelope that also hints at a write or a result is not one: it goes to
+    the receipt judge and stays unsettled.
     """
-    if outcome.is_error or receipt_contradicts(outcome):
+    if outcome.is_error:
         return False
     structured = outcome.structured_content
-    return isinstance(structured, Mapping) and structured.get("requiresConfirmation") is True
+    return (
+        isinstance(structured, Mapping)
+        and structured.get("requiresConfirmation") is True
+        and is_untouched_plan(tool_name, outcome)
+    )
 
 
 def _is_confirmed_write(prepared: PreparedReadCall) -> bool:
@@ -2622,11 +2625,7 @@ def _write_verdict(
         return judge_write_receipt(prepared.tool_name, outcome)
     if parse_transfer_links(prepared.tool_name, outcome) is not None:
         return None
-    verdict = judge_write_receipt(prepared.tool_name, outcome)
-    # A refusal that still carries a link cannot prove that none was issued.
-    if verdict == "refused" and mentions_transfer_link(outcome):
-        return "uncertain"
-    return verdict
+    return judge_write_receipt(prepared.tool_name, outcome)
 
 
 def _new_plan_state(outcome: ToolCallOutcome) -> str | None:
@@ -3008,7 +3007,7 @@ async def execute_write_call(
             task_id=prepared.task_id,
             payload_hash=plan.payload_hash,
         )
-    if _is_new_plan_outcome(outcome):
+    if _is_new_plan_outcome(prepared.tool_name, outcome):
         return _record_plan_changed(
             factory,
             prepared,

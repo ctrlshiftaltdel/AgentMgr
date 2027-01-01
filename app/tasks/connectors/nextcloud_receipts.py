@@ -11,6 +11,7 @@ Direct-upload tools have no rule here.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -21,7 +22,12 @@ from app.tasks.connectors.nextcloud_poll_receipts import (
     judge_poll_receipt,
 )
 
-__all__ = ["judge_write_receipt", "receipt_contradicts", "reports_shortfall"]
+__all__ = [
+    "is_untouched_plan",
+    "judge_write_receipt",
+    "receipt_contradicts",
+    "reports_shortfall",
+]
 
 Document = Mapping[str, Any]
 Rule = Callable[[Document], bool]
@@ -42,6 +48,24 @@ _UNPROVEN_VALUES = frozenset(
     "partial uncertain unconfirmed unverified different stopped preserved "
     "queued pending accepted processing in_progress running scheduled submitted".split()
 )
+
+#: Tools that hand out bearer links, and what a link looks like in any string.
+_LINK_TOOLS = frozenset({"files_upload", "files_checkout"})
+_LINK_KEYS = frozenset({"uploadUrl", "upload_url", "download_url", "curl"})
+_LINK_TOKEN = re.compile(r"ncmcp_co_[cdu]_[A-Za-z0-9_-]{16}")
+
+#: Upstream 1.4.0 plans of these tools say with ``changed`` what confirming would do.
+_PLANS_WITH_CHANGED = frozenset(
+    {
+        "collectives_edit",
+        "deck_set_card_archived",
+        "deck_set_card_done",
+        "deck_update_label",
+        "polls_create_poll",
+    }
+)
+#: Likewise the membership a ``collectives_add_member`` plan would lead to.
+_PLANNED_MEMBERSHIPS = ("invited", "member")
 
 
 def _identifier(value: object) -> bool:
@@ -407,6 +431,9 @@ def _document(outcome: ToolCallOutcome) -> Document | None:
 def judge_write_receipt(tool_name: str, outcome: ToolCallOutcome) -> Verdict:
     """Judge the upstream answer to one confirmed write."""
     if outcome.is_error:
+        # Even a refusal proves nothing next to traces of a write.
+        if _shows_a_write(tool_name, outcome):
+            return "uncertain"
         if outcome.error_kind == "jsonrpc_error":
             return (
                 "refused"
@@ -425,14 +452,18 @@ def judge_write_receipt(tool_name: str, outcome: ToolCallOutcome) -> Verdict:
         return judge_poll_receipt(tool_name, document)
     # For example a shared target that still needs ``confirm_shared``.
     if document.get("requiresConfirmation") is True:
-        return "refused"
+        return "refused" if is_untouched_plan(tool_name, outcome) else "uncertain"
     if _has_malformed_verdict_field(tool_name, document):
         return "uncertain"
-    if (
-        document.get("status") in _REFUSED_STATUSES
-        or document.get("outcome") in _REFUSED_OUTCOMES
-    ):
-        return "uncertain" if _claims_a_write(document) else "refused"
+    status, result = document.get("status"), document.get("outcome")
+    if status in _REFUSED_STATUSES or result in _REFUSED_OUTCOMES:
+        # Both fields, when present, must say that nothing was written.
+        mixed = (status is not None and status not in _REFUSED_STATUSES) or (
+            result is not None and result not in _REFUSED_OUTCOMES
+        )
+        if mixed or _shows_a_write(tool_name, outcome):
+            return "uncertain"
+        return "refused"
     rule = _DONE_RULES.get(tool_name)
     if rule is None or reports_shortfall(tool_name, document):
         return "uncertain"
@@ -453,11 +484,121 @@ def _has_malformed_verdict_field(tool_name: str, document: Document) -> bool:
     return not (type(status) is int and status == _NUMERIC_STATUSES.get(tool_name))
 
 
-def _claims_a_write(document: Document) -> bool:
-    """Whether a refusal also says that something was written."""
+def _documents(outcome: ToolCallOutcome) -> list[Document]:
+    """Every JSON object the answer carries, as text or structured content."""
+    receipts = [*_text_receipts(outcome), outcome.structured_content]
+    return [item for item in receipts if isinstance(item, Mapping)]
+
+
+def _carries_link(tool_name: str, outcome: ToolCallOutcome) -> bool:
+    """Whether the answer holds a link field, or for a link tool any link token."""
+    if any(_LINK_KEYS & set(document) for document in _documents(outcome)):
+        return True
+    if tool_name not in _LINK_TOOLS:
+        return False
+    # ``curl``, ``message`` or plain prose may embed the link.
+    texts = [str(block.get("text", "")) for block in outcome.content]
+    texts.append(json.dumps(outcome.structured_content, default=str))
+    return any(_LINK_TOKEN.search(text) for text in texts)
+
+
+def _claims_a_write(
+    document: Document, *, planned_change: bool = False
+) -> bool:
+    """Whether an object says that something was, or may have been, written."""
+    flags = (
+        "added",
+        "created",
+        "deleted",
+        "linked",
+        "moved",
+        "saved",
+        "sent",
+        "unlinked",
+        "verified",
+    )
+    if any(document.get(key) is True for key in flags):
+        return True
+    if document.get("changed") is True and not planned_change:
+        return True
+    if document.get("partial") not in (None, False):
+        return True
+    if any(
+        isinstance(value, str) and value in _UNPROVEN_VALUES
+        for value in (document.get("status"), document.get("outcome"))
+    ):
+        return True
+    if any(document.get(key) for key in ("applied", "created_paths")):
+        return True
+    # Receipt shapes: moved batches, undone moves and a removed share.
+    moved, undone = document.get("moved"), document.get("undone")
+    return (
+        (isinstance(moved, list) and bool(moved))
+        or (type(undone) is int and undone > 0)
+        or isinstance(document.get("removed"), str)
+    )
+
+
+def _shows_a_write(tool_name: str, outcome: ToolCallOutcome) -> bool:
+    return _carries_link(tool_name, outcome) or any(
+        _claims_a_write(document) for document in _documents(outcome)
+    )
+
+
+def is_untouched_plan(tool_name: str, outcome: ToolCallOutcome) -> bool:
+    """Whether nothing in a confirmation request hints at a write or a result.
+
+    Only such an answer proves that nothing was written.  Keys that upstream
+    1.4.0 plans legitimately carry are allowed for their own tool alone.
+    """
+    if receipt_contradicts(outcome) or _carries_link(tool_name, outcome):
+        return False
+    return not any(
+        _claims_a_write(
+            document, planned_change=tool_name in _PLANS_WITH_CHANGED
+        )
+        or _has_receipt_field(tool_name, document)
+        for document in _documents(outcome)
+    )
+
+
+def _has_receipt_field(tool_name: str, document: Document) -> bool:
+    """Whether an object has a field that belongs to a result, not to a plan."""
+    if "status" in document:
+        return True
+    if "outcome" in document and not (
+        tool_name == "collectives_add_member"
+        and document["outcome"] in _PLANNED_MEMBERSHIPS
+    ):
+        return True
+    if any(
+        key in document
+        for key in ("alarmReceipt", "captionSent", "confirmed", "idAfter")
+    ):
+        return True
+    if document.get("nativeCallAttempted") not in (None, False):
+        return True
+    if any(
+        document.get(key) is False
+        for key in ("added", "complete", "deleted", "saved", "success", "verified")
+    ):
+        return True
+    # A batch move plan lists the conflicts it foresees.
+    if tool_name != "files_move_batch" and document.get("conflicts"):
+        return True
     return any(
-        document.get(key) is True
-        for key in ("changed", "created", "saved", "sent", "verified")
+        document.get(key)
+        for key in (
+            "error",
+            "errors",
+            "failed",
+            "invitations_failed",
+            "not_attempted",
+            "not_copied",
+            "not_done",
+            "pending",
+            "remaining",
+        )
     )
 
 

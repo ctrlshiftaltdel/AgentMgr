@@ -31,7 +31,7 @@
 - 非投票工具带 `isError` 的回复记为不确定。上游在发信失败、意外异常等写后场景也返回它。
 - 非投票工具的回执中出现 `status` 或 `outcome`，但它不是字符串（对象、列表、空值、布尔或数字）时，记为不确定。例外是 `contacts_create_contact` 的整数 `status` 201 和 `contacts_edit_contact` 的 204，上游在此返回 CardDAV 的 HTTP 状态码。带 `requiresConfirmation` 的回复仍记为拒绝。投票工具须 `status` 为该工具的成功值且没有缺口字段，例如 `partial` 为真时记为不确定。
 - 回执取自文本块中的 JSON，没有 JSON 文本时取结构化内容。多份 JSON（多个文本块、文本与结构化内容）不一致时记为不确定，这种回复也不会被当作新的预览计划。说明性文字不参与比较。
-- 不带 `isError` 但要求确认（`requiresConfirmation`，常见于共享目标缺 `confirm_shared`）记为拒绝。
+- 不带 `isError` 但要求确认（`requiresConfirmation`，常见于共享目标缺 `confirm_shared`），且没有任何写入或链接迹象时记为拒绝，否则记为不确定（见「能证明未写入的回复」）。
 - 邮件发送只有 `sent` 和 `sentNotCopied` 记为完成。后者已经发出，只是没有存入已发送，重发会重复。`refused` 和 `notSent` 记为拒绝。
 - 文件创建与改写、删除、附件保存、表单、团队空间、表格结构、例程和通知有固定的成功值，缺少该值时记为不确定。
 - 每个受判定的写工具都须给出下文「合法成功证据」规定的字段。缺口字段（部分完成、失败清单、冲突、排队态、Deck 告警等）优先于成功字段。没有登记规则的工具记为不确定。
@@ -62,9 +62,31 @@
 
 合法链接只表示签发成功。文件是否传输没有验证。旧直连把任务记为 `succeeded`，同时在 Task 结果写入 `link_issued: true` 和 `transfer_verified: false`，审计结果码为 `link_issued`。链接和令牌不写入这两处。重复调用的回复里 `previous_attempt.state` 仍是 `succeeded`，含义同样限于签发。A-Web 接力签发后任务停在 `verifying`。
 
-其余回复一律不记成功。只有要求确认且不带任何链接字段的回复记为拒绝，其他记为不确定。
+其余回复一律不记成功。只有通过下一节检查的确认提示记为拒绝或计划变化，其他记为不确定。链接字段（`uploadUrl`、`upload_url`、`download_url`、`curl`）和出现在任何文本（含 `message` 与说明性文字）里的链接令牌都算链接迹象。
 
 旧直连不校验链接的主机名，因为它没有公开的 Nextcloud 地址配置，链接主机以受信上游的回复为准。A-Web 接力另外要求链接指向配置的沙箱。
+
+### 能证明未写入的回复
+
+解除防重阻断需要证明没有写入。文本 JSON 和结构化内容里的每个对象都要检查。
+
+确认写入返回结构化 `requiresConfirmation: true` 时，只有通过以下检查才按计划变化处理（为新计划开门禁，仍须重新确认）。只在文本里要求确认的回复用同一检查决定是否记为拒绝。
+
+- 各份 JSON 一致，没有链接迹象。
+- 没有写入声明，例如 `changed`、`created`、`saved`、`sent`、`verified`、`moved` 为真，非空的 `applied`、`created_paths`，或 `partial`。
+- 没有结果字段，例如 `status`、`outcome`、`confirmed`、`idAfter`、错误和失败清单。
+
+上游 1.4.0 的合法计划自带一些同名字段，只对相应工具放行。
+
+| 工具 | 允许的计划字段 |
+| --- | --- |
+| `collectives_edit`、`deck_set_card_done`、`deck_set_card_archived`、`deck_update_label`、`polls_create_poll` | 布尔 `changed` |
+| `collectives_add_member` | `outcome` 为 `invited` 或 `member` |
+| `files_move_batch` | `conflicts` |
+
+以 `status` 或 `outcome` 表达的拒绝，两个字段出现时都须是拒绝值，且没有链接迹象和写入声明。带 `isError` 的投票回复和执行前的 JSON-RPC 错误原本记为拒绝，同时带链接迹象或写入声明时记为不确定。
+
+预览调用不做写入判定，本节规则只用于确认写入。
 
 ### 场景
 
@@ -79,7 +101,8 @@
 | A7 | `files_move_batch` 带 `failed` 和 `not_attempted` | `uncertain` |
 | A8 | 成功证据与缺口字段同时出现，例如 `status` 为成功值但带 `error` | 缺口优先，`uncertain` |
 | A9 | 证据类型不对，例如 `messageId` 为字符串或布尔、`deleted` 为 `"true"` | `uncertain` |
-| A10 | `requiresConfirmation` 为真 | `refused` |
+| A10 | `requiresConfirmation` 为真，没有写入、结果字段或链接迹象 | `refused` |
+| A10b | `requiresConfirmation` 为真，混有写入、结果字段或链接迹象 | `uncertain` |
 | A11 | `files_delete` 返回 `preserved` 或 `uncertain`（上游带 `isError`） | `uncertain` |
 | A12 | 下文各工具的合法成功回执，含合法的无变化回执 | `done`，内容原样返回 |
 

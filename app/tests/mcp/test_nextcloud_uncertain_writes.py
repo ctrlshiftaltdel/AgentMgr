@@ -55,6 +55,7 @@ from app.tests.mcp.test_nextcloud_hub_relay_flow import (
 )
 from app.tests.mcp.test_nextcloud_write_gates import (
     B2_BASIC,
+    PLAN_NEW,
     PLAN_OLD,
     _app,
     _approve_on_trusted_page,
@@ -111,12 +112,31 @@ BAD_RECEIPTS = (
     "queued_with_success_fields",
     "text_done_structured_queued",
     "text_queued_structured_done",
+    # 结构化确认回执只要带写入、排队、链接或矛盾，就不能按“计划已变”放行。
+    "confirm_structured_queued",
+    "confirm_mirrored_queued_outcome",
+    "confirm_structured_changed",
+    "confirm_mirrored_created_paths",
+    "confirm_structured_link",
+    "confirm_mirrored_link",
+    "confirm_text_queued_structured_plan",
+    "confirm_text_done_structured_plan",
+    "confirm_text_plan_structured_done",
 )
+
+#: 不带任何写入迹象的新计划信封。
+NEW_PLAN = {"requiresConfirmation": True, "plan_state": PLAN_NEW}
+
+
+def _mirrored(document: dict[str, Any]) -> Receipt:
+    """文本与 structuredContent 是同一份内容。"""
+    return Receipt(json.dumps(document), document)
 
 
 def _bad_receipt(tool_name: str, case: str) -> Receipt:
     done = DONE_DOCUMENTS[tool_name]
     queued = {"status": "queued"}
+    linked = {**NEW_PLAN, "uploadUrl": _checkout_link("c")}
     return {
         "empty_object_text": Receipt("{}"),
         "empty_object_structured": Receipt("synthetic receipt", {}),
@@ -125,6 +145,23 @@ def _bad_receipt(tool_name: str, case: str) -> Receipt:
         "queued_with_success_fields": Receipt(json.dumps({**done, **queued})),
         "text_done_structured_queued": Receipt(json.dumps(done), queued),
         "text_queued_structured_done": Receipt(json.dumps(queued), done),
+        "confirm_structured_queued": Receipt(
+            "synthetic plan", {**NEW_PLAN, **queued}
+        ),
+        "confirm_mirrored_queued_outcome": _mirrored(
+            {**NEW_PLAN, "outcome": "queued"}
+        ),
+        "confirm_structured_changed": Receipt(
+            "synthetic plan", {**NEW_PLAN, "changed": True}
+        ),
+        "confirm_mirrored_created_paths": _mirrored(
+            {**NEW_PLAN, "created_paths": [PATH]}
+        ),
+        "confirm_structured_link": Receipt("synthetic plan", linked),
+        "confirm_mirrored_link": _mirrored(linked),
+        "confirm_text_queued_structured_plan": Receipt(json.dumps(queued), NEW_PLAN),
+        "confirm_text_done_structured_plan": Receipt(json.dumps(done), NEW_PLAN),
+        "confirm_text_plan_structured_done": Receipt(json.dumps(NEW_PLAN), done),
     }[case]
 
 
@@ -212,9 +249,15 @@ async def test_direct_write_without_terminal_proof_stays_unknown(
         assert task.state == "unknown"
         assert task.stop_confirmed is False
         assert task.result["error_code"] == UNVERIFIED
+        assert "plan_changed" not in task.result
+        assert "write_not_applied" not in task.result
 
         # 原样重试和换一份预览状态都不能再发。
-        for retry in (arguments, {**arguments, "plan_state": "synthetic-other"}):
+        for retry in (
+            arguments,
+            {**arguments, "plan_state": "synthetic-other"},
+            {**arguments, "plan_state": PLAN_NEW},
+        ):
             refused = await mcp_session.call_tool(tool_name, retry)
             assert refused.is_error is True
             assert _tool_error_code(refused) == UNVERIFIED
@@ -574,6 +617,7 @@ async def _direct_link_call(
     receipt: Receipt,
     *,
     is_error: bool = False,
+    resends: list[Any] | None = None,
 ) -> tuple[str, Any, ReceiptUpstream]:
     upstream = ReceiptUpstream(
         receipt=receipt,
@@ -599,6 +643,10 @@ async def _direct_link_call(
                 engine, task_id, employee_id=waiting.approver_employee_id
             )
         answered = await mcp_session.call_tool(tool_name, arguments)
+        if resends is not None:
+            for state in (PLAN_OLD, PLAN_NEW):
+                retry = {**arguments, "plan_state": state}
+                resends.append(await mcp_session.call_tool(tool_name, retry))
     await adapter.aclose()
     return task_id, answered, upstream
 
@@ -692,3 +740,200 @@ async def test_direct_error_flag_with_link_is_never_success(
     assert task.state == "unknown"
     assert "link_issued" not in task.result
     assert len(_forwarded_calls(upstream)) == 1
+
+
+# --- 结构化确认回执：链接工具与合法的重新预览 --------------------------------
+
+STRUCTURED_LINK_CASES = (
+    "link_fields",
+    "mirrored_link_fields",
+    "link_in_curl",
+    "link_in_message",
+    "link_in_prose",
+    "queued",
+    "changed",
+    "text_link_structured_plan",
+    "text_plan_structured_link",
+)
+
+
+def _structured_link_receipt(tool_name: str, case: str) -> Receipt:
+    document = _link_document(tool_name)
+    link = _checkout_link("c" if tool_name == "files_upload" else "u")
+    linked = {**NEW_PLAN, **document}
+    return {
+        "link_fields": Receipt("synthetic plan", linked),
+        "mirrored_link_fields": _mirrored(linked),
+        "link_in_curl": Receipt(
+            "synthetic plan", {**NEW_PLAN, "curl": "curl -T x " + link}
+        ),
+        "link_in_message": Receipt(
+            "synthetic plan", {**NEW_PLAN, "message": "use " + link}
+        ),
+        "link_in_prose": Receipt("use " + link, NEW_PLAN),
+        "queued": Receipt("synthetic plan", {**NEW_PLAN, "status": "queued"}),
+        "changed": Receipt("synthetic plan", {**NEW_PLAN, "changed": True}),
+        "text_link_structured_plan": Receipt(json.dumps(document), NEW_PLAN),
+        "text_plan_structured_link": Receipt(json.dumps(NEW_PLAN), linked),
+    }[case]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", STRUCTURED_LINK_CASES)
+@pytest.mark.parametrize("tool_name", LINK_TOOLS)
+async def test_direct_structured_confirmation_with_traces_blocks_resend(
+    write_world,  # noqa: F811
+    engine: Engine,
+    monkeypatch,
+    tool_name: str,
+    case: str,
+) -> None:
+    _base_env(monkeypatch)
+    resends: list[Any] = []
+    task_id, answered, upstream = await _direct_link_call(
+        engine,
+        monkeypatch,
+        write_world.employee_id,
+        tool_name,
+        _structured_link_receipt(tool_name, case),
+        resends=resends,
+    )
+    assert answered.is_error is True
+    task = _task(engine, task_id)
+    assert task.state == "unknown"
+    assert task.stop_confirmed is False
+    assert task.result["error_code"] == UNVERIFIED
+    assert "plan_changed" not in task.result
+    assert "link_issued" not in task.result
+    assert "ncmcp_co_" not in json.dumps([task.result, _call_audit(engine, task_id)])
+    for refused in resends:
+        assert refused.is_error is True
+        assert _tool_error_code(refused) == UNVERIFIED
+    assert len(_forwarded_calls(upstream)) == 1
+    with Session(engine) as db:
+        assert list(db.scalars(select(Task.task_id))) == [task_id]
+
+
+def _plan_envelope(tool_name: str, path: str) -> dict[str, Any]:
+    """带常见说明字段的合法新计划（字段名参照 W3-38 §3.8）。"""
+    return {
+        **NEW_PLAN,
+        "recoverable": True,
+        "tool": tool_name,
+        "action": "create",
+        "path": path,
+        "title": "synthetic title",
+        "message": "Nothing was changed. Confirm to execute.",
+        "shared": False,
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("shape", ["structured_only", "mirrored"])
+@pytest.mark.parametrize("tool_name", ["files_share", "files_upload"])
+async def test_direct_clean_structured_plan_can_be_confirmed_again(
+    write_world,  # noqa: F811
+    engine: Engine,
+    monkeypatch,
+    tool_name: str,
+    shape: str,
+) -> None:
+    _base_env(monkeypatch)
+    if tool_name == "files_share":
+        arguments = _direct_arguments(tool_name)
+        success = GOOD_RECEIPTS[tool_name]
+    else:
+        document = _link_document(tool_name)
+        arguments = {"path": document["path"], "confirm": True, "plan_state": PLAN_OLD}
+        success = Receipt(json.dumps(document))
+    envelope = _plan_envelope(tool_name, arguments["path"])
+    stale = (
+        _mirrored(envelope)
+        if shape == "mirrored"
+        else Receipt("synthetic new plan", envelope)
+    )
+    tools = list(DEFAULT_TOOLS)
+    if tool_name == "files_upload":
+        tools.append(_tool(tool_name, confirm=True, plan_state=True, read_only=False))
+    upstream = ReceiptUpstream(receipt=stale, tools=tools)
+    adapter = make_adapter(upstream)
+    app = _app(monkeypatch, adapter)
+    employee_id = write_world.employee_id
+
+    def confirm(task_id: str, confirmation_id: str) -> None:
+        _confirm_on_trusted_page(
+            engine, task_id, confirmation_id, employee_id=employee_id
+        )
+        waiting = _task(engine, task_id)
+        if waiting.state == "awaiting_approval":
+            _approve_on_trusted_page(
+                engine, task_id, employee_id=waiting.approver_employee_id
+            )
+
+    async with open_b2_session(app, headers=B2_BASIC) as mcp_session:
+        gate = _tool_json(await mcp_session.call_tool(tool_name, arguments))
+        confirm(gate["task_id"], gate["confirmation_id"])
+
+        changed = await mcp_session.call_tool(tool_name, arguments)
+        assert changed.is_error is False, _tool_text(changed)
+        replan = _tool_json(changed)
+        assert replan["plan_changed"] is True
+        assert replan["plan_state"] == PLAN_NEW
+        assert replan["status"] == "awaiting_confirmation"
+        assert replan["task_id"] != gate["task_id"]
+        old = _task(engine, gate["task_id"])
+        assert old.state == "failed"
+        assert old.result["error_code"] == "upstream_plan_changed"
+
+        upstream.receipt = success
+        confirm(replan["task_id"], replan["confirmation_id"])
+        answered = await mcp_session.call_tool(
+            tool_name, {**arguments, "plan_state": PLAN_NEW}
+        )
+        assert answered.is_error is False, _tool_text(answered)
+        assert _tool_text(answered) == success.text
+    assert _task(engine, replan["task_id"]).state == "succeeded"
+    assert len(_forwarded_calls(upstream)) == 2
+    await adapter.aclose()
+
+
+@pytest.mark.parametrize("shape", ["structured_only", "mirrored"])
+@pytest.mark.parametrize("variant", RELAY_VARIANTS)
+def test_relay_clean_structured_plan_is_reported_as_plan_change(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    variant: str,
+    shape: str,
+) -> None:
+    """接力不自动开新任务；合法新计划记为计划已变，且不重发。"""
+    tool_name = _relay_tool(variant)
+    path = SHARE_ARGS["path"] if tool_name == "files_share" else PATH
+    envelope = _plan_envelope(tool_name, path)
+    receipt = (
+        _mirrored(envelope)
+        if shape == "mirrored"
+        else Receipt("synthetic new plan", envelope)
+    )
+    with _relay_world(engine, session, monkeypatch, variant, receipt) as (
+        hub,
+        browser,
+        issued,
+        upstream,
+    ):
+        submitted = _submit(hub, issued, _relay_body(variant, "nc-clean-replan"))
+        assert submitted.status_code == 200, submitted.text
+        [relay] = submitted.json()["relays"]
+        task_id = _queue_relay_write(engine, browser, relay, variant)
+
+        executed = _open_relay(browser, relay["url"])
+        assert executed.status_code == 409, executed.text
+        assert executed.headers[RESULT_HEADER] == "plan_changed"
+        task = _task(engine, task_id)
+        assert task.state == "failed"
+        assert task.result["error_code"] == "upstream_plan_changed"
+        assert task.result["plan_changed"] is True
+
+        reopened = browser.get(relay["url"])
+        assert reopened.headers[RESULT_HEADER] == "plan_changed"
+        assert _confirmed_writes(upstream) == [tool_name]
