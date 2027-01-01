@@ -382,7 +382,9 @@ class NextcloudReadRelayService:
             # Revocation during the upstream call withholds the content.
             self._require_live_origin(handoff_id, actor=actor)
             projection = project_read_result(
-                handoff.upstream_tool_name, executed.outcome.content
+                handoff.upstream_tool_name,
+                executed.outcome.content,
+                executed.outcome.structured_content,
             )
             page = build_read_view(executed.outcome)
             recorded = self._settle(

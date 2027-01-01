@@ -59,11 +59,28 @@ def test_unlisted_output_never_leaves(tool: str) -> None:
         assert SECRET not in json.dumps(project_read_result(tool, content))
 
 
+PAGE_ONLY = {
+    "collectives_read",
+    "contacts_read_contact",
+    "files_image_search",
+    "files_image_view",
+    "files_images_view",
+    "files_read",
+    "files_version_read",
+    "forms_read_submission",
+    "mail_read_attachment",
+    "mail_read_message",
+    "mcp_guide",
+    "mcp_status",
+    "notes_read",
+    "routines_prepare_meeting",
+}
 UNVERIFIED = sorted(t for t, projector in READ_PROJECTIONS.items() if not projector)
 
 
 def test_only_verified_tools_have_a_projector() -> None:
-    assert len(UNVERIFIED) == 59
+    assert len(UNVERIFIED) == 14
+    assert set(UNVERIFIED) == PAGE_ONLY
     rows = [{"name": "n", "summary": "s", "isDir": False}]
     for tool in UNVERIFIED:
         assert project_read_result(tool, _blocks(rows))["fields"] == {}
@@ -228,7 +245,7 @@ def test_unexpected_shape_returns_nothing(content: tuple) -> None:
         "password synthetic",
         "客户密码清单",
         "https://example.invalid/s/synthetic",
-        "someone@example.invalid",
+        "someone@example.com",
         "card " + "1234 " * 4,
         "key " + "a1b2" * 8,
     ],
@@ -248,6 +265,276 @@ def test_items_are_limited_by_count_and_size() -> None:
     assert fields["truncated"] is True
     wide = _fields("files_list", [_file_row(name="汉 " * 100)] * MAX_ITEMS)
     assert len(json.dumps(wide, ensure_ascii=False).encode()) < 16 * 1024
+
+
+PRIVATE = {
+    key: SECRET
+    for key in (
+        "description",
+        "content",
+        "text",
+        "preview",
+        "snippet",
+        "subject",
+        "email",
+        "uid",
+        "id_token",
+        "url",
+        "path",
+        "owner",
+        "displayName",
+        "token",
+        "message",
+    )
+}
+WHEN = "2027-01-04T01:00:00+00:00"
+
+
+def _row(**values: Any) -> dict[str, Any]:
+    return {**PRIVATE, **values}
+
+
+#: tool -> (synthetic upstream document, one expected field)
+APP_CASES: dict[str, tuple[Any, tuple[str, Any]]] = {
+    "activity_list_events": (
+        {
+            "items": [_row(app="files", datetime=WHEN)],
+            "truncated": True,
+            "partial": True,
+        },
+        ("has_more", True),
+    ),
+    "availability_read_absence": (
+        {"configured": True, "absence": _row(state="upcoming")},
+        ("state", "upcoming"),
+    ),
+    "collectives_list": (
+        {"collectives": [_row(name="team")], "next_cursor": SECRET},
+        ("has_more", True),
+    ),
+    "collectives_list_members": (
+        {
+            "members": [_row(level="admin")],
+            "you_can_manage": False,
+            "next_cursor": None,
+        },
+        ("level_counts", {"admin": 1}),
+    ),
+    "collectives_pages": (
+        {"pages": [_row(title="home")], "next_cursor": None},
+        ("total", 1),
+    ),
+    "collectives_search": (
+        {"pages": [_row(title="home")], "next_cursor": None},
+        ("has_more", False),
+    ),
+    "contacts_list_addressbooks": ([_row(name="book", writable=True)], ("total", 1)),
+    "contacts_search_contacts": (
+        {"contacts": [_row(name=SECRET)], "hasMore": False, "nextOffset": None},
+        ("count", 1),
+    ),
+    "deck_followup_cards": (
+        {
+            "groups": [
+                {
+                    "assignee": SECRET,
+                    "cards": [
+                        _row(
+                            id=1,
+                            title="task",
+                            archived=False,
+                            overdue=True,
+                            assignedUsers=[_row()],
+                        )
+                    ],
+                }
+            ]
+            * 2,
+            "truncated": False,
+        },
+        ("total", 1),
+    ),
+    "deck_list_boards": (
+        {"boards": [_row(title="board", archived=False)], "truncated": False},
+        ("total", 1),
+    ),
+    "deck_list_card_files": ({"items": [_row()]}, ("count", 1)),
+    "deck_list_cards": (
+        {
+            "cards": [
+                _row(title="card", archived=False, overdue=False, assignedUsers=[])
+            ],
+            "limit": 50,
+            "offset": 0,
+            "total": 1,
+        },
+        ("source_total", 1),
+    ),
+    "deck_list_labels": (
+        {"labels": [_row(title="label")], "limit": 50, "offset": 0, "total": None},
+        ("total", 1),
+    ),
+    "deck_list_stacks": (
+        {"stacks": [_row(title="todo", cardsCount=2)], "truncated": False},
+        ("total", 1),
+    ),
+    "deck_read_card": (
+        _row(title="card", archived=False, overdue=False, assignedUsers=[]),
+        ("total", 1),
+    ),
+    "deck_read_card_dependencies": (
+        {"nodes": [_row()], "edges": [], "complete": True},
+        ("node_count", 1),
+    ),
+    "files_list_shares": (
+        {"shares": [_row(type="link", permission="view", hasPassword=True)]},
+        ("total", 1),
+    ),
+    "files_list_tags": ({"path": SECRET, "tags": [_row(name="tag")]}, ("total", 1)),
+    "files_read_comments": (
+        {"comments": [_row(unread=True)], "next_offset": None},
+        ("unread_count", 1),
+    ),
+    "files_versions_list": (
+        {"versions": [_row(timestamp=WHEN, size=1)], "truncated": False},
+        ("total", 1),
+    ),
+    "forms_list_forms": (
+        {"untrusted": {"forms": [_row(title="form", state=0)]}, "hasMore": False},
+        ("total", 1),
+    ),
+    "forms_list_submissions": (
+        {"untrusted": {"submissions": [_row()]}, "hasMore": True},
+        ("count", 1),
+    ),
+    "forms_read_form": (
+        {
+            "untrusted": {
+                "form": _row(title="form", questions=[_row(type="short")]),
+            }
+        },
+        ("question_type_counts", {"short": 1}),
+    ),
+    "mail_list_accounts": ({"accounts": [_row(name=SECRET)]}, ("count", 1)),
+    "mail_list_mailboxes": (
+        {
+            "account": _row(),
+            "mailboxes": [_row(name=SECRET, special="inbox", unread=2)],
+            "hasMore": False,
+        },
+        ("items", [{"role": "inbox", "unread": 2}]),
+    ),
+    "mail_list_messages": (
+        {"messages": [_row(unread=True)], "hasMore": False},
+        ("unread_count", 1),
+    ),
+    "mail_read_thread": (
+        {"messages": [_row()], "threadSize": 2, "truncated": True},
+        ("thread_size", 2),
+    ),
+    "mail_search_messages": (
+        {"messages": [_row(flagged=True)], "hasMore": False},
+        ("flagged_count", 1),
+    ),
+    "notes_list": ([_row(title="note", modified=1)], ("total", 1)),
+    "notes_search": ([_row(title="note", modified=1)], ("total", 1)),
+    "notifications_list": (
+        {
+            "items": [_row(app="files", datetime=WHEN)],
+            "truncated": False,
+            "partial": True,
+        },
+        ("total", 1),
+    ),
+    "polls_list_polls": (
+        {"polls": [_row(title="poll", type="textPoll")], "hasMore": False},
+        ("total", 1),
+    ),
+    "polls_read_poll": (
+        {"poll": _row(title="poll"), "options": [_row()], "hasMore": False},
+        ("option_count", 1),
+    ),
+    "status_read_own": (
+        _row(configured=True, status="away"),
+        ("status", "away"),
+    ),
+    "tables_list_columns": (
+        {"columns": [_row(title="column", type="text", mandatory=False)]},
+        ("total", 1),
+    ),
+    "tables_list_rows": (
+        {"rows": [_row()], "hasMore": False, "truncatedCells": 0},
+        ("count", 1),
+    ),
+    "tables_list_tables": (
+        {"tables": [_row(title="table", archived=False)], "hasMore": False},
+        ("total", 1),
+    ),
+    "tables_list_views": (
+        {"views": [_row(title="view", columnCount=3)], "hasMore": False},
+        ("total", 1),
+    ),
+    "talk_list_conversations": (
+        {"conversations": [_row(type=2, unreadMessages=3)]},
+        ("unread_message_count", 3),
+    ),
+    "talk_list_unread": (
+        {
+            "conversations": [_row(type=1, unreadMessages=1)],
+            "nextCursor": SECRET,
+        },
+        ("has_more", True),
+    ),
+    "talk_read_messages": ({"messages": [_row()]}, ("count", 1)),
+    "talk_read_unread": (
+        {"conversation": _row(), "messages": [_row()], "nextCursor": None},
+        ("count", 1),
+    ),
+    "users_search": ([_row(type="user")], ("type_counts", {"user": 1})),
+}
+
+
+@pytest.mark.parametrize("tool", sorted(APP_CASES))
+def test_app_tools_return_states_and_counts_only(tool: str) -> None:
+    document, (key, expected) = APP_CASES[tool]
+    assert _fields(tool, document)[key] == expected
+
+
+def test_log_tools_use_structured_content() -> None:
+    scan = {"truncated": False, "scanned": 2, "nextOffset": None}
+    listed = project_read_result(
+        "logs_list",
+        _text(SECRET),
+        {"entries": [_row(level="error", user=SECRET)], "scan": scan},
+    )
+    analyzed = project_read_result(
+        "logs_analyze",
+        _text(SECRET),
+        {"summary": {"matched": 1, "byLevel": {"error": 1}}, "scan": scan},
+    )
+    assert SECRET not in json.dumps([listed, analyzed])
+    assert listed["fields"]["level_counts"] == {"error": 1}
+    assert analyzed["fields"]["level_counts"] == {"error": 1}
+    assert project_read_result("logs_list", _text(SECRET))["fields"] == {}
+
+
+def test_every_projected_tool_has_a_synthetic_case() -> None:
+    file_calendar_task = {
+        "files_list",
+        "files_tree",
+        "files_search",
+        "calendar_list_calendars",
+        "calendar_list_events",
+        "calendar_check_availability",
+        "calendar_suggest_times",
+        "tasks_list_calendars",
+        "tasks_list_tasks",
+        "tasks_read_task",
+    }
+    logs = {"logs_list", "logs_analyze"}
+    assert set(APP_CASES) | file_calendar_task | logs | PAGE_ONLY == set(
+        READ_PROJECTIONS
+    )
 
 
 def test_unknown_tool_is_refused() -> None:

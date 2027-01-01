@@ -25,6 +25,7 @@ from app.plans.nextcloud_requests import (
 )
 from app.tasks.errors import TaskError
 from app.tasks.models import Task
+from app.tests.api.conftest import engine  # noqa: F401 - fixture
 from app.tests.api.test_nextcloud_requests import (
     PATH,
     PREVIEW_TOOL,

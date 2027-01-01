@@ -9,6 +9,7 @@ from sqlalchemy import inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.tests.api.conftest import engine  # noqa: F401 - fixture
 from app.tests.api.test_nextcloud_requests import (
     READ_TOOL,
     _body,
