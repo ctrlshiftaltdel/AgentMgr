@@ -46,16 +46,35 @@
   记述分别记为模块 ``mcp`` / ``guide``、operation ``read``。
 * ``users_search`` 是 ``people`` 模块的唯一工具——「名称前缀 = 模块名」
   推断的反例（模块作者文档与 GrantCatalog 中 ``people`` 仅有 ``read``）。
+
+Hub 双名映射（Issue #226）
+--------------------------
+
+``TOOL_MAPPINGS`` 为上表每个工具锁定 Hub 名、上游名、能力版本与治理
+分类。它是离线核对清单，不注册、授权或发布工具；三项只读预检仍由
+:mod:`app.governance.nextcloud_read_candidates` 单独限定。
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+
 __all__ = [
     "GRANT_CATALOG",
     "GRANT_KEYS",
+    "HUB_TOOL_NAMES",
     "TOOL_DEFINITIONS",
+    "TOOL_MAPPINGS",
+    "TOOL_NAME_MAPPING_VERSION",
     "UPSTREAM_VERSION",
+    "NextcloudToolMapError",
+    "NextcloudToolMapping",
+    "mapping_for_hub_name",
+    "mapping_for_upstream_name",
     "tool_map",
+    "verify_tool_mappings",
 ]
 
 #: 上游应用自身的语义化版本（``initialize.serverInfo.version``，W3-38 §3.3）。
@@ -314,3 +333,343 @@ def tool_map() -> dict[str, tuple[str, str, tuple[str, ...] | None]]:
                 )
         index[name] = (module, operation, grant_any_of)
     return index
+
+
+#: Hub 名与上游名映射的版本，与上游版本各自独立锁定。
+TOOL_NAME_MAPPING_VERSION = "1.0.0"
+
+#: ``(Hub 名, 上游名)`` 的显式清单，按上游名排序。运行时只查此表，
+#: 不做前缀拼接或截取。新增或改名须同时提升 ``TOOL_NAME_MAPPING_VERSION``。
+HUB_TOOL_NAMES: tuple[tuple[str, str], ...] = (
+    ("nextcloud.activity.list_events", "activity_list_events"),
+    ("nextcloud.availability.read_absence", "availability_read_absence"),
+    ("nextcloud.availability.set_absence", "availability_set_absence"),
+    ("nextcloud.calendar.check_availability", "calendar_check_availability"),
+    ("nextcloud.calendar.create_event", "calendar_create_event"),
+    ("nextcloud.calendar.delete_event", "calendar_delete_event"),
+    ("nextcloud.calendar.list_calendars", "calendar_list_calendars"),
+    ("nextcloud.calendar.list_events", "calendar_list_events"),
+    ("nextcloud.calendar.move_event", "calendar_move_event"),
+    ("nextcloud.calendar.suggest_times", "calendar_suggest_times"),
+    ("nextcloud.calendar.transfer_event", "calendar_transfer_event"),
+    ("nextcloud.calendar.update_event", "calendar_update_event"),
+    ("nextcloud.collectives.add_member", "collectives_add_member"),
+    ("nextcloud.collectives.create", "collectives_create"),
+    ("nextcloud.collectives.create_collective", "collectives_create_collective"),
+    ("nextcloud.collectives.edit", "collectives_edit"),
+    ("nextcloud.collectives.list", "collectives_list"),
+    ("nextcloud.collectives.list_members", "collectives_list_members"),
+    ("nextcloud.collectives.move", "collectives_move"),
+    ("nextcloud.collectives.pages", "collectives_pages"),
+    ("nextcloud.collectives.read", "collectives_read"),
+    ("nextcloud.collectives.remove_member", "collectives_remove_member"),
+    ("nextcloud.collectives.search", "collectives_search"),
+    ("nextcloud.collectives.set_member_level", "collectives_set_member_level"),
+    ("nextcloud.contacts.create_contact", "contacts_create_contact"),
+    ("nextcloud.contacts.delete_contact", "contacts_delete_contact"),
+    ("nextcloud.contacts.edit_contact", "contacts_edit_contact"),
+    ("nextcloud.contacts.list_addressbooks", "contacts_list_addressbooks"),
+    ("nextcloud.contacts.read_contact", "contacts_read_contact"),
+    ("nextcloud.contacts.search_contacts", "contacts_search_contacts"),
+    ("nextcloud.deck.add_card_dependency", "deck_add_card_dependency"),
+    ("nextcloud.deck.create_board", "deck_create_board"),
+    ("nextcloud.deck.create_card", "deck_create_card"),
+    ("nextcloud.deck.create_label", "deck_create_label"),
+    ("nextcloud.deck.create_stack", "deck_create_stack"),
+    ("nextcloud.deck.delete_board", "deck_delete_board"),
+    ("nextcloud.deck.delete_card", "deck_delete_card"),
+    ("nextcloud.deck.delete_label", "deck_delete_label"),
+    ("nextcloud.deck.delete_stack", "deck_delete_stack"),
+    ("nextcloud.deck.edit_card", "deck_edit_card"),
+    ("nextcloud.deck.edit_card_labels", "deck_edit_card_labels"),
+    ("nextcloud.deck.followup_cards", "deck_followup_cards"),
+    ("nextcloud.deck.link_card_file", "deck_link_card_file"),
+    ("nextcloud.deck.list_boards", "deck_list_boards"),
+    ("nextcloud.deck.list_card_files", "deck_list_card_files"),
+    ("nextcloud.deck.list_cards", "deck_list_cards"),
+    ("nextcloud.deck.list_labels", "deck_list_labels"),
+    ("nextcloud.deck.list_stacks", "deck_list_stacks"),
+    ("nextcloud.deck.move_card", "deck_move_card"),
+    ("nextcloud.deck.read_card", "deck_read_card"),
+    ("nextcloud.deck.read_card_dependencies", "deck_read_card_dependencies"),
+    ("nextcloud.deck.remove_card_dependency", "deck_remove_card_dependency"),
+    ("nextcloud.deck.set_card_archived", "deck_set_card_archived"),
+    ("nextcloud.deck.set_card_done", "deck_set_card_done"),
+    ("nextcloud.deck.unlink_card_file", "deck_unlink_card_file"),
+    ("nextcloud.deck.update_label", "deck_update_label"),
+    ("nextcloud.files.add_comment", "files_add_comment"),
+    ("nextcloud.files.checkout", "files_checkout"),
+    ("nextcloud.files.copy", "files_copy"),
+    ("nextcloud.files.create", "files_create"),
+    ("nextcloud.files.delete", "files_delete"),
+    ("nextcloud.files.edit", "files_edit"),
+    ("nextcloud.files.image_search", "files_image_search"),
+    ("nextcloud.files.image_view", "files_image_view"),
+    ("nextcloud.files.images_view", "files_images_view"),
+    ("nextcloud.files.list", "files_list"),
+    ("nextcloud.files.list_shares", "files_list_shares"),
+    ("nextcloud.files.list_tags", "files_list_tags"),
+    ("nextcloud.files.mkdir", "files_mkdir"),
+    ("nextcloud.files.move", "files_move"),
+    ("nextcloud.files.move_batch", "files_move_batch"),
+    ("nextcloud.files.read", "files_read"),
+    ("nextcloud.files.read_comments", "files_read_comments"),
+    ("nextcloud.files.replace", "files_replace"),
+    ("nextcloud.files.search", "files_search"),
+    ("nextcloud.files.set_tag", "files_set_tag"),
+    ("nextcloud.files.share", "files_share"),
+    ("nextcloud.files.tree", "files_tree"),
+    ("nextcloud.files.undo_batch", "files_undo_batch"),
+    ("nextcloud.files.unshare", "files_unshare"),
+    ("nextcloud.files.upload", "files_upload"),
+    ("nextcloud.files.version_read", "files_version_read"),
+    ("nextcloud.files.version_restore", "files_version_restore"),
+    ("nextcloud.files.versions_list", "files_versions_list"),
+    ("nextcloud.forms.add_option", "forms_add_option"),
+    ("nextcloud.forms.add_question", "forms_add_question"),
+    ("nextcloud.forms.change_question_type", "forms_change_question_type"),
+    ("nextcloud.forms.create_form", "forms_create_form"),
+    ("nextcloud.forms.delete_option", "forms_delete_option"),
+    ("nextcloud.forms.delete_question", "forms_delete_question"),
+    ("nextcloud.forms.list_forms", "forms_list_forms"),
+    ("nextcloud.forms.list_submissions", "forms_list_submissions"),
+    ("nextcloud.forms.read_form", "forms_read_form"),
+    ("nextcloud.forms.read_submission", "forms_read_submission"),
+    ("nextcloud.forms.reorder_options", "forms_reorder_options"),
+    ("nextcloud.forms.reorder_questions", "forms_reorder_questions"),
+    ("nextcloud.forms.update_option", "forms_update_option"),
+    ("nextcloud.forms.update_question", "forms_update_question"),
+    ("nextcloud.logs.analyze", "logs_analyze"),
+    ("nextcloud.logs.list", "logs_list"),
+    ("nextcloud.mail.create_draft", "mail_create_draft"),
+    ("nextcloud.mail.list_accounts", "mail_list_accounts"),
+    ("nextcloud.mail.list_mailboxes", "mail_list_mailboxes"),
+    ("nextcloud.mail.list_messages", "mail_list_messages"),
+    ("nextcloud.mail.move_message", "mail_move_message"),
+    ("nextcloud.mail.read_attachment", "mail_read_attachment"),
+    ("nextcloud.mail.read_message", "mail_read_message"),
+    ("nextcloud.mail.read_thread", "mail_read_thread"),
+    ("nextcloud.mail.save_attachment", "mail_save_attachment"),
+    ("nextcloud.mail.search_messages", "mail_search_messages"),
+    ("nextcloud.mail.send_message", "mail_send_message"),
+    ("nextcloud.mail.set_flags", "mail_set_flags"),
+    ("nextcloud.guide.read", "mcp_guide"),
+    ("nextcloud.mcp.status", "mcp_status"),
+    ("nextcloud.notes.create", "notes_create"),
+    ("nextcloud.notes.delete", "notes_delete"),
+    ("nextcloud.notes.edit", "notes_edit"),
+    ("nextcloud.notes.list", "notes_list"),
+    ("nextcloud.notes.move", "notes_move"),
+    ("nextcloud.notes.read", "notes_read"),
+    ("nextcloud.notes.search", "notes_search"),
+    ("nextcloud.notifications.dismiss", "notifications_dismiss"),
+    ("nextcloud.notifications.list", "notifications_list"),
+    ("nextcloud.polls.add_option", "polls_add_option"),
+    ("nextcloud.polls.add_share", "polls_add_share"),
+    ("nextcloud.polls.invite_share", "polls_invite_share"),
+    ("nextcloud.polls.list_links", "polls_list_links"),
+    ("nextcloud.polls.list_polls", "polls_list_polls"),
+    ("nextcloud.polls.list_votes", "polls_list_votes"),
+    ("nextcloud.polls.read_poll", "polls_read_poll"),
+    ("nextcloud.polls.read_results", "polls_read_results"),
+    ("nextcloud.polls.remove_option", "polls_remove_option"),
+    ("nextcloud.polls.reorder_options", "polls_reorder_options"),
+    ("nextcloud.polls.restore_option", "polls_restore_option"),
+    ("nextcloud.polls.set_poll_state", "polls_set_poll_state"),
+    ("nextcloud.polls.update_option", "polls_update_option"),
+    ("nextcloud.polls.update_poll", "polls_update_poll"),
+    ("nextcloud.polls.update_share", "polls_update_share"),
+    ("nextcloud.routines.create_mail_card", "routines_create_mail_card"),
+    ("nextcloud.routines.create_meeting", "routines_create_meeting"),
+    ("nextcloud.routines.prepare_meeting", "routines_prepare_meeting"),
+    ("nextcloud.status.read_own", "status_read_own"),
+    ("nextcloud.status.set_message", "status_set_message"),
+    ("nextcloud.status.set_type", "status_set_type"),
+    ("nextcloud.tables.create_column", "tables_create_column"),
+    ("nextcloud.tables.create_row", "tables_create_row"),
+    ("nextcloud.tables.create_table", "tables_create_table"),
+    ("nextcloud.tables.create_view", "tables_create_view"),
+    ("nextcloud.tables.list_columns", "tables_list_columns"),
+    ("nextcloud.tables.list_rows", "tables_list_rows"),
+    ("nextcloud.tables.list_tables", "tables_list_tables"),
+    ("nextcloud.tables.list_views", "tables_list_views"),
+    ("nextcloud.tables.share_node", "tables_share_node"),
+    ("nextcloud.tables.unshare_node", "tables_unshare_node"),
+    ("nextcloud.tables.update_column", "tables_update_column"),
+    ("nextcloud.tables.update_row", "tables_update_row"),
+    ("nextcloud.tables.update_table", "tables_update_table"),
+    ("nextcloud.tables.update_view", "tables_update_view"),
+    ("nextcloud.talk.attach_file", "talk_attach_file"),
+    ("nextcloud.talk.create_group", "talk_create_group"),
+    ("nextcloud.talk.list_conversations", "talk_list_conversations"),
+    ("nextcloud.talk.list_unread", "talk_list_unread"),
+    ("nextcloud.talk.message_user", "talk_message_user"),
+    ("nextcloud.talk.quote_file", "talk_quote_file"),
+    ("nextcloud.talk.read_messages", "talk_read_messages"),
+    ("nextcloud.talk.read_unread", "talk_read_unread"),
+    ("nextcloud.talk.reply", "talk_reply"),
+    ("nextcloud.talk.send_batch", "talk_send_batch"),
+    ("nextcloud.tasks.complete_task", "tasks_complete_task"),
+    ("nextcloud.tasks.create_task", "tasks_create_task"),
+    ("nextcloud.tasks.delete_task", "tasks_delete_task"),
+    ("nextcloud.tasks.edit_task", "tasks_edit_task"),
+    ("nextcloud.tasks.list_calendars", "tasks_list_calendars"),
+    ("nextcloud.tasks.list_tasks", "tasks_list_tasks"),
+    ("nextcloud.tasks.read_task", "tasks_read_task"),
+    ("nextcloud.people.search", "users_search"),
+)
+
+#: 治理分类与 ``nextcloud_catalog.gate_class_for_operation`` 取值一致
+#: （ADR-011 §4）。目录模块依赖本模块，这里不能反向导入。
+_APPROVAL_OPERATIONS = frozenset({"delete", "share", "link", "send"})
+
+
+class NextcloudToolMapError(Exception):
+    """双名查找或覆盖校验被拒绝。只携带稳定错误码，不携带输入内容。"""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+@dataclass(frozen=True)
+class NextcloudToolMapping:
+    """一个工具的锁定映射。本条目不授予任何调用权限。"""
+
+    hub_tool_name: str
+    upstream_tool_name: str
+    module: str
+    operation: str
+    upstream_version: str
+    mapping_version: str
+    capability: str
+    #: 非读操作的预览能力名；仅当上游实际发布 ``confirm`` 入参时可用。
+    preview_capability: str | None
+    #: ``"read"`` / ``"confirm"`` / ``"approval"``。
+    gate_class: str
+    grant_any_of: tuple[str, ...] | None
+
+
+def _gate_class(operation: str) -> str:
+    if operation == "read":
+        return "read"
+    if operation in _APPROVAL_OPERATIONS:
+        return "approval"
+    return "confirm"
+
+
+def _build_tool_mappings() -> tuple[NextcloudToolMapping, ...]:
+    """导入时合并显式双名清单与工具定义；两侧覆盖不一致即失败。"""
+    definitions = tool_map()
+    hub_names: dict[str, str] = {}
+    for hub_name, upstream_name in HUB_TOOL_NAMES:
+        if upstream_name in hub_names:
+            raise NextcloudToolMapError("nextcloud_mapping_duplicate")
+        hub_names[upstream_name] = hub_name
+    if len(set(hub_names.values())) != len(hub_names):
+        raise NextcloudToolMapError("nextcloud_mapping_duplicate")
+    if set(hub_names) - set(definitions):
+        raise NextcloudToolMapError("nextcloud_mapping_unknown")
+    if set(definitions) - set(hub_names):
+        raise NextcloudToolMapError("nextcloud_mapping_missing")
+
+    entries: list[NextcloudToolMapping] = []
+    for upstream_name in sorted(definitions):
+        module, operation, grant_any_of = definitions[upstream_name]
+        prefix = f"nextcloud.{module}.{operation}"
+        entries.append(
+            NextcloudToolMapping(
+                hub_tool_name=hub_names[upstream_name],
+                upstream_tool_name=upstream_name,
+                module=module,
+                operation=operation,
+                upstream_version=UPSTREAM_VERSION,
+                mapping_version=TOOL_NAME_MAPPING_VERSION,
+                capability=f"{prefix}@{UPSTREAM_VERSION}",
+                preview_capability=(
+                    None
+                    if operation == "read"
+                    else f"{prefix}.preview@{UPSTREAM_VERSION}"
+                ),
+                gate_class=_gate_class(operation),
+                grant_any_of=grant_any_of,
+            )
+        )
+    return tuple(entries)
+
+
+#: 全量锁定映射，按上游名排序。
+TOOL_MAPPINGS: tuple[NextcloudToolMapping, ...] = _build_tool_mappings()
+
+_BY_HUB_NAME: Mapping[str, NextcloudToolMapping] = MappingProxyType(
+    {entry.hub_tool_name: entry for entry in TOOL_MAPPINGS}
+)
+_BY_UPSTREAM_NAME: Mapping[str, NextcloudToolMapping] = MappingProxyType(
+    {entry.upstream_tool_name: entry for entry in TOOL_MAPPINGS}
+)
+
+
+def _check_versions(upstream_version: str, mapping_version: str) -> None:
+    if upstream_version != UPSTREAM_VERSION:
+        raise NextcloudToolMapError("nextcloud_mapping_upstream_version_mismatch")
+    if mapping_version != TOOL_NAME_MAPPING_VERSION:
+        raise NextcloudToolMapError("nextcloud_mapping_version_mismatch")
+
+
+def _lookup(
+    index: Mapping[str, NextcloudToolMapping], name: str
+) -> NextcloudToolMapping:
+    entry = index.get(name) if isinstance(name, str) else None
+    if entry is None:
+        raise NextcloudToolMapError("nextcloud_mapping_unknown")
+    return entry
+
+
+def mapping_for_hub_name(
+    hub_tool_name: str, *, upstream_version: str, mapping_version: str
+) -> NextcloudToolMapping:
+    """按 Hub 名精确查找；版本不符或名字未知即拒绝。"""
+    _check_versions(upstream_version, mapping_version)
+    return _lookup(_BY_HUB_NAME, hub_tool_name)
+
+
+def mapping_for_upstream_name(
+    upstream_tool_name: str, *, upstream_version: str, mapping_version: str
+) -> NextcloudToolMapping:
+    """按上游名精确查找；版本不符或名字未知即拒绝。"""
+    _check_versions(upstream_version, mapping_version)
+    return _lookup(_BY_UPSTREAM_NAME, upstream_tool_name)
+
+
+def verify_tool_mappings(
+    entries: Iterable[NextcloudToolMapping],
+    *,
+    upstream_version: str,
+    mapping_version: str,
+) -> tuple[NextcloudToolMapping, ...]:
+    """核对一份清单恰好覆盖全量锁定映射（顺序无关），返回锁定映射。
+
+    任一条目版本不符、名字未知、重复或字段漂移即拒绝；最后检查遗漏。
+    本函数只做离线核对，不发布也不授权。
+    """
+    _check_versions(upstream_version, mapping_version)
+    seen_hub: set[str] = set()
+    seen_upstream: set[str] = set()
+    for entry in entries:
+        if type(entry) is not NextcloudToolMapping:
+            raise NextcloudToolMapError("nextcloud_mapping_drift")
+        _check_versions(entry.upstream_version, entry.mapping_version)
+        locked = _lookup(_BY_UPSTREAM_NAME, entry.upstream_tool_name)
+        _lookup(_BY_HUB_NAME, entry.hub_tool_name)
+        if (
+            entry.hub_tool_name in seen_hub
+            or entry.upstream_tool_name in seen_upstream
+        ):
+            raise NextcloudToolMapError("nextcloud_mapping_duplicate")
+        if entry != locked:
+            raise NextcloudToolMapError("nextcloud_mapping_drift")
+        seen_hub.add(entry.hub_tool_name)
+        seen_upstream.add(entry.upstream_tool_name)
+    if len(seen_upstream) != len(TOOL_MAPPINGS):
+        raise NextcloudToolMapError("nextcloud_mapping_missing")
+    return TOOL_MAPPINGS
