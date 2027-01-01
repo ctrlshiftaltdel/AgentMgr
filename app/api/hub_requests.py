@@ -1103,6 +1103,15 @@ def _check_relay_arguments(arguments: Any, declaration: Any) -> None:
     )
     if reason is not None:
         raise ApiError(422, "invalid_request", reason)
+    # A catalog schema may declare these names; callers still cannot set them.
+    from app.api import hub_service
+
+    hub_service._reject_server_owned_keys(arguments)
+    forbidden = nextcloud_requests.find_forbidden_relay_key(arguments)
+    if forbidden is not None:
+        raise ApiError(
+            400, "invalid_request", f"payload must not include {forbidden!r}"
+        )
 
 
 def _relay_applies(req: HubRequest) -> bool:

@@ -58,6 +58,7 @@ from app.plans.nextcloud_requests import (
 )
 from app.security.approval.config import TrustedPageSettings
 from app.security.approval.service import TrustedGovernanceService
+from app.tasks.connectors import nextcloud as connector
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation
 from app.tasks.service import reject_confirmation
 from app.tests.api.test_nextcloud_requests import (
@@ -569,6 +570,63 @@ def test_sent_write_stays_reconciling_after_preview_ttl(
         handoff = _handoff(engine)
         assert (handoff.status, handoff.write_call_id) == ("BOUND", call_id)
         assert len(_forwarded_calls(upstream)) == 2
+
+
+@pytest.mark.parametrize("stage", ["awaiting_confirmation", "queued", "unknown"])
+def test_pending_per_tool_relay_blocks_direct_shared_call(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    stage: str,
+) -> None:
+    """逐工具接力未决时，直连共享能力的同一调用必须拒绝。"""
+    with _hub_and_relay(
+        engine,
+        session,
+        monkeypatch,
+        build_world=_per_tool_world,
+        upstream_class=ConfirmFaultUpstream,
+        confirm_error=httpx2.ReadTimeout("synthetic write fault"),
+    ) as (hub, browser, issued, upstream, _access_token):
+        submitted = _submit(hub, issued, _body(f"nc-cross-entry-{stage}"))
+        assert submitted.status_code == 200, submitted.text
+        [relay] = submitted.json()["relays"]
+        _open_relay(browser, relay["url"])
+        handoff = _handoff(engine)
+        if stage != "awaiting_confirmation":
+            with Session(engine) as db:
+                confirmation_id = db.scalars(
+                    select(TaskConfirmation.confirmation_id).where(
+                        TaskConfirmation.task_id == handoff.task_id,
+                        TaskConfirmation.status == "pending",
+                    )
+                ).one()
+            _confirm(browser, handoff.task_id, confirmation_id)
+        if stage == "unknown":
+            _open_relay(browser, relay["url"])
+        forwarded = len(_forwarded_calls(upstream))
+
+        config = connector.B2ConnectorConfig()
+        plan = connector.build_write_call_plan(
+            capability="nextcloud.files.create@1.4.0",
+            tool_name="files_mkdir",
+            arguments={
+                "path": PATH,
+                "confirm": True,
+                "plan_state": "synthetic-other-preview",
+            },
+            config=config,
+        )
+        bound = _task(engine, handoff.task_id)
+        # 授权与幂等身份保持独立，只有查重跨入口。
+        assert plan.client_task_ref != bound.client_task_ref
+        assert plan.payload_hash != bound.payload_hash
+        with Session(engine) as db:
+            actor = resolve_employee_principal(db, employee_id=handoff.employee_id)
+            with pytest.raises(connector.ConnectorRejected) as excinfo:
+                connector.open_write_task(db, actor=actor, plan=plan, config=config)
+            assert excinfo.value.code == "handoff_task_bound"
+        assert len(_forwarded_calls(upstream)) == forwarded
 
 
 def _assert_unknown_write_page(page: str) -> None:
