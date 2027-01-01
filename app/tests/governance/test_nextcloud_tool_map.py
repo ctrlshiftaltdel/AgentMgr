@@ -333,7 +333,7 @@ def test_lookup_is_exact_in_both_directions(expected: NextcloudToolMapping) -> N
         "nextcloud.files",
         "nextcloud.files.*",
         "nextcloud.files.list@1.4.0",
-        "nextcloud.files.read",
+        "nextcloud.files.read@1.4.0",
         "nextcloud.users.search",
         None,
         1,
@@ -346,6 +346,17 @@ def test_unknown_names_are_rejected_without_prefix_guessing(name: object) -> Non
         _assert_rejected(
             "nextcloud_mapping_unknown", lambda: lookup(name, **_VERSIONS)
         )
+
+
+def test_hub_name_resembling_a_capability_is_a_valid_mapping() -> None:
+    # "nextcloud.files.read" 是 files_read 的 Hub 名，带版本段时才是能力标识。
+    by_hub = mapping_for_hub_name("nextcloud.files.read", **_VERSIONS)
+    by_upstream = mapping_for_upstream_name("files_read", **_VERSIONS)
+    assert by_hub == _BY_UPSTREAM["files_read"]
+    assert by_upstream == _BY_UPSTREAM["files_read"]
+    assert by_hub.hub_tool_name == "nextcloud.files.read"
+    assert by_hub.upstream_tool_name == "files_read"
+    assert by_hub.capability == "nextcloud.files.read@1.4.0"
 
 
 def test_lookups_do_not_accept_the_other_direction() -> None:
