@@ -138,6 +138,7 @@ __all__ = [
     "create_handoff",
     "finish_preview",
     "lock_handoff",
+    "rejected_relay_handoff_ids",
     "record_archive_readback_fact",
     "record_verified_write_execution_facts",
     "RemoteReadbackOutcome",
@@ -3639,6 +3640,70 @@ def create_handoff(
     return handoff
 
 
+def rejected_relay_handoff_ids(
+    session: Session, *, request_id: int, company_id: int
+) -> frozenset[str]:
+    """Handoffs whose rejection terminated this failed relay request.
+
+    Empty unless the relay request is failed and one of its write tasks is
+    denied.  Read-only.
+    """
+    request = session.execute(
+        select(HubRequest.status, HubRequest.normalized_input).where(
+            HubRequest.id == request_id, HubRequest.company_id == company_id
+        )
+    ).one_or_none()
+    if (
+        request is None
+        or request.status != "failed"
+        or _RELAY_MARKER_KEY not in (request.normalized_input or {})
+    ):
+        return frozenset()
+    return frozenset(
+        session.scalars(
+            select(OnlineHandoff.handoff_id)
+            .join(Task, Task.task_id == OnlineHandoff.task_id)
+            .where(
+                OnlineHandoff.request_id == request_id,
+                OnlineHandoff.company_id == company_id,
+                Task.company_id == company_id,
+                Task.state == "denied",
+            )
+        )
+    )
+
+
+def _refuse_send_after_rejection(session: Session, *, handoff_id: str) -> None:
+    """Refuse a preview, bind or write once a rejection has failed the request.
+
+    Any other failed request stays dispatchable, as in assert_plan_ready.
+    Locks the request row before the plan graph (HubRequest -> Plan), so a
+    concurrent rejection either commits first and is seen here, or waits until
+    this transaction has committed.
+    """
+    peek = session.execute(
+        select(OnlineHandoff.request_id, OnlineHandoff.company_id).where(
+            OnlineHandoff.handoff_id == handoff_id
+        )
+    ).one_or_none()
+    if peek is None:
+        return  # The graph lock reports the missing handoff.
+    request_id, company_id = peek
+    session.execute(
+        select(HubRequest.id)
+        .where(HubRequest.id == request_id, HubRequest.company_id == company_id)
+        .with_for_update(read=True, key_share=True)
+    )
+    if rejected_relay_handoff_ids(
+        session, request_id=request_id, company_id=company_id
+    ):
+        raise TaskError(
+            "task_terminal_state_immutable",
+            "the request was terminated by a rejection",
+            context={"handoff_id": handoff_id, "reason": "request_rejected"},
+        )
+
+
 def lock_handoff(
     session: Session,
     *,
@@ -3655,6 +3720,8 @@ def lock_handoff(
             context={"field": "phase"},
         )
     timestamp = _utcnow(now)
+    if phase in {"preview", "bind", "write"}:
+        _refuse_send_after_rejection(session, handoff_id=handoff_id)
     handoff, _plan, _ws, _ps, _rs, _bindings, _op, _sibs = _lock_handoff_graph(
         session,
         actor=actor,
