@@ -1762,9 +1762,9 @@ async def test_upstream_forbidden_after_gate_maps_task_and_preserves_headers(
 async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_executes(
     write_world, engine, monkeypatch
 ):
-    """M1(a)：上游瞬时失败后，同样参数重试 → 新任务 + 新门禁，确认后可执行。"""
+    """M1(a)：上游明确拒绝（未写入）后，同样参数重试 → 新任务 + 新门禁，确认后可执行。"""
     _base_env(monkeypatch)
-    fake = FakeUpstream(force_status_by_method={"tools/call": [500]})
+    fake = FakeUpstream(force_status_by_method={"tools/call": [403]})
     adapter = make_adapter(fake)
     app = _app(monkeypatch, adapter)
     args = {"path": "/synthetic-retry-target", "confirm": True}
@@ -1778,7 +1778,7 @@ async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_exec
         )
         failed = await session.call_tool("files_mkdir", args)
         assert failed.is_error is True
-        assert _tool_error_code(failed) == "upstream_unexpected_status"
+        assert _tool_error_code(failed) == "upstream_forbidden"
         first_task = _task(engine, gate["task_id"])
         assert first_task.state == "failed"
         assert len(_forwarded_calls(fake)) == 1
@@ -1824,6 +1824,75 @@ async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_exec
     assert len(audits) == 1
     assert audits[0].details["outcome_code"] == "ok"
     assert audits[0].details["confirmation_id"] == retry_gate["confirmation_id"]
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("retry_state", ["synthetic-state-a", "synthetic-state-b"])
+async def test_unknown_write_is_never_resent(
+    write_world, engine, monkeypatch, retry_state
+):
+    """§3.1：结果未知后，同一业务调用换预览也不得再写。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream(force_status_by_method={"tools/call": [500]})
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {
+        "path": "/synthetic-unknown-target",
+        "confirm": True,
+        "plan_state": "synthetic-state-a",
+    }
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        assert (await session.call_tool("files_mkdir", args)).is_error is True
+        again = {**args, "plan_state": retry_state}
+        refused = await session.call_tool("files_mkdir", again)
+        assert refused.is_error is True
+        assert _tool_error_code(refused) == "upstream_write_unverified"
+    with Session(engine) as db:
+        assert len(list(db.scalars(select(Task)))) == 1
+    assert len(_forwarded_calls(fake)) == 1
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_gate_from_another_preview_is_stale_after_a_write(
+    write_world, engine, monkeypatch
+):
+    """另一预览下已确认的门禁，不能在同一业务写入后继续使用。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream()
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    first = {
+        "path": "/synthetic-stale-gate-target",
+        "confirm": True,
+        "plan_state": "synthetic-state-a",
+    }
+    second = {**first, "plan_state": "synthetic-state-b"}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gates = []
+        for args in (first, second):
+            gate = _tool_json(await session.call_tool("files_mkdir", args))
+            _confirm_on_trusted_page(
+                engine,
+                gate["task_id"],
+                gate["confirmation_id"],
+                employee_id=write_world.org.employee.id,
+            )
+            gates.append(gate)
+        assert gates[0]["task_id"] != gates[1]["task_id"]
+        assert (await session.call_tool("files_mkdir", first)).is_error is False
+        fresh = _tool_json(await session.call_tool("files_mkdir", second))
+        assert fresh["status"] == "awaiting_confirmation"
+        assert fresh["task_id"] not in {gate["task_id"] for gate in gates}
+    assert len(_forwarded_calls(fake)) == 1
     await adapter.aclose()
 
 
@@ -2559,7 +2628,7 @@ async def test_previous_attempt_ignores_same_named_b1_terminal_task(
 ):
     """#142(1)：同名 B1 终态任务不出现在 previous_attempt；B2 终态前驱仍提示。"""
     _base_env(monkeypatch)
-    fake = FakeUpstream(force_status_by_method={"tools/call": [500]})
+    fake = FakeUpstream(force_status_by_method={"tools/call": [403]})
     adapter = make_adapter(fake)
     app = _app(monkeypatch, adapter)
     args = {"path": "/synthetic-142-prev-attempt-target", "confirm": True}

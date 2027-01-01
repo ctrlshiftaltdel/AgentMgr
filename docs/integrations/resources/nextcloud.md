@@ -205,6 +205,9 @@ OAuth 访问令牌，或 `Authorization: Basic` 账号/应用密码）；AgentMg
      （`CONFIRMATION_TTL_SECONDS`，默认策略 `nc_write_confirm` 规则 `ttl_seconds`
      亦为 900），审批 TTL 默认 3600 秒（`APPROVAL_TTL_SECONDS`，审批类规则
      `ttl_seconds` 为 3600）。
+   - 写入查重：同一员工、同一工具、除 `plan_state` 外参数相同的写入视为同一业务
+     调用，直连与接力互相查重。结果未知时返回 `upstream_write_unverified`，不再
+     转发，也不新建门禁。授权、确认与幂等键仍绑定含 `plan_state` 的完整载荷。
    - 上游对确认调用返回新计划（`structuredContent.requiresConfirmation: true`，
      零写入）时：旧任务记为失败 `upstream_plan_changed`，为返回的 `plan_state`
      开新任务，并在带内结果中附带 `plan_changed: true`、`plan_state`、`new_plan`、

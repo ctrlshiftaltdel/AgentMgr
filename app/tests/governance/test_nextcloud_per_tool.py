@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from app.governance.nextcloud_policy import initial_policy_document
@@ -20,6 +22,52 @@ from app.tasks.connectors import nextcloud as connector
 
 DELETE = per_tool_capability("files_delete", upstream_version="1.4.0")
 SEARCH = per_tool_capability("files_search", upstream_version="1.4.0")
+
+
+def test_duplicate_key_ignores_preview_and_entry_point() -> None:
+    def plan(capability: str, plan_state: str, path: str = "/synthetic"):
+        return connector.build_write_call_plan(
+            capability=capability,
+            tool_name="files_delete",
+            arguments={"path": path, "confirm": True, "plan_state": plan_state},
+            config=connector.B2ConnectorConfig(),
+        )
+
+    def key(value) -> str:
+        return connector._business_call_key(value.tool_name, value.arguments)
+
+    shared = plan(per_tool_spec(DELETE).base_capability, "state-a")
+    narrow = plan(DELETE, "state-b")
+    assert key(shared) == key(narrow)
+    assert key(shared) != key(plan(DELETE, "state-a", "/synthetic-other"))
+    assert shared.client_task_ref != narrow.client_task_ref
+    assert shared.payload_hash != narrow.payload_hash
+
+
+@pytest.mark.parametrize(
+    ("state", "result", "expected"),
+    [
+        ("running", {}, "task_in_flight"),
+        ("unknown", {}, "upstream_write_unverified"),
+        ("needs_human", {}, "upstream_write_unverified"),
+        (
+            "timed_out",
+            {"side_effect_conclusion": "UNKNOWN"},
+            "upstream_write_unverified",
+        ),
+        (
+            "failed",
+            {"side_effect_conclusion": "UNKNOWN", "error_code": "upstream_forbidden"},
+            None,
+        ),
+        ("failed", {"side_effect_conclusion": "NONE"}, None),
+        ("awaiting_confirmation", {}, None),
+        ("succeeded", {}, None),
+    ],
+)
+def test_unsettled_write_states(state, result, expected) -> None:
+    task = SimpleNamespace(state=state, result=result)
+    assert connector._unsettled_code(task) == expected
 
 
 def _policy(*extra: dict, hard_denies: list | None = None):

@@ -76,7 +76,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -207,6 +207,19 @@ EVENT_GATE_DECIDED = "governance.gate_decided"
 #: Upstream new-plan envelope on a confirm call (ADR-011 §3.4 第 2 条 /
 #: §3.5 第 1 条: nothing was written, a fresh plan was returned).
 PLAN_CHANGED_CODE = "upstream_plan_changed"
+
+#: A confirmed write whose effect cannot be proven either way (same code as #234).
+WRITE_UNVERIFIED_CODE = "upstream_write_unverified"
+#: Ended attempts with these codes are proven to have written nothing.
+_NO_WRITE_ERROR_CODES = frozenset(
+    {
+        "upstream_unauthorized",
+        "upstream_forbidden",
+        "upstream_config_invalid",
+        "upstream_write_refused",
+        PLAN_CHANGED_CODE,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -1465,6 +1478,122 @@ def _call_attempt_count(
     return sum(1 for task in rows if _is_b2_write_task(task))
 
 
+def _business_call_key(tool_name: str, arguments: Mapping[str, Any]) -> str:
+    """Digest of what a write does, used only to detect duplicates.
+
+    ``plan_state`` and the capability id are left out, so a new preview or
+    another entry point cannot hide an earlier write.  Authorization and
+    idempotency stay bound to the full :class:`WriteCallPlan`.
+    """
+    business = {k: v for k, v in arguments.items() if k != "plan_state"}
+    return payload_hash({"tool_name": tool_name, "arguments": business})
+
+
+def _lock_write_call(
+    session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan
+) -> None:
+    """Serialize entry points on one business call until the transaction ends."""
+    key = _business_call_key(plan.tool_name, plan.arguments)
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": f"ncwrite:{actor.principal_id}:{key}"},
+    )
+
+
+def _business_call_tasks(
+    session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan
+) -> list[Task]:
+    """This requester's write tasks doing the same thing, from any entry point."""
+    key = _business_call_key(plan.tool_name, plan.arguments)
+    rows = session.scalars(
+        select(Task)
+        .where(
+            Task.requester_principal_id == actor.principal_id,
+            Task.policy_set_id == NEXTCLOUD_POLICY_SET_ID,
+            Task.payload["tool_name"].as_string() == plan.tool_name,
+        )
+        .order_by(Task.id.desc())
+        .execution_options(populate_existing=True)
+    )
+    matches: list[Task] = []
+    for task in rows:
+        payload = task.payload if isinstance(task.payload, Mapping) else {}
+        arguments = payload.get("arguments")
+        if (
+            _is_b2_write_task(task)
+            and payload.get("confirm") is True
+            and isinstance(arguments, Mapping)
+            and _business_call_key(plan.tool_name, arguments) == key
+        ):
+            matches.append(task)
+    return matches
+
+
+def _unsettled_code(task: Task) -> str | None:
+    """Why ``task`` forbids another write of the same call, if it does."""
+    if task.state in _B2_IN_FLIGHT_STATES or task.state == "cancel_requested":
+        return "task_in_flight"
+    if task.state in {"unknown", "needs_human"}:
+        return WRITE_UNVERIFIED_CODE
+    result = task.result if isinstance(task.result, Mapping) else {}
+    if (
+        task.state in {"failed", "timed_out", "cancelled"}
+        and result.get("side_effect_conclusion") in {"UNKNOWN", "PRESENT"}
+        and result.get("error_code") not in _NO_WRITE_ERROR_CODES
+        and not result.get("plan_changed")
+    ):
+        return WRITE_UNVERIFIED_CODE
+    return None
+
+
+def _refuse_duplicate_write(
+    session: Session,
+    *,
+    actor: GovernancePrincipal,
+    plan: WriteCallPlan,
+    standalone: bool,
+    own_task_id: str | None = None,
+) -> None:
+    """Refuse a write while the same business call is bound or unsettled.
+
+    ``standalone`` is the direct entry, which also yields to any open handoff.
+    A handoff may bind beside a waiting standalone task: from then on the
+    standalone entry is refused, so that task cannot run.
+    """
+    for task in _business_call_tasks(session, actor=actor, plan=plan):
+        if task.task_id == own_task_id:
+            continue
+        bound = _has_bound_online_handoff(session, [task.task_id])
+        code = _unsettled_code(task)
+        waiting = task.state in _B2_ADVANCEABLE_STATES
+        if standalone and (
+            bound
+            or (
+                (waiting or code is not None)
+                and _is_plan_bound_task(session, task.task_id)
+            )
+        ):
+            code = "handoff_task_bound"
+        elif waiting and bound:
+            code = "task_in_flight"
+        if code is not None:
+            raise ConnectorRejected(
+                code, message="an earlier write of this call is not settled"
+            )
+
+
+def _written_since(
+    session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan, task: Task
+) -> bool:
+    """Whether the same call was written after ``task`` opened its gate."""
+    return any(
+        other.task_id != task.task_id
+        and other.state in {"succeeded", "partial_success"}
+        and _as_utc(other.updated_at) >= _as_utc(task.created_at)
+        for other in _business_call_tasks(session, actor=actor, plan=plan)
+    )
+
+
 def _plan_for_task(
     task: Task, *, config: B2ConnectorConfig
 ) -> WriteCallPlan:
@@ -1570,6 +1699,7 @@ def _open_write_task_impl(
     """Open (or, when ``reuse_existing`` is true, reuse) a governed write task."""
     timestamp = now or datetime.now(UTC)
     if reuse_existing:
+        _refuse_duplicate_write(session, actor=actor, plan=plan, standalone=True)
         latest = _latest_call_task(session, actor=actor, plan=plan)
         if latest is not None:
             effective = _plan_for_task(latest, config=config)
@@ -1579,7 +1709,9 @@ def _open_write_task_impl(
                     message="the call payload does not match the governed task",
                 )
             if latest.state in _B2_ADVANCEABLE_STATES:
-                return latest, effective, False
+                # A gate opened before a later write of this call is stale.
+                if not _written_since(session, actor=actor, plan=plan, task=latest):
+                    return latest, effective, False
             if latest.state in _B2_IN_FLIGHT_STATES:
                 raise ConnectorRejected(
                     "task_in_flight",
@@ -2378,6 +2510,7 @@ def _reopen_for_new_plan(
         arguments=new_args,
         config=config,
     )
+    _lock_write_call(session, actor=actor, plan=new_plan)
     task, effective, _created = open_write_task(
         session, actor=actor, plan=new_plan, config=config, now=now
     )
@@ -2615,6 +2748,7 @@ async def execute_write_call(
 
     try:
         with factory() as session:
+            _lock_write_call(session, actor=actor, plan=plan)
             task, effective, _created = open_write_task(
                 session,
                 actor=actor,
