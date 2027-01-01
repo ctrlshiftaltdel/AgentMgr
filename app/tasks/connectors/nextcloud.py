@@ -89,6 +89,7 @@ from app.dispatch.contracts import (
     SanitizedEvidence,
     SideEffectDisposition,
 )
+from app.governance import nextcloud_tool_map
 from app.governance.errors import GovernanceError
 from app.governance.models import GovernanceDecisionRecord
 from app.governance.nextcloud_catalog import (
@@ -208,16 +209,19 @@ PLAN_CHANGED_CODE = "upstream_plan_changed"
 
 #: A confirmed write whose effect cannot be proven either way (same code as #234).
 WRITE_UNVERIFIED_CODE = "upstream_write_unverified"
-#: Ended attempts with these codes are proven to have written nothing.
-_NO_WRITE_ERROR_CODES = frozenset(
-    {
-        "upstream_unauthorized",
-        "upstream_forbidden",
-        "upstream_config_invalid",
-        "upstream_write_refused",
-        PLAN_CHANGED_CODE,
-    }
+#: These upstream errors prove that the write itself was never accepted.
+_NOT_SENT_ERROR_CODES = frozenset(
+    {"upstream_unauthorized", "upstream_forbidden", "upstream_config_invalid"}
 )
+#: Ended attempts with these codes are proven to have written nothing.
+_NO_WRITE_ERROR_CODES = _NOT_SENT_ERROR_CODES | {
+    "upstream_write_refused",
+    PLAN_CHANGED_CODE,
+}
+#: Result flag of an attempt the upstream rejected before running the tool.
+_NOT_WRITTEN_RESULT_KEY = "write_not_applied"
+#: JSON-RPC codes raised before a tool runs (same set as #234).
+_PRE_EXECUTION_CODES = frozenset({-32700, -32600, -32601, -32602})
 
 
 @dataclass(frozen=True)
@@ -384,7 +388,7 @@ class WriteCallOutcome:
 class ConnectorOutcome:
     """Result of one governed read call after the task facts were recorded."""
 
-    kind: str  # completed | tool_error | jsonrpc_error | failed | timed_out
+    kind: str  # completed | tool_error | jsonrpc_error | failed | timed_out | unknown
     error_code: str | None
     outcome: ToolCallOutcome | None
     upstream_status: int | None = None
@@ -988,16 +992,22 @@ def _record_upstream_error(
 ) -> ConnectorOutcome:
     """Record ``execution.timed_out`` / ``execution.failed`` and release the lease."""
     kind = "timed_out" if timed_out else "failed"
+    # A sent write without proof of refusal stays open for reconciliation.
+    unknown = (
+        _is_confirmed_write(prepared) and error_code not in _NOT_SENT_ERROR_CODES
+    )
+    if unknown:
+        kind, error_code = "unknown", WRITE_UNVERIFIED_CODE
     with factory() as session:
         updated = record_attempt_result(
             session,
             task_id=prepared.task_id,
             actor=actor,
-            outcome=kind,
+            outcome="lost" if unknown else kind,
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
             evidence_refs=(_stop_evidence_ref(prepared.call_id),),
-            stop_confirmed=True,
+            stop_confirmed=not unknown,
             error_code=error_code,
             reason=error_code,
             expected_revision=prepared.state_revision,
@@ -1088,22 +1098,39 @@ def _record_tool_outcome_in_session(
         else:
             error_code = "upstream_tool_error"
             kind = "tool_error"
+    # A tool error may follow the write, so only a pre-execution rejection
+    # proves that nothing was written.
+    refused = (
+        is_tool_error
+        and outcome.error_kind == "jsonrpc_error"
+        and outcome.jsonrpc_code in _PRE_EXECUTION_CODES
+    )
+    unknown = is_tool_error and not refused and _is_confirmed_write(prepared)
+    if unknown:
+        kind, error_code = "unknown", WRITE_UNVERIFIED_CODE
     if is_tool_error:
         updated = record_attempt_result(
             session,
             task_id=prepared.task_id,
             actor=actor,
-            outcome="failed",
+            outcome="lost" if unknown else "failed",
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
             evidence_refs=(_stop_evidence_ref(prepared.call_id),),
-            stop_confirmed=True,
+            stop_confirmed=not unknown,
             error_code=error_code,
             reason=error_code,
             expected_revision=prepared.state_revision,
             boundary=B2_BOUNDARY,
             now=now,
         )
+        if refused and _is_confirmed_write(prepared):
+            updated.result = {
+                **dict(updated.result or {}),
+                _NOT_WRITTEN_RESULT_KEY: True,
+            }
+            # Releasing the lease reloads the task, so persist the flag first.
+            session.flush()
     else:
         updated = record_attempt_result(
             session,
@@ -1502,13 +1529,28 @@ def _unsettled_code(task: Task) -> str | None:
         return WRITE_UNVERIFIED_CODE
     result = task.result if isinstance(task.result, Mapping) else {}
     if (
-        task.state in {"failed", "timed_out", "cancelled"}
-        and result.get("side_effect_conclusion") in {"UNKNOWN", "PRESENT"}
-        and result.get("error_code") not in _NO_WRITE_ERROR_CODES
-        and not result.get("plan_changed")
+        task.state in {"failed", "timed_out", "cancelled", "denied"}
+        and task.attempt >= 1
+        and not _proven_not_written(result)
     ):
         return WRITE_UNVERIFIED_CODE
     return None
+
+
+def _proven_not_written(result: Mapping[str, Any]) -> bool:
+    """Whether an ended attempt carries proof that nothing was written.
+
+    A human decision may end a task without any conclusion, which proves nothing.
+    """
+    conclusion = result.get("side_effect_conclusion")
+    if conclusion == "PRESENT":
+        return False
+    return (
+        conclusion == "NONE"
+        or result.get("error_code") in _NO_WRITE_ERROR_CODES
+        or result.get(_NOT_WRITTEN_RESULT_KEY) is True
+        or bool(result.get("plan_changed"))
+    )
 
 
 def _refuse_duplicate_write(
@@ -2440,6 +2482,11 @@ def _denied_code(session: Session, task: Task) -> str:
 
 def _state_error_code(task: Task) -> str:
     result = dict(task.result or {})
+    if (
+        task.state in {"unknown", "needs_human"}
+        and result.get("error_code") == WRITE_UNVERIFIED_CODE
+    ):
+        return WRITE_UNVERIFIED_CODE
     if task.state in {"failed", "timed_out"}:
         code = result.get("error_code")
         if isinstance(code, str) and code:
@@ -2507,6 +2554,16 @@ def _is_new_plan_outcome(outcome: ToolCallOutcome) -> bool:
         return False
     structured = outcome.structured_content
     return isinstance(structured, Mapping) and structured.get("requiresConfirmation") is True
+
+
+def _is_confirmed_write(prepared: PreparedReadCall) -> bool:
+    """Whether this call is a confirmed (non-preview) write."""
+    entry = nextcloud_tool_map.tool_map().get(prepared.tool_name)
+    return (
+        entry is not None
+        and entry[1] != "read"
+        and not prepared.capability.split("@", 1)[0].endswith(".preview")
+    )
 
 
 def _new_plan_state(outcome: ToolCallOutcome) -> str | None:
@@ -2946,7 +3003,7 @@ def connector_outcome_to_execution_result(
             SideEffectDisposition.NONE if read_only else SideEffectDisposition.PRESENT
         )
         reason_code = "ok"
-    elif outcome.kind == "timed_out":
+    elif outcome.kind in {"timed_out", "unknown"}:
         category = ConnectorOutcomeCategory.UNKNOWN
         disposition = (
             SideEffectDisposition.NONE if read_only else SideEffectDisposition.UNKNOWN

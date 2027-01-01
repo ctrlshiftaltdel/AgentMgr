@@ -955,14 +955,10 @@ async def test_only_approval_gated_relay_waits_past_the_preview_ttl(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("fault", "task_state", "code"),
-    [
-        (httpx2.ReadTimeout, "timed_out", "upstream_timeout"),
-        (httpx2.RemoteProtocolError, "failed", "upstream_connection_error"),
-    ],
+    "fault", [httpx2.ReadTimeout, httpx2.RemoteProtocolError]
 )
 async def test_unknown_write_result_is_never_resent(
-    write_world, engine, monkeypatch, fault, task_state, code
+    write_world, engine, monkeypatch, fault
 ):
     async with relay_for(
         engine,
@@ -975,13 +971,13 @@ async def test_unknown_write_result_is_never_resent(
         await relay.run()
         relay.decide()
 
-        await relay.refused(409, "write_not_completed", code)
+        await relay.refused(409, "write_result_unknown")
 
         row = relay.handoff()
         assert row.status == "BOUND"
         assert row.write_call_id is not None
         assert row.completed_at is None
-        assert _task(engine, row.task_id).state == task_state
+        assert _task(engine, row.task_id).state == "unknown"
         assert len(_write_arguments(relay)) == 1
         before = relay.snapshot()
         await relay.refused(409, "task_not_executable")
