@@ -97,20 +97,18 @@ from app.governance.nextcloud_catalog import (
     resolve_consumed_grant_keys,
 )
 from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
-from app.governance.nextcloud_tool_ids import (
-    is_per_tool_capability,
-    per_tool_spec,
-    per_tool_spec_for_tool,
-)
 from app.governance.policies import (
     PolicyDocument,
     PolicyRule,
     canonical_json,
-    get_active,
-    parse_policy_row,
     payload_hash,
 )
 from app.governance.principal import GovernancePrincipal
+from app.governance.read_release import (
+    active_policy,
+    rule_refusal,
+    tool_identity_refusal,
+)
 from app.identity.approver_resolution import resolve_approver
 from app.identity.channel_routing import hash_channel_identity
 from app.integrations.nextcloud import (
@@ -434,17 +432,9 @@ def _arguments_hash(arguments: Mapping[str, Any]) -> str | None:
 
 
 def _active_policy(session: Session, *, company_id: int | None) -> PolicyDocument | None:
-    if company_id is None:
-        return None
-    try:
-        row = get_active(
-            session, NEXTCLOUD_POLICY_SET_ID, company_id=company_id
-        )
-        if row is None:
-            return None
-        return parse_policy_row(session, row)
-    except GovernanceError:
-        return None
+    return active_policy(
+        session, policy_set_id=NEXTCLOUD_POLICY_SET_ID, company_id=company_id
+    )
 
 
 def _audit_details(
@@ -553,80 +543,25 @@ def _matched_rule(
     *,
     tool_name: str,
 ) -> PolicyRule:
-    if policy is None:
-        raise ConnectorRejected("policy_unavailable")
-    rule = policy.rule_for(capability)
-    if rule is None:
-        raise ConnectorRejected("capability_not_granted")
-    if rule.effect == "deny":
-        raise ConnectorRejected(rule.reason_code or "policy_denied")
-    _check_tool_identity(policy, rule, capability, tool_name)
-    if B2_EXECUTION_MODE not in rule.allowed_execution_modes:
-        raise ConnectorRejected("policy_denied")
-    # The scope is constructed server-side; it must still stay inside what the
-    # matched policy rule allows (connector-level scope, ADR-011 §3.2 item 5).
-    if "connector" not in rule.allowed_scope_types:
-        raise ConnectorRejected("resource_scope_denied")
-    if (
-        rule.allowed_connector_ids is not None
-        and B2_CONNECTOR_ID not in rule.allowed_connector_ids
-    ):
-        raise ConnectorRejected("resource_scope_denied")
-    if not set(config.data_classifications).issubset(
-        rule.allowed_data_classifications
-    ):
-        raise ConnectorRejected("resource_scope_denied")
-    return rule
+    refusal = rule_refusal(
+        policy,
+        capability,
+        tool_name=tool_name,
+        execution_mode=B2_EXECUTION_MODE,
+        connector_id=B2_CONNECTOR_ID,
+        data_classifications=config.data_classifications,
+    )
+    if refusal is not None:
+        raise ConnectorRejected(refusal)
+    return policy.rule_for(capability)
 
 
 def _check_tool_identity(
     policy: PolicyDocument, rule: PolicyRule, capability: str, tool_name: str
 ) -> None:
-    """Bind per-tool ids to their tool and stop shared ids from skipping limits."""
-    if is_per_tool_capability(capability):
-        spec = per_tool_spec(capability)
-        if spec is None or spec.upstream_tool_name != tool_name:
-            raise ConnectorRejected("tool_contract_mismatch")
-        return
-    preview = capability.rsplit("@", 1)[0].endswith(".preview")
-    spec = per_tool_spec_for_tool(tool_name, preview=preview)
-    if spec is None or spec.base_capability != capability:
-        return
-    narrowed = policy.rule_for(spec.capability)
-    # The shared id cannot carry a tool's extra limits into the decision, so
-    # it is refused whenever such limits exist.
-    if narrowed != rule or policy.hard_deny_for(spec.capability) is not None:
-        raise ConnectorRejected("policy_denied")
-
-
-def require_read_still_allowed(
-    session: Session,
-    *,
-    actor: GovernancePrincipal,
-    capability: str,
-    tool_name: str,
-    data_classifications: tuple[str, ...],
-) -> None:
-    """Refuse unless the active policy would still let this read run ungated.
-
-    For handing out the content of an earlier read.  Records nothing.
-    """
-    policy = _active_policy(session, company_id=actor.company_id)
-    rule = _matched_rule(
-        policy,
-        capability,
-        B2ConnectorConfig(data_classifications=data_classifications),
-        tool_name=tool_name,
-    )
-    if policy.hard_deny_for(capability) is not None:
-        raise ConnectorRejected("policy_denied")
-    if rule.required_confirmation or rule.required_approval:
-        raise ConnectorRejected("policy_denied")
-    if any(
-        permission not in actor.effective_permissions
-        for permission in rule.required_permissions
-    ):
-        raise ConnectorRejected("capability_not_granted")
+    refusal = tool_identity_refusal(policy, rule, capability, tool_name)
+    if refusal is not None:
+        raise ConnectorRejected(refusal)
 
 
 def _create_read_task(

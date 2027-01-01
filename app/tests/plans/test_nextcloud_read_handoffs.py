@@ -19,6 +19,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.api import hub_app
+from app.governance import read_release
+from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
 from app.identity.authorization import Principal
 from app.identity.channel_routing import VerifiedBinding
 from app.identity.hub_tokens import revoke_token
@@ -30,6 +32,7 @@ from app.plans.nextcloud_requests import (
     NextcloudRelayConfig,
     configure_nextcloud_relay,
 )
+from app.tasks.connectors import nextcloud as connector
 from app.tasks.errors import TaskError
 from app.tasks.models import Task
 from app.tests.api.conftest import engine  # noqa: F401 - fixture
@@ -275,6 +278,13 @@ def test_claim_refuses_a_binding_that_changed_after_authentication(
     assert refused.value.reason_code == "identity_unverified"
     assert read_handoffs.load(session, handoff_id).status == "PENDING"
     session.commit()
+
+
+def test_release_rules_use_the_connector_identifiers() -> None:
+    # The core module repeats these as literals to respect layer boundaries.
+    assert read_release._POLICY_SET_ID == NEXTCLOUD_POLICY_SET_ID
+    assert read_release._EXECUTION_MODE == connector.B2_EXECUTION_MODE
+    assert read_release._CONNECTOR_ID == connector.B2_CONNECTOR_ID
 
 
 def test_cancel_closes_a_pending_read(

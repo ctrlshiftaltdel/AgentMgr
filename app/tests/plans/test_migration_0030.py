@@ -51,7 +51,6 @@ def test_0030_roundtrip(engine: Engine, session: Session) -> None:  # noqa: F811
         command.upgrade(config, "head")
 
 
-def test_0030_downgrade_refuses_rows(
 def test_0030_guards_the_recorded_read_binding(
     engine: Engine, session: Session  # noqa: F811
 ) -> None:

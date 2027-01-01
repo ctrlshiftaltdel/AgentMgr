@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from app.dispatch.catalog.models import DispatchCapability
 from app.governance.errors import GovernanceError
 from app.governance.principal import GovernancePrincipal
+from app.governance.read_release import released_read_refusal
 from app.identity.models import EmployeeChannelBinding, HubToken
 from app.plans.errors import PlanError
 from app.plans.models import HubRequest, NextcloudReadHandoff
@@ -204,9 +205,6 @@ def result_access_refusal(
     Covers what ``require_live_origin`` does not: the requester's Nextcloud
     binding and the active ``polset_nextcloud`` policy.
     """
-    # Imported here: the connector itself imports app.plans.
-    from app.tasks.connectors import nextcloud as connector
-
     row = _row(session, handoff_id)
     if row is None or row.read_binding_id is None:
         return "identity_unverified"
@@ -226,19 +224,15 @@ def result_access_refusal(
     )
     if task is None:
         return "resource_scope_denied"
-    try:
-        connector.require_read_still_allowed(
-            session,
-            actor=actor,
-            capability=f"{row.tool_contract_id}@{row.tool_contract_version}",
-            tool_name=row.upstream_tool_name,
-            data_classifications=tuple(
-                task.resource_scope.get("data_classifications") or ()
-            ),
-        )
-    except connector.ConnectorRejected as exc:
-        return exc.code
-    return None
+    return released_read_refusal(
+        session,
+        actor=actor,
+        capability=f"{row.tool_contract_id}@{row.tool_contract_version}",
+        tool_name=row.upstream_tool_name,
+        data_classifications=tuple(
+            task.resource_scope.get("data_classifications") or ()
+        ),
+    )
 
 
 def latest_for_request(session: Session, *, request_row_id: int) -> ReadHandoff | None:
