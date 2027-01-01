@@ -141,6 +141,8 @@ __all__ = [
     "record_archive_readback_fact",
     "record_verified_write_execution_facts",
     "RemoteReadbackOutcome",
+    "bound_send_deadline",
+    "is_unwritten_plan_change",
     "settle_call",
     "validate_archive_handoff_proof",
     "validate_archive_readback_fact",
@@ -156,6 +158,9 @@ HANDOFF_PHASES: frozenset[str] = frozenset(
 DEFAULT_HANDOFF_TTL_SECONDS = 300
 MAX_HANDOFF_TTL_SECONDS = 3600
 PREVIEW_TTL_SECONDS = 300
+# Mirrors the connector's stale-plan facts without importing it (parity tested).
+_PLAN_CHANGED_CODE = "upstream_plan_changed"
+_STOP_EVIDENCE_PREFIX = "evidence:nextcloud:stop:"
 
 _B2_BOUNDARY = "b2_pep"
 _B2_EXECUTION_MODE = "governed_resource_access"
@@ -2106,6 +2111,91 @@ def _check_grant_active(
     return grant
 
 
+def _task_limit_decision(
+    session: Session, *, handoff: OnlineHandoff, task: Task | None
+) -> GovernanceDecisionRecord | None:
+    """Return the decision if this write may outlive ``preview_expires_at``.
+
+    Only approval-gated writes of requests marked for the Hub A-Web relay.
+    Unmarked B2 handoffs and writes without approval keep the preview deadline.
+    """
+    if (
+        task is None
+        or not task.decision_id
+        or not is_relay_request(session, request_id=handoff.request_id)
+    ):
+        return None
+    record = session.scalar(
+        select(GovernanceDecisionRecord)
+        .where(GovernanceDecisionRecord.decision_id == task.decision_id)
+        .execution_options(populate_existing=True)
+    )
+    if record is None or record.task_id != task.task_id:
+        return None
+    required = bool((record.constraints or {}).get("required_approval"))
+    return record if required or task.approval_ref else None
+
+
+def bound_send_deadline(session: Session, *, handoff: OnlineHandoff) -> datetime:
+    """Latest time at which a ``BOUND`` handoff may still send its write.
+
+    Normally ``preview_expires_at``.  Design 4.2: an approval-gated A-Web relay
+    write waits by its task's own limits (plan runtime budget and deadline,
+    task deadline, approval, grant and authorizing decision), with or without
+    ``plan_state``: upstream documents no
+    separate expiry for it, and a changed state is answered with a new plan.
+    Every gate, hash and authorization check, including the confirmation's own
+    expiry, still runs before the send.
+    """
+    if handoff.preview_expires_at is None:
+        raise TaskError(
+            "evidence_missing",
+            "online handoff has not completed governed preview",
+            context={"handoff_id": handoff.handoff_id},
+        )
+    task = session.scalar(select(Task).where(Task.task_id == handoff.task_id))
+    record = _task_limit_decision(session, handoff=handoff, task=task)
+    if record is None:
+        return _to_utc(handoff.preview_expires_at)
+    plan_deadline, runtime_budget = session.execute(
+        select(Plan.deadline_at, Plan.budget_max_runtime_seconds).where(
+            Plan.id == handoff.plan_row_id
+        )
+    ).one()
+    # Same clock as assert_plan_ready: wall time since the first activation.
+    activated_at = session.scalar(
+        select(Plan.activated_at)
+        .where(
+            Plan.request_id == handoff.request_id,
+            Plan.activated_at.is_not(None),
+        )
+        .order_by(Plan.activated_at)
+        .limit(1)
+    )
+    if activated_at is None:
+        return _to_utc(handoff.preview_expires_at)
+    limits = [_to_utc(activated_at) + timedelta(seconds=int(runtime_budget))]
+    # A needs_approval / needs_confirmation record authorizes nothing; its short
+    # TTL does not limit the task.  The decision that queues the task does.
+    if record.decision_type not in {"needs_approval", "needs_confirmation"}:
+        limits.append(_to_utc(record.expires_at))
+    limits.extend(_to_utc(v) for v in (task.due_at, plan_deadline) if v is not None)
+    approval_expires = (task.approval_ref or {}).get("expires_at")
+    if isinstance(approval_expires, str):
+        limits.append(
+            _to_utc(datetime.fromisoformat(approval_expires.replace("Z", "+00:00")))
+        )
+    if task.grant_id:
+        grant_expires = session.scalar(
+            select(ExecutionGrant.expires_at).where(
+                ExecutionGrant.grant_id == task.grant_id
+            )
+        )
+        if grant_expires is not None:
+            limits.append(_to_utc(grant_expires))
+    return min(limits)
+
+
 def _check_write_gates(
     session: Session, *, task: Task, timestamp: datetime
 ) -> None:
@@ -3628,7 +3718,7 @@ def lock_handoff(
                 "write phase requires a BOUND online handoff with completed preview",
                 context={"handoff_id": handoff.handoff_id, "status": handoff.status},
             )
-        if timestamp >= _to_utc(handoff.preview_expires_at):
+        if timestamp >= bound_send_deadline(session, handoff=handoff):
             raise TaskError(
                 "grant_expired",
                 "online handoff preview has expired",
@@ -4471,8 +4561,8 @@ def authorize_call(
                 "write call_id has already been issued for this handoff",
                 context={"handoff_id": locked.handoff_id},
             )
-        if locked.preview_expires_at is None or timestamp >= _to_utc(
-            locked.preview_expires_at
+        if locked.preview_expires_at is None or timestamp >= bound_send_deadline(
+            session, handoff=locked
         ):
             raise TaskError(
                 "grant_expired",
@@ -4786,7 +4876,7 @@ def verify_online_execution(
                 "write binding or call_id does not match online handoff",
                 context={"handoff_id": handoff.handoff_id},
             )
-        if timestamp >= _to_utc(handoff.preview_expires_at):
+        if timestamp >= bound_send_deadline(session, handoff=handoff):
             raise TaskError(
                 "grant_expired",
                 "online handoff preview has expired",
@@ -5046,7 +5136,7 @@ def close_handoff(
             or (
                 locked.status == "BOUND"
                 and locked.preview_expires_at is not None
-                and timestamp >= _to_utc(locked.preview_expires_at)
+                and timestamp >= bound_send_deadline(session, handoff=locked)
             )
         )
         if not expired or not is_genuinely_expired:
@@ -5247,9 +5337,11 @@ def release_stale_handoff(
 ) -> OnlineHandoff:
     """Expire a handoff that can no longer be executed and was never sent.
 
-    Stale means past its own deadline, or, for a ``BOUND`` handoff, that the
+    Stale means past its own deadline (for ``BOUND``,
+    :func:`bound_send_deadline`), or, for a ``BOUND`` handoff, that the
     B2 process reports it no longer holds the preview's ``plan_state``
-    (``preview_state_lost``, requester only).  The write task must still be
+    (``preview_state_lost``, requester only; ignored for a write that waits by
+    task limits and has no ``plan_state`` to lose).  The write task must still be
     waiting (confirmation, approval or queue): a rejected, failed or cancelled
     write is left for a human and never re-asked here.  ``close_handoff`` then
     refuses anything sent, in flight or unknown, cancels the old task and voids
@@ -5268,9 +5360,20 @@ def release_stale_handoff(
     if locked.status == "PENDING":
         stale = not preview_state_lost and timestamp >= _to_utc(locked.expires_at)
     elif locked.status == "BOUND":
-        stale = preview_state_lost or (
+        state_lost = preview_state_lost
+        if state_lost:
+            bound_task = session.scalar(
+                select(Task).where(Task.task_id == locked.task_id)
+            )
+            state_lost = (
+                bound_task is None
+                or (bound_task.payload or {}).get("plan_state") is not None
+                or _task_limit_decision(session, handoff=locked, task=bound_task)
+                is None
+            )
+        stale = state_lost or (
             locked.preview_expires_at is not None
-            and timestamp >= _to_utc(locked.preview_expires_at)
+            and timestamp >= bound_send_deadline(session, handoff=locked)
         )
     else:
         stale = False
@@ -5297,4 +5400,91 @@ def release_stale_handoff(
         expired=True,
         reason="preview_state_lost" if preview_state_lost else None,
         now=timestamp,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Read-only evidence of a stale-plan answer to a sent write
+# ---------------------------------------------------------------------------
+
+
+def _unwritten_plan_change_attempt(
+    session: Session,
+    *,
+    handoff: OnlineHandoff,
+    task: Task | None,
+    operation: BusinessOperation | None,
+) -> TaskAttempt | None:
+    """Return the sole stopped attempt only if every recorded fact agrees."""
+    if (
+        handoff.status != "BOUND"
+        or not handoff.write_call_id
+        or handoff.readback_task_id is not None
+        or task is None
+        or task.task_id != handoff.task_id
+        or task.company_id != handoff.company_id
+        or task.state != "failed"
+        or not task.stop_confirmed
+        or task.attempt != 1
+        or operation is None
+        or operation.company_id != handoff.company_id
+        or operation.status != "in_flight"
+        or operation.active_writer_task_id != task.task_id
+    ):
+        return None
+    result = task.result or {}
+    if (
+        result.get("plan_changed") is not True
+        or result.get("error_code") != _PLAN_CHANGED_CODE
+        or result.get("side_effect_conclusion") == "PRESENT"
+    ):
+        return None
+    attempts = session.scalars(
+        select(TaskAttempt)
+        .where(TaskAttempt.task_id == task.task_id)
+        .execution_options(populate_existing=True)
+    ).all()
+    if len(attempts) != 1:
+        return None
+    attempt = attempts[0]
+    if (
+        attempt.attempt_number != task.attempt
+        or attempt.state != "failed"
+        or attempt.ended_at is None
+        or not attempt.stop_confirmed
+        or attempt.call_id not in (None, handoff.write_call_id)
+        or f"{_STOP_EVIDENCE_PREFIX}{handoff.write_call_id}"
+        not in (attempt.evidence_refs or ())
+        or attempt.side_effect_conclusion == "PRESENT"
+    ):
+        return None
+    live_lease = session.scalar(
+        select(TaskLease.id)
+        .where(TaskLease.task_id == task.task_id, TaskLease.released_at.is_(None))
+        .limit(1)
+    )
+    return None if live_lease is not None else attempt
+
+
+def is_unwritten_plan_change(session: Session, handoff: OnlineHandoff) -> bool:
+    """Read-only: recorded facts show the sent write answered with a new plan.
+
+    True only while ``BOUND``.  It changes no conclusion and releases nothing:
+    the handoff stays blocked until authorized reconciliation (design 5.2).
+    """
+    task = session.scalar(
+        select(Task)
+        .where(Task.task_id == handoff.task_id)
+        .execution_options(populate_existing=True)
+    )
+    operation = session.scalar(
+        select(BusinessOperation)
+        .where(BusinessOperation.id == handoff.operation_id)
+        .execution_options(populate_existing=True)
+    )
+    return (
+        _unwritten_plan_change_attempt(
+            session, handoff=handoff, task=task, operation=operation
+        )
+        is not None
     )

@@ -8,8 +8,9 @@ lease and pre-send recheck); this module adds no other execution path.
 
 Credentials exist only as arguments of one ``run_online`` call.  The raw
 upstream ``plan_state`` is never persisted, so it is held in process memory
-between the preview and the write request: the B2 process must run as a single
-worker, and a restart in between requires a new handoff.
+from the preview until the bound send deadline: the B2 process must run as a
+single worker, and a restart in between requires a new handoff.  A preview without
+``plan_state`` holds nothing and survives both.
 """
 
 from __future__ import annotations
@@ -82,6 +83,10 @@ class _Handoff:
     write_call_id: str | None
     expires_at: datetime
     preview_expires_at: datetime | None
+    #: BOUND only: latest time the write may still be sent.
+    send_deadline: datetime | None
+    #: BOUND only: the preview returned no ``plan_state``.
+    stateless: bool
     preview: _Step
     write: _Step
 
@@ -151,6 +156,9 @@ class NextcloudRelayService:
         # Checked first: an expired origin must not turn a sent write into a
         # refusal that invites resubmission.
         sent = handoff.status == "BOUND" and handoff.write_call_id is not None
+        if sent and self._unwritten_plan_change(handoff_id):
+            # Confirmed failure; the handoff stays BOUND for reconciliation.
+            raise AWebRejected("plan_changed", status_code=409)
         if sent and self._task_state(handoff.task_id) != "succeeded":
             raise AWebRejected(
                 "task_not_executable", status_code=409, write_outcome_unknown=True
@@ -227,11 +235,25 @@ class NextcloudRelayService:
                 if row.status == "COMPLETED":
                     # Compensates a completion callback lost after the write.
                     self._complete_request(handoff_id)
+                    raise AWebRejected("handoff_completed", status_code=410)
+                if row.status == "CANCELLED":
+                    # Only an expired handoff is renewed by resubmission.
+                    raise AWebRejected("handoff_cancelled", status_code=410)
                 raise AWebRejected("handoff_closed", status_code=410)
             preview = session.get(PlanStep, row.preview_step_row_id)
             write = session.get(PlanStep, row.step_row_id)
             if preview is None or write is None:
                 raise AWebRejected("handoff_not_found", status_code=404)
+            send_deadline = None
+            stateless = False
+            if row.status == "BOUND":
+                send_deadline = handoffs.bound_send_deadline(session, handoff=row)
+                task = session.scalar(select(Task).where(Task.task_id == row.task_id))
+                # The stored payload keeps plan_state (a digest when sealed).
+                stateless = (
+                    task is not None
+                    and (task.payload or {}).get("plan_state") is None
+                )
             return _Handoff(
                 status=row.status,
                 company_id=row.company_id,
@@ -245,6 +267,8 @@ class NextcloudRelayService:
                     if row.preview_expires_at is not None
                     else None
                 ),
+                send_deadline=send_deadline,
+                stateless=stateless,
                 preview=_step(preview),
                 write=_step(write),
             )
@@ -257,6 +281,14 @@ class NextcloudRelayService:
                 )
             )
         return call_id is not None
+
+    def _unwritten_plan_change(self, handoff_id: str) -> bool:
+        """Whether the records prove that the sent write changed nothing."""
+        with self._factory() as session:
+            row = session.scalar(
+                select(OnlineHandoff).where(OnlineHandoff.handoff_id == handoff_id)
+            )
+            return row is not None and handoffs.is_unwritten_plan_change(session, row)
 
     def _complete_request(self, handoff_id: str) -> None:
         """Advance the Hub request in its own transaction, after settlement.
@@ -323,8 +355,29 @@ class NextcloudRelayService:
 
     def _prune_plan_states(self) -> None:
         now = self._clock()
-        for key in [k for k, (end, _) in self._plan_states.items() if end <= now]:
-            del self._plan_states[key]
+        for key, (end, plan_state) in list(self._plan_states.items()):
+            if end > now:
+                continue
+            # The deadline can move after binding: ask again before dropping.
+            remaining = self._send_window_seconds(key)
+            if remaining > 0:
+                self._plan_states[key] = (now + remaining, plan_state)
+            else:
+                del self._plan_states[key]
+
+    def _send_window_seconds(self, handoff_id: str) -> float:
+        """Seconds an unsent BOUND handoff may still send; 0 when it cannot."""
+        with self._factory() as session:
+            row = session.scalar(
+                select(OnlineHandoff).where(OnlineHandoff.handoff_id == handoff_id)
+            )
+            if row is None or row.status != "BOUND" or row.write_call_id is not None:
+                return 0.0
+            try:
+                deadline = handoffs.bound_send_deadline(session, handoff=row)
+            except TaskError:
+                return 0.0
+            return max(0.0, (deadline - datetime.now(UTC)).total_seconds())
 
     # -- execution -----------------------------------------------------------
 
@@ -385,7 +438,11 @@ class NextcloudRelayService:
                 forwarded_for=forwarded_for,
             )
         except Exception as exc:
-            if not self._write_dispatched(handoff_id):
+            if not self._write_dispatched(handoff_id) or (
+                isinstance(exc, AWebRejected)
+                and exc.code == "plan_changed"
+                and self._unwritten_plan_change(handoff_id)
+            ):
                 raise
             if isinstance(exc, AWebRejected):
                 exc.write_outcome_unknown = True
@@ -418,13 +475,15 @@ class NextcloudRelayService:
                 self._plan_states.pop(handoff_id, None)
                 return AWebOutcome(code="completed")
             if handoff.write_call_id is not None:
+                if self._unwritten_plan_change(handoff_id):
+                    raise AWebRejected("plan_changed", status_code=409)
                 # Sent once: never release, preview or send again.
                 raise AWebRejected("task_not_executable", status_code=409)
             expired = (
-                handoff.preview_expires_at is not None
-                and datetime.now(UTC) >= handoff.preview_expires_at
+                handoff.send_deadline is not None
+                and datetime.now(UTC) >= handoff.send_deadline
             )
-            lost = handoff_id not in self._plan_states
+            lost = not handoff.stateless and handoff_id not in self._plan_states
             if expired or lost:
                 # Release only; this request never previews or writes after it.
                 # A Hub query is read-only; only resubmitting the original request
@@ -517,7 +576,7 @@ class NextcloudRelayService:
             )
             bound = self._load(handoff_id)
             self._plan_states[handoff_id] = (
-                self._clock() + handoffs.PREVIEW_TTL_SECONDS,
+                self._clock() + self._send_window_seconds(handoff_id),
                 plan_state,
             )
             if self._task_state(bound.task_id) not in _GATE_TASK_STATES:
@@ -530,9 +589,10 @@ class NextcloudRelayService:
             handoff = bound
 
         entry = self._plan_states.get(handoff_id)
-        if entry is None:  # pruned or consumed while this request was awaiting
+        if entry is None and not handoff.stateless:
+            # Pruned or consumed while this request was awaiting.
             raise AWebRejected("preview_state_lost", status_code=409)
-        _, plan_state = entry
+        plan_state = None if entry is None else entry[1]
         write_args = dict(handoff.write.arguments)
         write_args["confirm"] = True
         if plan_state is not None:
@@ -557,6 +617,11 @@ class NextcloudRelayService:
                 next_url=written.gate.decision_url or written.gate.decision_path,
             )
         self._plan_states.pop(handoff_id, None)
+        if (
+            written.connector is not None
+            and written.connector.error_code == connector.PLAN_CHANGED_CODE
+        ):
+            raise AWebRejected("plan_changed", status_code=409)
         if (
             written.kind == "terminal"
             and written.connector is not None

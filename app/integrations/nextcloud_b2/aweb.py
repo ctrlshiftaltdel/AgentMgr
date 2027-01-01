@@ -112,6 +112,18 @@ _READ_RESUBMIT_CODES = frozenset(
 )
 _READ_RESUBMIT_MESSAGE = "请回到客户端，用新的幂等键重新提交读取请求。"
 _WRITE_UNKNOWN_MESSAGE = "写入可能已经发生。请勿重复提交，请等待核对结果。"
+# Resubmitting the original request changes nothing for these outcomes.
+_FINAL_MESSAGES = {
+    "handoff_completed": "该步骤已完成，无需重新提交。请回到客户端查看状态。",
+    "handoff_cancelled": (
+        "该步骤已取消，重新提交原请求不会恢复。"
+        "如仍需操作，请回到客户端发起新请求。"
+    ),
+    "plan_changed": (
+        "本次未写入：Nextcloud 内容已变化，操作已失败。"
+        "需由授权人员核对后才能解除阻断，请勿重新提交，系统不会重发。"
+    ),
+}
 
 
 class AWebRejected(Exception):
@@ -346,6 +358,8 @@ def _rejection_message(
         return _WRITE_UNKNOWN_MESSAGE
     if read:
         return _READ_RESUBMIT_MESSAGE if exc.code in _READ_RESUBMIT_CODES else default
+    if exc.code in _FINAL_MESSAGES:
+        return _FINAL_MESSAGES[exc.code]
     return _RESUBMIT_MESSAGE if exc.code in _RESUBMIT_CODES else default
 
 
