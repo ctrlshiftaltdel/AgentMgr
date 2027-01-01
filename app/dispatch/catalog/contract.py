@@ -47,6 +47,7 @@ from app.dispatch.catalog.egress import (
 from app.dispatch.catalog.errors import CatalogError
 from app.dispatch.contracts import validate_internal_identifier
 from app.dispatch.registry import ConnectorRegistry, default_connector_registry
+from app.governance.nextcloud_arguments import SAFE_PATTERNS, schema_types
 from app.governance.policies import RISK_LEVELS
 
 __all__ = [
@@ -131,9 +132,6 @@ CONFIRMATION_POLICIES: frozenset[str] = frozenset(
     {"none", "confirm", "approve", "confirm_and_approve"}
 )
 
-_SCHEMA_TYPES = frozenset(
-    {"object", "array", "string", "integer", "number", "boolean", "null"}
-)
 _SCHEMA_KEYS = frozenset(
     {
         "type",
@@ -149,6 +147,11 @@ _SCHEMA_KEYS = frozenset(
         "minLength",
         "maxLength",
     }
+)
+#: Accepted only where every value is checked against them: the input schema of
+#: an online Nextcloud contract (#233).
+_RELAY_SCHEMA_KEYS = frozenset(
+    {"minItems", "maxItems", "uniqueItems", "pattern", "minProperties"}
 )
 _HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _REQUEST_TEMPLATE_KEYS = frozenset({"method", "path", "headers", "body_template"})
@@ -541,16 +544,20 @@ def hash_service_contract(normalized: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _validate_schema(value: Any, *, field: str, depth: int = 0) -> Any:
+def _validate_schema(
+    value: Any, *, field: str, depth: int = 0, relay: bool = False
+) -> Any:
     if depth > 8:
         raise CatalogError("invalid_declaration", context={"field": field})
     schema = _require_mapping(value, field=field)
-    _reject_unknown(schema, set(_SCHEMA_KEYS), field=field)
-    schema_type = _require_str(
-        _require_field(schema, "type", field=field), field=f"{field}.type"
-    )
-    if schema_type not in _SCHEMA_TYPES:
+    allowed_keys = _SCHEMA_KEYS | _RELAY_SCHEMA_KEYS if relay else _SCHEMA_KEYS
+    _reject_unknown(schema, set(allowed_keys), field=field)
+    _require_field(schema, "type", field=field)
+    types = schema_types(schema)
+    if types is None or (not relay and not isinstance(schema["type"], str)):
         raise CatalogError("invalid_declaration", context={"field": f"{field}.type"})
+    # A union stays a list, and never matches the container checks below.
+    schema_type = types[0] if isinstance(schema["type"], str) else list(types)
 
     normalized: dict[str, Any] = {"type": schema_type}
     for optional_key in (
@@ -571,6 +578,40 @@ def _validate_schema(value: Any, *, field: str, depth: int = 0) -> Any:
             normalized[length_key] = _require_int(
                 schema[length_key], field=f"{field}.{length_key}", minimum=0
             )
+    for count_key, owner in (
+        ("minItems", "array"),
+        ("maxItems", "array"),
+        ("minProperties", "object"),
+    ):
+        if count_key in schema:
+            if schema_type != owner:
+                raise CatalogError(
+                    "invalid_declaration", context={"field": f"{field}.{count_key}"}
+                )
+            normalized[count_key] = _require_int(
+                schema[count_key], field=f"{field}.{count_key}", minimum=0
+            )
+    if normalized.get("minItems", 0) > normalized.get("maxItems", math.inf):
+        raise CatalogError("invalid_declaration", context={"field": f"{field}.minItems"})
+    if "uniqueItems" in schema:
+        if schema_type != "array":
+            raise CatalogError(
+                "invalid_declaration", context={"field": f"{field}.uniqueItems"}
+            )
+        normalized["uniqueItems"] = _require_bool(
+            schema["uniqueItems"], field=f"{field}.uniqueItems"
+        )
+    if "pattern" in schema:
+        pattern = schema["pattern"]
+        if (
+            "string" not in types
+            or not isinstance(pattern, str)
+            or pattern not in SAFE_PATTERNS
+        ):
+            raise CatalogError(
+                "invalid_declaration", context={"field": f"{field}.pattern"}
+            )
+        normalized["pattern"] = pattern
     if "enum" in schema:
         enum_values = schema["enum"]
         if not isinstance(enum_values, (list, tuple)) or not enum_values:
@@ -594,7 +635,7 @@ def _validate_schema(value: Any, *, field: str, depth: int = 0) -> Any:
                     "invalid_declaration", context={"field": f"{field}.properties"}
                 )
             normalized_properties[key] = _validate_schema(
-                item, field=f"{field}.properties.{key}", depth=depth + 1
+                item, field=f"{field}.properties.{key}", depth=depth + 1, relay=relay
             )
         normalized["properties"] = normalized_properties
     else:
@@ -626,7 +667,7 @@ def _validate_schema(value: Any, *, field: str, depth: int = 0) -> Any:
         if schema_type != "array":
             raise CatalogError("invalid_declaration", context={"field": f"{field}.items"})
         normalized["items"] = _validate_schema(
-            schema["items"], field=f"{field}.items", depth=depth + 1
+            schema["items"], field=f"{field}.items", depth=depth + 1, relay=relay
         )
 
     if "additionalProperties" in schema:
@@ -638,6 +679,7 @@ def _validate_schema(value: Any, *, field: str, depth: int = 0) -> Any:
                 additional,
                 field=f"{field}.additionalProperties",
                 depth=depth + 1,
+                relay=relay,
             )
 
     if schema_type == "object" and "properties" not in schema and "required" in schema:
@@ -821,6 +863,8 @@ def normalize_capability_declaration(
     input_schema = _validate_schema(
         _require_field(declaration, "input_schema", field="capability"),
         field="input_schema",
+        relay=effective_driver == "mcp_streamable_http"
+        and str(tool_contract_id or "").startswith("nextcloud."),
     )
     output_schema = _validate_schema(
         _require_field(declaration, "output_schema", field="capability"),

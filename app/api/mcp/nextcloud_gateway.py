@@ -266,6 +266,10 @@ _HANDOFF_ID_RE = re.compile(r"^hof_[0-9a-f]{32}$")
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
+#: Read tools whose raw result must not reach an MCP client.  The poll link
+#: listing returns participation links (#233).
+_PAGE_ONLY_TOOLS = frozenset({"polls_list_links"})
+
 #: Identity/authority field names that may never appear in client tool
 #: arguments (ADR-011 §3.1/§3.4; reuses #110's frozen set plus responsible
 #: role / mode / policy names the server always fixes itself).
@@ -1761,6 +1765,8 @@ class NextcloudGateway:
             return []
         tools: list[MCPTool] = []
         for name in entry.catalog.tool_names:
+            if name in _PAGE_ONLY_TOOLS or name in connector.HUB_RELAY_ONLY_TOOLS:
+                continue
             capability = entry.catalog.capability_for_tool(name)
             if capability is None or capability.capability not in entry.allowed_capabilities:
                 continue
@@ -1881,8 +1887,10 @@ class NextcloudGateway:
         #      manual gate, no side effects);
         #    * non-read tools with `confirm: true` -> governed write (gates
         #      come only from the published polset_nextcloud policy).
-        is_read = catalog_capability.operation == "read"
+        is_read = catalog_capability.is_read
         confirm_call = False
+        if name in _PAGE_ONLY_TOOLS or name in connector.HUB_RELAY_ONLY_TOOLS:
+            raise deny(CODE_CAPABILITY_NOT_GRANTED, "capability is not granted")
         if is_read:
             capability = catalog_capability.capability
             if capability not in entry.allowed_capabilities:
@@ -2113,21 +2121,22 @@ class NextcloudGateway:
 
     def _call_result(self, state: _RequestState, result: connector.ConnectorOutcome) -> CallToolResult:
         kind = result.kind
-        if kind == "completed":
+        # An unverified receipt still reaches the client with its content; the
+        # connector has already set its error flag where success would mislead.
+        if kind == "completed" or (
+            kind == "unknown"
+            and result.outcome is not None
+            and result.outcome.error_kind != "jsonrpc_error"
+        ):
             outcome = result.outcome
             assert outcome is not None
             blocks = _convert_content(outcome)
             return CallToolResult(
                 content=blocks,
                 structured_content=outcome.structured_content,
-                is_error=False,
+                is_error=outcome.is_error,
             )
-        # An unverified tool error still reaches the client with its content.
-        if kind == "tool_error" or (
-            kind == "unknown"
-            and result.outcome is not None
-            and result.outcome.error_kind != "jsonrpc_error"
-        ):
+        if kind == "tool_error":
             outcome = result.outcome
             assert outcome is not None
             try:

@@ -8,14 +8,17 @@ succeeded governed task) belongs to the B2 bridge tests.
 from __future__ import annotations
 
 import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api import hub_app
@@ -158,6 +161,77 @@ def test_read_submit_accepts_any_random_bytes(
     handoff_id = response.json()["read"]["handoff_id"]
     assert read_handoffs.load(session, handoff_id) is not None
     session.commit()
+
+
+_MARKER = "synthetic-sensitive-argument"
+
+
+def _flush_error() -> IntegrityError:
+    return IntegrityError(
+        "INSERT INTO nextcloud_read_handoffs",
+        {"arguments": _MARKER},
+        Exception(f"Failing row contains ({_MARKER})"),
+    )
+
+
+def test_create_flush_error_drops_parameters_from_the_traceback() -> None:
+    def fail_flush() -> None:
+        raise _flush_error()
+
+    stub = SimpleNamespace(add=lambda _row: None, flush=fail_flush)
+    request = SimpleNamespace(
+        id=1,
+        company_id=1,
+        requester_employee_id=1,
+        requester_principal_id="synthetic-principal",
+    )
+    capability = SimpleNamespace(
+        id=1,
+        tool_contract_id="synthetic.read",
+        tool_contract_version="1",
+        hub_tool_name="synthetic.read",
+        upstream_tool_name="synthetic_read",
+        mapping_version="1",
+    )
+
+    with pytest.raises(TaskError) as caught:
+        read_handoffs.create(
+            stub,
+            request=request,
+            capability=capability,
+            arguments={"path": _MARKER},
+        )
+
+    assert caught.value.reason_code == "task_guard_rejected"
+    assert _MARKER not in "".join(traceback.format_exception(caught.value))
+
+
+def test_submit_flush_error_is_masked_and_rolled_back(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    org = _world(session)
+    issued = _token(session, org)
+
+    def fail_insert(_mapper, _connection, _row) -> None:
+        raise _flush_error()
+
+    event.listen(NextcloudReadHandoff, "before_insert", fail_insert)
+    try:
+        with _client(engine) as client:
+            response = _submit(
+                client, issued, _read_body("read-flush", f"/{_MARKER}")
+            )
+    finally:
+        event.remove(NextcloudReadHandoff, "before_insert", fail_insert)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "task_guard_rejected"
+    assert _MARKER not in response.text
+    assert _MARKER not in caplog.text
+    assert _count(session, NextcloudReadHandoff) == 0
+    assert _count(session, HubRequest) == 0
 
 
 def test_claim_is_single_use_and_failure_closes_the_request(

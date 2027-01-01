@@ -276,7 +276,11 @@ READ_PROJECTIONS: Mapping[str, Projector | None] = MappingProxyType(
         "notes_search": APP_PROJECTIONS["notes_search"],
         "notifications_list": APP_PROJECTIONS["notifications_list"],
         "polls_list_polls": APP_PROJECTIONS["polls_list_polls"],
+        # Votes, voter names and participation links stay on the trusted page.
+        "polls_list_links": None,
+        "polls_list_votes": None,
         "polls_read_poll": APP_PROJECTIONS["polls_read_poll"],
+        "polls_read_results": None,
         "routines_prepare_meeting": None,
         "status_read_own": APP_PROJECTIONS["status_read_own"],
         "tables_list_columns": APP_PROJECTIONS["tables_list_columns"],

@@ -23,6 +23,17 @@
   </table>
 </div>
 
+{% if summary.targets %}
+<div class="card">
+  <h2>发送对象（完整列表）</h2>
+  <table>
+    {% for field, targets in summary.targets %}
+    <tr><th><code>{{ field }}</code>（{{ targets|length }}）</th><td><ol>{% for target in targets %}<li style="white-space:pre-wrap;word-break:break-all">{{ target }}</li>{% endfor %}</ol></td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
+
 <div class="card">
   <h2>参数摘要（敏感字段已脱敏隐藏）</h2>
   {% if summary.parameters %}

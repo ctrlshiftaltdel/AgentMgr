@@ -340,6 +340,7 @@ def visible_catalog_summary(
         company_id=company_id,
         effective_permissions=live_permissions,
         token_scopes=live_scopes,
+        employee_id=actor.employee_id,
         registry=registry,
     )
     return {

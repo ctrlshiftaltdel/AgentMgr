@@ -225,12 +225,14 @@ def _company_id(session: Session, world: WriteWorld) -> int:
     return int(company_id)
 
 
-def _ensure_share_preview_cap(engine, world: WriteWorld) -> None:
-    """Publish ``nextcloud.files.share.preview@1.4.0`` on the same service as ``share``."""
+def _ensure_share_preview_cap(
+    engine, world: WriteWorld, base: str = "nextcloud.files.share"
+) -> None:
+    """Publish ``<base>.preview@1.4.0`` on the same service as ``base``."""
     with Session(engine) as session:
         existing = session.scalar(
             select(DispatchCapability).where(
-                DispatchCapability.tool_contract_id == "nextcloud.files.share.preview",
+                DispatchCapability.tool_contract_id == f"{base}.preview",
                 DispatchCapability.tool_contract_version == "1.4.0",
             )
         )
@@ -238,7 +240,7 @@ def _ensure_share_preview_cap(engine, world: WriteWorld) -> None:
             return
         share_cap = session.scalar(
             select(DispatchCapability).where(
-                DispatchCapability.tool_contract_id == "nextcloud.files.share",
+                DispatchCapability.tool_contract_id == base,
                 DispatchCapability.tool_contract_version == "1.4.0",
             )
         )
@@ -246,7 +248,7 @@ def _ensure_share_preview_cap(engine, world: WriteWorld) -> None:
         cap_row = register_capability(
             session,
             service_id=share_cap.service_id,
-            tool_contract_id="nextcloud.files.share.preview",
+            tool_contract_id=f"{base}.preview",
             tool_contract_version="1.4.0",
             declaration=capability_declaration(
                 risk={"level": "low", "side_effects": ["read_only"]}
@@ -282,8 +284,8 @@ def _create_plan_and_handoff(
     ttl_seconds: int = 300,
 ) -> HandoffBundle:
     """Build a real HubRequest, BusinessOperation, active Plan DAG, and OnlineHandoff."""
-    if write_contract_id == "nextcloud.files.share":
-        _ensure_share_preview_cap(engine, world)
+    if write_contract_id in {"nextcloud.files.share", "nextcloud.files.edit"}:
+        _ensure_share_preview_cap(engine, world, write_contract_id)
 
     preview_contract_id = f"{write_contract_id}.preview"
     suffix = uuid.uuid4().hex[:10]

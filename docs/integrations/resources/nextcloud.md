@@ -232,6 +232,8 @@ OAuth 访问令牌，或 `Authorization: Basic` 账号/应用密码）；AgentMg
   `WWW-Authenticate: Bearer resource_metadata="<配置的 metadata URL>", scope="mcp"`。
 - 上游不可达/超时/上游 503：HTTP 503 `service_unavailable`（带 `Retry-After`）；
   转发超时映射任务 `timed_out`，其余转发失败映射 `failed`（不自动重试）。
+  例外是已发出的确认写入，除能确认没有写入的错误外记为 `unknown`
+  （见[写回执判定](../../operations/nextcloud-write-receipts.md)）。
 - 失败计数/退避/封禁（按来源地址与来源+凭据指纹两把键）：超限返回 HTTP 429
   `rate_limited` 与 `Retry-After`。
 - 调用预算：按已解析身份对上游工具调用做滑动窗口限额（读、预览、确认均计入，

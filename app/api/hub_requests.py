@@ -36,6 +36,8 @@ from app.api.hub_request_input import (
     provide_task_input,
     translate_clarification_error,
 )
+from app.governance.nextcloud_arguments import scoped_argument_names
+from app.governance.nextcloud_link_gate import link_delivery_refusal
 from app.governance.tool_contract import per_tool_row_matches
 from app.plans.clarifications import (
     ClarificationError,
@@ -734,6 +736,7 @@ def _submit_plan_request(
             )
 
     if _check_online_plan(session, actor=actor, expansion=expansion, now=now):
+        gaps = _without_targets(gaps, _declared_empty_arguments(steps, expansion))
         # Marks the request as needing its originating authorization and the
         # dual-name check. Added after input_hash, so replays are unaffected.
         normalized_input["nextcloud_relay"] = {"origin": "plan"}
@@ -1062,6 +1065,40 @@ def get_request(
 # ---------------------------------------------------------------------------
 
 
+def _declared_empty_arguments(
+    steps: Any, expansion: Any
+) -> frozenset[tuple[str, str]]:
+    """``(step_id, field)`` of nulls and blanks an online contract declares."""
+
+    resolved = {entry["step_id"]: entry for entry in expansion.resolutions}
+    found: set[tuple[str, str]] = set()
+    for step in steps:
+        entry = resolved.get(step.step_id)
+        if entry is None or not nextcloud_requests.is_online_nextcloud_capability(
+            entry["driver_kind"], entry["identity"].tool_contract_id
+        ):
+            continue
+        schema = (entry["declaration"] or {}).get("input_schema") or {}
+        properties = schema.get("properties") or {}
+        found.update(
+            (step.step_id, field)
+            for field, value in step.arguments.items()
+            if nextcloud_requests.is_explicit_empty(value, properties.get(field))
+        )
+    return frozenset(found)
+
+
+def _without_targets(
+    gaps: Mapping[str, list[dict[str, str]]], explicit: frozenset[tuple[str, str]]
+) -> dict[str, list[dict[str, str]]]:
+    remaining: dict[str, list[dict[str, str]]] = {}
+    for field, targets in gaps.items():
+        kept = [t for t in targets if (t["step_id"], field) not in explicit]
+        if kept:
+            remaining[field] = kept
+    return remaining
+
+
 def _check_online_plan(
     session: Session,
     *,
@@ -1093,24 +1130,40 @@ def _check_online_plan(
     reason = nextcloud_requests.unsupported_online_plan(expansion.specs, online)
     if reason is not None:
         raise ApiError(422, "nextcloud_plan_unsupported", reason)
-    declarations = {
-        entry["step_id"]: entry["declaration"] for entry in expansion.resolutions
-    }
+    resolved = {entry["step_id"]: entry for entry in expansion.resolutions}
     for spec in expansion.specs:
-        _check_relay_arguments(spec.argument_template, declarations[spec.step_id])
+        entry = resolved[spec.step_id]
+        if spec.step_id in online:
+            refusal = link_delivery_refusal(
+                session,
+                tool_contract_id=entry["identity"].tool_contract_id,
+                employee_id=actor.employee_id,
+            )
+            if refusal is not None:
+                raise ApiError(403, refusal, "transfer link delivery is not available")
+        _check_relay_arguments(
+            spec.argument_template,
+            entry["declaration"],
+            capability=entry["capability_name"],
+        )
     return True
 
 
-def _check_relay_arguments(arguments: Any, declaration: Any) -> None:
-    reason = nextcloud_requests.find_schema_violation(
-        dict(arguments), (declaration or {}).get("input_schema")
-    )
+def _check_relay_arguments(
+    arguments: Any, declaration: Any, *, capability: str = ""
+) -> None:
+    """Check arguments for a row that already passed ``per_tool_row_matches``."""
+
+    schema = (declaration or {}).get("input_schema")
+    reason = nextcloud_requests.find_schema_violation(dict(arguments), schema)
     if reason is not None:
         raise ApiError(422, "invalid_request", reason)
     # A catalog schema may declare these names; callers still cannot set them.
     from app.api import hub_service
 
-    hub_service._reject_server_owned_keys(arguments)
+    hub_service._reject_server_owned_keys(
+        arguments, allowed=scoped_argument_names(capability, schema)
+    )
     forbidden = nextcloud_requests.find_forbidden_relay_key(arguments)
     if forbidden is not None:
         raise ApiError(
@@ -1177,6 +1230,12 @@ def _with_relays(
     relays: list[dict[str, Any]] = []
     completed_handoff_id: str | None = None
     for write_step, preview_step in pairs:
+        # A replay or query must not create or show a relay the gate refuses.
+        link_refusal = link_delivery_refusal(
+            session,
+            tool_contract_id=write_step.tool_contract_id,
+            employee_id=actor.employee_id,
+        )
         try:
             handoff = nextcloud_requests.ensure_relay_handoff(
                 session,
@@ -1184,7 +1243,7 @@ def _with_relays(
                 plan=plan,
                 write_step=write_step,
                 preview_step=preview_step,
-                may_create=may_create,
+                may_create=may_create and link_refusal is None,
                 now=current,
             )
         except (TaskError, PlanError) as exc:
@@ -1200,8 +1259,10 @@ def _with_relays(
             continue
         if handoff.status == "COMPLETED":
             completed_handoff_id = handoff.handoff_id
-        link_allowed = config.enabled and is_requester and open_plan
-        reason_code = None
+        link_allowed = (
+            config.enabled and is_requester and open_plan and link_refusal is None
+        )
+        reason_code = link_refusal if is_requester else None
         if link_allowed and handoff.status in {"PENDING", "BOUND"}:
             # A revoked originating token or binding must not yield a link.
             try:
@@ -1356,7 +1417,6 @@ def _submit_read_request(
         raise ApiError(
             409, "nextcloud_relay_unsupported", "online reads are not enabled"
         )
-    _check_relay_arguments(payload, cap_row.declaration)
     capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
     if not (
         cap_row.hub_tool_name
@@ -1365,6 +1425,7 @@ def _submit_read_request(
         and per_tool_row_matches(capability_id, cap_row)
     ):
         raise ApiError(403, "tool_mapping_invalid", "tool name mapping is incomplete")
+    _check_relay_arguments(payload, cap_row.declaration, capability=capability_id)
     # Arguments live on the handoff only; the request keeps their digest.
     normalized_input: dict[str, Any] = {
         "mode": read_handoffs.REQUEST_MODE,
@@ -1417,9 +1478,16 @@ def _submit_read_request(
     # locked, so waiting on one while holding them could deadlock.
     read_handoffs.expire_stale(session, company_id=actor.company_id, now=current)
     if create:
-        read_handoffs.create(
-            session, request=req, capability=cap_row, arguments=payload, now=current
-        )
+        try:
+            read_handoffs.create(
+                session,
+                request=req,
+                capability=cap_row,
+                arguments=payload,
+                now=current,
+            )
+        except TaskError as exc:
+            raise ApiError(409, exc.reason_code, str(exc)) from None
     view = _read_request_view(
         session, actor=actor, req=req, registry=registry, now=now
     )
@@ -1591,9 +1659,12 @@ def submit_nextcloud_relay_request(
         raise ApiError(
             400, "invalid_request", f"payload must not include {forbidden!r}"
         )
+    schema = (cap_row.declaration or {}).get("input_schema") or {}
+    properties = schema.get("properties") or {}
     if any(
-        value is None or (isinstance(value, str) and not value.strip())
-        for value in payload.values()
+        (value is None or (isinstance(value, str) and not value.strip()))
+        and not nextcloud_requests.is_explicit_empty(value, properties.get(key))
+        for key, value in payload.items()
     ):
         raise ApiError(422, "invalid_request", "payload values must be filled")
     try:
@@ -1632,7 +1703,10 @@ def submit_nextcloud_relay_request(
                 403, "tool_mapping_invalid", "per-tool mapping does not match"
             )
     for capability in (cap_row, preview_cap):
-        _check_relay_arguments(payload, capability.declaration)
+        row_id = f"{capability.tool_contract_id}@{capability.tool_contract_version}"
+        _check_relay_arguments(
+            payload, capability.declaration, capability=row_id
+        )
 
     steps = nextcloud_requests.static_relay_steps(
         write_hub_tool_name=cap_row.hub_tool_name,
@@ -1981,6 +2055,21 @@ def _activate_after_clarification(
     if not raw_steps or not any(answers_by_question.values()):
         return _input_envelope(result=result, next_action="get_request")
 
+    # A declared null or blank is a value, so no answer may overwrite it.
+    try:
+        proposed = parse_plan_proposal({"proposed_steps": raw_steps})
+    except PlanProposalError as exc:
+        raise _translate_proposal_error(exc) from exc
+    explicit = _declared_empty_arguments(
+        proposed,
+        expand_plan_proposal(
+            session,
+            company_id=req.company_id,
+            steps=proposed,
+            registry=registry,
+        ),
+    )
+
     for answers in answers_by_question.values():
         for field in sorted(answers):
             if not isinstance(field, str) or not _CLARIFY_FIELD_RE.fullmatch(
@@ -1995,6 +2084,7 @@ def _activate_after_clarification(
                 raw["arguments"]
                 for raw in raw_steps
                 if field in raw["arguments"]
+                and (raw["step_id"], field) not in explicit
                 and (
                     raw["arguments"][field] is None
                     or (
@@ -2056,6 +2146,7 @@ def _activate_after_clarification(
         gaps = find_proposal_field_gaps(steps)
     except PlanProposalError as exc:
         raise _translate_proposal_error(exc) from exc
+    gaps = _without_targets(gaps, _declared_empty_arguments(steps, expansion))
     if gaps:
         # Multi-round fill: keep the request pending with the next question.
         question = _create_gap_question(
@@ -2213,6 +2304,14 @@ def _continue_subset(
         gaps = find_proposal_field_gaps(kept)
     except PlanProposalError as exc:
         raise _translate_proposal_error(exc) from exc
+    if gaps:
+        expansion = expand_plan_proposal(
+            session,
+            company_id=req.company_id,
+            steps=kept,
+            registry=registry,
+        )
+        gaps = _without_targets(gaps, _declared_empty_arguments(kept, expansion))
     if gaps:
         # The subset is executable only after its deferred fields are filled;
         # activation (and every gate it re-runs) happens on the answer path.

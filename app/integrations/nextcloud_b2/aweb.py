@@ -37,6 +37,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from app.integrations.nextcloud.credentials import NextcloudCredentials
+from app.integrations.nextcloud_b2.link_delivery import TransferLinks
 from app.integrations.nextcloud_b2.read_view import ReadView
 from app.security.approval.config import TrustedPageSettings
 from app.security.approval.oauth import (
@@ -163,6 +164,8 @@ class AWebOutcome:
     next_url: str | None = None
     #: Sensitive read content, rendered once on the callback page.
     view: ReadView | None = None
+    #: Bearer transfer links, rendered once on the callback page.
+    links: TransferLinks | None = field(default=None, repr=False)
 
 
 class AWebHandoffService(Protocol):
@@ -314,6 +317,7 @@ def _page(
     next_url: str | None = None,
     remind_revoke: bool = False,
     view: ReadView | None = None,
+    links: TransferLinks | None = None,
 ) -> HTMLResponse:
     body = [f"<p>{escape(message)}</p>", f"<p><code>{escape(code)}</code></p>"]
     if next_url is not None:
@@ -324,6 +328,8 @@ def _page(
         body.append(f"<p>{escape(_REVOKE_REMINDER)}</p>")
     if view is not None:
         body.extend(_view_body(view))
+    if links is not None:
+        body.extend(_link_body(links))
     content = (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         "<title>Nextcloud 在线授权</title></head><body>"
@@ -343,6 +349,24 @@ def _view_body(view: ReadView) -> list[str]:
         f'href="data:application/octet-stream;base64,{escape(data)}">'
         f"{escape(name)}</a></p>"
         for name, data in view.downloads
+    )
+    return body
+
+
+def _link_body(links: TransferLinks) -> list[str]:
+    body = [
+        "<p>以下链接只显示这一次，持有链接即可使用，请勿转发或粘贴给他人或模型。</p>",
+        "<p>传输结果尚未核对，任务还没有记为成功。</p>",
+        f"<p>上传链接过期时间 <code>{escape(links.expires_at)}</code></p>",
+    ]
+    if links.download_url is not None:
+        body.append(
+            f'<p><a href="{escape(links.download_url)}" rel="noreferrer noopener">'
+            "下载文件</a>（签发后 5 分钟内有效）</p>"
+        )
+    body.append(
+        "<p>用 PUT 方法上传到以下地址。</p>"
+        f"<pre>{escape(links.upload_url)}</pre>"
     )
     return body
 
@@ -519,6 +543,7 @@ def create_aweb_router(
                 next_url=_safe_next_url(outcome.next_url),
                 remind_revoke=True,
                 view=outcome.view,
+                links=outcome.links,
             )
         except AWebRejected as exc:
             return _page(

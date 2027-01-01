@@ -46,7 +46,16 @@ from app.integrations.nextcloud.normalize import NormalizedTool
 
 _UPSTREAM = "1.4.0"
 _MAPPING = "1.0.0"
+_TABLE = "1.1.0"
 _VERSIONS = {"upstream_version": _UPSTREAM, "mapping_version": _MAPPING}
+_TABLE_VERSIONS = {"upstream_version": _UPSTREAM, "mapping_version": _TABLE}
+
+# Issue #233 新增或改类的条目
+_CHANGED_TOOLS = frozenset(
+    "polls_create_poll polls_list_links polls_list_votes polls_read_results".split()
+)
+# 按读处理、能力名取授权键的条目
+_GRANT_NAMED_READS = _CHANGED_TOOLS - {"polls_create_poll"}
 
 # module -> operation -> 上游名中 "<module>_" 之后的部分
 _EXPECTED_TOOLS: dict[str, dict[str, str]] = {
@@ -124,6 +133,7 @@ _EXPECTED_TOOLS: dict[str, dict[str, str]] = {
     "polls": {
         "options": "add_option reorder_options update_option",
         "share": "add_share update_share",
+        "create": "create_poll",
         "invite": "invite_share",
         "links": "list_links",
         "read": "list_polls read_poll",
@@ -196,6 +206,9 @@ _GRANT_ANY_OF: dict[str, tuple[str, ...]] = {
     "mail_read_message": ("messages",),
     "mail_read_thread": ("messages",),
     "mail_search_messages": ("messages",),
+    "polls_list_links": ("links",),
+    "polls_list_votes": ("results",),
+    "polls_read_results": ("results",),
     "routines_prepare_meeting": ("prepare",),
 }
 
@@ -225,7 +238,7 @@ _GRANT_VOCABULARY = {
 def _expected_entry(upstream_name: str) -> NextcloudToolMapping:
     hub_name, module, operation = _EXPECTED[upstream_name]
     stem = f"nextcloud.{module}.{operation}"
-    if operation == "read":
+    if operation == "read" or upstream_name in _GRANT_NAMED_READS:
         preview, gate = None, "read"
     else:
         preview = f"{stem}.preview@{_UPSTREAM}"
@@ -236,7 +249,7 @@ def _expected_entry(upstream_name: str) -> NextcloudToolMapping:
         module=module,
         operation=operation,
         upstream_version=_UPSTREAM,
-        mapping_version=_MAPPING,
+        mapping_version=_TABLE if upstream_name in _CHANGED_TOOLS else _MAPPING,
         capability=f"{stem}@{_UPSTREAM}",
         preview_capability=preview,
         gate_class=gate,
@@ -273,8 +286,8 @@ def _assert_rejected(code: str, call) -> NextcloudToolMapError:
 
 
 def test_expected_table_matches_documented_counts() -> None:
-    assert len(_EXPECTED) == 176
-    assert len({hub for hub, _, _ in _EXPECTED.values()}) == 176
+    assert len(_EXPECTED) == 177
+    assert len({hub for hub, _, _ in _EXPECTED.values()}) == 177
     assert _APPROVAL_TOOLS <= set(_EXPECTED)
     assert set(_GRANT_ANY_OF) <= set(_EXPECTED)
     documented = {
@@ -293,7 +306,7 @@ def test_expected_table_matches_documented_counts() -> None:
 
 
 def test_locked_mappings_equal_the_expected_table_field_by_field() -> None:
-    assert TOOL_NAME_MAPPING_VERSION == _MAPPING
+    assert TOOL_NAME_MAPPING_VERSION == _TABLE
     assert mapping_module.UPSTREAM_VERSION == _UPSTREAM
     assert isinstance(TOOL_MAPPINGS, tuple)
     assert TOOL_MAPPINGS == _EXPECTED_ENTRIES
@@ -301,7 +314,7 @@ def test_locked_mappings_equal_the_expected_table_field_by_field() -> None:
 
 def test_explicit_name_pairs_cover_every_tool_once() -> None:
     assert isinstance(HUB_TOOL_NAMES, tuple)
-    assert len(HUB_TOOL_NAMES) == 176
+    assert len(HUB_TOOL_NAMES) == 177
     assert set(HUB_TOOL_NAMES) == {
         (hub, upstream) for upstream, (hub, _, _) in _EXPECTED.items()
     }
@@ -312,10 +325,22 @@ def test_explicit_name_pairs_cover_every_tool_once() -> None:
     "expected", _EXPECTED_ENTRIES, ids=lambda entry: entry.upstream_tool_name
 )
 def test_lookup_is_exact_in_both_directions(expected: NextcloudToolMapping) -> None:
-    by_hub = mapping_for_hub_name(expected.hub_tool_name, **_VERSIONS)
-    by_upstream = mapping_for_upstream_name(expected.upstream_tool_name, **_VERSIONS)
+    versions = {**_VERSIONS, "mapping_version": expected.mapping_version}
+    by_hub = mapping_for_hub_name(expected.hub_tool_name, **versions)
+    by_upstream = mapping_for_upstream_name(expected.upstream_tool_name, **versions)
     assert by_hub == expected
     assert by_upstream == expected
+
+
+@pytest.mark.parametrize("name", ["files_list", *sorted(_CHANGED_TOOLS)])
+def test_each_entry_accepts_only_its_own_mapping_version(name: str) -> None:
+    other = _MAPPING if _BY_UPSTREAM[name].mapping_version == _TABLE else _TABLE
+    _assert_rejected(
+        "nextcloud_mapping_version_mismatch",
+        lambda: mapping_for_upstream_name(
+            name, upstream_version=_UPSTREAM, mapping_version=other
+        ),
+    )
 
 
 @pytest.mark.parametrize(
@@ -400,12 +425,15 @@ def test_every_entry_point_rejects_a_wrong_version(
         lambda: mapping_for_upstream_name(_FIRST.upstream_tool_name, **versions),
     )
     _assert_rejected(
-        code, lambda: verify_tool_mappings(_EXPECTED_ENTRIES, **versions)
+        code,
+        lambda: verify_tool_mappings(
+            _EXPECTED_ENTRIES, **{**_TABLE_VERSIONS, argument: value}
+        ),
     )
     _assert_rejected(
         code,
         lambda: verify_tool_mappings(
-            _entries_with(replace(_FIRST, **{argument: value})), **_VERSIONS
+            _entries_with(replace(_FIRST, **{argument: value})), **_TABLE_VERSIONS
         ),
     )
 
@@ -431,7 +459,9 @@ def test_upstream_version_is_checked_before_mapping_version_and_name() -> None:
 
 
 def test_verify_accepts_the_full_set_in_any_order_and_from_an_iterator() -> None:
-    result = verify_tool_mappings(iter(reversed(_EXPECTED_ENTRIES)), **_VERSIONS)
+    result = verify_tool_mappings(
+        iter(reversed(_EXPECTED_ENTRIES)), **_TABLE_VERSIONS
+    )
     assert result == _EXPECTED_ENTRIES
 
 
@@ -443,7 +473,7 @@ def test_verify_accepts_the_full_set_in_any_order_and_from_an_iterator() -> None
 def test_verify_rejects_missing_entries(entries) -> None:
     _assert_rejected(
         "nextcloud_mapping_missing",
-        lambda: verify_tool_mappings(entries, **_VERSIONS),
+        lambda: verify_tool_mappings(entries, **_TABLE_VERSIONS),
     )
 
 
@@ -459,7 +489,7 @@ def test_verify_rejects_missing_entries(entries) -> None:
 def test_verify_rejects_duplicates(extra: NextcloudToolMapping) -> None:
     _assert_rejected(
         "nextcloud_mapping_duplicate",
-        lambda: verify_tool_mappings([_FIRST, extra], **_VERSIONS),
+        lambda: verify_tool_mappings([_FIRST, extra], **_TABLE_VERSIONS),
     )
 
 
@@ -468,7 +498,7 @@ def test_verify_rejects_unknown_names(field_name: str) -> None:
     forged = replace(_FIRST, **{field_name: "synthetic_unknown"})
     _assert_rejected(
         "nextcloud_mapping_unknown",
-        lambda: verify_tool_mappings(_entries_with(forged), **_VERSIONS),
+        lambda: verify_tool_mappings(_entries_with(forged), **_TABLE_VERSIONS),
     )
 
 
@@ -498,7 +528,7 @@ def test_verify_rejects_field_drift(field_name: str, value: object) -> None:
     entries = [forged, *(e for e in _EXPECTED_ENTRIES if e != _FIRST)]
     _assert_rejected(
         "nextcloud_mapping_drift",
-        lambda: verify_tool_mappings(entries, **_VERSIONS),
+        lambda: verify_tool_mappings(entries, **_TABLE_VERSIONS),
     )
 
 
@@ -509,7 +539,7 @@ def test_verify_rejects_swapped_hub_names() -> None:
     )
     _assert_rejected(
         "nextcloud_mapping_drift",
-        lambda: verify_tool_mappings(entries, **_VERSIONS),
+        lambda: verify_tool_mappings(entries, **_TABLE_VERSIONS),
     )
 
 
@@ -525,7 +555,7 @@ class _MappingSubclass(NextcloudToolMapping):
 def test_verify_rejects_foreign_entry_types(entry: object) -> None:
     _assert_rejected(
         "nextcloud_mapping_drift",
-        lambda: verify_tool_mappings([entry], **_VERSIONS),
+        lambda: verify_tool_mappings([entry], **_TABLE_VERSIONS),
     )
 
 
@@ -562,7 +592,7 @@ def test_b2_catalog_capabilities_match_the_mapping(writes_have_confirm: bool) ->
         [
             _tool(
                 entry.upstream_tool_name,
-                has_confirm=writes_have_confirm and entry.operation != "read",
+                has_confirm=writes_have_confirm and entry.gate_class != "read",
             )
             for entry in _EXPECTED_ENTRIES
         ],
@@ -585,6 +615,10 @@ def test_b2_catalog_capabilities_match_the_mapping(writes_have_confirm: bool) ->
 
 def test_gate_classes_agree_with_the_b2_catalog_rule() -> None:
     for entry in TOOL_MAPPINGS:
+        if entry.upstream_tool_name in _GRANT_NAMED_READS:
+            # 能力名是授权键，读写分类来自定义 operation。
+            assert entry.gate_class == "read"
+            continue
         assert entry.gate_class == gate_class_for_operation(entry.operation)
 
 
@@ -610,6 +644,11 @@ def test_b2_policy_gates_every_capability_as_classified() -> None:
     for entry in _EXPECTED_ENTRIES:
         rule = policy.rule_for(entry.capability)
         assert rule is not None, entry.capability
+        if entry.upstream_tool_name in _GRANT_NAMED_READS:
+            # 既有策略模板不放行这些读取，读任务无法越过确认门禁。
+            assert rule.rule_id == "nc_write_confirm"
+            assert rule.required_confirmation
+            continue
         expected_id = {
             "read": "nc_read_call",
             "confirm": "nc_write_confirm",

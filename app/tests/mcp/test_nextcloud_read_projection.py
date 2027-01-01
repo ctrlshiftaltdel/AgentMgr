@@ -40,9 +40,9 @@ def _blocks(*documents: Any) -> tuple[dict[str, str], ...]:
 
 
 def test_projection_covers_exactly_the_read_tools() -> None:
-    reads = {m.upstream_tool_name for m in TOOL_MAPPINGS if m.operation == "read"}
+    reads = {m.upstream_tool_name for m in TOOL_MAPPINGS if m.gate_class == "read"}
     assert set(READ_PROJECTIONS) == reads
-    assert len(reads) == 69
+    assert len(reads) == 72
 
 
 @pytest.mark.parametrize("tool", sorted(READ_PROJECTIONS))
@@ -73,13 +73,16 @@ PAGE_ONLY = {
     "mcp_guide",
     "mcp_status",
     "notes_read",
+    "polls_list_links",
+    "polls_list_votes",
+    "polls_read_results",
     "routines_prepare_meeting",
 }
 UNVERIFIED = sorted(t for t, projector in READ_PROJECTIONS.items() if not projector)
 
 
 def test_only_verified_tools_have_a_projector() -> None:
-    assert len(UNVERIFIED) == 14
+    assert len(UNVERIFIED) == 17
     assert set(UNVERIFIED) == PAGE_ONLY
     rows = [{"name": "n", "summary": "s", "isDir": False}]
     for tool in UNVERIFIED:
