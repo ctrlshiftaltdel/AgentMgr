@@ -1,0 +1,483 @@
+"""Isolated B2 browser relay: authorization entry and OAuth callback (#171 A-Web).
+
+The module only drives the browser OAuth round trip.  It is meant to be
+included in an isolated, same-origin B2 application by the caller and is
+never mounted on the Hub.  It reads no environment variables and stays
+disabled (404) until both the OAuth settings and a trusted service are
+injected.
+
+The caller-supplied ``AWebHandoffService`` owns every identity and
+governance decision: verifying the Nextcloud identity, matching it to the
+handoff requester, rechecking the Hub authorization, PDP / Grant, and any
+upstream tool call.  The access token exists only for the duration of one
+callback request and is passed to that service alone.  The refresh token is
+dropped inside ``OAuthTokenClient``.
+
+One-time state lives in process memory, so the application must run as a
+single process.  The callback query carries the authorization code, so the
+deployment must keep it out of access logs.
+"""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import re
+import secrets
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from html import escape
+from typing import Protocol
+from urllib.parse import urlsplit
+
+import httpx2
+from fastapi import APIRouter, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+
+from app.integrations.nextcloud.credentials import NextcloudCredentials
+from app.security.approval.config import TrustedPageSettings
+from app.security.approval.oauth import (
+    OAuthTokenClient,
+    TokenExchangeError,
+    build_authorization_url,
+    code_challenge_s256,
+    generate_code_verifier,
+)
+from app.security.approval.store import OneTimeStore, OneTimeStoreFull
+
+__all__ = [
+    "AWEB_CALLBACK_PATH",
+    "AWEB_FLOW_COOKIE_NAME",
+    "AWEB_RESULT_HEADER",
+    "AWebHandoffService",
+    "AWebOutcome",
+    "AWebRejected",
+    "aweb_handoff_path",
+    "create_aweb_router",
+]
+
+logger = logging.getLogger(__name__)
+
+_PATH_PREFIX = "/aweb/nextcloud"
+_HANDOFF_ROUTE = f"{_PATH_PREFIX}/handoffs/{{handoff_id}}"
+AWEB_CALLBACK_PATH = f"{_PATH_PREFIX}/oauth/callback"
+AWEB_FLOW_COOKIE_NAME = "ajaimgr_aweb_flow"
+_FLOW_COOKIE_PATH = f"{_PATH_PREFIX}/"
+AWEB_RESULT_HEADER = "X-AgentMgr-AWeb-Result"
+
+_HANDOFF_ID_RE = re.compile(r"hof_[A-Za-z0-9][A-Za-z0-9_-]{3,63}")
+_RESULT_CODE_RE = re.compile(r"[a-z0-9_]{1,64}")
+_REJECTION_STATUSES = frozenset({403, 404, 409, 410, 503})
+_SUCCESS_PARAMS = frozenset({"code", "state", "iss"})
+_ERROR_PARAMS = frozenset(
+    {"error", "state", "iss", "error_description", "error_uri"}
+)
+_MAX_NEXT_URL_LENGTH = 2048
+# Upstream contract (W3-38 section 3.11): the issuer is <nextcloud-url>/apps/mcp
+# and the authorization endpoint is <issuer>/oauth/authorize.
+_AUTHORIZE_SUFFIX = "/apps/mcp/oauth/authorize"
+_AUTHORIZE_ENDPOINT_PATH = "/oauth/authorize"
+_DEFAULT_MAX_PENDING_PER_HANDOFF = 3
+
+_SECURITY_HEADERS = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": (
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
+
+_REVOKE_REMINDER = (
+    "请在 Nextcloud 个人设置的 Your connected clients 中撤销本次连接。"
+)
+
+
+class AWebRejected(Exception):
+    """A stable refusal raised by the injected service.
+
+    ``code`` is shown to the browser, so it must never carry request data.
+    """
+
+    def __init__(self, code: str, status_code: int = 403) -> None:
+        if not _RESULT_CODE_RE.fullmatch(code):
+            raise ValueError("invalid rejection code")
+        if status_code not in _REJECTION_STATUSES:
+            raise ValueError("invalid rejection status")
+        self.code = code
+        self.status_code = status_code
+        super().__init__(code)
+
+
+@dataclass(frozen=True)
+class AWebOutcome:
+    """Redacted result of one online step.
+
+    ``next_url`` may point to a trusted decision page.  It must be an
+    absolute https URL or a path starting with a single slash.
+    """
+
+    code: str = "completed"
+    next_url: str | None = None
+
+
+class AWebHandoffService(Protocol):
+    """Trusted B2 online execution service supplied by the caller."""
+
+    async def preflight(self, *, handoff_id: str) -> None:
+        """Refuse unusable handoffs before authorization and code exchange.
+
+        Passing grants nothing.  ``run_online`` must recheck everything.
+        """
+        ...
+
+    async def run_online(
+        self,
+        *,
+        handoff_id: str,
+        credentials: NextcloudCredentials,
+        client_addr: str | None,
+        forwarded_for: str | None,
+    ) -> AWebOutcome | None:
+        """Verify identity and governance, then run the current handoff step.
+
+        Implementations must finish all credential use before returning.
+        They must not persist, cache, log or hand the credentials to a
+        background task or another service.
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class _PendingFlow:
+    flow_id: str = field(repr=False)
+    handoff_id: str
+    code_verifier: str = field(repr=False)
+    redirect_uri: str
+
+
+def aweb_handoff_path(handoff_id: str) -> str:
+    """Return the credential-free browser path for a handoff."""
+    if not isinstance(handoff_id, str) or not _HANDOFF_ID_RE.fullmatch(handoff_id):
+        raise ValueError("invalid handoff_id")
+    return _HANDOFF_ROUTE.format(handoff_id=handoff_id)
+
+
+def _trusted_issuer(authorize_url: str) -> str | None:
+    """Derive the expected ``iss`` from configuration, never from a request."""
+    parts = urlsplit(authorize_url)
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or parts.query
+        or parts.fragment
+        or not authorize_url.endswith(_AUTHORIZE_SUFFIX)
+    ):
+        return None
+    return authorize_url.removesuffix(_AUTHORIZE_ENDPOINT_PATH)
+
+
+class _PendingLimiter:
+    """Cap the unconsumed, unexpired authorizations of each handoff.
+
+    A full handoff refuses new flows and keeps the existing ones.
+    """
+
+    def __init__(self, limit: int, clock: Callable[[], float]) -> None:
+        self._limit = limit
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._pending: dict[str, dict[str, float]] = {}
+
+    def _purge_expired(self) -> None:
+        now = self._clock()
+        for handoff_id, flows in list(self._pending.items()):
+            for flow_id, expires_at in list(flows.items()):
+                if expires_at <= now:
+                    del flows[flow_id]
+            if not flows:
+                del self._pending[handoff_id]
+
+    def issue(
+        self, store: OneTimeStore, flow: _PendingFlow, *, ttl_seconds: float
+    ) -> str | None:
+        """Check the cap and issue the state as one step; None when full."""
+        with self._lock:
+            self._purge_expired()
+            if len(self._pending.get(flow.handoff_id, ())) >= self._limit:
+                return None
+            state = store.issue(flow, ttl_seconds=ttl_seconds)
+            flows = self._pending.setdefault(flow.handoff_id, {})
+            flows[flow.flow_id] = self._clock() + ttl_seconds
+            return state
+
+    def release(self, flow: _PendingFlow) -> None:
+        with self._lock:
+            flows = self._pending.get(flow.handoff_id)
+            if flows is not None:
+                flows.pop(flow.flow_id, None)
+                if not flows:
+                    del self._pending[flow.handoff_id]
+
+
+def _is_valid_redirect_uri(value: str) -> bool:
+    parts = urlsplit(value)
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+        and parts.path == AWEB_CALLBACK_PATH
+        and not parts.query
+        and not parts.fragment
+    )
+
+
+def _safe_next_url(value: str | None) -> str | None:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > _MAX_NEXT_URL_LENGTH
+        or "\\" in value
+        or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in value)
+    ):
+        return None
+    if value.startswith("/"):
+        return None if value.startswith("//") else value
+    parts = urlsplit(value)
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        return None
+    return value
+
+
+def _page(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    next_url: str | None = None,
+    remind_revoke: bool = False,
+) -> HTMLResponse:
+    body = [f"<p>{escape(message)}</p>", f"<p><code>{escape(code)}</code></p>"]
+    if next_url is not None:
+        body.append(
+            f'<p><a href="{escape(next_url)}" rel="noreferrer">继续下一步</a></p>'
+        )
+    if remind_revoke:
+        body.append(f"<p>{escape(_REVOKE_REMINDER)}</p>")
+    content = (
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        "<title>Nextcloud 在线授权</title></head><body>"
+        f"{''.join(body)}</body></html>"
+    )
+    headers = {**_SECURITY_HEADERS, AWEB_RESULT_HEADER: code}
+    return HTMLResponse(content=content, status_code=status_code, headers=headers)
+
+
+def _disabled() -> HTMLResponse:
+    return _page(404, "aweb_disabled", "在线授权未启用。")
+
+
+async def _preflight(
+    service: AWebHandoffService, handoff_id: str
+) -> HTMLResponse | None:
+    try:
+        await service.preflight(handoff_id=handoff_id)
+    except AWebRejected as exc:
+        return _page(exc.status_code, exc.code, "当前无法进行在线授权。")
+    except Exception as exc:  # noqa: BLE001 - never expose service details
+        logger.error("nextcloud A-Web preflight failed: %s", type(exc).__name__)
+        return _page(503, "preflight_unavailable", "服务暂时不可用，请稍后重试。")
+    return None
+
+
+def create_aweb_router(
+    *,
+    settings: TrustedPageSettings | None = None,
+    service: AWebHandoffService | None = None,
+    state_store: OneTimeStore | None = None,
+    token_transport: httpx2.AsyncBaseTransport | None = None,
+    max_pending_per_handoff: int = _DEFAULT_MAX_PENDING_PER_HANDOFF,
+    clock: Callable[[], float] = time.monotonic,
+) -> APIRouter:
+    """Build the relay routes; disabled unless settings and service are given.
+
+    ``settings`` reuses the trusted page OAuth type with its own callback
+    ``redirect_uri``.  Its session fields are not used here.
+    ``clock`` times the per-handoff cap and must agree with the clock of an
+    injected ``state_store``.
+    """
+    if type(max_pending_per_handoff) is not int or max_pending_per_handoff < 1:
+        raise ValueError("max_pending_per_handoff must be a positive integer")
+    router = APIRouter()
+    store = state_store if state_store is not None else OneTimeStore(clock=clock)
+    limiter = _PendingLimiter(max_pending_per_handoff, clock)
+    issuer = None if settings is None else _trusted_issuer(settings.authorize_url)
+    enabled = (
+        settings is not None
+        and service is not None
+        and issuer is not None
+        and _is_valid_redirect_uri(settings.redirect_uri)
+    )
+
+    @router.get(_HANDOFF_ROUTE, include_in_schema=False)
+    async def start_authorization(handoff_id: str) -> Response:
+        if not enabled:
+            return _disabled()
+        if not _HANDOFF_ID_RE.fullmatch(handoff_id):
+            return _page(400, "invalid_handoff_id", "链接无效。")
+        refused = await _preflight(service, handoff_id)
+        if refused is not None:
+            return refused
+
+        flow = _PendingFlow(
+            flow_id=secrets.token_urlsafe(32),
+            handoff_id=handoff_id,
+            code_verifier=generate_code_verifier(),
+            redirect_uri=settings.redirect_uri,
+        )
+        try:
+            state = limiter.issue(
+                store, flow, ttl_seconds=settings.state_ttl_seconds
+            )
+        except OneTimeStoreFull:
+            return _page(503, "busy", "当前无法开始授权，请稍后重试。")
+        if state is None:
+            return _page(
+                429, "too_many_pending", "未完成的授权过多，请稍后重试。"
+            )
+        response = RedirectResponse(
+            url=build_authorization_url(
+                settings,
+                state=state,
+                code_challenge=code_challenge_s256(flow.code_verifier),
+            ),
+            status_code=303,
+            headers=_SECURITY_HEADERS,
+        )
+        response.set_cookie(
+            AWEB_FLOW_COOKIE_NAME,
+            flow.flow_id,
+            max_age=settings.state_ttl_seconds,
+            path=_FLOW_COOKIE_PATH,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    async def complete_flow(request: Request, flow: _PendingFlow) -> HTMLResponse:
+        params = request.query_params
+        # iss is optional, but a present value must equal the trusted issuer.
+        if "iss" in params and params["iss"] != issuer:
+            return _page(400, "issuer_mismatch", "回调请求无效。")
+        code = params.get("code")
+        if "error" in params or not code:
+            return _page(400, "authorization_incomplete", "授权未完成。")
+        refused = await _preflight(service, flow.handoff_id)
+        if refused is not None:
+            return refused
+
+        access_token = ""
+        credentials: NextcloudCredentials | None = None
+        try:
+            try:
+                access_token = await OAuthTokenClient(
+                    settings, transport=token_transport
+                ).exchange_code(code=code, code_verifier=flow.code_verifier)
+            except TokenExchangeError as exc:
+                if exc.code == "token_endpoint_unreachable":
+                    return _page(
+                        503,
+                        "token_endpoint_unreachable",
+                        "授权服务暂时不可用，请重新打开接力链接。",
+                    )
+                # The upstream may have recorded a connection before refusing.
+                return _page(
+                    403, "token_exchange_failed", "授权未通过。", remind_revoke=True
+                )
+
+            credentials = NextcloudCredentials(f"Bearer {access_token}")
+            client = request.client
+            outcome = await service.run_online(
+                handoff_id=flow.handoff_id,
+                credentials=credentials,
+                client_addr=client.host if client is not None else None,
+                forwarded_for=request.headers.get("x-forwarded-for"),
+            )
+            if outcome is None:
+                outcome = AWebOutcome()
+            if not _RESULT_CODE_RE.fullmatch(outcome.code):
+                raise ValueError("invalid outcome code")
+            return _page(
+                200,
+                outcome.code,
+                "在线步骤已处理，请回到客户端查看状态。",
+                next_url=_safe_next_url(outcome.next_url),
+                remind_revoke=True,
+            )
+        except AWebRejected as exc:
+            return _page(
+                exc.status_code,
+                exc.code,
+                "请求未被接受，请回到客户端查看状态。",
+                remind_revoke=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - never expose token or details
+            logger.error(
+                "nextcloud A-Web online execution failed: %s", type(exc).__name__
+            )
+            return _page(
+                500,
+                "online_execution_failed",
+                "结果可能尚未确定。请回到客户端查询状态，不要重复提交。",
+                remind_revoke=True,
+            )
+        finally:
+            # Drop this frame's references, including on cancellation.
+            access_token = ""
+            credentials = None
+
+    @router.get(AWEB_CALLBACK_PATH, include_in_schema=False)
+    async def oauth_callback(request: Request) -> Response:
+        if not enabled:
+            return _disabled()
+        keys = [key for key, _value in request.query_params.multi_items()]
+        allowed = _ERROR_PARAMS if "error" in keys else _SUCCESS_PARAMS
+        if len(keys) != len(set(keys)) or not set(keys) <= allowed:
+            return _page(400, "callback_invalid", "回调请求无效。")
+
+        flow = store.consume(request.query_params.get("state"))
+        if isinstance(flow, _PendingFlow):
+            limiter.release(flow)
+        cookie = request.cookies.get(AWEB_FLOW_COOKIE_NAME)
+        if (
+            not isinstance(flow, _PendingFlow)
+            or flow.redirect_uri != settings.redirect_uri
+            or not cookie
+            or not hmac.compare_digest(
+                cookie.encode("utf-8"), flow.flow_id.encode("utf-8")
+            )
+        ):
+            return _page(400, "state_invalid", "授权请求已失效，请重新打开接力链接。")
+
+        response = await complete_flow(request, flow)
+        response.delete_cookie(
+            AWEB_FLOW_COOKIE_NAME,
+            path=_FLOW_COOKIE_PATH,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    return router
