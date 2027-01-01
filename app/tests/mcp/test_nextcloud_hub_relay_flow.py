@@ -17,10 +17,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
@@ -28,13 +30,24 @@ from sqlalchemy.orm import Session
 
 from app.api import hub_requests
 from app.api.admin_governance import get_governance_service
+from app.api.rest.principal import TrustedActor
+from app.db.models.organization import Employee
+from app.dispatch.catalog import (
+    publish_capability,
+    publish_service,
+    register_capability,
+    register_service,
+    verify_capability,
+    verify_service,
+)
 from app.governance.nextcloud_policy import publish_initial_policy
 from app.governance.principal import resolve_employee_principal
+from app.identity.authorization import Principal
 from app.identity.models import EmployeeChannelBinding
 from app.integrations.nextcloud_b2 import relay as nextcloud_relay
 from app.integrations.nextcloud_b2.factory import AWEB_CALLBACK_PATH, create_relay_app
 from app.plans import handoffs
-from app.plans.models import BusinessOperation, OnlineHandoff
+from app.plans.models import BusinessOperation, HubRequest, OnlineHandoff
 from app.plans.nextcloud_requests import (
     NextcloudRelayConfig,
     configure_nextcloud_relay,
@@ -42,6 +55,7 @@ from app.plans.nextcloud_requests import (
 from app.security.approval.config import TrustedPageSettings
 from app.security.approval.service import TrustedGovernanceService
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation
+from app.tasks.service import reject_confirmation
 from app.tests.api.test_nextcloud_requests import (
     PATH,
     _auth,
@@ -53,6 +67,11 @@ from app.tests.api.test_nextcloud_requests import (
     _token,
     _world,
     session,  # noqa: F401 - pytest fixture
+)
+from app.tests.dispatch.helpers import (
+    FakeResolver,
+    capability_declaration,
+    service_declaration,
 )
 from app.tests.integrations.nextcloud.fake_upstream import SYNTHETIC_UID
 from app.tests.integrations.nextcloud.helpers import make_adapter
@@ -70,6 +89,8 @@ ORIGIN = "https://agentmgr.example"
 CLOUD = "https://cloud.example.invalid"
 RESULT_HEADER = "X-AgentMgr-AWeb-Result"
 TRUSTED_CALLBACK_PATH = "/admin/governance/oauth/callback"
+SHARE_TOOL = "nextcloud.files.share"
+SHARE_ARGS = {"path": "/synthetic/shared.pdf", "with": "user:synthetic-recipient"}
 
 
 def _authorize(browser: TestClient, start: Any, callback_path: str) -> Any:
@@ -120,6 +141,79 @@ def _task(engine: Engine, task_id: str) -> Task:
         return db.scalars(select(Task).where(Task.task_id == task_id)).one()
 
 
+def _publish_share(session: Session, org: Any) -> None:
+    """在同一企业再发布共享及其预览，供一个计划携带两组独立写入。"""
+    resolver = FakeResolver()
+    admin_id = org.admin.id
+    service = register_service(
+        session,
+        service_declaration(
+            service_key="nc_share_" + secrets.token_hex(4),
+            transport_protocol="mcp_streamable_http",
+            driver_kind="mcp_streamable_http",
+        ),
+        actor_id=admin_id,
+    )
+    service = verify_service(session, service.id, actor_id=admin_id, resolver=resolver)
+    service = publish_service(
+        session,
+        service.id,
+        approver_employee_id=admin_id,
+        company_ids=[org.company.id],
+        expected_contract_hash=service.contract_hash,
+    )
+    for contract_id, writes in (
+        (SHARE_TOOL, True),
+        (SHARE_TOOL + ".preview", False),
+    ):
+        capability = register_capability(
+            session,
+            service_id=service.id,
+            tool_contract_id=contract_id,
+            tool_contract_version="1.4.0",
+            declaration=capability_declaration(
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "with": {"type": "string"},
+                    },
+                    "required": ["path", "with"],
+                    "additionalProperties": False,
+                },
+                request_template={"method": "POST", "path": "/shares"},
+                risk={
+                    "level": "medium" if writes else "low",
+                    "side_effects": ["write" if writes else "read_only"],
+                },
+                confirmation_policy="confirm" if writes else "none",
+                required_permissions=[],
+                hooks={
+                    "idempotency": {"strategy": "key_fields", "fields": ["path"]},
+                    "reconciliation": {"strategy": "record_lookup"},
+                    "verification": {"strategy": "response_schema"},
+                },
+                tool_mapping={
+                    "hub_tool_name": contract_id,
+                    "upstream_tool_name": "files_share",
+                    "mapping_version": "1.0.0",
+                },
+            ),
+            actor_id=admin_id,
+        )
+        capability = verify_capability(
+            session, capability.id, actor_id=admin_id, resolver=resolver
+        )
+        publish_capability(
+            session,
+            capability.id,
+            approver_employee_id=admin_id,
+            company_ids=[org.company.id],
+            expected_contract_hash=capability.tool_contract_hash,
+        )
+    session.commit()
+
+
 @contextmanager
 def _hub_and_relay(
     engine: Engine,
@@ -127,6 +221,7 @@ def _hub_and_relay(
     monkeypatch,
     *,
     upstream_class: type = PreviewPlanUpstream,
+    publish_share: bool = False,
     **upstream_options: Any,
 ) -> Iterator[tuple[TestClient, TestClient, Any, Any, str]]:
     """装配真实 Hub 与执行桥，返回 (hub, browser, issued, upstream, access_token)。"""
@@ -134,6 +229,8 @@ def _hub_and_relay(
     monkeypatch.setenv("AJAIMGR_B2_ALLOWED_HOSTS", "agentmgr.example")
 
     org = _world(session)
+    if publish_share:
+        _publish_share(session, org)
     publish_initial_policy(
         session,
         resolve_employee_principal(session, employee_id=org.admin.id),
@@ -155,8 +252,7 @@ def _hub_and_relay(
     # 假上游的 files_mkdir 未声明 plan_state，预览不返回它。
     upstream = upstream_class(
         accepted_authorization="Bearer " + access_token,
-        preview_plan_state=None,
-        **upstream_options,
+        **{"preview_plan_state": None, **upstream_options},
     )
     adapter = make_adapter(upstream)
     token_transport = httpx2.MockTransport(
@@ -366,6 +462,103 @@ def _assert_unknown_write_page(page: str) -> None:
     assert "重新提交原请求" not in page
 
 
+def test_rejected_write_is_shown_denied_and_never_sent(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """确认被拒：展示终态、撤掉链接；查询、重提和旧链接都不再写入。"""
+    with _hub_and_relay(engine, session, monkeypatch) as (
+        hub,
+        browser,
+        issued,
+        upstream,
+        _access_token,
+    ):
+        body = _body("nc-rejected-write")
+        submitted = _submit(hub, issued, body)
+        assert submitted.status_code == 200, submitted.text
+        request_id = submitted.json()["request_id"]
+        [relay] = submitted.json()["relays"]
+        previewed = _open_relay(browser, relay["url"])
+        assert previewed.headers[RESULT_HEADER] == "awaiting_confirmation"
+        task_id = _handoff(engine).task_id
+        with Session(engine) as db:
+            task = db.scalars(select(Task).where(Task.task_id == task_id)).one()
+            confirmation_id = db.scalars(
+                select(TaskConfirmation.confirmation_id).where(
+                    TaskConfirmation.task_id == task_id,
+                    TaskConfirmation.status == "pending",
+                )
+            ).one()
+            reject_confirmation(
+                db,
+                task_id=task_id,
+                actor=resolve_employee_principal(
+                    db, employee_id=task.requester_employee_id
+                ),
+                confirmation_id=confirmation_id,
+            )
+            db.commit()
+        assert _task(engine, task_id).state == "denied"
+
+        def facts() -> tuple[Any, ...]:
+            # _handoff 用 one()，同时保证没有新建接力。
+            handoff = _handoff(engine)
+            with Session(engine) as db:
+                task_ids = sorted(db.scalars(select(Task.task_id)))
+                operation = db.get(BusinessOperation, handoff.operation_id)
+                return (
+                    handoff.status,
+                    handoff.task_id,
+                    handoff.write_call_id,
+                    task_ids,
+                    _task(engine, task_id).state,
+                    operation.status,
+                    operation.active_writer_task_id,
+                    len(_forwarded_calls(upstream)),
+                )
+
+        before = facts()
+        assert before[:3] == ("BOUND", task_id, None)
+
+        def assert_denied() -> None:
+            for response in (
+                _get(hub, issued, request_id),
+                _submit(hub, issued, body),
+            ):
+                assert response.status_code == 200, response.text
+                assert response.json()["request_id"] == request_id
+                [entry] = response.json()["relays"]
+                assert entry["status"] == "DENIED"
+                assert entry["reason_code"] == "write_task_denied"
+                assert entry["handoff_id"] == relay["handoff_id"]
+                assert "url" not in entry
+                assert "expires_at" not in entry
+            reopened = _open_relay(browser, relay["url"])
+            assert reopened.status_code == 409, reopened.text
+            assert reopened.headers[RESULT_HEADER] == "task_not_executable"
+            assert facts() == before
+
+        assert_denied()
+
+        # 跨过预览期限后仍是拒绝，不变成 EXPIRED，也不换发接力。
+        shift = timedelta(seconds=handoffs.PREVIEW_TTL_SECONDS + 1)
+        original_utcnow = handoffs._utcnow
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + shift
+
+        monkeypatch.setattr(hub_requests, "_utcnow", lambda: datetime.now(UTC) + shift)
+        monkeypatch.setattr(nextcloud_relay, "datetime", Later)
+        monkeypatch.setattr(
+            handoffs, "_utcnow", lambda now=None: original_utcnow(now) + shift
+        )
+        assert_denied()
+
+
 class StaleMkdirUpstream(PreviewPlanUpstream):
     """确认写入时只返回新计划，上游没有任何写入。"""
 
@@ -451,3 +644,198 @@ def test_plan_change_is_shown_failed_and_stays_blocked(
 
         assert blocked_facts() == before
         assert len(_forwarded_calls(upstream)) == 2
+
+
+# --- 一个请求内的两组独立写入 -------------------------------------------------
+
+
+def _two_write_body(key: str) -> dict[str, Any]:
+    steps = []
+    for name, tool, arguments in (
+        ("share", SHARE_TOOL, SHARE_ARGS),
+        ("mkdir", "nextcloud.files.mkdir", {"path": PATH}),
+    ):
+        steps.append(
+            {
+                "step_id": f"{name}_preview",
+                "action_id": f"{tool}.preview",
+                "depends_on": [],
+                "arguments": arguments,
+            }
+        )
+        steps.append(
+            {
+                "step_id": f"{name}_write",
+                "action_id": tool,
+                "depends_on": [f"{name}_preview"],
+                "arguments": arguments,
+            }
+        )
+    return {"idempotency_key": key, "plan": {"proposed_steps": steps}}
+
+
+def _relay_row(engine: Engine, handoff_id: str) -> OnlineHandoff:
+    with Session(engine, expire_on_commit=False) as db:
+        return db.scalars(
+            select(OnlineHandoff).where(OnlineHandoff.handoff_id == handoff_id)
+        ).one()
+
+
+def _open_and_confirm(engine: Engine, browser: TestClient, relay: Any) -> str:
+    """预览并由请求人在受信页面确认，返回写任务编号；此时未写入。"""
+    previewed = _open_relay(browser, relay["url"])
+    assert previewed.headers[RESULT_HEADER] == "awaiting_confirmation"
+    task_id = _relay_row(engine, relay["handoff_id"]).task_id
+    with Session(engine) as db:
+        confirmation_id = db.scalars(
+            select(TaskConfirmation.confirmation_id).where(
+                TaskConfirmation.task_id == task_id,
+                TaskConfirmation.status == "pending",
+            )
+        ).one()
+    _confirm(browser, task_id, confirmation_id)
+    return task_id
+
+
+def _reject_approval(engine: Engine, monkeypatch, task_id: str) -> None:
+    """经受信页面服务拒绝审批；只替换会话解析，决定与收尾走真实代码。"""
+    page = TrustedGovernanceService(
+        settings=TrustedPageSettings(
+            authorize_url=CLOUD + "/apps/mcp/oauth/authorize",
+            token_url=CLOUD + "/apps/mcp/oauth/token",
+            client_id="synthetic-public-client",
+            redirect_uri=ORIGIN + TRUSTED_CALLBACK_PATH,
+            session_secret=secrets.token_hex(32),
+        )
+    )
+    approver_id = _task(engine, task_id).approver_employee_id
+    with Session(engine) as db:
+        approver = db.get(Employee, approver_id)
+        actor = TrustedActor(
+            identity=Principal(
+                employee_id=approver.id, company_id=approver.company_id
+            ),
+            governance=resolve_employee_principal(db, employee_id=approver.id),
+        )
+        monkeypatch.setattr(
+            page, "_resolve_session", lambda *_args: SimpleNamespace(actor=actor)
+        )
+        csrf = page._csrf_store.issue(
+            {
+                "employee_id": actor.employee_id,
+                "action": "approve",
+                "task_id": task_id,
+                "confirmation_id": "",
+            },
+            ttl_seconds=60,
+        )
+        result = page.submit_approval(
+            db,
+            task_id=task_id,
+            decision="reject",
+            csrf_token=csrf,
+            session_cookie=None,
+        )
+    assert result.status_code == 303
+
+
+def _confirmed_writes(upstream: Any) -> list[str]:
+    calls = [
+        json.loads(item["body"])["params"] for item in _forwarded_calls(upstream)
+    ]
+    return [
+        call["name"] for call in calls if call["arguments"].get("confirm") is True
+    ]
+
+
+@pytest.mark.parametrize("sibling", ["pending", "queued"])
+def test_rejection_stops_the_other_unsent_write_of_the_request(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    sibling: str,
+) -> None:
+    """一组审批被拒后请求终止；另一组未预览或已确认，都不能再发。"""
+    with _hub_and_relay(
+        engine,
+        session,
+        monkeypatch,
+        publish_share=True,
+        preview_plan_state="synthetic-plan-state",
+    ) as (hub, browser, issued, upstream, _access_token):
+        body = _two_write_body(f"nc-two-writes-{sibling}")
+        submitted = _submit(hub, issued, body)
+        assert submitted.status_code == 200, submitted.text
+        request_id = submitted.json()["request_id"]
+        relays = {item["step_id"]: item for item in submitted.json()["relays"]}
+        assert set(relays) == {"share_write", "mkdir_write"}
+        share, mkdir = relays["share_write"], relays["mkdir_write"]
+
+        if sibling == "queued":
+            sibling_task = _open_and_confirm(engine, browser, mkdir)
+            assert _task(engine, sibling_task).state == "queued"
+        rejected_task = _open_and_confirm(engine, browser, share)
+        assert _task(engine, rejected_task).state == "awaiting_approval"
+        _reject_approval(engine, monkeypatch, rejected_task)
+        assert _task(engine, rejected_task).state == "denied"
+
+        def sibling_facts() -> tuple[Any, ...]:
+            row = _relay_row(engine, mkdir["handoff_id"])
+            with Session(engine) as db:
+                return (
+                    row.status,
+                    row.task_id,
+                    row.write_call_id,
+                    sorted(db.scalars(select(Task.task_id))),
+                    len(_forwarded_calls(upstream)),
+                )
+
+        before = sibling_facts()
+        assert before[0] == ("BOUND" if sibling == "queued" else "PENDING")
+        assert before[2] is None
+
+        for response in (_get(hub, issued, request_id), _submit(hub, issued, body)):
+            assert response.status_code == 200, response.text
+            assert response.json()["status"] == "failed"
+            entries = {item["step_id"]: item for item in response.json()["relays"]}
+            assert entries["share_write"]["status"] == "DENIED"
+            assert entries["mkdir_write"]["status"] == before[0]
+            assert all("url" not in item for item in entries.values())
+
+        # 拒绝前拿到的链接仍能打开，但发送前被拒绝。
+        reopened = _open_relay(browser, mkdir["url"])
+        assert reopened.status_code == 409, reopened.text
+        assert reopened.headers[RESULT_HEADER] == "task_terminal_state_immutable"
+        assert sibling_facts() == before
+        assert _confirmed_writes(upstream) == []
+
+
+def test_failed_request_without_rejection_can_still_send(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """没有被拒任务的 failed 请求不受新限制，已确认的写入照常执行。"""
+    with _hub_and_relay(engine, session, monkeypatch) as (
+        hub,
+        browser,
+        issued,
+        upstream,
+        _access_token,
+    ):
+        submitted = _submit(hub, issued, _body("nc-ordinary-failed"))
+        assert submitted.status_code == 200, submitted.text
+        request_id = submitted.json()["request_id"]
+        [relay] = submitted.json()["relays"]
+        _open_and_confirm(engine, browser, relay)
+        # 直接置状态，模拟与拒绝无关的粗粒度 failed。
+        with Session(engine) as db:
+            request = db.scalars(
+                select(HubRequest).where(HubRequest.request_id == request_id)
+            ).one()
+            request.status = "failed"
+            db.commit()
+
+        executed = _open_relay(browser, relay["url"])
+        assert executed.headers[RESULT_HEADER] == "completed", executed.text
+        assert _confirmed_writes(upstream) == ["files_mkdir"]

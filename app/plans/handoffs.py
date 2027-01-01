@@ -3629,6 +3629,53 @@ def create_handoff(
     return handoff
 
 
+def _refuse_send_after_rejection(session: Session, *, handoff_id: str) -> None:
+    """Refuse a new send once a rejection has failed the relay request.
+
+    Only a failed relay request with a denied write is terminal here; any other
+    failed request stays dispatchable, as in assert_plan_ready.  Locks the
+    request row before the plan graph (HubRequest -> Plan), so a concurrent
+    rejection either commits first and is seen here, or waits until this send
+    is registered.
+    """
+    peek = session.execute(
+        select(OnlineHandoff.request_id, OnlineHandoff.company_id).where(
+            OnlineHandoff.handoff_id == handoff_id
+        )
+    ).one_or_none()
+    if peek is None:
+        return  # The graph lock reports the missing handoff.
+    request_id, company_id = peek
+    request = session.execute(
+        select(HubRequest.status, HubRequest.normalized_input)
+        .where(HubRequest.id == request_id, HubRequest.company_id == company_id)
+        .with_for_update(read=True, key_share=True)
+    ).one_or_none()
+    if (
+        request is None
+        or request.status != "failed"
+        or _RELAY_MARKER_KEY not in (request.normalized_input or {})
+    ):
+        return
+    rejected = session.scalar(
+        select(OnlineHandoff.id)
+        .join(Task, Task.task_id == OnlineHandoff.task_id)
+        .where(
+            OnlineHandoff.request_id == request_id,
+            OnlineHandoff.company_id == company_id,
+            Task.company_id == company_id,
+            Task.state == "denied",
+        )
+        .limit(1)
+    )
+    if rejected is not None:
+        raise TaskError(
+            "task_terminal_state_immutable",
+            "the request was terminated by a rejection",
+            context={"handoff_id": handoff_id, "reason": "request_rejected"},
+        )
+
+
 def lock_handoff(
     session: Session,
     *,
@@ -3645,6 +3692,8 @@ def lock_handoff(
             context={"field": "phase"},
         )
     timestamp = _utcnow(now)
+    if phase in {"preview", "write"}:
+        _refuse_send_after_rejection(session, handoff_id=handoff_id)
     handoff, _plan, _ws, _ps, _rs, _bindings, _op, _sibs = _lock_handoff_graph(
         session,
         actor=actor,
