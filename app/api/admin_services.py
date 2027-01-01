@@ -64,6 +64,7 @@ from app.governance.catalog_read_policy import (
     ensure_catalog_read_policy_draft,
 )
 from app.governance.errors import GovernanceError
+from app.governance.nextcloud_tool_ids import is_per_tool_capability
 from app.governance.principal import resolve_employee_principal
 from app.identity.authorization import Principal, has_permission
 
@@ -723,6 +724,12 @@ def service_detail(
         bound_company_count=len(companies),
         cap_rows=cap_rows,
         health_statuses=sorted(HEALTH_STATUSES),
+        has_nextcloud_tools=any(
+            is_per_tool_capability(
+                f"{cap.tool_contract_id}@{cap.tool_contract_version}"
+            )
+            for cap in capabilities
+        ),
         back_list_url=back_list_url,
         status_filter=clean_status,
         q_filter=clean_q,
