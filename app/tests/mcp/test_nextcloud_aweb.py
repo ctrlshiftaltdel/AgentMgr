@@ -683,3 +683,26 @@ def test_upstream_authorization_error_is_not_echoed(
         if not record.name.startswith("httpx")
     )
     assert harness.markers.detail not in server_logs
+
+
+@pytest.mark.parametrize("stage", ["start", "callback"])
+@pytest.mark.parametrize(
+    "code", ["write_not_completed", "write_result_unknown", "grant_expired"]
+)
+def test_unknown_write_page_never_invites_resubmission(
+    harness: Harness, stage: str, code: str
+) -> None:
+    error = AWebRejected(code, status_code=409, write_outcome_unknown=True)
+    if stage == "start":
+        harness.service.preflight_errors[1] = error
+        response = harness.start()
+    else:
+        harness.service.run_error = error
+        response = harness.callback(harness.begin()["state"])
+
+    _assert_result(response, 409, code)
+    assert "写入可能已经发生" in response.text
+    assert "请勿重复提交" in response.text
+    assert "等待核对" in response.text
+    assert "请求未被接受" not in response.text
+    assert "重新提交原请求" not in response.text

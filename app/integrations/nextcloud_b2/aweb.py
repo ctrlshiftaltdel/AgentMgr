@@ -102,21 +102,31 @@ _RESUBMIT_CODES = frozenset(
     {"preview_state_lost", "grant_expired", "handoff_closed"}
 )
 _RESUBMIT_MESSAGE = "请回到客户端，用原幂等键和原内容重新提交原请求。"
+_WRITE_UNKNOWN_MESSAGE = "写入可能已经发生。请勿重复提交，请等待核对结果。"
 
 
 class AWebRejected(Exception):
     """A stable refusal raised by the injected service.
 
     ``code`` is shown to the browser, so it must never carry request data.
+    ``write_outcome_unknown`` marks a refusal after a write may have been
+    sent; the page then never reports it as refused or asks to resubmit.
     """
 
-    def __init__(self, code: str, status_code: int = 403) -> None:
+    def __init__(
+        self,
+        code: str,
+        status_code: int = 403,
+        *,
+        write_outcome_unknown: bool = False,
+    ) -> None:
         if not _RESULT_CODE_RE.fullmatch(code):
             raise ValueError("invalid rejection code")
         if status_code not in _REJECTION_STATUSES:
             raise ValueError("invalid rejection status")
         self.code = code
         self.status_code = status_code
+        self.write_outcome_unknown = write_outcome_unknown
         super().__init__(code)
 
 
@@ -294,8 +304,10 @@ def _disabled() -> HTMLResponse:
     return _page(404, "aweb_disabled", "在线授权未启用。")
 
 
-def _rejection_message(code: str, default: str) -> str:
-    return _RESUBMIT_MESSAGE if code in _RESUBMIT_CODES else default
+def _rejection_message(exc: AWebRejected, default: str) -> str:
+    if exc.write_outcome_unknown:
+        return _WRITE_UNKNOWN_MESSAGE
+    return _RESUBMIT_MESSAGE if exc.code in _RESUBMIT_CODES else default
 
 
 async def _preflight(
@@ -304,7 +316,7 @@ async def _preflight(
     try:
         await service.preflight(handoff_id=handoff_id)
     except AWebRejected as exc:
-        message = _rejection_message(exc.code, "当前无法进行在线授权。")
+        message = _rejection_message(exc, "当前无法进行在线授权。")
         return _page(exc.status_code, exc.code, message)
     except Exception as exc:  # noqa: BLE001 - never expose service details
         logger.error("nextcloud A-Web preflight failed: %s", type(exc).__name__)
@@ -441,7 +453,7 @@ def create_aweb_router(
             return _page(
                 exc.status_code,
                 exc.code,
-                _rejection_message(exc.code, "请求未被接受，请回到客户端查看状态。"),
+                _rejection_message(exc, "请求未被接受，请回到客户端查看状态。"),
                 remind_revoke=True,
             )
         except Exception as exc:  # noqa: BLE001 - never expose token or details
