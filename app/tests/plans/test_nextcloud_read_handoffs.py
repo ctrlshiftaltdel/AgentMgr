@@ -115,6 +115,27 @@ def test_submit_creates_only_a_read_handoff_and_replays(
     assert PATH not in str(stored.normalized_input)
 
 
+@pytest.mark.parametrize("random_byte", [b"\xfb", b"\xff"])
+def test_read_submit_accepts_any_random_bytes(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    random_byte: bytes,
+) -> None:
+    org = _world(session)
+    issued = _token(session, org)
+    # In URL-safe base64 these bytes lead with "-" and "_".
+    monkeypatch.setattr(
+        read_handoffs.secrets, "token_bytes", lambda size=32: random_byte * size
+    )
+    response = _submit(_client(engine), issued, _read_body("read-id"))
+
+    assert response.status_code == 200, response.text
+    handoff_id = response.json()["read"]["handoff_id"]
+    assert read_handoffs.load(session, handoff_id) is not None
+    session.commit()
+
+
 def test_claim_is_single_use_and_failure_closes_the_request(
     engine: Engine, session: Session  # noqa: F811
 ) -> None:
@@ -256,7 +277,9 @@ def test_expiry_sweep_clears_arguments(
     org = _world(session)
     issued = _token(session, org)
     with _client(engine) as client:
-        body = _submit(client, issued, _read_body("read-sweep")).json()
+        response = _submit(client, issued, _read_body("read-sweep"))
+    assert response.status_code == 200, response.text
+    body = response.json()
     later = datetime.now(UTC) + timedelta(seconds=read_handoffs.TTL_SECONDS + 1)
     swept = read_handoffs.expire_stale(session, company_id=org.company.id, now=later)
     session.commit()

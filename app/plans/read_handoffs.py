@@ -155,7 +155,8 @@ def create(
     if request.requester_employee_id is None:
         raise TaskError("identity_unverified", "request has no employee requester")
     row = NextcloudReadHandoff(
-        handoff_id="rdh_" + secrets.token_urlsafe(24),
+        # Hex: the ID must start alphanumeric (migration 0030 CHECK and _ID_RE).
+        handoff_id="rdh_" + secrets.token_hex(24),
         status="PENDING",
         company_id=request.company_id,
         request_id=request.id,
