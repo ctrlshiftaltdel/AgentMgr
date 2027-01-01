@@ -34,6 +34,7 @@ from app.db.session import SessionLocal
 from app.governance import nextcloud_tool_map as tool_map
 from app.governance.errors import GovernanceError
 from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
+from app.governance.nextcloud_tool_ids import per_tool_spec_for_tool
 from app.governance.principal import GovernancePrincipal
 from app.integrations.nextcloud import (
     NextcloudConfigError,
@@ -871,7 +872,9 @@ def _require_mapped_tool(
     except tool_map.NextcloudToolMapError as exc:
         raise nc.ConnectorRejected(exc.code) from None
     expected = mapping.preview_capability if preview else mapping.capability
-    if mapping.gate_class == "read" or capability != expected:
+    spec = per_tool_spec_for_tool(tool_name, preview=preview)
+    accepted = {expected, None if spec is None else spec.capability}
+    if mapping.gate_class == "read" or capability not in accepted:
         raise nc.ConnectorRejected("tool_contract_mismatch")
 
 
@@ -1302,6 +1305,10 @@ def _bind_write_after_preview(
         arguments=write_args,
         config=config,
     )
+    nc._lock_write_call(session, actor=actor, plan=write_plan)  # noqa: SLF001
+    nc._refuse_duplicate_write(  # noqa: SLF001
+        session, actor=actor, plan=write_plan, standalone=False
+    )
     write_task, _effective_plan, _created = nc._open_write_task_impl(  # noqa: SLF001
         session,
         actor=actor,
@@ -1623,6 +1630,14 @@ async def execute_handoff_write(
                     payload_hash=effective_plan.payload_hash,
                 )
             elif state == "queued":
+                nc._lock_write_call(session, actor=actor, plan=effective_plan)  # noqa: SLF001
+                nc._refuse_duplicate_write(  # noqa: SLF001
+                    session,
+                    actor=actor,
+                    plan=effective_plan,
+                    standalone=False,
+                    own_task_id=task.task_id,
+                )
                 upload_evidence = _capture_archive_upload_evidence(
                     session,
                     handoff=handoff,

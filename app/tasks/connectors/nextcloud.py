@@ -76,7 +76,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -89,6 +89,7 @@ from app.dispatch.contracts import (
     SanitizedEvidence,
     SideEffectDisposition,
 )
+from app.governance import nextcloud_tool_map
 from app.governance.errors import GovernanceError
 from app.governance.models import GovernanceDecisionRecord
 from app.governance.nextcloud_catalog import (
@@ -97,6 +98,11 @@ from app.governance.nextcloud_catalog import (
     resolve_consumed_grant_keys,
 )
 from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
+from app.governance.nextcloud_tool_ids import (
+    is_per_tool_capability,
+    per_tool_spec,
+    per_tool_spec_for_tool,
+)
 from app.governance.policies import (
     PolicyDocument,
     PolicyRule,
@@ -202,6 +208,22 @@ EVENT_GATE_DECIDED = "governance.gate_decided"
 #: Upstream new-plan envelope on a confirm call (ADR-011 §3.4 第 2 条 /
 #: §3.5 第 1 条: nothing was written, a fresh plan was returned).
 PLAN_CHANGED_CODE = "upstream_plan_changed"
+
+#: A confirmed write whose effect cannot be proven either way (same code as #234).
+WRITE_UNVERIFIED_CODE = "upstream_write_unverified"
+#: These upstream errors prove that the write itself was never accepted.
+_NOT_SENT_ERROR_CODES = frozenset(
+    {"upstream_unauthorized", "upstream_forbidden", "upstream_config_invalid"}
+)
+#: Ended attempts with these codes are proven to have written nothing.
+_NO_WRITE_ERROR_CODES = _NOT_SENT_ERROR_CODES | {
+    "upstream_write_refused",
+    PLAN_CHANGED_CODE,
+}
+#: Result flag of an attempt the upstream rejected before running the tool.
+_NOT_WRITTEN_RESULT_KEY = "write_not_applied"
+#: JSON-RPC codes raised before a tool runs (same set as #234).
+_PRE_EXECUTION_CODES = frozenset({-32700, -32600, -32601, -32602})
 
 
 @dataclass(frozen=True)
@@ -368,7 +390,7 @@ class WriteCallOutcome:
 class ConnectorOutcome:
     """Result of one governed read call after the task facts were recorded."""
 
-    kind: str  # completed | tool_error | jsonrpc_error | failed | timed_out
+    kind: str  # completed | tool_error | jsonrpc_error | failed | timed_out | unknown
     error_code: str | None
     outcome: ToolCallOutcome | None
     upstream_status: int | None = None
@@ -529,7 +551,11 @@ def _open_gate_code(task: Task, session: Session) -> str:
 
 
 def _matched_rule(
-    policy: PolicyDocument | None, capability: str, config: B2ConnectorConfig
+    policy: PolicyDocument | None,
+    capability: str,
+    config: B2ConnectorConfig,
+    *,
+    tool_name: str,
 ) -> PolicyRule:
     if policy is None:
         raise ConnectorRejected("policy_unavailable")
@@ -538,6 +564,7 @@ def _matched_rule(
         raise ConnectorRejected("capability_not_granted")
     if rule.effect == "deny":
         raise ConnectorRejected(rule.reason_code or "policy_denied")
+    _check_tool_identity(policy, rule, capability, tool_name)
     if B2_EXECUTION_MODE not in rule.allowed_execution_modes:
         raise ConnectorRejected("policy_denied")
     # The scope is constructed server-side; it must still stay inside what the
@@ -556,6 +583,26 @@ def _matched_rule(
     return rule
 
 
+def _check_tool_identity(
+    policy: PolicyDocument, rule: PolicyRule, capability: str, tool_name: str
+) -> None:
+    """Bind per-tool ids to their tool and stop shared ids from skipping limits."""
+    if is_per_tool_capability(capability):
+        spec = per_tool_spec(capability)
+        if spec is None or spec.upstream_tool_name != tool_name:
+            raise ConnectorRejected("tool_contract_mismatch")
+        return
+    preview = capability.rsplit("@", 1)[0].endswith(".preview")
+    spec = per_tool_spec_for_tool(tool_name, preview=preview)
+    if spec is None or spec.base_capability != capability:
+        return
+    narrowed = policy.rule_for(spec.capability)
+    # The shared id cannot carry a tool's extra limits into the decision, so
+    # it is refused whenever such limits exist.
+    if narrowed != rule or policy.hard_deny_for(spec.capability) is not None:
+        raise ConnectorRejected("policy_denied")
+
+
 def _create_read_task(
     session: Session,
     *,
@@ -570,7 +617,7 @@ def _create_read_task(
 ) -> Task:
     """Create and PDP-gate one governed read/preview task (must be queued)."""
     policy = _active_policy(session, company_id=actor.company_id)
-    rule = _matched_rule(policy, capability, config)
+    rule = _matched_rule(policy, capability, config, tool_name=tool_name)
     max_calls = int(rule.max_calls)
     max_runtime_seconds = int(rule.max_runtime_seconds or 60)
     scope = {
@@ -947,16 +994,22 @@ def _record_upstream_error(
 ) -> ConnectorOutcome:
     """Record ``execution.timed_out`` / ``execution.failed`` and release the lease."""
     kind = "timed_out" if timed_out else "failed"
+    # A sent write without proof of refusal stays open for reconciliation.
+    unknown = (
+        _is_confirmed_write(prepared) and error_code not in _NOT_SENT_ERROR_CODES
+    )
+    if unknown:
+        kind, error_code = "unknown", WRITE_UNVERIFIED_CODE
     with factory() as session:
         updated = record_attempt_result(
             session,
             task_id=prepared.task_id,
             actor=actor,
-            outcome=kind,
+            outcome="lost" if unknown else kind,
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
             evidence_refs=(_stop_evidence_ref(prepared.call_id),),
-            stop_confirmed=True,
+            stop_confirmed=not unknown,
             error_code=error_code,
             reason=error_code,
             expected_revision=prepared.state_revision,
@@ -1047,22 +1100,39 @@ def _record_tool_outcome_in_session(
         else:
             error_code = "upstream_tool_error"
             kind = "tool_error"
+    # A tool error may follow the write, so only a pre-execution rejection
+    # proves that nothing was written.
+    refused = (
+        is_tool_error
+        and outcome.error_kind == "jsonrpc_error"
+        and outcome.jsonrpc_code in _PRE_EXECUTION_CODES
+    )
+    unknown = is_tool_error and not refused and _is_confirmed_write(prepared)
+    if unknown:
+        kind, error_code = "unknown", WRITE_UNVERIFIED_CODE
     if is_tool_error:
         updated = record_attempt_result(
             session,
             task_id=prepared.task_id,
             actor=actor,
-            outcome="failed",
+            outcome="lost" if unknown else "failed",
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
             evidence_refs=(_stop_evidence_ref(prepared.call_id),),
-            stop_confirmed=True,
+            stop_confirmed=not unknown,
             error_code=error_code,
             reason=error_code,
             expected_revision=prepared.state_revision,
             boundary=B2_BOUNDARY,
             now=now,
         )
+        if refused and _is_confirmed_write(prepared):
+            updated.result = {
+                **dict(updated.result or {}),
+                _NOT_WRITTEN_RESULT_KEY: True,
+            }
+            # Releasing the lease reloads the task, so persist the flag first.
+            session.flush()
     else:
         updated = record_attempt_result(
             session,
@@ -1402,6 +1472,137 @@ def _call_attempt_count(
     return sum(1 for task in rows if _is_b2_write_task(task))
 
 
+def _business_call_key(tool_name: str, arguments: Mapping[str, Any]) -> str:
+    """Digest of what a write does, used only to detect duplicates.
+
+    ``plan_state`` and the capability id are left out, so a new preview or
+    another entry point cannot hide an earlier write.  Authorization and
+    idempotency stay bound to the full :class:`WriteCallPlan`.
+    """
+    business = {k: v for k, v in arguments.items() if k != "plan_state"}
+    return payload_hash({"tool_name": tool_name, "arguments": business})
+
+
+def _lock_write_call(
+    session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan
+) -> None:
+    """Serialize entry points on one business call until the transaction ends."""
+    key = _business_call_key(plan.tool_name, plan.arguments)
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": f"ncwrite:{actor.principal_id}:{key}"},
+    )
+
+
+def _business_call_tasks(
+    session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan
+) -> list[Task]:
+    """This requester's write tasks doing the same thing, from any entry point."""
+    key = _business_call_key(plan.tool_name, plan.arguments)
+    rows = session.scalars(
+        select(Task)
+        .where(
+            Task.requester_principal_id == actor.principal_id,
+            Task.policy_set_id == NEXTCLOUD_POLICY_SET_ID,
+            Task.payload["tool_name"].as_string() == plan.tool_name,
+        )
+        .order_by(Task.id.desc())
+        .execution_options(populate_existing=True)
+    )
+    matches: list[Task] = []
+    for task in rows:
+        payload = task.payload if isinstance(task.payload, Mapping) else {}
+        arguments = payload.get("arguments")
+        if (
+            _is_b2_write_task(task)
+            and payload.get("confirm") is True
+            and isinstance(arguments, Mapping)
+            and _business_call_key(plan.tool_name, arguments) == key
+        ):
+            matches.append(task)
+    return matches
+
+
+def _unsettled_code(task: Task) -> str | None:
+    """Why ``task`` forbids another write of the same call, if it does."""
+    if task.state in _B2_IN_FLIGHT_STATES or task.state == "cancel_requested":
+        return "task_in_flight"
+    if task.state in {"unknown", "needs_human"}:
+        return WRITE_UNVERIFIED_CODE
+    result = task.result if isinstance(task.result, Mapping) else {}
+    if (
+        task.state in {"failed", "timed_out", "cancelled", "denied"}
+        and task.attempt >= 1
+        and not _proven_not_written(result)
+    ):
+        return WRITE_UNVERIFIED_CODE
+    return None
+
+
+def _proven_not_written(result: Mapping[str, Any]) -> bool:
+    """Whether an ended attempt carries proof that nothing was written.
+
+    A human decision may end a task without any conclusion, which proves nothing.
+    """
+    conclusion = result.get("side_effect_conclusion")
+    if conclusion == "PRESENT":
+        return False
+    return (
+        conclusion == "NONE"
+        or result.get("error_code") in _NO_WRITE_ERROR_CODES
+        or result.get(_NOT_WRITTEN_RESULT_KEY) is True
+        or bool(result.get("plan_changed"))
+    )
+
+
+def _refuse_duplicate_write(
+    session: Session,
+    *,
+    actor: GovernancePrincipal,
+    plan: WriteCallPlan,
+    standalone: bool,
+    own_task_id: str | None = None,
+) -> None:
+    """Refuse a write while the same business call is bound or unsettled.
+
+    ``standalone`` is the direct entry, which also yields to any open handoff.
+    A handoff may bind beside a waiting standalone task: from then on the
+    standalone entry is refused, so that task cannot run.
+    """
+    for task in _business_call_tasks(session, actor=actor, plan=plan):
+        if task.task_id == own_task_id:
+            continue
+        bound = _has_bound_online_handoff(session, [task.task_id])
+        code = _unsettled_code(task)
+        waiting = task.state in _B2_ADVANCEABLE_STATES
+        if standalone and (
+            bound
+            or (
+                (waiting or code is not None)
+                and _is_plan_bound_task(session, task.task_id)
+            )
+        ):
+            code = "handoff_task_bound"
+        elif waiting and bound:
+            code = "task_in_flight"
+        if code is not None:
+            raise ConnectorRejected(
+                code, message="an earlier write of this call is not settled"
+            )
+
+
+def _written_since(
+    session: Session, *, actor: GovernancePrincipal, plan: WriteCallPlan, task: Task
+) -> bool:
+    """Whether the same call was written after ``task`` opened its gate."""
+    return any(
+        other.task_id != task.task_id
+        and other.state in {"succeeded", "partial_success"}
+        and _as_utc(other.updated_at) >= _as_utc(task.created_at)
+        for other in _business_call_tasks(session, actor=actor, plan=plan)
+    )
+
+
 def _plan_for_task(
     task: Task, *, config: B2ConnectorConfig
 ) -> WriteCallPlan:
@@ -1507,6 +1708,7 @@ def _open_write_task_impl(
     """Open (or, when ``reuse_existing`` is true, reuse) a governed write task."""
     timestamp = now or datetime.now(UTC)
     if reuse_existing:
+        _refuse_duplicate_write(session, actor=actor, plan=plan, standalone=True)
         latest = _latest_call_task(session, actor=actor, plan=plan)
         if latest is not None:
             effective = _plan_for_task(latest, config=config)
@@ -1516,7 +1718,9 @@ def _open_write_task_impl(
                     message="the call payload does not match the governed task",
                 )
             if latest.state in _B2_ADVANCEABLE_STATES:
-                return latest, effective, False
+                # A gate opened before a later write of this call is stale.
+                if not _written_since(session, actor=actor, plan=plan, task=latest):
+                    return latest, effective, False
             if latest.state in _B2_IN_FLIGHT_STATES:
                 raise ConnectorRejected(
                     "task_in_flight",
@@ -1569,7 +1773,9 @@ def _open_write_task_impl(
             )
         )
         policy = _active_policy(session, company_id=actor.company_id)
-        rule = _matched_rule(policy, effective.capability, config)
+        rule = _matched_rule(
+            policy, effective.capability, config, tool_name=effective.tool_name
+        )
         approver: GovernancePrincipal | None = None
         if rule.required_approval:
             approver = resolve_approver(
@@ -2278,6 +2484,11 @@ def _denied_code(session: Session, task: Task) -> str:
 
 def _state_error_code(task: Task) -> str:
     result = dict(task.result or {})
+    if (
+        task.state in {"unknown", "needs_human"}
+        and result.get("error_code") == WRITE_UNVERIFIED_CODE
+    ):
+        return WRITE_UNVERIFIED_CODE
     if task.state in {"failed", "timed_out"}:
         code = result.get("error_code")
         if isinstance(code, str) and code:
@@ -2313,6 +2524,7 @@ def _reopen_for_new_plan(
         arguments=new_args,
         config=config,
     )
+    _lock_write_call(session, actor=actor, plan=new_plan)
     task, effective, _created = open_write_task(
         session, actor=actor, plan=new_plan, config=config, now=now
     )
@@ -2344,6 +2556,16 @@ def _is_new_plan_outcome(outcome: ToolCallOutcome) -> bool:
         return False
     structured = outcome.structured_content
     return isinstance(structured, Mapping) and structured.get("requiresConfirmation") is True
+
+
+def _is_confirmed_write(prepared: PreparedReadCall) -> bool:
+    """Whether this call is a confirmed (non-preview) write."""
+    entry = nextcloud_tool_map.tool_map().get(prepared.tool_name)
+    return (
+        entry is not None
+        and entry[1] != "read"
+        and not prepared.capability.split("@", 1)[0].endswith(".preview")
+    )
 
 
 def _new_plan_state(outcome: ToolCallOutcome) -> str | None:
@@ -2550,6 +2772,7 @@ async def execute_write_call(
 
     try:
         with factory() as session:
+            _lock_write_call(session, actor=actor, plan=plan)
             task, effective, _created = open_write_task(
                 session,
                 actor=actor,
@@ -2782,7 +3005,7 @@ def connector_outcome_to_execution_result(
             SideEffectDisposition.NONE if read_only else SideEffectDisposition.PRESENT
         )
         reason_code = "ok"
-    elif outcome.kind == "timed_out":
+    elif outcome.kind in {"timed_out", "unknown"}:
         category = ConnectorOutcomeCategory.UNKNOWN
         disposition = (
             SideEffectDisposition.NONE if read_only else SideEffectDisposition.UNKNOWN

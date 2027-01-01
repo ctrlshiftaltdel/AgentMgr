@@ -14,7 +14,8 @@ import json
 import re
 import secrets
 import threading
-from collections.abc import Iterator
+import uuid
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
@@ -43,6 +44,7 @@ from app.dispatch.catalog import (
     verify_service,
 )
 from app.governance.nextcloud_policy import publish_initial_policy
+from app.governance.nextcloud_tool_ids import per_tool_specs
 from app.governance.principal import resolve_employee_principal
 from app.identity.authorization import Principal
 from app.identity.models import EmployeeChannelBinding
@@ -56,6 +58,7 @@ from app.plans.nextcloud_requests import (
 )
 from app.security.approval.config import TrustedPageSettings
 from app.security.approval.service import TrustedGovernanceService
+from app.tasks.connectors import nextcloud as connector
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation
 from app.tasks.service import reject_confirmation
 from app.tests.api.test_nextcloud_requests import (
@@ -75,6 +78,7 @@ from app.tests.dispatch.helpers import (
     capability_declaration,
     service_declaration,
 )
+from app.tests.governance.helpers import Org, make_org
 from app.tests.integrations.nextcloud.fake_upstream import SYNTHETIC_UID
 from app.tests.integrations.nextcloud.helpers import make_adapter
 from app.tests.mcp.test_nextcloud_write_gates import (
@@ -141,6 +145,91 @@ def _handoff(engine: Engine) -> OnlineHandoff:
 def _task(engine: Engine, task_id: str) -> Task:
     with Session(engine, expire_on_commit=False) as db:
         return db.scalars(select(Task).where(Task.task_id == task_id)).one()
+
+
+def _publish_per_tool_service(session: Session, org: Org) -> None:
+    """发布 files_mkdir 的逐工具预览与写入契约，不登记任何共享能力契约。"""
+    resolver = FakeResolver()
+    admin_id = org.admin.id
+    service = register_service(
+        session,
+        service_declaration(
+            service_key="nc_hub_" + uuid.uuid4().hex[:8],
+            transport_protocol="mcp_streamable_http",
+            driver_kind="mcp_streamable_http",
+        ),
+        actor_id=admin_id,
+    )
+    service = verify_service(session, service.id, actor_id=admin_id, resolver=resolver)
+    service = publish_service(
+        session,
+        service.id,
+        approver_employee_id=admin_id,
+        company_ids=[org.company.id],
+        expected_contract_hash=service.contract_hash,
+    )
+    specs = [
+        spec for spec in per_tool_specs() if spec.upstream_tool_name == "files_mkdir"
+    ]
+    assert len(specs) == 2
+    for spec in specs:
+        writes = not spec.is_preview
+        capability = register_capability(
+            session,
+            service_id=service.id,
+            tool_contract_id=spec.contract_id,
+            tool_contract_version=spec.version,
+            declaration=capability_declaration(
+                input_schema={
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                    "additionalProperties": False,
+                },
+                request_template={"method": "POST", "path": "/files"},
+                risk={
+                    "level": "medium" if writes else "low",
+                    "side_effects": ["write" if writes else "read_only"],
+                },
+                confirmation_policy="confirm" if writes else "none",
+                required_permissions=[],
+                hooks={
+                    "idempotency": {"strategy": "key_fields", "fields": ["path"]},
+                    "reconciliation": {"strategy": "record_lookup"},
+                    "verification": {"strategy": "response_schema"},
+                },
+                tool_mapping={
+                    "hub_tool_name": spec.hub_tool_name,
+                    "upstream_tool_name": spec.upstream_tool_name,
+                    "mapping_version": spec.mapping_version,
+                },
+            ),
+            actor_id=admin_id,
+        )
+        capability = verify_capability(
+            session, capability.id, actor_id=admin_id, resolver=resolver
+        )
+        publish_capability(
+            session,
+            capability.id,
+            approver_employee_id=admin_id,
+            company_ids=[org.company.id],
+            expected_contract_hash=capability.tool_contract_hash,
+        )
+
+
+def _per_tool_world(session: Session) -> Org:
+    org = make_org(session)
+    _publish_per_tool_service(session, org)
+    session.commit()
+    return org
+
+
+def _task_capabilities(engine: Engine) -> list[list[str]]:
+    with Session(engine, expire_on_commit=False) as db:
+        return sorted(
+            list(task.requested_capabilities) for task in db.scalars(select(Task))
+        )
 
 
 def _publish_share(session: Session, org: Any) -> None:
@@ -222,6 +311,7 @@ def _hub_and_relay(
     session: Session,
     monkeypatch,
     *,
+    build_world: Callable[[Session], Org] = _world,
     upstream_class: type = PreviewPlanUpstream,
     publish_share: bool = False,
     **upstream_options: Any,
@@ -230,7 +320,7 @@ def _hub_and_relay(
     _base_env(monkeypatch)
     monkeypatch.setenv("AJAIMGR_B2_ALLOWED_HOSTS", "agentmgr.example")
 
-    org = _world(session)
+    org = build_world(session)
     if publish_share:
         _publish_share(session, org)
     publish_initial_policy(
@@ -296,13 +386,38 @@ def _hub_and_relay(
         configure_nextcloud_relay(None)
 
 
+@pytest.mark.parametrize(
+    ("build_world", "expected_capabilities"),
+    [
+        pytest.param(
+            _world,
+            [
+                ["nextcloud.files.create.preview@1.4.0"],
+                ["nextcloud.files.create@1.4.0"],
+            ],
+            id="shared",
+        ),
+        pytest.param(
+            _per_tool_world,
+            [
+                ["nextcloud.tool.files_mkdir.preview@1.4.0"],
+                ["nextcloud.tool.files_mkdir@1.4.0"],
+            ],
+            id="per_tool",
+        ),
+    ],
+)
 def test_hub_submit_to_relay_execution_and_query(
     engine: Engine,
     session: Session,  # noqa: F811
     monkeypatch,
+    build_world: Callable[[Session], Org],
+    expected_capabilities: list[list[str]],
 ) -> None:
     responses: list[Any] = []
-    with _hub_and_relay(engine, session, monkeypatch) as (
+    with _hub_and_relay(
+        engine, session, monkeypatch, build_world=build_world
+    ) as (
         hub,
         browser,
         issued,
@@ -365,6 +480,7 @@ def test_hub_submit_to_relay_execution_and_query(
     assert "url" not in finished
     assert _handoff(engine).status == "COMPLETED"
     assert _task(engine, handoff.task_id).state == "succeeded"
+    assert _task_capabilities(engine) == expected_capabilities
     calls = [
         json.loads(item["body"])["params"] for item in _forwarded_calls(upstream)
     ]
@@ -415,7 +531,7 @@ def test_sent_write_stays_reconciling_after_preview_ttl(
 
         executed = _open_relay(browser, relay["url"])
         assert executed.status_code == 409, executed.text
-        assert executed.headers[RESULT_HEADER] == "write_not_completed"
+        assert executed.headers[RESULT_HEADER] == "write_result_unknown"
         _assert_unknown_write_page(executed.text)
         call_id = _handoff(engine).write_call_id
         assert call_id is not None
@@ -454,6 +570,63 @@ def test_sent_write_stays_reconciling_after_preview_ttl(
         handoff = _handoff(engine)
         assert (handoff.status, handoff.write_call_id) == ("BOUND", call_id)
         assert len(_forwarded_calls(upstream)) == 2
+
+
+@pytest.mark.parametrize("stage", ["awaiting_confirmation", "queued", "unknown"])
+def test_pending_per_tool_relay_blocks_direct_shared_call(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    stage: str,
+) -> None:
+    """逐工具接力未决时，直连共享能力的同一调用必须拒绝。"""
+    with _hub_and_relay(
+        engine,
+        session,
+        monkeypatch,
+        build_world=_per_tool_world,
+        upstream_class=ConfirmFaultUpstream,
+        confirm_error=httpx2.ReadTimeout("synthetic write fault"),
+    ) as (hub, browser, issued, upstream, _access_token):
+        submitted = _submit(hub, issued, _body(f"nc-cross-entry-{stage}"))
+        assert submitted.status_code == 200, submitted.text
+        [relay] = submitted.json()["relays"]
+        _open_relay(browser, relay["url"])
+        handoff = _handoff(engine)
+        if stage != "awaiting_confirmation":
+            with Session(engine) as db:
+                confirmation_id = db.scalars(
+                    select(TaskConfirmation.confirmation_id).where(
+                        TaskConfirmation.task_id == handoff.task_id,
+                        TaskConfirmation.status == "pending",
+                    )
+                ).one()
+            _confirm(browser, handoff.task_id, confirmation_id)
+        if stage == "unknown":
+            _open_relay(browser, relay["url"])
+        forwarded = len(_forwarded_calls(upstream))
+
+        config = connector.B2ConnectorConfig()
+        plan = connector.build_write_call_plan(
+            capability="nextcloud.files.create@1.4.0",
+            tool_name="files_mkdir",
+            arguments={
+                "path": PATH,
+                "confirm": True,
+                "plan_state": "synthetic-other-preview",
+            },
+            config=config,
+        )
+        bound = _task(engine, handoff.task_id)
+        # 授权与幂等身份保持独立，只有查重跨入口。
+        assert plan.client_task_ref != bound.client_task_ref
+        assert plan.payload_hash != bound.payload_hash
+        with Session(engine) as db:
+            actor = resolve_employee_principal(db, employee_id=handoff.employee_id)
+            with pytest.raises(connector.ConnectorRejected) as excinfo:
+                connector.open_write_task(db, actor=actor, plan=plan, config=config)
+            assert excinfo.value.code == "handoff_task_bound"
+        assert len(_forwarded_calls(upstream)) == forwarded
 
 
 def _assert_unknown_write_page(page: str) -> None:

@@ -36,6 +36,7 @@ from app.api.hub_request_input import (
     provide_task_input,
     translate_clarification_error,
 )
+from app.governance.tool_contract import per_tool_row_matches
 from app.plans.clarifications import (
     ClarificationError,
     answer_clarification_question,
@@ -1102,6 +1103,15 @@ def _check_relay_arguments(arguments: Any, declaration: Any) -> None:
     )
     if reason is not None:
         raise ApiError(422, "invalid_request", reason)
+    # A catalog schema may declare these names; callers still cannot set them.
+    from app.api import hub_service
+
+    hub_service._reject_server_owned_keys(arguments)
+    forbidden = nextcloud_requests.find_forbidden_relay_key(arguments)
+    if forbidden is not None:
+        raise ApiError(
+            400, "invalid_request", f"payload must not include {forbidden!r}"
+        )
 
 
 def _relay_applies(req: HubRequest) -> bool:
@@ -1379,6 +1389,14 @@ def submit_nextcloud_relay_request(
         or preview_cap.mapping_version != cap_row.mapping_version
     ):
         raise ApiError(403, "tool_mapping_invalid", "tool name mapping is incomplete")
+    for capability in (cap_row, preview_cap):
+        capability_id = (
+            f"{capability.tool_contract_id}@{capability.tool_contract_version}"
+        )
+        if not per_tool_row_matches(capability_id, capability):
+            raise ApiError(
+                403, "tool_mapping_invalid", "per-tool mapping does not match"
+            )
     for capability in (cap_row, preview_cap):
         _check_relay_arguments(payload, capability.declaration)
 

@@ -57,7 +57,7 @@ from app.governance.policies import (
     RISK_LEVELS,
     PolicyRule,
     canonical_json,
-    capability_matches,
+    authorization_pattern_matches,
     content_hash,
     get_active,
     parse_policy_row,
@@ -1312,7 +1312,8 @@ def _validate_delegation(
         raise GovernanceError("delegation_expired", context={"reason": "wrong_delegatee"})
 
     if not any(
-        capability_matches(pattern, capability) for pattern in row.capabilities
+        authorization_pattern_matches(pattern, capability)
+        for pattern in row.capabilities
     ):
         raise GovernanceError("capability_not_granted", context={"delegation_ref": reference})
 

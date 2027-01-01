@@ -21,7 +21,7 @@ import math
 import re
 import struct
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -37,6 +37,7 @@ from app.governance.errors import (
     PolicyError,
 )
 from app.governance.models import GovernancePolicyVersion
+from app.governance.nextcloud_tool_ids import is_per_tool_capability, per_tool_spec
 from app.governance.principal import (
     GovernancePrincipal,
     audit_actor_id,
@@ -322,9 +323,37 @@ class PolicyDocument:
         for rule in self.hard_denies:
             if capability_matches(rule.capability, capability):
                 return rule
+        spec = per_tool_spec(capability)
+        if spec is not None:
+            return self.hard_deny_for(spec.base_capability)
         return None
 
     def rule_for(self, capability: str) -> PolicyRule | None:
+        """Return the effective rule for a capability.
+
+        A Nextcloud per-tool capability starts from the rule of its shared
+        capability, which is the ceiling.  Rules naming the per-tool namespace,
+        and any matching deny, can only narrow it.  Other allow patterns never
+        grant a per-tool capability, and unknown tools match nothing.
+        """
+        if not is_per_tool_capability(capability):
+            return self._direct_rule_for(capability)
+        spec = per_tool_spec(capability)
+        if spec is None:
+            return None
+        effective = self._direct_rule_for(spec.base_capability)
+        if effective is None or effective.effect == "deny":
+            return effective
+        for rule in self.rules:
+            if not capability_matches(rule.capability, capability):
+                continue
+            if rule.effect == "deny":
+                return rule
+            if is_per_tool_capability(rule.capability):
+                effective = _narrow_rule(effective, rule)
+        return effective
+
+    def _direct_rule_for(self, capability: str) -> PolicyRule | None:
         """Return a matching rule, with deny always winning.
 
         A ``deny`` rule beats every ``allow`` rule for the same capability
@@ -340,6 +369,74 @@ class PolicyDocument:
             if first_allow is None:
                 first_allow = rule
         return first_allow
+
+
+def _lower(left, right):
+    """Return the smaller of two limits, where ``None`` means unlimited."""
+    if left is None:
+        return right
+    return left if right is None else min(left, right)
+
+
+def _common(left, right):
+    """Intersect two allow-lists, where ``None`` means unrestricted."""
+    if left is None:
+        return right
+    return left if right is None else left & right
+
+
+def _narrow_rule(ceiling: PolicyRule, extra: PolicyRule) -> PolicyRule:
+    """Combine two allow rules, keeping the stricter value of every field."""
+    return replace(
+        ceiling,
+        required_permissions=tuple(
+            dict.fromkeys(ceiling.required_permissions + extra.required_permissions)
+        ),
+        allowed_scope_types=ceiling.allowed_scope_types & extra.allowed_scope_types,
+        required_confirmation=(
+            ceiling.required_confirmation or extra.required_confirmation
+        ),
+        required_approval=ceiling.required_approval or extra.required_approval,
+        risk_levels=ceiling.risk_levels & extra.risk_levels,
+        delegation_allowed=ceiling.delegation_allowed and extra.delegation_allowed,
+        allowed_execution_modes=(
+            ceiling.allowed_execution_modes & extra.allowed_execution_modes
+        ),
+        requires_managed_execution=(
+            ceiling.requires_managed_execution or extra.requires_managed_execution
+        ),
+        ttl_seconds=min(ceiling.ttl_seconds, extra.ttl_seconds),
+        max_calls=min(ceiling.max_calls, extra.max_calls),
+        max_cost_units=_lower(ceiling.max_cost_units, extra.max_cost_units),
+        max_runtime_seconds=_lower(
+            ceiling.max_runtime_seconds, extra.max_runtime_seconds
+        ),
+        allowed_resource_ids=_common(
+            ceiling.allowed_resource_ids, extra.allowed_resource_ids
+        ),
+        allowed_connector_ids=_common(
+            ceiling.allowed_connector_ids, extra.allowed_connector_ids
+        ),
+        allowed_data_classifications=(
+            ceiling.allowed_data_classifications & extra.allowed_data_classifications
+        ),
+    )
+
+
+def authorization_pattern_matches(pattern: str, capability: str) -> bool:
+    """Whether an authorization for ``pattern`` covers ``capability``.
+
+    A per-tool capability needs an authorization naming exactly that tool.
+    Shared capabilities and name wildcards never extend to it.
+    """
+    if not is_per_tool_capability(capability):
+        return capability_matches(pattern, capability)
+    spec = per_tool_spec(capability)
+    return (
+        spec is not None
+        and pattern.rsplit("@", 1)[0] == spec.contract_id
+        and capability_matches(pattern, capability)
+    )
 
 
 def capability_matches(pattern: str, capability: str) -> bool:

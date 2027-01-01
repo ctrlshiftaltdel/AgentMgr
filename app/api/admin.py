@@ -78,6 +78,7 @@ from app.api.admin_auth import (
 from app.api.admin_governance import router as governance_router
 from app.api.admin_governance_console import router as governance_console_router
 from app.api.admin_members import router as members_router
+from app.api.admin_nextcloud import router as nextcloud_router
 from app.api.admin_notifications import router as notifications_router
 from app.api.admin_runtime import router as runtime_router
 from app.api.admin_services import router as services_router
@@ -124,6 +125,8 @@ router.include_router(governance_router)
 # 成员全生命周期、部门与 Hub 令牌管理（Issue #210）。
 router.include_router(members_router)
 # 服务治理、请求/计划/任务执行与策略/授权治理控制台（Issue #212）。
+# Nextcloud 批量接入（Issue #230）：须排在 /services/{service_id} 路由之前。
+router.include_router(nextcloud_router)
 router.include_router(services_router)
 router.include_router(runtime_router)
 router.include_router(governance_console_router)

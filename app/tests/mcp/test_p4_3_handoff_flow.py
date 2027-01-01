@@ -46,10 +46,11 @@ from app.plans.service import (
     register_or_get_request,
     register_or_resolve_business_operation,
 )
+from app.tasks import worker
 from app.tasks._service.execution_ops import _start_attempt_impl
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskLease
-from app.tasks.service import reject_confirmation
+from app.tasks.service import reject_confirmation, start_attempt
 from app.tests.dispatch.helpers import FakeResolver, capability_declaration
 from app.tests.integrations.nextcloud.fake_upstream import FakeUpstream
 from app.tests.integrations.nextcloud.helpers import make_adapter
@@ -1019,20 +1020,10 @@ async def test_handoff_idempotent_bind_and_safe_close(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("case_name", "fault_factory", "expected_task_state", "expected_error_code"),
+    ("case_name", "fault_factory"),
     [
-        (
-            "timeout",
-            lambda: httpx2.ReadTimeout("synthetic upstream timeout"),
-            "timed_out",
-            "upstream_timeout",
-        ),
-        (
-            "lost-response",
-            lambda: httpx2.RemoteProtocolError("synthetic lost response"),
-            "failed",
-            "upstream_connection_error",
-        ),
+        ("timeout", lambda: httpx2.ReadTimeout("synthetic upstream timeout")),
+        ("lost-response", lambda: httpx2.RemoteProtocolError("synthetic lost response")),
     ],
 )
 async def test_handoff_write_timeout_and_lost_response_stay_bound(
@@ -1041,9 +1032,8 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
     monkeypatch,
     case_name,
     fault_factory,
-    expected_task_state,
-    expected_error_code,
 ):
+    expected_error_code = "upstream_write_unverified"
     _base_env(monkeypatch)
     fake = ConfirmFaultUpstream(confirm_error=fault_factory(), preview_plan_state=None)
     adapter = make_adapter(fake)
@@ -1129,8 +1119,8 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
     # reused after the upstream timeout or lost response.
     expected_stop_ref = f"evidence:nextcloud:stop:{hof.write_call_id}"
     failed_task = _task(engine, hof.task_id)
-    assert failed_task.state == expected_task_state
-    assert failed_task.stop_confirmed is True
+    assert failed_task.state == "unknown"
+    assert failed_task.stop_confirmed is False
     assert failed_task.grant_status == "consumed"
     assert failed_task.grant_id is not None
     with Session(engine) as db:
@@ -1144,13 +1134,13 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
         assert grant.usable is False
         assert grant.consumed_by_call_id == hof.write_call_id
     assert failed_task.result["error_code"] == expected_error_code
-    assert failed_task.result["outcome"] == expected_task_state
-    assert failed_task.result["stop_confirmed"] is True
+    assert failed_task.result["outcome"] == "lost"
+    assert failed_task.result["stop_confirmed"] is False
     assert expected_stop_ref in failed_task.result["evidence_refs"]
-    assert expected_stop_ref in failed_task.result["stop_evidence_refs"]
-    assert failed_task.result["no_side_effects"] is False
+    assert failed_task.result["stop_evidence_refs"] == []
+    assert "no_side_effects" not in failed_task.result
     assert failed_task.result["side_effects_reconciled"] is False
-    assert failed_task.result["side_effect_conclusion"] == "UNKNOWN"
+    assert "side_effect_conclusion" not in failed_task.result
 
     with Session(engine) as db:
         attempt = db.scalar(
@@ -1159,12 +1149,9 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
             .order_by(TaskAttempt.id.desc())
         )
         assert attempt is not None
-        assert attempt.state == expected_task_state
+        assert attempt.ended_at is None
         assert attempt.call_id == hof.write_call_id
-        assert attempt.stop_confirmed is True
-        assert attempt.error_code == expected_error_code
-        assert attempt.side_effect_conclusion == "UNKNOWN"
-        assert expected_stop_ref in (attempt.evidence_refs or ())
+        assert attempt.stop_confirmed is False
 
         leases = list(
             db.scalars(select(TaskLease).where(TaskLease.task_id == hof.task_id))
@@ -1190,6 +1177,80 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
         assert op.active_writer_task_id == hof.task_id
 
     _assert_header_not_forwarded(fake)
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("direct_state", ["dispatched", "unknown"])
+async def test_handoff_refuses_to_bind_beside_unsettled_direct_write(
+    write_world, engine, monkeypatch, direct_state
+):
+    """直连写在途或结果未知时，换一个预览的接力也不得另建写任务。"""
+    _base_env(monkeypatch)
+    fake = ConfirmFaultUpstream(
+        confirm_error=httpx2.ReadTimeout("synthetic write fault"),
+        preview_plan_state=PLAN_NEW,
+    )
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    biz_args = {"path": f"/synthetic-direct-first-{direct_state}"}
+    write_args = {**biz_args, "confirm": True, "plan_state": PLAN_OLD}
+    bundle = _create_plan_and_handoff(
+        engine,
+        write_world,
+        tool_name="files_mkdir",
+        write_contract_id="nextcloud.files.create",
+        business_args=biz_args,
+    )
+
+    async with app.router.lifespan_context(app):
+        async with _open_session(app, headers=B2_BASIC) as direct:
+            gate = _tool_json(await direct.call_tool("files_mkdir", write_args))
+            _confirm_on_trusted_page(
+                engine,
+                gate["task_id"],
+                gate["confirmation_id"],
+                employee_id=write_world.employee_id,
+            )
+            if direct_state == "unknown":
+                lost = await direct.call_tool("files_mkdir", write_args)
+                assert _tool_error_code(lost) == "upstream_write_unverified"
+            else:
+                with Session(engine) as db:
+                    actor = resolve_employee_principal(
+                        db, employee_id=write_world.employee_id
+                    )
+                    claim = worker.claim_specific_task(
+                        db,
+                        task_id=gate["task_id"],
+                        worker_id="b2pep-synthetic-hold-02",
+                        execution_mode="governed_resource_access",
+                    )
+                    start_attempt(
+                        db,
+                        task_id=gate["task_id"],
+                        actor=actor,
+                        worker_id="b2pep-synthetic-hold-02",
+                        fencing_token=int(claim.lease.fencing_token),
+                        execution_ref="exec_synthetic_hold_0002",
+                        boundary="b2_pep",
+                    )
+                    db.commit()
+        assert _task(engine, gate["task_id"]).state == direct_state
+
+        async with _open_session(
+            app, headers=_handoff_headers(bundle.handoff_id)
+        ) as relay:
+            refused = await relay.call_tool("files_mkdir", biz_args)
+            assert refused.is_error is True
+            assert _tool_error_code(refused) == (
+                "task_in_flight"
+                if direct_state == "dispatched"
+                else "upstream_write_unverified"
+            )
+
+    handoff = _handoff_row(engine, bundle.handoff_id)
+    assert (handoff.status, handoff.task_id) == ("PENDING", None)
     await adapter.aclose()
 
 

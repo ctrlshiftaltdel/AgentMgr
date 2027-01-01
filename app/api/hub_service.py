@@ -26,6 +26,9 @@ Hard invariants:
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import hashlib
 import re
 from collections.abc import Mapping
@@ -62,7 +65,17 @@ from app.dispatch.registry import (
     scoped_connector_registry,
 )
 from app.governance.errors import GovernanceError
-from app.governance.policies import payload_hash
+from app.governance.nextcloud_discovery import (
+    active_nextcloud_policy,
+    nextcloud_policy_allows,
+)
+from app.governance.nextcloud_tool_ids import is_per_tool_capability
+from app.governance.policies import (
+    PolicyDocument,
+    payload_hash,
+)
+from app.governance.principal import CLIENT_ASSERTED_IDENTITY_FIELDS
+from app.governance.tool_contract import per_tool_row_matches
 from app.identity.approver_resolution import resolve_approver
 from app.plans import nextcloud_requests
 from app.plans.errors import PlanError
@@ -192,6 +205,39 @@ _INTERNAL_OPERATION_LINE_ALLOWED_KEYS: Mapping[str, frozenset[str]] = {
             "tax_amount",
         }
     ),
+}
+# Ordinary upstream fields that only a verified per-tool Nextcloud contract may
+# take, although they are reserved for every other tool.
+_NEXTCLOUD_BUSINESS_KEYS: frozenset[str] = frozenset({"name", "category"})
+# Identity, authority and scope names the server owns.  Covers the B2 gateway
+# lists, which the Hub must not import.
+_NEXTCLOUD_SERVER_OWNED_KEYS: frozenset[str] = CLIENT_ASSERTED_IDENTITY_FIELDS | {
+    "owner",
+    "owner_employee_id",
+    "owner_principal_id",
+    "approver",
+    "approver_employee_id",
+    "approver_principal_id",
+    "assignee",
+    "assignee_employee_id",
+    "assignee_principal_id",
+    "requester",
+    "requester_employee_id",
+    "requester_principal_id",
+    "executor",
+    "executor_employee_id",
+    "executor_principal_id",
+    "execution_mode",
+    "policy_set_id",
+    "policy_version",
+    "principal",
+    "delegation_ref",
+    "resource_scope",
+    "scope_type",
+    "connector_ids",
+    "data_classifications",
+    "resource_ids",
+    "exclude_resource_ids",
 }
 _DECISION_STATES: frozenset[str] = frozenset(
     {"awaiting_confirmation", "awaiting_approval"}
@@ -400,6 +446,46 @@ def _validate_no_forbidden_payload_keys(value: Any, *, path: str = "payload") ->
             _validate_no_forbidden_payload_keys(item, path=f"{path}[{idx}]")
 
 
+def _reject_server_owned_keys(value: Any) -> None:
+    if isinstance(value, Mapping):
+        for raw_key, child in value.items():
+            key_str = str(raw_key)
+            if key_str.lower() in _NEXTCLOUD_SERVER_OWNED_KEYS:
+                raise ApiError(
+                    400,
+                    "invalid_request",
+                    f"payload must not include reserved key {key_str!r}",
+                )
+            _reject_server_owned_keys(child)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_server_owned_keys(item)
+
+
+def _nextcloud_business_keys(svc_row: Any, cap_row: Any) -> frozenset[str]:
+    """Top-level reserved names this verified contract declares as strings.
+
+    Only a pinned per-tool Nextcloud row qualifies.  The caller must pass a row
+    that already went through the publication and dispatch gates.
+    """
+    capability = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
+    if not (
+        nextcloud_requests.is_online_nextcloud_capability(
+            svc_row.driver_kind, cap_row.tool_contract_id
+        )
+        and is_per_tool_capability(capability)
+        and per_tool_row_matches(capability, cap_row)
+    ):
+        return frozenset()
+    schema = (cap_row.declaration or {}).get("input_schema") or {}
+    properties = schema.get("properties") or {}
+    return frozenset(
+        key
+        for key in _NEXTCLOUD_BUSINESS_KEYS
+        if (properties.get(key) or {}).get("type") == "string"
+    )
+
+
 def _validate_operation_payload_keys(
     payload: Mapping[str, Any], *, internal_operation: str
 ) -> None:
@@ -580,6 +666,193 @@ def _find_task_operation_link(
 # Discovery
 # ---------------------------------------------------------------------------
 
+_PREVIEW_SUFFIX = ".preview"
+_SCHEMA_SCALAR_KEYS = ("format", "minimum", "maximum", "minLength", "maxLength")
+_SCHEMA_TYPES = frozenset(
+    {"object", "array", "string", "integer", "number", "boolean", "null"}
+)
+_MAX_SCHEMA_DEPTH = 8
+_MAX_SCHEMA_PROPERTIES = 100
+_MAX_ENUM_ITEMS = 50
+_MAX_ENUM_TEXT = 64
+
+
+def _hidden_argument(name: str, business_keys: frozenset[str]) -> bool:
+    """Whether a Hub caller may not supply an argument of this name."""
+    if name in business_keys:
+        return False
+    return (
+        name.lower() in _FORBIDDEN_PAYLOAD_KEYS
+        or name.lower() in _NEXTCLOUD_SERVER_OWNED_KEYS
+        or _SENSITIVE_KEY_RE.search(name) is not None
+        or nextcloud_requests.find_forbidden_relay_key({name: None}) is not None
+    )
+
+
+def _project_input_schema(
+    schema: Any,
+    *,
+    business_keys: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> dict[str, Any] | None:
+    """Copy only structural keywords of a catalog input schema.
+
+    Descriptions, defaults and examples are never copied.  None means a caller
+    could not build valid arguments from a safe projection.
+    """
+    if depth > _MAX_SCHEMA_DEPTH or not isinstance(schema, Mapping):
+        return None
+    kind = schema.get("type")
+    if not isinstance(kind, str) or kind not in _SCHEMA_TYPES:
+        return None
+    result: dict[str, Any] = {"type": kind}
+    for key in _SCHEMA_SCALAR_KEYS:
+        if key in schema:
+            result[key] = schema[key]
+    enum = schema.get("enum")
+    if isinstance(enum, (list, tuple)) and len(enum) <= _MAX_ENUM_ITEMS:
+        if all(
+            item is None
+            or isinstance(item, (bool, int, float))
+            or (isinstance(item, str) and len(item) <= _MAX_ENUM_TEXT)
+            for item in enum
+        ):
+            result["enum"] = list(enum)
+    if kind == "array" and "items" in schema:
+        items = _project_input_schema(schema["items"], depth=depth + 1)
+        if items is None:
+            return None
+        result["items"] = items
+    if kind == "object":
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        if (
+            not isinstance(properties, Mapping)
+            or not isinstance(required, (list, tuple))
+            or len(properties) > _MAX_SCHEMA_PROPERTIES
+        ):
+            return None
+        projected: dict[str, Any] = {}
+        for name, child in properties.items():
+            # The exemption applies to top-level arguments only.
+            if _hidden_argument(
+                str(name), business_keys if depth == 0 else frozenset()
+            ):
+                continue
+            value = _project_input_schema(child, depth=depth + 1)
+            if value is not None:
+                projected[str(name)] = value
+        if any(name not in projected for name in required):
+            return None
+        result["properties"] = projected
+        result["required"] = list(required)
+        # Never advertise free-form keys.
+        result["additionalProperties"] = False
+    return result
+
+
+def _discoverable_entries(
+    session: Session,
+    *,
+    company_id: int,
+    effective_permissions: frozenset[tuple[str, str, str]],
+    token_scopes: frozenset[str] | tuple[str, ...],
+    registry: ConnectorRegistry | None = None,
+) -> list[tuple[Any, Any, bool]]:
+    """Visible entries minus Nextcloud rows a Hub caller cannot use.
+
+    With the relay switch off no Nextcloud row can be submitted.  With it on,
+    the Hub accepts only online writes that have a matching preview.  Preview
+    rows are internal.  Reads stay hidden until this code has the one-time read
+    submission and read switch of #229.  Hidden rows stay resolvable.
+    """
+    entries = _visible_entries(
+        session,
+        company_id=company_id,
+        effective_permissions=effective_permissions,
+        token_scopes=token_scopes,
+        registry=registry,
+    )
+    previews = {
+        (svc.service_key, cap.tool_contract_id, cap.tool_contract_version): cap
+        for svc, cap, _is_ro in entries
+        if cap.tool_contract_id.endswith(_PREVIEW_SUFFIX)
+    }
+    policy: PolicyDocument | None = None
+    policy_loaded = False
+    relay_enabled = nextcloud_requests.get_nextcloud_relay_config().enabled
+    result: list[tuple[Any, Any, bool]] = []
+    for svc_row, cap_row, is_ro in entries:
+        if not nextcloud_requests.is_online_nextcloud_capability(
+            svc_row.driver_kind, cap_row.tool_contract_id
+        ):
+            result.append((svc_row, cap_row, is_ro))
+            continue
+        if (
+            not relay_enabled
+            or is_ro
+            or cap_row.tool_contract_id.endswith(_PREVIEW_SUFFIX)
+        ):
+            continue
+        preview = previews.get(
+            (
+                svc_row.service_key,
+                cap_row.tool_contract_id + _PREVIEW_SUFFIX,
+                cap_row.tool_contract_version,
+            )
+        )
+        if (
+            preview is None
+            or preview.upstream_tool_name != cap_row.upstream_tool_name
+            or preview.mapping_version != cap_row.mapping_version
+        ):
+            continue
+        if not policy_loaded:
+            policy = active_nextcloud_policy(session, company_id=company_id)
+            policy_loaded = True
+        if policy is None:
+            continue
+        if all(
+            nextcloud_policy_allows(
+                policy, row, effective_permissions=effective_permissions
+            )
+            and _project_input_schema(
+                (row.declaration or {}).get("input_schema"),
+                business_keys=_nextcloud_business_keys(svc_row, row),
+            )
+            is not None
+            for row in (cap_row, preview)
+        ):
+            result.append((svc_row, cap_row, is_ro))
+    return result
+
+
+def _capability_sort_key(entry: tuple[Any, Any, bool]) -> tuple[str, str, str]:
+    svc_row, cap_row, _is_ro = entry
+    return (
+        svc_row.service_key,
+        cap_row.tool_contract_id,
+        cap_row.tool_contract_version,
+    )
+
+
+def _encode_cursor(key: tuple[str, str, str]) -> str:
+    return base64.urlsafe_b64encode(json.dumps(list(key)).encode()).decode()
+
+
+def _decode_cursor(cursor: str) -> tuple[str, str, str]:
+    try:
+        parts = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
+    except (binascii.Error, ValueError, RecursionError):
+        parts = None
+    if (
+        not isinstance(parts, list)
+        or len(parts) != 3
+        or not all(isinstance(part, str) for part in parts)
+    ):
+        raise ApiError(400, "invalid_request", "cursor is invalid")
+    return (parts[0], parts[1], parts[2])
+
 
 def list_hub_services(
     session: Session,
@@ -591,7 +864,7 @@ def list_hub_services(
     live_permissions, live_scopes = _reverify_hub_actor(session, actor, now=now)
     company_id = actor.company_id
     assert company_id is not None
-    entries = _visible_entries(
+    entries = _discoverable_entries(
         session,
         company_id=company_id,
         effective_permissions=live_permissions,
@@ -623,6 +896,7 @@ def search_hub_capabilities(
     query: str | None = None,
     service_key: str | None = None,
     limit: int = 50,
+    cursor: str | None = None,
     registry: ConnectorRegistry | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -630,7 +904,8 @@ def search_hub_capabilities(
     company_id = actor.company_id
     assert company_id is not None
     bounded_limit = max(1, min(int(limit), 100))
-    entries = _visible_entries(
+    after = None if cursor is None else _decode_cursor(cursor)
+    entries = _discoverable_entries(
         session,
         company_id=company_id,
         effective_permissions=live_permissions,
@@ -644,7 +919,14 @@ def search_hub_capabilities(
         else None
     )
     items: list[dict[str, Any]] = []
-    for svc_row, cap_row, is_ro in entries:
+    last_key: tuple[str, str, str] | None = None
+    next_cursor: str | None = None
+    # Keyset order is computed here so it matches the cursor comparison.
+    for entry in sorted(entries, key=_capability_sort_key):
+        svc_row, cap_row, is_ro = entry
+        sort_key = _capability_sort_key(entry)
+        if after is not None and sort_key <= after:
+            continue
         if svc_filter is not None and svc_row.service_key != svc_filter:
             continue
         capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
@@ -655,24 +937,32 @@ def search_hub_capabilities(
             and needle not in hub_tool_name.lower()
         ):
             continue
-        items.append(
-            {
-                "service_key": svc_row.service_key,
-                "tool_contract_id": cap_row.tool_contract_id,
-                "tool_contract_version": cap_row.tool_contract_version,
-                "capability": capability_id,
-                "hub_tool_name": hub_tool_name,
-                "mapping_version": cap_row.mapping_version,
-                "risk_level": cap_row.risk_level,
-                "confirmation_policy": cap_row.confirmation_policy,
-                "driver_kind": svc_row.driver_kind,
-                "health_status": svc_row.health_status,
-                "read_only": is_ro,
-            }
-        )
         if len(items) >= bounded_limit:
+            next_cursor = _encode_cursor(last_key)
             break
-    return {"capabilities": items}
+        item = {
+            "service_key": svc_row.service_key,
+            "tool_contract_id": cap_row.tool_contract_id,
+            "tool_contract_version": cap_row.tool_contract_version,
+            "capability": capability_id,
+            "hub_tool_name": hub_tool_name,
+            "mapping_version": cap_row.mapping_version,
+            "risk_level": cap_row.risk_level,
+            "confirmation_policy": cap_row.confirmation_policy,
+            "driver_kind": svc_row.driver_kind,
+            "health_status": svc_row.health_status,
+            "read_only": is_ro,
+        }
+        if nextcloud_requests.is_online_nextcloud_capability(
+            svc_row.driver_kind, cap_row.tool_contract_id
+        ):
+            item["input_schema"] = _project_input_schema(
+                cap_row.declaration.get("input_schema"),
+                business_keys=_nextcloud_business_keys(svc_row, cap_row),
+            )
+        items.append(item)
+        last_key = sort_key
+    return {"capabilities": items, "next_cursor": next_cursor}
 
 
 # ---------------------------------------------------------------------------
@@ -712,7 +1002,14 @@ def submit_hub_request(
     if not isinstance(payload, Mapping):
         raise ApiError(400, "invalid_request", "payload must be an object")
 
-    _validate_no_forbidden_payload_keys(payload)
+    # Business names are judged once the contract is known; their values and
+    # every other key are screened now.
+    deferred = _NEXTCLOUD_BUSINESS_KEYS.intersection(payload)
+    _validate_no_forbidden_payload_keys(
+        {key: value for key, value in payload.items() if key not in deferred}
+    )
+    for key in deferred:
+        _validate_no_forbidden_payload_keys(payload[key], path=f"payload.{key}")
 
     clean_idem = idempotency_key.strip()
     clean_payload = dict(payload)
@@ -725,6 +1022,17 @@ def submit_hub_request(
         registry=registry,
         now=now,
     )
+    refused = deferred - _nextcloud_business_keys(svc_row, cap_row)
+    if refused:
+        raise ApiError(
+            400,
+            "invalid_request",
+            f"payload must not include reserved key {min(refused)!r}",
+        )
+    if nextcloud_requests.is_online_nextcloud_capability(
+        svc_row.driver_kind, cap_row.tool_contract_id
+    ):
+        _reject_server_owned_keys(clean_payload)
     # Online Nextcloud writes are never executed here: they become a static
     # plan plus an online handoff (#171). Off by default.
     if (

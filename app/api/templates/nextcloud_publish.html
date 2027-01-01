@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="actions-bar" style="margin-bottom:12px">
+  <a class="btn secondary sm" href="/admin/services/{{ service_id }}">← 返回服务详情</a>
+</div>
+<h1>批量发布 Nextcloud 工具</h1>
+<p class="muted">只发布勾选的工具，适用企业只有本企业。本页不修改策略和授权。发布后，经 Hub 使用写工具仍需启用在线接力，并具备现行策略与上游授权允许的权限。读工具需独立启用。</p>
+
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+{% if notice %}<div class="ok">{{ notice }}</div>{% endif %}
+
+{% if plan is not none %}
+{% if plan.blocker %}<div class="err">{{ message(plan.blocker) }}</div>{% endif %}
+
+<p>
+  按风险分批勾选
+  {% for tier, label in tiers %}<a class="btn secondary sm" href="?select={{ tier }}">只勾选全部{{ label }}</a> {% endfor %}
+  <a href="?">清空</a>
+</p>
+
+<form method="post" action="/admin/services/{{ service_id }}/nextcloud-publish">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="plan_hash" value="{{ plan.plan_hash }}">
+  {% for tier, label in tiers %}
+  <div class="card">
+    <h2>{{ label }}</h2>
+    <div class="table-wrap">
+      <table>
+        <tr><th>选择</th><th>Hub 工具名</th><th>包含的契约与状态</th><th>不可选原因</th></tr>
+        {% for unit in plan.units if unit.tier == tier %}
+        <tr>
+          <td>
+            {% if not plan.blocker and not unit.blocker %}
+            <input type="checkbox" name="capability_id" value="{{ unit.key }}" aria-label="{{ unit.hub_tool_name }}"{% if selected_tier == tier %} checked{% endif %}>
+            {% endif %}
+          </td>
+          <td class="mono">{{ unit.hub_tool_name }}</td>
+          <td class="mono wrap-anywhere">{% for contract in unit.contracts %}<div>{{ contract.name }}（{{ contract.lifecycle_status }}）</div>{% endfor %}</td>
+          <td>{{ message(unit.blocker) if unit.blocker else "" }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="muted">没有待发布的工具。</td></tr>
+        {% endfor %}
+      </table>
+    </div>
+  </div>
+  {% endfor %}
+  {% if not plan.blocker %}
+  <div class="checkbox-row">
+    <label><input type="checkbox" name="confirmed" value="yes" required> 我已核对勾选的工具及其风险，确认发布。</label>
+  </div>
+  <button class="btn" type="submit">发布勾选项</button>
+  {% endif %}
+</form>
+{% endif %}
+{% endblock %}

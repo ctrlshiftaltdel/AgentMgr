@@ -287,6 +287,9 @@
 
 <div class="card" id="capabilities">
   <h2>已注册能力列表（{{ cap_rows | length }}）</h2>
+  {% if has_nextcloud_tools and not is_shared %}
+  <p><a class="btn secondary sm" href="/admin/services/{{ service.id }}/nextcloud-publish">批量发布 Nextcloud 工具</a></p>
+  {% endif %}
   <div class="table-wrap">
     <table>
       <thead>
