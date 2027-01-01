@@ -13,7 +13,9 @@ import html
 import json
 import re
 import secrets
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -838,4 +840,229 @@ def test_failed_request_without_rejection_can_still_send(
 
         executed = _open_relay(browser, relay["url"])
         assert executed.headers[RESULT_HEADER] == "completed", executed.text
+        assert _confirmed_writes(upstream) == ["files_mkdir"]
+
+
+# --- 拒绝终止后回收兄弟接力 ---------------------------------------------------
+
+
+class HeldUpstream(PreviewPlanUpstream):
+    """让 files_mkdir 的预览或写入停在上游，直到测试放行。"""
+
+    def __init__(self, *, hold_confirm: bool, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.hold_confirm = hold_confirm
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def _tools_call(self, request, response_headers):
+        params = request.get("params") or {}
+        confirm = (params.get("arguments") or {}).get("confirm") is True
+        if params.get("name") == "files_mkdir" and confirm is self.hold_confirm:
+            self.entered.set()
+            assert self.release.wait(30), "held upstream call was never released"
+        return super()._tools_call(request, response_headers)
+
+
+def _cancel(hub: TestClient, issued: Any, request_id: str) -> Any:
+    return hub.post(f"/api/v1/requests/{request_id}/cancel", headers=_auth(issued))
+
+
+def _writer_facts(engine: Engine, handoff_id: str) -> tuple[Any, ...]:
+    row = _relay_row(engine, handoff_id)
+    with Session(engine) as db:
+        operation = db.get(BusinessOperation, row.operation_id)
+        return (
+            row.status,
+            row.write_call_id is not None,
+            operation.status,
+            operation.active_writer_task_id,
+        )
+
+
+def _submit_two_writes(hub: TestClient, issued: Any, key: str) -> tuple[str, Any, Any]:
+    submitted = _submit(hub, issued, _two_write_body(key))
+    assert submitted.status_code == 200, submitted.text
+    relays = {item["step_id"]: item for item in submitted.json()["relays"]}
+    return submitted.json()["request_id"], relays["share_write"], relays["mkdir_write"]
+
+
+@pytest.mark.parametrize("sibling", ["pending", "awaiting_confirmation", "queued"])
+def test_concurrent_cancel_reclaims_unsent_sibling_once(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    sibling: str,
+) -> None:
+    """发起人并发取消：未发兄弟接力、任务和写占用只回收一次。"""
+    with _hub_and_relay(
+        engine,
+        session,
+        monkeypatch,
+        publish_share=True,
+        preview_plan_state="synthetic-plan-state",
+    ) as (hub, browser, issued, upstream, _access_token):
+        request_id, share, mkdir = _submit_two_writes(
+            hub, issued, f"nc-reclaim-{sibling}"
+        )
+        sibling_task = None
+        if sibling == "awaiting_confirmation":
+            previewed = _open_relay(browser, mkdir["url"])
+            assert previewed.headers[RESULT_HEADER] == sibling
+            sibling_task = _relay_row(engine, mkdir["handoff_id"]).task_id
+        elif sibling == "queued":
+            sibling_task = _open_and_confirm(engine, browser, mkdir)
+        rejected_task = _open_and_confirm(engine, browser, share)
+        _reject_approval(engine, monkeypatch, rejected_task)
+        rejected_before = _writer_facts(engine, share["handoff_id"])
+        calls = len(_forwarded_calls(upstream))
+
+        barrier = threading.Barrier(2)
+
+        def cancel() -> Any:
+            barrier.wait(10)
+            return _cancel(hub, issued, request_id)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = [
+                future.result(30)
+                for future in [pool.submit(cancel), pool.submit(cancel)]
+            ]
+
+        for response in responses:
+            assert response.status_code == 200, response.text
+            assert response.json()["status"] == "failed"
+            assert response.json()["cancelled"] is False
+            assert response.json()["pending_reconciliation"] == []
+        status, sent, _operation_status, writer = _writer_facts(
+            engine, mkdir["handoff_id"]
+        )
+        assert (status, sent, writer) == ("CANCELLED", False, None)
+        if sibling_task is not None:
+            assert _task(engine, sibling_task).state == "cancelled"
+            with Session(engine) as db:
+                open_confirmations = db.scalars(
+                    select(TaskConfirmation.id).where(
+                        TaskConfirmation.task_id == sibling_task,
+                        TaskConfirmation.status.in_(("pending", "satisfied")),
+                    )
+                ).all()
+            assert open_confirmations == []
+        assert _writer_facts(engine, share["handoff_id"]) == rejected_before
+        assert len(_forwarded_calls(upstream)) == calls
+
+
+@pytest.mark.parametrize("phase", ["preview", "write"])
+def test_cancel_keeps_sibling_with_call_in_flight(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    phase: str,
+) -> None:
+    """兄弟调用在途时拒绝并取消：保留接力；预览返回后也不再建写任务。"""
+    with _hub_and_relay(
+        engine,
+        session,
+        monkeypatch,
+        publish_share=True,
+        upstream_class=HeldUpstream,
+        hold_confirm=phase == "write",
+        preview_plan_state="synthetic-plan-state",
+    ) as (hub, browser, issued, upstream, _access_token):
+        request_id, share, mkdir = _submit_two_writes(
+            hub, issued, f"nc-in-flight-{phase}"
+        )
+        rejected_task = _open_and_confirm(engine, browser, share)
+        if phase == "write":
+            _open_and_confirm(engine, browser, mkdir)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(_open_relay, browser, mkdir["url"])
+            try:
+                assert upstream.entered.wait(30)
+                _reject_approval(engine, monkeypatch, rejected_task)
+                before = _writer_facts(engine, mkdir["handoff_id"])
+                cancelled = _cancel(hub, issued, request_id)
+                assert cancelled.status_code == 200, cancelled.text
+                assert cancelled.json()["pending_reconciliation"] == [
+                    f"{mkdir['handoff_id']}:close_refused:"
+                    "task_active_attempt_unreconciled"
+                ]
+                assert _writer_facts(engine, mkdir["handoff_id"]) == before
+            finally:
+                upstream.release.set()
+            finished = running.result(30)
+
+        if phase == "write":
+            assert before[:3] == ("BOUND", True, "in_flight")
+            assert before[3] is not None
+            assert finished.headers[RESULT_HEADER] == "completed", finished.text
+            assert _writer_facts(engine, mkdir["handoff_id"])[:3] == (
+                "COMPLETED",
+                True,
+                "succeeded",
+            )
+        else:
+            assert finished.headers[RESULT_HEADER] == "task_terminal_state_immutable"
+            row = _relay_row(engine, mkdir["handoff_id"])
+            assert (row.status, row.task_id) == ("PENDING", None)
+            assert _writer_facts(engine, mkdir["handoff_id"])[3] is None
+            again = _cancel(hub, issued, request_id)
+            assert again.json()["pending_reconciliation"] == []
+            assert _relay_row(engine, mkdir["handoff_id"]).status == "CANCELLED"
+            assert _confirmed_writes(upstream) == []
+
+
+def test_rejection_waits_for_send_registration_and_keeps_it(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """发送登记事务未提交时，拒绝须等待；已登记的写入之后不被回收。"""
+    with _hub_and_relay(
+        engine,
+        session,
+        monkeypatch,
+        publish_share=True,
+        preview_plan_state="synthetic-plan-state",
+    ) as (hub, browser, issued, upstream, _access_token):
+        request_id, share, mkdir = _submit_two_writes(hub, issued, "nc-register-race")
+        rejected_task = _open_and_confirm(engine, browser, share)
+        _open_and_confirm(engine, browser, mkdir)
+
+        registering = threading.Event()
+        proceed = threading.Event()
+        original = handoffs.authorize_call
+
+        def held_authorize(*args: Any, **kwargs: Any) -> Any:
+            result = original(*args, **kwargs)
+            if kwargs.get("phase") == "write":
+                registering.set()
+                assert proceed.wait(30), "send registration was never released"
+            return result
+
+        monkeypatch.setattr(handoffs, "authorize_call", held_authorize)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sending = pool.submit(_open_relay, browser, mkdir["url"])
+            try:
+                assert registering.wait(30)
+                rejecting = pool.submit(
+                    _reject_approval, engine, monkeypatch, rejected_task
+                )
+                done, _pending = wait([rejecting], timeout=1)
+                assert not done
+            finally:
+                proceed.set()
+            sent = sending.result(30)
+            rejecting.result(30)
+
+        assert sent.headers[RESULT_HEADER] == "completed", sent.text
+        cancelled = _cancel(hub, issued, request_id)
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["status"] == "failed"
+        assert _writer_facts(engine, mkdir["handoff_id"])[:3] == (
+            "COMPLETED",
+            True,
+            "succeeded",
+        )
         assert _confirmed_writes(upstream) == ["files_mkdir"]
