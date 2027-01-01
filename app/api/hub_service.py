@@ -26,6 +26,9 @@ Hard invariants:
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import hashlib
 import re
 from collections.abc import Mapping
@@ -62,7 +65,19 @@ from app.dispatch.registry import (
     scoped_connector_registry,
 )
 from app.governance.errors import GovernanceError
-from app.governance.policies import payload_hash
+from app.governance.nextcloud_policy import (
+    NEXTCLOUD_CONNECTOR_ID,
+    NEXTCLOUD_POLICY_SET_ID,
+)
+from app.governance.nextcloud_tool_ids import per_tool_spec_for_tool
+from app.governance.policies import (
+    PolicyDocument,
+    get_active,
+    parse_policy_row,
+    payload_hash,
+    rule_satisfies_confirmation_policy,
+)
+from app.governance.tool_contract import per_tool_row_matches
 from app.identity.approver_resolution import resolve_approver
 from app.plans import nextcloud_requests
 from app.plans.errors import PlanError
@@ -580,6 +595,226 @@ def _find_task_operation_link(
 # Discovery
 # ---------------------------------------------------------------------------
 
+_PREVIEW_SUFFIX = ".preview"
+_SCHEMA_SCALAR_KEYS = ("format", "minimum", "maximum", "minLength", "maxLength")
+_SCHEMA_TYPES = frozenset(
+    {"object", "array", "string", "integer", "number", "boolean", "null"}
+)
+_MAX_SCHEMA_DEPTH = 8
+_MAX_SCHEMA_PROPERTIES = 100
+_MAX_ENUM_ITEMS = 50
+_MAX_ENUM_TEXT = 64
+
+
+def _hidden_argument(name: str) -> bool:
+    """Whether a Hub caller may not supply an argument of this name."""
+    return (
+        name.lower() in _FORBIDDEN_PAYLOAD_KEYS
+        or _SENSITIVE_KEY_RE.search(name) is not None
+        or nextcloud_requests.find_forbidden_relay_key({name: None}) is not None
+    )
+
+
+def _project_input_schema(schema: Any, *, depth: int = 0) -> dict[str, Any] | None:
+    """Copy only structural keywords of a catalog input schema.
+
+    Descriptions, defaults and examples are never copied.  None means a caller
+    could not build valid arguments from a safe projection.
+    """
+    if depth > _MAX_SCHEMA_DEPTH or not isinstance(schema, Mapping):
+        return None
+    kind = schema.get("type")
+    if not isinstance(kind, str) or kind not in _SCHEMA_TYPES:
+        return None
+    result: dict[str, Any] = {"type": kind}
+    for key in _SCHEMA_SCALAR_KEYS:
+        if key in schema:
+            result[key] = schema[key]
+    enum = schema.get("enum")
+    if isinstance(enum, (list, tuple)) and len(enum) <= _MAX_ENUM_ITEMS:
+        if all(
+            item is None
+            or isinstance(item, (bool, int, float))
+            or (isinstance(item, str) and len(item) <= _MAX_ENUM_TEXT)
+            for item in enum
+        ):
+            result["enum"] = list(enum)
+    if kind == "array" and "items" in schema:
+        items = _project_input_schema(schema["items"], depth=depth + 1)
+        if items is None:
+            return None
+        result["items"] = items
+    if kind == "object":
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        if (
+            not isinstance(properties, Mapping)
+            or not isinstance(required, (list, tuple))
+            or len(properties) > _MAX_SCHEMA_PROPERTIES
+        ):
+            return None
+        projected: dict[str, Any] = {}
+        for name, child in properties.items():
+            if _hidden_argument(str(name)):
+                continue
+            value = _project_input_schema(child, depth=depth + 1)
+            if value is not None:
+                projected[str(name)] = value
+        if any(name not in projected for name in required):
+            return None
+        result["properties"] = projected
+        result["required"] = list(required)
+        # Never advertise free-form keys.
+        result["additionalProperties"] = False
+    return result
+
+
+def _active_nextcloud_policy(
+    session: Session, *, company_id: int
+) -> PolicyDocument | None:
+    try:
+        row = get_active(session, NEXTCLOUD_POLICY_SET_ID, company_id=company_id)
+        return None if row is None else parse_policy_row(session, row)
+    except GovernanceError:
+        return None
+
+
+def _nextcloud_policy_allows(
+    policy: PolicyDocument,
+    cap_row: Any,
+    *,
+    effective_permissions: frozenset[tuple[str, str, str]],
+) -> bool:
+    """Apply the static policy checks of the B2 relay to one catalog row."""
+    spec = per_tool_spec_for_tool(
+        cap_row.upstream_tool_name,
+        preview=cap_row.tool_contract_id.endswith(_PREVIEW_SUFFIX),
+    )
+    capability = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
+    if spec is None or capability not in {spec.capability, spec.base_capability}:
+        return False
+    if not per_tool_row_matches(capability, cap_row):
+        return False
+    # The relay runs under the row's own id: a per-tool row gets its narrowed rule.
+    rule = policy.rule_for(capability)
+    if (
+        rule is None
+        or rule.effect != "allow"
+        or policy.hard_deny_for(capability) is not None
+    ):
+        return False
+    # A shared-id row is refused by B2 when its tool carries extra limits.
+    if capability == spec.base_capability and (
+        policy.rule_for(spec.capability) != rule
+        or policy.hard_deny_for(spec.capability) is not None
+    ):
+        return False
+    return (
+        "governed_resource_access" in rule.allowed_execution_modes
+        and "connector" in rule.allowed_scope_types
+        and (
+            rule.allowed_connector_ids is None
+            or NEXTCLOUD_CONNECTOR_ID in rule.allowed_connector_ids
+        )
+        and cap_row.risk_level in rule.risk_levels
+        and rule_satisfies_confirmation_policy(rule, cap_row.confirmation_policy)
+        and set(rule.required_permissions) <= effective_permissions
+    )
+
+
+def _discoverable_entries(
+    session: Session,
+    *,
+    company_id: int,
+    effective_permissions: frozenset[tuple[str, str, str]],
+    token_scopes: frozenset[str] | tuple[str, ...],
+    registry: ConnectorRegistry | None = None,
+) -> list[tuple[Any, Any, bool]]:
+    """Visible entries minus Nextcloud rows a Hub caller cannot use.
+
+    The Hub accepts only online writes that have a matching preview.  Preview
+    rows are internal and reads are served by B2 alone.  Both stay resolvable
+    for the relay and are only left out of discovery.
+    """
+    entries = _visible_entries(
+        session,
+        company_id=company_id,
+        effective_permissions=effective_permissions,
+        token_scopes=token_scopes,
+        registry=registry,
+    )
+    previews = {
+        (svc.service_key, cap.tool_contract_id, cap.tool_contract_version): cap
+        for svc, cap, _is_ro in entries
+        if cap.tool_contract_id.endswith(_PREVIEW_SUFFIX)
+    }
+    policy: PolicyDocument | None = None
+    policy_loaded = False
+    result: list[tuple[Any, Any, bool]] = []
+    for svc_row, cap_row, is_ro in entries:
+        if not nextcloud_requests.is_online_nextcloud_capability(
+            svc_row.driver_kind, cap_row.tool_contract_id
+        ):
+            result.append((svc_row, cap_row, is_ro))
+            continue
+        if is_ro or cap_row.tool_contract_id.endswith(_PREVIEW_SUFFIX):
+            continue
+        preview = previews.get(
+            (
+                svc_row.service_key,
+                cap_row.tool_contract_id + _PREVIEW_SUFFIX,
+                cap_row.tool_contract_version,
+            )
+        )
+        if (
+            preview is None
+            or preview.upstream_tool_name != cap_row.upstream_tool_name
+            or preview.mapping_version != cap_row.mapping_version
+        ):
+            continue
+        if not policy_loaded:
+            policy = _active_nextcloud_policy(session, company_id=company_id)
+            policy_loaded = True
+        if policy is None:
+            continue
+        if all(
+            _nextcloud_policy_allows(
+                policy, row, effective_permissions=effective_permissions
+            )
+            and _project_input_schema((row.declaration or {}).get("input_schema"))
+            is not None
+            for row in (cap_row, preview)
+        ):
+            result.append((svc_row, cap_row, is_ro))
+    return result
+
+
+def _capability_sort_key(entry: tuple[Any, Any, bool]) -> tuple[str, str, str]:
+    svc_row, cap_row, _is_ro = entry
+    return (
+        svc_row.service_key,
+        cap_row.tool_contract_id,
+        cap_row.tool_contract_version,
+    )
+
+
+def _encode_cursor(key: tuple[str, str, str]) -> str:
+    return base64.urlsafe_b64encode(json.dumps(list(key)).encode()).decode()
+
+
+def _decode_cursor(cursor: str) -> tuple[str, str, str]:
+    try:
+        parts = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
+    except (binascii.Error, ValueError, RecursionError):
+        parts = None
+    if (
+        not isinstance(parts, list)
+        or len(parts) != 3
+        or not all(isinstance(part, str) for part in parts)
+    ):
+        raise ApiError(400, "invalid_request", "cursor is invalid")
+    return (parts[0], parts[1], parts[2])
+
 
 def list_hub_services(
     session: Session,
@@ -591,7 +826,7 @@ def list_hub_services(
     live_permissions, live_scopes = _reverify_hub_actor(session, actor, now=now)
     company_id = actor.company_id
     assert company_id is not None
-    entries = _visible_entries(
+    entries = _discoverable_entries(
         session,
         company_id=company_id,
         effective_permissions=live_permissions,
@@ -623,6 +858,7 @@ def search_hub_capabilities(
     query: str | None = None,
     service_key: str | None = None,
     limit: int = 50,
+    cursor: str | None = None,
     registry: ConnectorRegistry | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -630,7 +866,8 @@ def search_hub_capabilities(
     company_id = actor.company_id
     assert company_id is not None
     bounded_limit = max(1, min(int(limit), 100))
-    entries = _visible_entries(
+    after = None if cursor is None else _decode_cursor(cursor)
+    entries = _discoverable_entries(
         session,
         company_id=company_id,
         effective_permissions=live_permissions,
@@ -644,7 +881,14 @@ def search_hub_capabilities(
         else None
     )
     items: list[dict[str, Any]] = []
-    for svc_row, cap_row, is_ro in entries:
+    last_key: tuple[str, str, str] | None = None
+    next_cursor: str | None = None
+    # Keyset order is computed here so it matches the cursor comparison.
+    for entry in sorted(entries, key=_capability_sort_key):
+        svc_row, cap_row, is_ro = entry
+        sort_key = _capability_sort_key(entry)
+        if after is not None and sort_key <= after:
+            continue
         if svc_filter is not None and svc_row.service_key != svc_filter:
             continue
         capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
@@ -655,24 +899,31 @@ def search_hub_capabilities(
             and needle not in hub_tool_name.lower()
         ):
             continue
-        items.append(
-            {
-                "service_key": svc_row.service_key,
-                "tool_contract_id": cap_row.tool_contract_id,
-                "tool_contract_version": cap_row.tool_contract_version,
-                "capability": capability_id,
-                "hub_tool_name": hub_tool_name,
-                "mapping_version": cap_row.mapping_version,
-                "risk_level": cap_row.risk_level,
-                "confirmation_policy": cap_row.confirmation_policy,
-                "driver_kind": svc_row.driver_kind,
-                "health_status": svc_row.health_status,
-                "read_only": is_ro,
-            }
-        )
         if len(items) >= bounded_limit:
+            next_cursor = _encode_cursor(last_key)
             break
-    return {"capabilities": items}
+        item = {
+            "service_key": svc_row.service_key,
+            "tool_contract_id": cap_row.tool_contract_id,
+            "tool_contract_version": cap_row.tool_contract_version,
+            "capability": capability_id,
+            "hub_tool_name": hub_tool_name,
+            "mapping_version": cap_row.mapping_version,
+            "risk_level": cap_row.risk_level,
+            "confirmation_policy": cap_row.confirmation_policy,
+            "driver_kind": svc_row.driver_kind,
+            "health_status": svc_row.health_status,
+            "read_only": is_ro,
+        }
+        if nextcloud_requests.is_online_nextcloud_capability(
+            svc_row.driver_kind, cap_row.tool_contract_id
+        ):
+            item["input_schema"] = _project_input_schema(
+                cap_row.declaration.get("input_schema")
+            )
+        items.append(item)
+        last_key = sort_key
+    return {"capabilities": items, "next_cursor": next_cursor}
 
 
 # ---------------------------------------------------------------------------

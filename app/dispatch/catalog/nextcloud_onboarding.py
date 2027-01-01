@@ -37,7 +37,11 @@ from app.dispatch.catalog.contract import (
 )
 from app.dispatch.catalog.egress import EgressResolver
 from app.dispatch.catalog.errors import CatalogError
-from app.dispatch.catalog.lifecycle import detect_capability_drift
+from app.dispatch.catalog.lifecycle import (
+    detect_capability_drift,
+    verify_capability,
+    verify_service,
+)
 from app.dispatch.catalog.models import (
     DispatchCapability,
     DispatchCapabilityCompany,
@@ -58,12 +62,17 @@ __all__ = [
     "NextcloudBatchPlan",
     "apply_nextcloud_batch",
     "preview_nextcloud_batch",
+    "sanitize_nextcloud_snapshot",
+    "stored_nextcloud_service_declaration",
+    "verify_nextcloud_batch",
 ]
 
 _DRIVER = "mcp_streamable_http"
 _MAX_TOOLS = 500
 _DOCUMENT_KEYS = {"upstream_version", "tools"}
 _TOOL_KEYS = {"name", "title", "description", "inputSchema", "annotations"}
+#: MCP tool fields no contract uses; the sanitizer drops them.
+_UNUSED_TOOL_KEYS = {"outputSchema", "icons", "execution", "_meta"}
 _HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 #: Keywords that never constrain a value; dropped before hashing.
 _ANNOTATION_KEYWORDS = {"description", "title", "default", "examples", "$comment"}
@@ -169,6 +178,61 @@ def _parse_document(document: Any) -> tuple[str, dict[str, Mapping[str, Any]]]:
             raise NextcloudBatchError("snapshot_duplicate_tool")
         by_name[tool["name"]] = tool
     return version, by_name
+
+
+def _without_annotations(schema: Any, depth: int = 0) -> Any:
+    """Drop annotation keywords and keep unknown ones so they still block."""
+
+    if depth > 8 or not isinstance(schema, Mapping):
+        return schema
+    result: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _ANNOTATION_KEYWORDS:
+            continue
+        if key == "properties" and isinstance(value, Mapping):
+            value = {
+                name: _without_annotations(child, depth + 1)
+                for name, child in value.items()
+            }
+        elif key in {"items", "additionalProperties"}:
+            value = _without_annotations(value, depth + 1)
+        result[key] = value
+    return result
+
+
+def sanitize_nextcloud_snapshot(document: Any) -> dict[str, Any]:
+    """Check the document shape and drop text that no contract uses.
+
+    The result produces the same plan as the input.  This does not detect
+    secrets.
+    """
+
+    if isinstance(document, Mapping) and isinstance(document.get("tools"), list):
+        document = {
+            **document,
+            "tools": [
+                {k: v for k, v in tool.items() if k not in _UNUSED_TOOL_KEYS}
+                if isinstance(tool, Mapping)
+                else tool
+                for tool in document["tools"]
+            ],
+        }
+    version, tools = _parse_document(document)
+    return {
+        "upstream_version": version,
+        "tools": [
+            {
+                "name": name,
+                "inputSchema": _without_annotations(tool["inputSchema"]),
+                "annotations": {
+                    key: value
+                    for key, value in (tool.get("annotations") or {}).items()
+                    if key in _HINTS and isinstance(value, bool)
+                },
+            }
+            for name, tool in tools.items()
+        ],
+    }
 
 
 def _constraints(schema: Any, depth: int = 0) -> dict[str, Any]:
@@ -477,6 +541,18 @@ def _normalized_service(
     return service
 
 
+def stored_nextcloud_service_declaration(
+    session: Session, *, principal: Principal, service_key: str
+) -> dict[str, Any] | None:
+    """Return this company's registered declaration, to avoid retyping it."""
+
+    _require_admin(session, principal)
+    row = get_service_by_key(session, service_key)
+    if row is None or not _owned_by(session, row, principal.company_id):
+        return None
+    return dict(row.declaration)
+
+
 def preview_nextcloud_batch(
     session: Session,
     *,
@@ -492,16 +568,15 @@ def preview_nextcloud_batch(
     return _plan(session, snapshot, service, principal.company_id, resolver)[0]
 
 
-def apply_nextcloud_batch(
+def _locked_plan(
     session: Session,
-    *,
     principal: Principal,
     snapshot: Any,
     service_declaration: Any,
     expected_plan_hash: str,
-    resolver: EgressResolver | None = None,
-) -> NextcloudBatchPlan:
-    """Write the previewed plan and return it.  Does not commit."""
+    resolver: EgressResolver | None,
+) -> tuple[dict[str, Any], NextcloudBatchPlan, dict[str, dict[str, Any]]]:
+    """Rebuild the previewed plan under the service lock, or refuse."""
 
     _require_admin(session, principal)
     service = _normalized_service(service_declaration, resolver)
@@ -518,6 +593,33 @@ def apply_nextcloud_batch(
         raise NextcloudBatchError("plan_stale")
     if plan.blockers:
         raise NextcloudBatchError(plan.blockers[0])
+    return service, plan, declarations
+
+
+def apply_nextcloud_batch(
+    session: Session,
+    *,
+    principal: Principal,
+    snapshot: Any,
+    service_declaration: Any,
+    expected_plan_hash: str,
+    resolver: EgressResolver | None = None,
+    suspend_drift: bool = True,
+) -> NextcloudBatchPlan:
+    """Write the previewed plan and return it.  Does not commit.
+
+    Pass ``suspend_drift=False`` when the snapshot is not a trusted upstream
+    observation.  Nothing is then suspended and no observed hash is recorded.
+    """
+
+    service, plan, declarations = _locked_plan(
+        session,
+        principal,
+        snapshot,
+        service_declaration,
+        expected_plan_hash,
+        resolver,
+    )
 
     service_id = plan.service_id
     if service_id is None:
@@ -534,7 +636,7 @@ def apply_nextcloud_batch(
                 declaration=declarations[item.contract_id],
                 actor_id=principal.employee_id,
             )
-        elif item.suspend:
+        elif item.suspend and suspend_drift:
             # A blocked tool has no expected hash; record why it was blocked.
             observed = item.expected_hash or contract_hash(
                 {"contract_id": item.contract_id, "blocked": item.reason}
@@ -551,7 +653,62 @@ def apply_nextcloud_batch(
         details={
             "plan_hash": plan.plan_hash,
             "created": sum(item.status == "create" for item in plan.items),
-            "suspended": sum(item.suspend for item in plan.items),
+            "suspended": sum(
+                item.suspend and suspend_drift for item in plan.items
+            ),
         },
     )
     return plan
+
+
+def verify_nextcloud_batch(
+    session: Session,
+    *,
+    principal: Principal,
+    snapshot: Any,
+    service_declaration: Any,
+    expected_plan_hash: str,
+    resolver: EgressResolver | None = None,
+) -> int:
+    """Technically verify the registered rows that match the previewed plan.
+
+    Verifies the service first when needed.  Returns the number of capabilities
+    verified.  Never publishes and does not commit.
+    """
+
+    _, plan, _ = _locked_plan(
+        session,
+        principal,
+        snapshot,
+        service_declaration,
+        expected_plan_hash,
+        resolver,
+    )
+    if plan.service_id is None:
+        raise NextcloudBatchError("service_required")
+    row = session.get(DispatchService, plan.service_id, populate_existing=True)
+    if row.lifecycle_status == "REGISTERED":
+        verify_service(
+            session, row.id, actor_id=principal.employee_id, resolver=resolver
+        )
+    pending = [
+        item.capability_id
+        for item in plan.items
+        if item.status == "unchanged" and item.lifecycle_status == "REGISTERED"
+    ]
+    for capability_id in pending:
+        verify_capability(
+            session,
+            capability_id,
+            actor_id=principal.employee_id,
+            resolver=resolver,
+        )
+    record_event(
+        session,
+        actor_id=principal.employee_id,
+        action="dispatch.nextcloud.batch_verified",
+        resource_type="dispatch_service",
+        resource_id=plan.service_key,
+        details={"plan_hash": plan.plan_hash, "verified": len(pending)},
+    )
+    return len(pending)
