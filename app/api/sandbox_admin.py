@@ -48,8 +48,12 @@ _CSRF_STEP = "nextcloud_initial_policy"
 _CSRF_TTL_SECONDS = 600
 
 
-def _has_versions(session: Session, company_id: int) -> bool:
-    return bool(
+class _AlreadyInitialized(Exception):
+    """Another Nextcloud policy version exists; the transaction must roll back."""
+
+
+def _version_count(session: Session, company_id: int) -> int:
+    return len(
         list_versions(session, NEXTCLOUD_POLICY_SET_ID, company_id=company_id)
     )
 
@@ -104,7 +108,7 @@ def _build_router(config: EntrySecurityConfig) -> APIRouter:
         )
         document = initial_policy_document(_VERSION)
         digest = content_hash(document)
-        exists = _has_versions(session, principal.company_id)
+        exists = _version_count(session, principal.company_id) > 0
         token = ""
         if not exists:
             try:
@@ -164,21 +168,15 @@ def _build_router(config: EntrySecurityConfig) -> APIRouter:
             return _refusal(session, principal, 422, "请勾选确认后再提交。")
         try:
             with _unit_of_work(session):
-                # Blocks every other policy write until commit, so no version
-                # can appear between the check below and the publication.
+                # Serializes this page per company.  Other policy writers do
+                # not take this lock, hence the second count after publishing
+                # and the table's unique constraints.
                 session.execute(
-                    text(
-                        "LOCK TABLE governance_policy_versions "
-                        "IN SHARE ROW EXCLUSIVE MODE"
-                    )
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                    {"key": f"{_CSRF_STEP}:{principal.company_id}"},
                 )
-                if _has_versions(session, principal.company_id):
-                    return _refusal(
-                        session,
-                        principal,
-                        409,
-                        "本公司已有 Nextcloud 策略版本，首次启用不会覆盖它。",
-                    )
+                if _version_count(session, principal.company_id):
+                    raise _AlreadyInitialized
                 publish_initial_policy(
                     session,
                     resolve_employee_principal(
@@ -188,6 +186,17 @@ def _build_router(config: EntrySecurityConfig) -> APIRouter:
                     ),
                     version=_VERSION,
                 )
+                # READ COMMITTED: a version committed by another writer since
+                # the first count is visible now.  Undo rather than retire it.
+                if _version_count(session, principal.company_id) != 1:
+                    raise _AlreadyInitialized
+        except _AlreadyInitialized:
+            return _refusal(
+                session,
+                principal,
+                409,
+                "本公司已有 Nextcloud 策略版本，首次启用不会覆盖它。",
+            )
         except GovernanceError as exc:
             return _refusal(
                 session, principal, 409, f"发布被系统拒绝（{exc.reason_code}）。"
