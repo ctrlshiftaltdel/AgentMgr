@@ -8,6 +8,7 @@ succeeded governed task) belongs to the B2 bridge tests.
 from __future__ import annotations
 
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import UTC, datetime, timedelta
@@ -18,8 +19,12 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.api import hub_app
+from app.governance import read_release
+from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
 from app.identity.authorization import Principal
+from app.identity.channel_routing import VerifiedBinding
 from app.identity.hub_tokens import revoke_token
+from app.identity.models import EmployeeChannelBinding
 from app.plans import read_handoffs
 from app.plans.errors import PlanError
 from app.plans.models import HubRequest, NextcloudReadHandoff, OnlineHandoff
@@ -27,6 +32,7 @@ from app.plans.nextcloud_requests import (
     NextcloudRelayConfig,
     configure_nextcloud_relay,
 )
+from app.tasks.connectors import nextcloud as connector
 from app.tasks.errors import TaskError
 from app.tasks.models import Task
 from app.tests.api.conftest import engine  # noqa: F401 - fixture
@@ -84,6 +90,24 @@ def _actor(session: Session, org):
         identity_assurance="verified_signed_token",
         principal_type="person",
     )
+
+
+def _bind(session: Session, org) -> VerifiedBinding:
+    uid = "synthetic-" + uuid.uuid4().hex
+    row = EmployeeChannelBinding(
+        employee_id=org.employee.id,
+        channel_type="nextcloud",
+        external_user_id=uid,
+        verified_at=datetime.now(UTC),
+        status="active",
+    )
+    session.add(row)
+    session.commit()
+    binding = VerifiedBinding(
+        binding_id=row.id, external_user_id=uid, verified_at=row.verified_at
+    )
+    session.commit()
+    return binding
 
 
 def test_submit_creates_only_a_read_handoff_and_replays(
@@ -145,13 +169,18 @@ def test_claim_is_single_use_and_failure_closes_the_request(
         body = _submit(client, issued, _read_body("read-claim")).json()
         handoff_id = body["read"]["handoff_id"]
         actor = _actor(session, org)
-        claimed = read_handoffs.claim(session, handoff_id=handoff_id, actor=actor)
+        binding = _bind(session, org)
+        claimed = read_handoffs.claim(
+            session, handoff_id=handoff_id, actor=actor, binding=binding
+        )
         session.commit()
         assert claimed.status == "CLAIMED"
         assert claimed.arguments == {"path": PATH}
         assert _stored_arguments(session, handoff_id) == {}
         with pytest.raises(PlanError) as second:
-            read_handoffs.claim(session, handoff_id=handoff_id, actor=actor)
+            read_handoffs.claim(
+                session, handoff_id=handoff_id, actor=actor, binding=binding
+            )
         session.rollback()
         assert second.value.reason_code == "handoff_closed"
         with pytest.raises(PlanError):
@@ -190,12 +219,14 @@ def test_revoked_origin_and_expiry_refuse_the_claim(
         body = _submit(client, issued, _read_body("read-revoke")).json()
     handoff_id = body["read"]["handoff_id"]
     actor = _actor(session, org)
+    binding = _bind(session, org)
 
     with pytest.raises(PlanError) as late:
         read_handoffs.claim(
             session,
             handoff_id=handoff_id,
             actor=actor,
+            binding=binding,
             now=datetime.now(UTC) + timedelta(seconds=read_handoffs.TTL_SECONDS + 1),
         )
     session.rollback()
@@ -209,9 +240,51 @@ def test_revoked_origin_and_expiry_refuse_the_claim(
     )
     session.commit()
     with pytest.raises(TaskError) as revoked:
-        read_handoffs.claim(session, handoff_id=handoff_id, actor=actor)
+        read_handoffs.claim(
+            session, handoff_id=handoff_id, actor=actor, binding=binding
+        )
     session.rollback()
     assert revoked.value.reason_code == "identity_unverified"
+
+
+@pytest.mark.parametrize("change", ["missing", "revoked", "rebound", "reassigned"])
+def test_claim_refuses_a_binding_that_changed_after_authentication(
+    engine: Engine, session: Session, change: str  # noqa: F811
+) -> None:
+    org = _world(session)
+    issued = _token(session, org)
+    body = _submit(_client(engine), issued, _read_body("read-stale")).json()
+    handoff_id = body["read"]["handoff_id"]
+    actor = _actor(session, org)
+    binding = _bind(session, org)
+    row = session.get(EmployeeChannelBinding, binding.binding_id)
+    if change == "revoked":
+        row.status = "revoked"
+    elif change == "rebound":
+        row.verified_at = datetime.now(UTC) + timedelta(seconds=1)
+    elif change == "reassigned":
+        row.employee_id = org.admin.id
+    session.commit()
+
+    with pytest.raises(TaskError) as refused:
+        read_handoffs.claim(
+            session,
+            handoff_id=handoff_id,
+            actor=actor,
+            binding=None if change == "missing" else binding,
+        )
+    session.rollback()
+
+    assert refused.value.reason_code == "identity_unverified"
+    assert read_handoffs.load(session, handoff_id).status == "PENDING"
+    session.commit()
+
+
+def test_release_rules_use_the_connector_identifiers() -> None:
+    # The core module repeats these as literals to respect layer boundaries.
+    assert read_release._POLICY_SET_ID == NEXTCLOUD_POLICY_SET_ID
+    assert read_release._EXECUTION_MODE == connector.B2_EXECUTION_MODE
+    assert read_release._CONNECTOR_ID == connector.B2_CONNECTOR_ID
 
 
 def test_cancel_closes_a_pending_read(
@@ -331,6 +404,98 @@ def test_hub_startup_clears_overdue_arguments_with_reads_off(
     configure_nextcloud_relay(NextcloudRelayConfig())
     with _client(engine):
         _await_cleared(session, handoff_id)
+
+
+def _lock_handoff_nowait(session: Session, handoff_id: str) -> None:
+    """Fails at once if another transaction holds the handoff row."""
+    session.execute(
+        select(NextcloudReadHandoff.id)
+        .where(NextcloudReadHandoff.handoff_id == handoff_id)
+        .with_for_update(nowait=True)
+    )
+
+
+@pytest.mark.parametrize("operation", ["cancel", "settle"])
+def test_request_row_is_locked_before_the_handoff(
+    engine: Engine, session: Session, operation: str  # noqa: F811
+) -> None:
+    org = _world(session)
+    issued = _token(session, org)
+    client = _client(engine)
+    body = _submit(client, issued, _read_body("read-order")).json()
+    handoff_id = body["read"]["handoff_id"]
+    if operation == "settle":
+        read_handoffs.claim(
+            session,
+            handoff_id=handoff_id,
+            actor=_actor(session, org),
+            binding=_bind(session, org),
+        )
+        session.commit()
+
+    def run() -> None:
+        if operation == "cancel":
+            response = client.post(
+                f"/api/v1/requests/{body['request_id']}/cancel",
+                headers={"Authorization": f"Bearer {issued.plaintext_token}"},
+            )
+            assert response.status_code == 200, response.text
+            return
+        with Session(engine) as db:
+            read_handoffs.settle(
+                db,
+                handoff_id=handoff_id,
+                status="FAILED",
+                task_id=None,
+                result=None,
+                reason_code="upstream_timeout",
+            )
+            db.commit()
+
+    with ThreadPoolExecutor(max_workers=1) as pool, Session(engine) as replay:
+        # Stands in for a replay, which holds the request row first.
+        replay.execute(
+            select(HubRequest.id)
+            .where(HubRequest.request_id == body["request_id"])
+            .with_for_update()
+        )
+        try:
+            pending = pool.submit(run)
+            with pytest.raises(FutureTimeoutError):
+                pending.result(timeout=0.5)
+            _lock_handoff_nowait(replay, handoff_id)
+        finally:
+            replay.commit()
+        pending.result(timeout=10)
+
+
+def test_replay_waiting_on_its_handoff_holds_no_other_handoff(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    monkeypatch.setattr(read_handoffs, "TTL_SECONDS", 1)
+    org = _world(session)
+    issued = _token(session, org)
+    client = _client(engine)
+    first = _submit(client, issued, _read_body("read-own")).json()
+    other = _submit(client, issued, _read_body("read-other")).json()
+    time.sleep(1.1)
+    monkeypatch.setattr(read_handoffs, "TTL_SECONDS", 300)
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        Session(engine) as holder,
+        Session(engine) as probe,
+    ):
+        _lock_handoff_nowait(holder, first["read"]["handoff_id"])
+        try:
+            pending = pool.submit(_submit, client, issued, _read_body("read-own"))
+            with pytest.raises(FutureTimeoutError):
+                pending.result(timeout=0.5)
+            _lock_handoff_nowait(probe, other["read"]["handoff_id"])
+            probe.rollback()
+        finally:
+            holder.commit()
+        assert pending.result(timeout=10).json()["read"]["status"] == "PENDING"
 
 
 def test_resubmit_waits_for_a_sweep_holding_the_expired_handoff(

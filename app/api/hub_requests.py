@@ -1455,7 +1455,6 @@ def _submit_read_request(
         ) from exc
     req = registration.request
     current = now or datetime.now(UTC)
-    read_handoffs.expire_stale(session, company_id=actor.company_id, now=current)
     create = registration.created
     if not create:
         latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
@@ -1464,7 +1463,7 @@ def _submit_read_request(
             and latest.status == "PENDING"
             and read_handoffs.is_expired(latest, current)
         ):
-            # The sweep skips a row the idle sweeper holds. Wait for it.
+            # Waits if the idle sweeper holds the row.
             read_handoffs.cancel(
                 session, handoff_id=latest.handoff_id, expired=True, now=current
             )
@@ -1475,6 +1474,9 @@ def _submit_read_request(
             and req.status == "in_progress"
             and latest.status == "EXPIRED"
         )
+    # After any blocking handoff lock: the sweep keeps other requests' handoffs
+    # locked, so waiting on one while holding them could deadlock.
+    read_handoffs.expire_stale(session, company_id=actor.company_id, now=current)
     if create:
         read_handoffs.create(
             session, request=req, capability=cap_row, arguments=payload, now=current
@@ -1548,6 +1550,14 @@ def _read_request_view(
     ):
         entry["url"] = config.base_url.rstrip("/") + _READ_PATH + handoff.handoff_id
     if handoff.status == "COMPLETED" and handoff.result is not None:
+        refusal = read_handoffs.result_access_refusal(
+            session,
+            handoff_id=handoff.handoff_id,
+            actor=actor.governance,
+            task_id=handoff.task_id,
+        )
+        if refusal is not None:
+            raise ApiError(403, refusal, "authorization is no longer valid")
         entry["result"] = handoff.result
     return view
 
@@ -1557,6 +1567,9 @@ def _cancel_read_request(
 ) -> dict[str, Any]:
     """Cancel without returning any link or result, even after revocation."""
 
+    # Request first (the read_handoffs lock order), and before looking up the
+    # handoff so that a concurrent replay cannot renew it behind this cancel.
+    session.refresh(req, with_for_update=True)
     latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
     if (
         latest is None
@@ -1564,9 +1577,7 @@ def _cancel_read_request(
         or latest.employee_id != actor.employee_id
     ):
         raise ApiError(403, "forbidden", "actor cannot cancel this request")
-    # Takes the handoff lock first, the same order as settlement.
     closed = read_handoffs.cancel(session, handoff_id=latest.handoff_id, now=now)
-    session.refresh(req, with_for_update=True)
     pending: list[str] = []
     if req.status not in _TERMINAL_REQUEST_STATUSES:
         latest = read_handoffs.load(session, latest.handoff_id)

@@ -5,30 +5,40 @@ claims it, commits, performs one governed upstream read and settles it with a
 redacted projection.  A claimed handoff is never reopened.  Call arguments are
 kept only while PENDING: claim, cancel and expiry clear them.  No function here
 commits; callers own the transaction.
+
+Lock order: the HubRequest row, then the handoff row.  Claim and the expiry
+sweep lock handoffs only and never wait for a request afterwards.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.dispatch.catalog.models import DispatchCapability
 from app.governance.errors import GovernanceError
 from app.governance.principal import GovernancePrincipal
+from app.governance.read_release import released_read_refusal
 from app.identity.models import EmployeeChannelBinding, HubToken
 from app.plans.errors import PlanError
 from app.plans.models import HubRequest, NextcloudReadHandoff
 from app.tasks.auth_source import verify_locked_auth_source
 from app.tasks.errors import TaskError
 from app.tasks.models import Task
+
+if TYPE_CHECKING:
+    # Annotation only: channel_routing pulls in the API layer.
+    from app.identity.channel_routing import VerifiedBinding
 
 __all__ = [
     "REQUEST_MODE",
@@ -41,6 +51,7 @@ __all__ = [
     "latest_for_request",
     "load",
     "require_live_origin",
+    "result_access_refusal",
     "settle",
 ]
 
@@ -129,6 +140,99 @@ def _required_row(
 def load(session: Session, handoff_id: str) -> ReadHandoff | None:
     row = _row(session, handoff_id)
     return None if row is None else _snapshot(row)
+
+
+def _lock_request_then_row(
+    session: Session, handoff_id: str
+) -> tuple[HubRequest, NextcloudReadHandoff]:
+    request_row_id = _required_row(session, handoff_id).request_id
+    request = session.get(
+        HubRequest, request_row_id, with_for_update=True, populate_existing=True
+    )
+    return request, _required_row(session, handoff_id, lock=True)
+
+
+def _binding(
+    session: Session, binding_id: int, *, lock: bool = False
+) -> EmployeeChannelBinding | None:
+    query = (
+        select(EmployeeChannelBinding)
+        .where(EmployeeChannelBinding.id == binding_id)
+        .execution_options(populate_existing=True)
+    )
+    try:
+        return session.scalar(query.with_for_update(read=True) if lock else query)
+    except SQLAlchemyError:
+        # The driver error text carries the binding id; drop it.
+        raise TaskError("identity_unverified", "channel binding check failed") from None
+
+
+def _identity_digest(handoff_id: str, external_user_id: str) -> str:
+    # Mixed with the handoff id so rows cannot be correlated by identity.
+    return hashlib.sha256(
+        f"{handoff_id}\x00{external_user_id}".encode()
+    ).hexdigest()
+
+
+def _binding_unchanged(
+    binding: EmployeeChannelBinding | None,
+    *,
+    row: NextcloudReadHandoff,
+    verified_at: datetime | None,
+    digest: str | None,
+) -> bool:
+    return (
+        binding is not None
+        and binding.channel_type == "nextcloud"
+        and binding.status == "active"
+        and binding.employee_id == row.employee_id
+        and binding.verified_at is not None
+        and verified_at is not None
+        and _aware(binding.verified_at) == _aware(verified_at)
+        and _identity_digest(row.handoff_id, binding.external_user_id) == digest
+    )
+
+
+def result_access_refusal(
+    session: Session,
+    *,
+    handoff_id: str,
+    actor: GovernancePrincipal,
+    task_id: str | None,
+) -> str | None:
+    """Why the content of a consumed read must be withheld now, or None.
+
+    Covers what ``require_live_origin`` does not: the requester's Nextcloud
+    binding and the active ``polset_nextcloud`` policy.
+    """
+    row = _row(session, handoff_id)
+    if row is None or row.read_binding_id is None:
+        return "identity_unverified"
+    # Only the binding that performed the read counts.  A rebind renews
+    # verified_at and therefore never restores an earlier result.
+    if not _binding_unchanged(
+        _binding(session, row.read_binding_id),
+        row=row,
+        verified_at=row.read_binding_verified_at,
+        digest=row.read_binding_digest,
+    ):
+        return "identity_unverified"
+    task = session.scalar(
+        select(Task)
+        .where(Task.task_id == task_id, Task.company_id == row.company_id)
+        .execution_options(populate_existing=True)
+    )
+    if task is None:
+        return "resource_scope_denied"
+    return released_read_refusal(
+        session,
+        actor=actor,
+        capability=f"{row.tool_contract_id}@{row.tool_contract_version}",
+        tool_name=row.upstream_tool_name,
+        data_classifications=tuple(
+            task.resource_scope.get("data_classifications") or ()
+        ),
+    )
 
 
 def latest_for_request(session: Session, *, request_row_id: int) -> ReadHandoff | None:
@@ -248,9 +352,13 @@ def claim(
     *,
     handoff_id: str,
     actor: GovernancePrincipal,
+    binding: VerifiedBinding | None,
     now: datetime | None = None,
 ) -> ReadHandoff:
-    """Consume the handoff.  Commit before calling upstream."""
+    """Consume the handoff.  Commit before calling upstream.
+
+    ``binding`` is the one that authenticated ``actor``; it is recorded.
+    """
     current = now or datetime.now(UTC)
     if actor is None:
         raise TaskError("identity_unverified", "claim requires a verified actor")
@@ -261,11 +369,29 @@ def claim(
         raise PlanError("handoff_closed", "read handoff was already used or closed")
     if current >= _aware(row.expires_at):
         raise PlanError("handoff_expired", "read handoff has expired")
+    if binding is None:
+        raise TaskError("identity_unverified", "claim requires a channel binding")
+    digest = _identity_digest(row.handoff_id, binding.external_user_id)
+    # Shared lock: an unbind or rebind cannot slip in before the claim commits.
+    if not _binding_unchanged(
+        _binding(session, binding.binding_id, lock=True),
+        row=row,
+        verified_at=binding.verified_at,
+        digest=digest,
+    ):
+        raise TaskError("identity_unverified", "channel binding is no longer valid")
     claimed = replace(_snapshot(row), status="CLAIMED")
     row.status = "CLAIMED"
     row.claimed_at = current
     row.arguments = {}
-    session.flush()
+    row.read_binding_id = binding.binding_id
+    row.read_binding_verified_at = binding.verified_at
+    row.read_binding_digest = digest
+    try:
+        session.flush()
+    except SQLAlchemyError:
+        # As above: never let the parameters reach a log.
+        raise TaskError("identity_unverified", "claim could not be recorded") from None
     return claimed
 
 
@@ -301,7 +427,7 @@ def settle(
     stays cancelled and the projection is checked but not stored.
     """
     current = now or datetime.now(UTC)
-    row = _required_row(session, handoff_id, lock=True)
+    request, row = _lock_request_then_row(session, handoff_id)
     if row.status != "CLAIMED":
         raise PlanError("handoff_closed", "read handoff is not claimed")
     if status not in {"COMPLETED", "FAILED"}:
@@ -321,10 +447,6 @@ def settle(
             or (status == "COMPLETED" and task.state != "succeeded")
         ):
             raise PlanError("invalid_request", "task does not prove this read")
-    # Locked before the projection is written so a cancellation cannot race it.
-    request = session.get(
-        HubRequest, row.request_id, with_for_update=True, populate_existing=True
-    )
     if status == "COMPLETED":
         if task_id is None or reason_code is not None:
             raise PlanError("invalid_request", "completion requires a task")
@@ -348,7 +470,7 @@ def cancel(
     session: Session, *, handoff_id: str, expired: bool = False, now: datetime | None = None
 ) -> bool:
     """Close a PENDING handoff.  Returns False if it was already consumed."""
-    row = _required_row(session, handoff_id, lock=True)
+    _, row = _lock_request_then_row(session, handoff_id)
     if row.status != "PENDING":
         return False
     row.status = "EXPIRED" if expired else "CANCELLED"

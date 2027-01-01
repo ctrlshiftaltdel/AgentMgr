@@ -43,8 +43,12 @@ from app.dispatch.catalog import (
     verify_capability,
     verify_service,
 )
-from app.governance.nextcloud_policy import publish_initial_policy
+from app.governance.nextcloud_policy import (
+    initial_policy_document,
+    publish_initial_policy,
+)
 from app.governance.nextcloud_tool_ids import per_tool_specs
+from app.governance.policies import create_draft, publish
 from app.governance.principal import resolve_employee_principal
 from app.identity.authorization import Principal
 from app.identity.models import EmployeeChannelBinding
@@ -55,7 +59,12 @@ from app.integrations.nextcloud_b2.factory import (
     create_relay_app,
 )
 from app.plans import handoffs
-from app.plans.models import BusinessOperation, HubRequest, OnlineHandoff
+from app.plans.models import (
+    BusinessOperation,
+    HubRequest,
+    NextcloudReadHandoff,
+    OnlineHandoff,
+)
 from app.plans.nextcloud_requests import (
     NextcloudRelayConfig,
     configure_nextcloud_relay,
@@ -220,6 +229,203 @@ def _publish_per_tool_service(session: Session, org: Org) -> None:
             company_ids=[org.company.id],
             expected_contract_hash=capability.tool_contract_hash,
         )
+
+
+_SECOND_UID = "synthetic-second-uid"
+
+
+def _binding_row(db: Session, uid: str = SYNTHETIC_UID) -> EmployeeChannelBinding:
+    return db.scalars(
+        select(EmployeeChannelBinding).where(
+            EmployeeChannelBinding.external_user_id == uid
+        )
+    ).one()
+
+
+def _add_second_binding(engine: Engine) -> None:
+    """A second, older Nextcloud binding of the same employee."""
+    with Session(engine) as db:
+        db.add(
+            EmployeeChannelBinding(
+                employee_id=_binding_row(db).employee_id,
+                channel_type="nextcloud",
+                external_user_id=_SECOND_UID,
+                verified_at=datetime.now(UTC) - timedelta(days=1),
+                status="active",
+            )
+        )
+        db.commit()
+
+
+def _revoke_nextcloud_binding(engine: Engine, admin_id: int) -> None:
+    with Session(engine) as db:
+        binding = _binding_row(db)
+        binding.status = "revoked"
+        db.commit()
+
+
+def _rebind_nextcloud(engine: Engine, admin_id: int) -> None:
+    _revoke_nextcloud_binding(engine, admin_id)
+    with Session(engine) as db:
+        binding = _binding_row(db)
+        binding.status = "active"
+        binding.verified_at = datetime.now(UTC)
+        db.commit()
+
+
+def _reassign_nextcloud(engine: Engine, admin_id: int) -> None:
+    _revoke_nextcloud_binding(engine, admin_id)
+    with Session(engine) as db:
+        binding = _binding_row(db)
+        binding.employee_id = admin_id
+        binding.status = "active"
+        binding.verified_at = datetime.now(UTC)
+        db.commit()
+
+
+def _deny_reads(engine: Engine, admin_id: int) -> None:
+    document = initial_policy_document("1.0.1")
+    [rule] = [r for r in document["rules"] if r["rule_id"] == "nc_read_call"]
+    rule["effect"] = "deny"
+    with Session(engine) as db:
+        admin = resolve_employee_principal(db, employee_id=admin_id)
+        draft = create_draft(db, document=document, principal=admin)
+        publish(db, policy_version_id=draft.id, principal=admin)
+        db.commit()
+
+
+class HookedReadUpstream(PreviewPlanUpstream):
+    """Runs a hook while a files_list call is at the upstream."""
+
+    on_read: Callable[[], None] | None = None
+
+    def _tools_call(self, request, response_headers):
+        if (request.get("params") or {}).get("name") == "files_list" and self.on_read:
+            self.on_read()
+        return super()._tools_call(request, response_headers)
+
+
+_READ_REVOCATIONS = [
+    pytest.param(_deny_reads, "policy_denied", id="policy"),
+    pytest.param(_revoke_nextcloud_binding, "identity_unverified", id="unbound"),
+    pytest.param(_rebind_nextcloud, "identity_unverified", id="rebound"),
+    pytest.param(_reassign_nextcloud, "identity_unverified", id="reassigned"),
+]
+
+
+@pytest.mark.parametrize(("revoke", "code"), _READ_REVOCATIONS)
+def test_stored_read_result_is_withheld_after_revocation(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    revoke: Callable[[Engine, int], None],
+    code: str,
+) -> None:
+    monkeypatch.setenv(ENABLE_NEXTCLOUD_AWEB_READ_ENV, "true")
+    admin_ids: list[int] = []
+
+    def build_world(db: Session) -> Org:
+        org = _world(db)
+        admin_ids.append(org.admin.id)
+        return org
+
+    with _hub_and_relay(
+        engine, session, monkeypatch, build_world=build_world
+    ) as (hub, browser, issued, _upstream, _access_token):
+        configure_nextcloud_relay(
+            NextcloudRelayConfig(enabled=True, base_url=ORIGIN, read_enabled=True)
+        )
+        body = _body("nc-read-revoked", tool="nextcloud.files.list")
+        _add_second_binding(engine)
+        submitted = _submit(hub, issued, body).json()
+        assert _open_relay(browser, submitted["read"]["url"]).status_code == 200
+        before = _get(hub, issued, submitted["request_id"])
+        assert "result" in before.json()["read"]
+        assert "binding" not in before.text
+        with Session(engine) as db:
+            [row] = db.scalars(select(NextcloudReadHandoff)).all()
+            assert row.read_binding_id == _binding_row(db).id
+
+        revoke(engine, admin_ids[0])
+        queried = _get(hub, issued, submitted["request_id"])
+        replayed = _submit(hub, issued, body)
+
+    for response in (queried, replayed):
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["code"] == code
+        assert "content_location" not in response.text
+        assert "binding" not in response.text
+
+
+def test_revoking_an_unused_binding_keeps_the_stored_result(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv(ENABLE_NEXTCLOUD_AWEB_READ_ENV, "true")
+    with _hub_and_relay(engine, session, monkeypatch) as (
+        hub,
+        browser,
+        issued,
+        _upstream,
+        _access_token,
+    ):
+        configure_nextcloud_relay(
+            NextcloudRelayConfig(enabled=True, base_url=ORIGIN, read_enabled=True)
+        )
+        _add_second_binding(engine)
+        submitted = _submit(
+            hub, issued, _body("nc-read-other", tool="nextcloud.files.list")
+        ).json()
+        assert _open_relay(browser, submitted["read"]["url"]).status_code == 200
+        with Session(engine) as db:
+            _binding_row(db, _SECOND_UID).status = "revoked"
+            db.commit()
+        queried = _get(hub, issued, submitted["request_id"])
+
+    assert queried.status_code == 200, queried.text
+    assert "result" in queried.json()["read"]
+
+
+@pytest.mark.parametrize(
+    "revoke", [_deny_reads, _revoke_nextcloud_binding], ids=["policy", "unbound"]
+)
+def test_revocation_during_the_upstream_read_withholds_the_page(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    revoke: Callable[[Engine, int], None],
+) -> None:
+    monkeypatch.setenv(ENABLE_NEXTCLOUD_AWEB_READ_ENV, "true")
+    admin_ids: list[int] = []
+
+    def build_world(db: Session) -> Org:
+        org = _world(db)
+        admin_ids.append(org.admin.id)
+        return org
+
+    with _hub_and_relay(
+        engine,
+        session,
+        monkeypatch,
+        build_world=build_world,
+        upstream_class=HookedReadUpstream,
+    ) as (hub, browser, issued, upstream, _access_token):
+        configure_nextcloud_relay(
+            NextcloudRelayConfig(enabled=True, base_url=ORIGIN, read_enabled=True)
+        )
+        submitted = _submit(
+            hub, issued, _body("nc-read-midway", tool="nextcloud.files.list")
+        ).json()
+        upstream.on_read = lambda: revoke(engine, admin_ids[0])
+        opened = _open_relay(browser, submitted["read"]["url"])
+        queried = _get(hub, issued, submitted["request_id"])
+
+    assert len(_forwarded_calls(upstream)) == 1
+    assert opened.status_code != 200
+    assert "synthetic ok" not in opened.text
+    assert queried.json()["status"] == "failed"
+    assert "result" not in queried.json()["read"]
 
 
 def _per_tool_world(session: Session) -> Org:

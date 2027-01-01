@@ -171,6 +171,24 @@ class NextcloudReadRelayService:
             finally:
                 session.rollback()
 
+    def _require_result_access(
+        self, handoff_id: str, *, actor: TrustedActor, task_id: str | None
+    ) -> None:
+        with self._factory() as session:
+            try:
+                refusal = read_handoffs.result_access_refusal(
+                    session,
+                    handoff_id=handoff_id,
+                    actor=actor.governance,
+                    task_id=task_id,
+                )
+            except _GOVERNED_ERRORS as exc:
+                raise _rejected(exc) from None
+            finally:
+                session.rollback()
+        if refusal is not None:
+            raise AWebRejected(refusal, status_code=409)
+
     async def _verify_identity(
         self,
         credentials: NextcloudCredentials,
@@ -200,6 +218,7 @@ class NextcloudReadRelayService:
                 session,
                 handoff_id=handoff_id,
                 actor=actor.governance,
+                binding=actor.nextcloud_binding,
                 now=datetime.now(UTC),
             )
             session.commit()
@@ -388,6 +407,10 @@ class NextcloudReadRelayService:
                 raise AWebRejected("read_not_completed", status_code=409)
             # Revocation during the upstream call withholds the content.
             self._require_live_origin(handoff_id, actor=actor)
+            self._require_published(
+                view, handoff, mapping, company_id=governance.company_id
+            )
+            self._require_result_access(handoff_id, actor=actor, task_id=task_id)
             projection = project_read_result(
                 handoff.upstream_tool_name,
                 executed.outcome.content,

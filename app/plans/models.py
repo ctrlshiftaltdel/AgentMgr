@@ -1965,6 +1965,20 @@ class NextcloudReadHandoff(Base):
     settled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Set at claim, write-once. Internal evidence: never put in views or logs.
+    read_binding_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employee_channel_bindings.id",
+            ondelete="RESTRICT",
+            name="fk_nextcloud_read_handoffs_read_binding",
+        ),
+        nullable=True,
+    )
+    read_binding_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    read_binding_digest: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         ForeignKeyConstraint(
@@ -1975,6 +1989,16 @@ class NextcloudReadHandoff(Base):
         ),
         UniqueConstraint("handoff_id", name="uq_nextcloud_read_handoffs_handoff_id"),
         UniqueConstraint("task_id", name="uq_nextcloud_read_handoffs_task_id"),
+        CheckConstraint(
+            "(claimed_at IS NULL) = (read_binding_id IS NULL) "
+            "AND (claimed_at IS NULL) = (read_binding_verified_at IS NULL) "
+            "AND (claimed_at IS NULL) = (read_binding_digest IS NULL)",
+            name="read_binding_recorded",
+        ),
+        CheckConstraint(
+            "read_binding_digest IS NULL OR read_binding_digest ~ '^[0-9a-f]{64}$'",
+            name="read_binding_digest_format",
+        ),
         CheckConstraint(
             "handoff_id ~ '^rdh_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$'",
             name="handoff_id_format",
