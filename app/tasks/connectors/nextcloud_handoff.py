@@ -31,8 +31,10 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
+from app.governance import nextcloud_tool_map as tool_map
 from app.governance.errors import GovernanceError
 from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
+from app.governance.nextcloud_tool_ids import per_tool_spec_for_tool
 from app.governance.principal import GovernancePrincipal
 from app.integrations.nextcloud import (
     NextcloudConfigError,
@@ -849,6 +851,33 @@ def _acquire_plan_locks(
     return plan_lock, plan_op_lock
 
 
+def _require_mapped_tool(
+    session: Session,
+    *,
+    handoff: Any,
+    tool_name: str,
+    capability: str,
+    preview: bool,
+    upstream_version: str | None,
+) -> None:
+    """Hold relay calls to the locked dual-name map; other B2 flows are unchanged."""
+    if not handoffs.is_relay_request(session, request_id=handoff.request_id):
+        return
+    try:
+        mapping = tool_map.mapping_for_upstream_name(
+            tool_name,
+            upstream_version=upstream_version or "",
+            mapping_version=tool_map.TOOL_NAME_MAPPING_VERSION,
+        )
+    except tool_map.NextcloudToolMapError as exc:
+        raise nc.ConnectorRejected(exc.code) from None
+    expected = mapping.preview_capability if preview else mapping.capability
+    spec = per_tool_spec_for_tool(tool_name, preview=preview)
+    accepted = {expected, None if spec is None else spec.capability}
+    if mapping.gate_class == "read" or capability not in accepted:
+        raise nc.ConnectorRejected("tool_contract_mismatch")
+
+
 def _prepare_handoff_read(
     session: Session,
     *,
@@ -871,6 +900,15 @@ def _prepare_handoff_read(
         phase=phase,
         now=now,
     )
+    if phase == "preview":
+        _require_mapped_tool(
+            session,
+            handoff=handoff,
+            tool_name=tool_name,
+            capability=capability,
+            preview=True,
+            upstream_version=upstream_version,
+        )
     archive_output = (
         phase == "readback"
         and _archive_output_step(session, handoff=handoff) is not None
@@ -1267,6 +1305,10 @@ def _bind_write_after_preview(
         arguments=write_args,
         config=config,
     )
+    nc._lock_write_call(session, actor=actor, plan=write_plan)  # noqa: SLF001
+    nc._refuse_duplicate_write(  # noqa: SLF001
+        session, actor=actor, plan=write_plan, standalone=False
+    )
     write_task, _effective_plan, _created = nc._open_write_task_impl(  # noqa: SLF001
         session,
         actor=actor,
@@ -1275,12 +1317,14 @@ def _bind_write_after_preview(
         now=now,
         base_url=base_url,
         reuse_existing=False,
+        seal_plan_state=True,
     )
     handoffs.bind_write(
         session,
         actor=actor,
         handoff=handoff,
         task=write_task,
+        plan_state=plan_state,
         now=now,
     )
     if write_task.state == "awaiting_confirmation":
@@ -1480,6 +1524,14 @@ async def execute_handoff_write(
                 phase="write",
                 now=prep_now,
             )
+            _require_mapped_tool(
+                session,
+                handoff=handoff,
+                tool_name=tool_name,
+                capability=capability,
+                preview=False,
+                upstream_version=upstream_version,
+            )
             if not handoff.task_id:
                 raise nc.ConnectorRejected(
                     "task_not_found",
@@ -1578,6 +1630,14 @@ async def execute_handoff_write(
                     payload_hash=effective_plan.payload_hash,
                 )
             elif state == "queued":
+                nc._lock_write_call(session, actor=actor, plan=effective_plan)  # noqa: SLF001
+                nc._refuse_duplicate_write(  # noqa: SLF001
+                    session,
+                    actor=actor,
+                    plan=effective_plan,
+                    standalone=False,
+                    own_task_id=task.task_id,
+                )
                 upload_evidence = _capture_archive_upload_evidence(
                     session,
                     handoff=handoff,

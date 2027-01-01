@@ -51,6 +51,7 @@ from app.tests.plans.test_p4_2_storage import (
 
 PREV_REV = "0028_online_handoffs"
 TARGET_REV = "0029_step_outputs_invoice"
+HEAD_REV = "0030_nextcloud_read_handoffs"
 MIGRATION_PATH = REPO_ROOT / "migrations" / "versions" / "0029_step_outputs_invoice.py"
 RUNTIME_ROLE = "p44_migration_runtime_probe"
 
@@ -141,7 +142,7 @@ def _tables(engine: Engine) -> set[str]:
 
 def test_0029_single_head_chain_and_frozen_module() -> None:
     script = ScriptDirectory.from_config(alembic_config())
-    assert script.get_heads() == [TARGET_REV]
+    assert script.get_heads() == [HEAD_REV]
     rev = script.get_revision(TARGET_REV)
     assert rev is not None and rev.down_revision == PREV_REV
     rev_prev = script.get_revision(PREV_REV)
@@ -162,7 +163,7 @@ def test_0029_roundtrip_and_model_drift(engine: Engine) -> None:
     cfg = alembic_config()
     try:
         command.upgrade(cfg, "head")
-        assert _alembic_version(engine) == TARGET_REV
+        assert _alembic_version(engine) == HEAD_REV
         assert _trigger_attached(engine, "trg_step_outputs_insert_guard")
         source = _guard_source(engine)
         for marker in GUARD_0029_MARKERS:
@@ -177,7 +178,7 @@ def test_0029_roundtrip_and_model_drift(engine: Engine) -> None:
         assert "internal.reimbursement" in reverted
 
         command.upgrade(cfg, "head")
-        assert _alembic_version(engine) == TARGET_REV
+        assert _alembic_version(engine) == HEAD_REV
         reactivated = _guard_source(engine)
         for marker in GUARD_0029_MARKERS:
             assert marker in reactivated
@@ -291,7 +292,7 @@ def test_0029_downgrade_preserves_step_outputs_rows(
                 {"id": output_id},
             ).first()
         assert still_there is not None
-        assert _alembic_version(engine) == TARGET_REV
+        assert _alembic_version(engine) == HEAD_REV
         for marker in GUARD_0029_MARKERS:
             assert marker in _guard_source(engine)
 
@@ -346,7 +347,7 @@ def test_0029_history_upgrade_compatibility(engine: Engine) -> None:
         assert "online_handoffs" in _tables(engine)
 
         command.upgrade(cfg, "head")
-        assert _alembic_version(engine) == TARGET_REV
+        assert _alembic_version(engine) == HEAD_REV
         for marker in GUARD_0029_MARKERS:
             assert marker in _guard_source(engine)
         assert _trigger_attached(engine, "trg_step_outputs_insert_guard")

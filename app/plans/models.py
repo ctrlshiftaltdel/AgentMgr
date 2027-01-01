@@ -1888,3 +1888,161 @@ __all__ = [
     "ONLINE_HANDOFF_TERMINAL_STATUSES",
     "OnlineHandoff",
 ]
+
+
+# ---------------------------------------------------------------------------
+# One-time read handoff (#229)
+# ---------------------------------------------------------------------------
+
+_READ_HANDOFF_STATUSES_SQL = (
+    "'PENDING', 'CLAIMED', 'COMPLETED', 'FAILED', 'EXPIRED', 'CANCELLED'"
+)
+
+
+class NextcloudReadHandoff(Base):
+    """One read request, consumed at most once.  Matches migration 0030.
+
+    ``arguments`` is the exact upstream call, cleared once the row leaves
+    PENDING, and ``result`` the redacted projection.  Full content and credentials are never stored here.
+    """
+
+    __tablename__ = "nextcloud_read_handoffs"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    handoff_id: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'PENDING'")
+    )
+    company_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    request_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    employee_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employees.id",
+            ondelete="RESTRICT",
+            name="fk_nextcloud_read_handoffs_employee_id_employees",
+        ),
+        nullable=False,
+    )
+    requester_principal_id: Mapped[str] = mapped_column(Text, nullable=False)
+    capability_row_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "dispatch_capabilities.id",
+            ondelete="RESTRICT",
+            name="fk_nextcloud_read_handoffs_capability",
+        ),
+        nullable=False,
+    )
+    tool_contract_id: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_contract_version: Mapped[str] = mapped_column(Text, nullable=False)
+    hub_tool_name: Mapped[str] = mapped_column(Text, nullable=False)
+    upstream_tool_name: Mapped[str] = mapped_column(Text, nullable=False)
+    mapping_version: Mapped[str] = mapped_column(Text, nullable=False)
+    arguments: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    task_id: Mapped[str | None] = mapped_column(
+        Text,
+        ForeignKey(
+            "tasks.task_id",
+            ondelete="RESTRICT",
+            name="fk_nextcloud_read_handoffs_task_id_tasks",
+        ),
+        nullable=True,
+    )
+    result: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    reason_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    settled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Set at claim, write-once. Internal evidence: never put in views or logs.
+    read_binding_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employee_channel_bindings.id",
+            ondelete="RESTRICT",
+            name="fk_nextcloud_read_handoffs_read_binding",
+        ),
+        nullable=True,
+    )
+    read_binding_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    read_binding_digest: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["request_id", "company_id"],
+            ["requests.id", "requests.company_id"],
+            ondelete="RESTRICT",
+            name="fk_nextcloud_read_handoffs_request_company",
+        ),
+        UniqueConstraint("handoff_id", name="uq_nextcloud_read_handoffs_handoff_id"),
+        UniqueConstraint("task_id", name="uq_nextcloud_read_handoffs_task_id"),
+        CheckConstraint(
+            "(claimed_at IS NULL) = (read_binding_id IS NULL) "
+            "AND (claimed_at IS NULL) = (read_binding_verified_at IS NULL) "
+            "AND (claimed_at IS NULL) = (read_binding_digest IS NULL)",
+            name="read_binding_recorded",
+        ),
+        CheckConstraint(
+            "read_binding_digest IS NULL OR read_binding_digest ~ '^[0-9a-f]{64}$'",
+            name="read_binding_digest_format",
+        ),
+        CheckConstraint(
+            "handoff_id ~ '^rdh_[A-Za-z0-9][A-Za-z0-9_-]{3,63}$'",
+            name="handoff_id_format",
+        ),
+        CheckConstraint(
+            f"status IN ({_READ_HANDOFF_STATUSES_SQL})", name="status_allowed"
+        ),
+        CheckConstraint("jsonb_typeof(arguments) = 'object'", name="arguments_object"),
+        CheckConstraint(
+            "status = 'PENDING' OR arguments = '{}'::jsonb",
+            name="arguments_temporary",
+        ),
+        CheckConstraint(
+            "result IS NULL OR (jsonb_typeof(result) = 'object' "
+            "AND octet_length(result::text) <= 16384)",
+            name="result_bounds",
+        ),
+        CheckConstraint(
+            "reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{0,63}$'",
+            name="reason_code_format",
+        ),
+        CheckConstraint("expires_at > created_at", name="expires_after_created"),
+        CheckConstraint(
+            "(status <> 'PENDING' OR claimed_at IS NULL) "
+            "AND (status NOT IN ('CLAIMED', 'COMPLETED', 'FAILED') "
+            "OR claimed_at IS NOT NULL) "
+            "AND ((status IN ('PENDING', 'CLAIMED')) = (settled_at IS NULL))",
+            name="state_times",
+        ),
+        CheckConstraint(
+            "(status = 'COMPLETED' OR result IS NULL) "
+            "AND (status <> 'COMPLETED' OR task_id IS NOT NULL) "
+            "AND (status IN ('COMPLETED', 'FAILED') OR task_id IS NULL) "
+            "AND (status <> 'FAILED' OR reason_code IS NOT NULL)",
+            name="state_outcome",
+        ),
+        Index(
+            "uq_nextcloud_read_handoffs_one_open_per_request",
+            "request_id",
+            unique=True,
+            postgresql_where=text("status IN ('PENDING', 'CLAIMED')"),
+        ),
+        Index("ix_nextcloud_read_handoffs_company_request", "company_id", "request_id"),
+    )
+
+
+__all__ = [*__all__, "NextcloudReadHandoff"]

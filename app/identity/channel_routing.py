@@ -77,6 +77,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import NoReturn
 
 from sqlalchemy import func, select, text
@@ -96,6 +98,7 @@ __all__ = [
     "REJECTION_DEDUPE_WINDOW_SECONDS",
     "REJECTION_MESSAGE",
     "ChannelIdentityRejectedError",
+    "VerifiedBinding",
     "hash_channel_identity",
     "record_rejection_audit",
     "resolve_principal",
@@ -123,6 +126,18 @@ REJECTION_AUDIT_RESOURCE_TYPE = "channel_identity"
 #: 分钟留痕（每个被拒身份每窗口至少一条）；且**不依赖任何跨进程状态**——判定完全在
 #: 库内完成，多 worker / 进程重启后仍然一致。
 REJECTION_DEDUPE_WINDOW_SECONDS = 60
+
+
+@dataclass(frozen=True)
+class VerifiedBinding:
+    """The exact channel binding that authenticated a caller, as seen then.
+
+    Internal evidence only: every field is kept out of ``repr``.
+    """
+
+    binding_id: int = field(repr=False)
+    external_user_id: str = field(repr=False)
+    verified_at: datetime = field(repr=False)
 
 
 class ChannelIdentityRejectedError(Exception):

@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>接入 Nextcloud</h1>
+<p class="muted">粘贴一次工具清单，批量生成逐工具契约。本页可以预览、登记和技术校验，不会发布，也不会授权。</p>
+
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+{% if notice %}<div class="ok">{{ notice }}</div>{% endif %}
+
+{% if plan is none %}
+<div class="card">
+  <div class="warn">请勿粘贴令牌、连接密钥、密码、账号、邮箱、内网地址或用户数据。系统只能识别常见的敏感内容形态。</div>
+  <form method="post" action="/admin/services/onboard/nextcloud/preview" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ preview_token }}">
+    <div class="form-row">
+      <div class="form-field">
+        <label for="service_key">service_key</label>
+        <input id="service_key" name="service_key" type="text" value="{{ fields.service_key }}" required>
+      </div>
+      <div class="form-field">
+        <label for="endpoint_url">服务端点（https，已接入时可留空）</label>
+        <input id="endpoint_url" name="endpoint_url" type="text" placeholder="https://cloud.example.com/mcp">
+      </div>
+      <div class="form-field">
+        <label for="internal_network">内网网段（可选）</label>
+        <input id="internal_network" name="internal_network" type="text" placeholder="CIDR">
+      </div>
+    </div>
+    <label for="snapshot">脱敏后的 tools/list（JSON）</label>
+    <textarea id="snapshot" name="snapshot" rows="16" required placeholder='{"upstream_version": "1.4.0", "tools": [{"name": "...", "inputSchema": {...}, "annotations": {...}}]}'></textarea>
+    <div class="checkbox-row">
+      <label><input type="checkbox" name="source_confirmed" value="yes" required> 清单和版本号取自目标实例，只做过删减和脱敏，没有补写工具或参数。</label>
+    </div>
+    <button class="btn" type="submit">批量预览</button>
+  </form>
+</div>
+{% else %}
+<div class="grid">
+  <div class="card"><h3>将登记</h3><div class="big">{{ counts.create }}</div></div>
+  <div class="card"><h3>已登记且一致</h3><div class="big">{{ counts.unchanged }}</div></div>
+  <div class="card"><h3>拒绝或跳过</h3><div class="big">{{ rejected | length }}</div></div>
+  <div class="card"><h3>未映射 / 清单缺少</h3><div class="big">{{ plan.unknown_tools | length }} / {{ plan.missing_tools | length }}</div></div>
+</div>
+
+{% if plan.blockers %}
+<div class="err">
+  整批不能登记。
+  {% for code in plan.blockers %}<div>{{ message(code) }}</div>{% endfor %}
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>影响</h2>
+  <ul>
+    <li>登记只新增待校验的记录，不改已有声明，不发布，不设置适用公司。</li>
+    <li>拒绝或跳过的项不会写入，其余项照常处理。</li>
+    <li>粘贴的清单不是可信的上游观测。本页不会据此停用能力。</li>
+    <li>写工具需要连同它的 .preview 能力一起发布，才能在 Hub 中被发现。</li>
+    {% if published_mismatch %}
+    <li><strong>{{ published_mismatch | length }} 个已发布能力与清单不一致，现在保持发布状态。</strong>请核实上游，需要时到<a href="/admin/services/{{ plan.service_id }}">服务详情</a>手工停用。</li>
+    {% endif %}
+    {% if name_conflicts %}
+    <li>{{ name_conflicts | length }} 个 Hub 工具名已被其他已发布能力占用，这些项发布时会被拒绝。</li>
+    {% endif %}
+  </ul>
+</div>
+
+{% if rejected %}
+<div class="card">
+  <h2>拒绝或跳过的项</h2>
+  <div class="table-wrap">
+    <table>
+      <tr><th>Hub 工具名</th><th>结果</th><th>原因</th><th>当前状态</th></tr>
+      {% for item in rejected %}
+      <tr>
+        <td class="mono">{{ item.hub_tool_name }}</td>
+        <td>{{ status_labels[item.status] }}</td>
+        <td>{{ message(item.reason) if item.reason else "" }}</td>
+        <td>{{ item.lifecycle_status or "未登记" }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </div>
+</div>
+{% endif %}
+
+{% for heading, names in [("Hub 未映射的工具", plan.unknown_tools), ("清单中没有的工具", plan.missing_tools)] %}
+{% if names %}
+<div class="card">
+  <details>
+    <summary>{{ heading }}（{{ names | length }}）</summary>
+    <p class="mono wrap-anywhere">{{ names | join(", ") }}</p>
+  </details>
+</div>
+{% endif %}
+{% endfor %}
+
+<div class="card">
+  <details>
+    <summary>全部契约（{{ plan.items | length }}）</summary>
+    <div class="table-wrap">
+      <table>
+        <tr><th>契约</th><th>结果</th><th>当前状态</th></tr>
+        {% for item in plan.items %}
+        <tr>
+          <td class="mono">{{ item.contract_id }}@{{ item.version }}</td>
+          <td>{{ status_labels[item.status] }}</td>
+          <td>{{ item.lifecycle_status or "未登记" }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+    </div>
+  </details>
+</div>
+
+<div class="card">
+  {% if not plan.blockers %}
+  <div class="actions-bar">
+    {% for step, token, label in [("register", register_token, "批量登记"), ("verify", verify_token, "批量技术校验")] %}
+    {% if (step == "register" and counts.create) or (step == "verify" and plan.service_id) %}
+    <form method="post" action="/admin/services/onboard/nextcloud/{{ step }}" enctype="multipart/form-data">
+      <input type="hidden" name="csrf_token" value="{{ token }}">
+      <input type="hidden" name="plan_hash" value="{{ plan.plan_hash }}">
+      <input type="hidden" name="source_confirmed" value="yes">
+      <input type="hidden" name="snapshot" value="{{ fields.snapshot }}">
+      <input type="hidden" name="service_key" value="{{ fields.service_key }}">
+      <input type="hidden" name="endpoint_url" value="{{ fields.endpoint_url }}">
+      <input type="hidden" name="internal_network" value="{{ fields.internal_network }}">
+      <button class="btn" type="submit">{{ label }}</button>
+    </form>
+    {% endif %}
+    {% endfor %}
+  </div>
+  {% endif %}
+  <p>
+    <a href="/admin/services/onboard/nextcloud">重新粘贴清单</a>
+    {% if plan.service_id %} · <a href="/admin/services/{{ plan.service_id }}">到服务详情发布服务</a> · <a href="/admin/services/{{ plan.service_id }}/nextcloud-publish">批量发布工具</a>{% endif %}
+  </p>
+</div>
+{% endif %}
+{% endblock %}

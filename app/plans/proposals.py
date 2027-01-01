@@ -39,6 +39,7 @@ from app.dispatch.catalog.models import (
     DispatchService,
     DispatchServiceCompany,
 )
+from app.governance.tool_contract import per_tool_call_role, per_tool_row_matches
 from app.plans.dag import PlanBudgetSpec, PlanDagSpec, PlanStepSpec
 from app.plans.keys import (
     _strip_sha256_prefix,
@@ -331,6 +332,9 @@ def resolve_call_role(action_id: str, internal_operation: str | None) -> str:
     roles follow sections 3.1 and 5.3 verbatim.
     """
 
+    role = per_tool_call_role(action_id)
+    if role is not None:
+        return role
     lowered = action_id.lower()
     operation = (internal_operation or "").lower()
     if "preview" in lowered or "preview" in operation:
@@ -448,9 +452,29 @@ def _connector_id_for(svc_row: DispatchService) -> str:
     return f"conn_{sanitized}"
 
 
-def _resource_scope_for(svc_row: DispatchService) -> dict[str, Any]:
+def _is_online_nextcloud(
+    svc_row: DispatchService, cap_row: DispatchCapability
+) -> bool:
+    """Whether a published capability is served by the online B2 connector."""
+
+    return (
+        svc_row.driver_kind == "mcp_streamable_http"
+        and cap_row.tool_contract_id.startswith("nextcloud.")
+    )
+
+
+def _resource_scope_for(
+    svc_row: DispatchService, cap_row: DispatchCapability
+) -> dict[str, Any]:
     """Concrete connector scope whose classifications policy gates accept."""
 
+    if _is_online_nextcloud(svc_row, cap_row):
+        # B2 accepts only its own connector identity on handoff steps.
+        return {
+            "scope_type": "connector",
+            "connector_ids": [_NEXTCLOUD_CONNECTOR_ID],
+            "data_classifications": ["public", "internal", "confidential"],
+        }
     adapter_id = (svc_row.internal_adapter_id or "").strip()
     classifications = (
         ["public", "internal", "confidential"]
@@ -677,6 +701,16 @@ def expand_plan_proposal(
             )
             continue
         svc_row, cap_row = match
+        capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
+        if not per_tool_row_matches(capability_id, cap_row):
+            findings.append(
+                {
+                    "step_id": step.step_id,
+                    "reason_code": "capability_gate_denied",
+                    "detail": "per-tool contract does not match its pinned tool",
+                }
+            )
+            continue
         gate = check_dispatch_gate(
             session,
             company_id=company_id,
@@ -696,6 +730,30 @@ def expand_plan_proposal(
             )
             continue
 
+        pairing = preview_pairing.get(step.step_id)
+        # A paired preview must name the same upstream tool as its write sibling
+        # under the "<hub name>.preview" alias. The full locked tool map is
+        # checked by the connector, which this layer must not import.
+        if (
+            pairing is not None
+            and _is_online_nextcloud(svc_row, cap_row)
+            and cap_row.upstream_tool_name
+        ):
+            sibling_cap = resolved[pairing[2]][1]
+            if (
+                sibling_cap.upstream_tool_name != cap_row.upstream_tool_name
+                or sibling_cap.mapping_version != cap_row.mapping_version
+                or cap_row.hub_tool_name != f"{sibling_cap.hub_tool_name}.preview"
+            ):
+                findings.append(
+                    {
+                        "step_id": step.step_id,
+                        "reason_code": "capability_gate_denied",
+                        "detail": "preview and write tool names do not match",
+                    }
+                )
+                continue
+
         identity = _identity_for(svc_row, cap_row)
         capability_name = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
         resolutions.append(
@@ -712,7 +770,6 @@ def expand_plan_proposal(
         )
         identities_by_step[step.step_id] = identity
 
-        pairing = preview_pairing.get(step.step_id)
         # A paired preview step belongs to the same business operation as its
         # write sibling: the triplet validator requires one shared operation
         # binding, so the family (write) contract id anchors the derivation.
@@ -721,6 +778,10 @@ def expand_plan_proposal(
         else:
             canonical_action = cap_row.hub_tool_name or cap_row.tool_contract_id
             argument_template = dict(step.arguments)
+        # Online Nextcloud steps carry the upstream tool name: B2 binds,
+        # forwards and verifies by it, while clients keep submitting Hub names.
+        if _is_online_nextcloud(svc_row, cap_row) and cap_row.upstream_tool_name:
+            canonical_action = cap_row.upstream_tool_name
         call_role = resolve_call_role(
             cap_row.tool_contract_id, cap_row.internal_operation
         )
@@ -780,7 +841,7 @@ def expand_plan_proposal(
             tool_contract_id=cap_row.tool_contract_id,
             tool_contract_version=cap_row.tool_contract_version,
             tool_contract_hash=cap_row.tool_contract_hash,
-            resource_scope=_resource_scope_for(svc_row),
+            resource_scope=_resource_scope_for(svc_row, cap_row),
             argument_template=argument_template,
             completion_condition=_completion_condition_for(svc_row),
             depends_on=tuple(step.depends_on),

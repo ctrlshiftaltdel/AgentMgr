@@ -51,6 +51,7 @@ from app.plans.service import SIDE_EFFECT_CALL_ROLES, lock_business_operation_sc
 from app.tasks.contracts import task_contract_binding
 from app.tasks.errors import TaskError
 from app.tasks.models import Task
+from app.tasks.sealed_payload import is_sealed, payload_intact
 
 __all__ = [
     "PlanBusinessOperationLock",
@@ -1416,7 +1417,13 @@ def _verify_online_handoff_payload(
             },
         )
     try:
-        expected_payload_hash = payload_hash(dict(raw_payload))
+        # A sealed row cannot be rehashed here. verify_online_execution
+        # rebuilds the complete payload from the authorized plan_state.
+        expected_payload_hash = (
+            task.payload_hash
+            if is_sealed(task) and payload_intact(task)
+            else payload_hash(dict(raw_payload))
+        )
     except (TypeError, ValueError) as exc:
         raise TaskError(
             "payload_hash_mismatch",

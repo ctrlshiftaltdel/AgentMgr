@@ -17,7 +17,7 @@ instead of failing with a conflict.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -28,6 +28,7 @@ from app.api.hub_auth import HubActor, has_required_scopes
 from app.api.hub_mcp import (
     _rbac_allows,
     _reverify_hub_actor as _live_rbac_window,
+    resolve_callable_hub_capability,
 )
 from app.api.hub_request_input import (
     _reverify_hub_actor,
@@ -35,6 +36,7 @@ from app.api.hub_request_input import (
     provide_task_input,
     translate_clarification_error,
 )
+from app.governance.tool_contract import per_tool_row_matches
 from app.plans.clarifications import (
     ClarificationError,
     answer_clarification_question,
@@ -50,16 +52,19 @@ from app.plans.coordinator import (
     submit_plan_revision,
 )
 from app.plans.dag import extract_step_input_refs
+from app.plans import handoffs, nextcloud_requests, read_handoffs
 from app.plans.keys import canonical_request_input_hash
 from app.plans.models import (
     ClarificationQuestion,
     HubRequest,
+    OnlineHandoff,
     Plan,
     PlanStep,
     PlanStepTask,
     StepOutput,
 )
-from app.plans.service import SIDE_EFFECT_CALL_ROLES
+from app.plans.errors import PlanError
+from app.plans.service import SIDE_EFFECT_CALL_ROLES, register_or_get_request
 from app.plans.proposals import (
     _CLARIFY_FIELD_RE,
     PlanProposalError,
@@ -70,7 +75,11 @@ from app.plans.proposals import (
     NormalizedProposalStep,
     parse_plan_proposal,
 )
-from app.tasks.auth_source import derive_required_auth_scopes
+from app.tasks.auth_source import (
+    contract_declaration_is_read_only,
+    derive_required_auth_scopes,
+)
+from app.tasks.errors import TaskError
 from app.tasks.models import Task
 
 __all__ = [
@@ -99,6 +108,8 @@ _FREE_TEXT_KEYS = frozenset(
 )
 _TERMINAL_REQUEST_STATUSES = frozenset({"completed", "cancelled", "failed"})
 _FALLBACK_SOURCES = frozenset({"hub_api", "hub_mcp"})
+# Mirrors aweb_read_path() of the B2 A-Web router.
+_READ_PATH = "/aweb/nextcloud/reads/"
 _DECISION_PROMPT = (
     "Plan precheck found unavailable steps. Continue with the executable "
     "subset, or abort the request?"
@@ -656,7 +667,13 @@ def _submit_plan_request(
     )
     if existing is not None:
         if existing.input_hash == input_hash:
-            return _plan_request_view(session, req=existing)
+            return _with_relays(
+                session,
+                actor=actor,
+                req=existing,
+                view=_plan_request_view(session, req=existing),
+                now=now,
+            )
         raise ApiError(
             409,
             "idempotency_conflict",
@@ -677,7 +694,13 @@ def _submit_plan_request(
         .limit(1)
     )
     if replay is not None:
-        return _plan_request_view(session, req=replay)
+        return _with_relays(
+            session,
+            actor=actor,
+            req=replay,
+            view=_plan_request_view(session, req=replay),
+            now=now,
+        )
 
     try:
         gaps = find_proposal_field_gaps(steps)
@@ -709,6 +732,11 @@ def _submit_plan_request(
                 "plan_precheck_failed",
                 "no proposed step is currently executable",
             )
+
+    if _check_online_plan(session, actor=actor, expansion=expansion, now=now):
+        # Marks the request as needing its originating authorization and the
+        # dual-name check. Added after input_hash, so replays are unaffected.
+        normalized_input["nextcloud_relay"] = {"origin": "plan"}
 
     req = HubRequest(
         request_id=_new_request_id(),
@@ -805,6 +833,7 @@ def _activate_plan(
                 f"{f['step_id']}:{f['reason_code']}" for f in merged_findings
             ),
         )
+    _check_online_plan(session, actor=actor, expansion=expansion, now=now)
     operation_bindings = _register_plan_operations(
         session,
         req=req,
@@ -858,7 +887,23 @@ def _activate_plan(
         raise _translate_coordinator_error(exc) from exc
     req.status = "in_progress"
     session.flush()
-    return _plan_request_view(session, req=req)
+    view = _with_relays(
+        session,
+        actor=actor,
+        req=req,
+        view=_plan_request_view(session, req=req),
+        now=now,
+    )
+    # A plan whose handoff cannot be created would never finish: undo it all.
+    for relay in view.get("relays", ()):
+        if relay["status"] == "UNAVAILABLE":
+            session.rollback()
+            raise ApiError(
+                409,
+                "nextcloud_plan_unsupported",
+                f"online handoff cannot be created: {relay['reason_code']}",
+            )
+    return view
 
 
 def _translate_operation_error(exc: Any) -> ApiError:
@@ -987,6 +1032,8 @@ def get_request(
 ) -> dict[str, Any]:
     _reverify_hub_actor(session, actor, now=now)
     req = _load_request(session, actor=actor, request_id=request_id)
+    if _is_read_request(req):
+        return _read_request_view(session, actor=actor, req=req, now=now)
     plan_rows = session.scalars(
         select(Plan.id).where(
             Plan.company_id == req.company_id,
@@ -999,7 +1046,709 @@ def get_request(
         return hub_service.get_hub_request(
             session, actor=actor, request_id=request_id, now=now
         )
-    return _plan_request_view(session, req=req)
+    # Transports never commit a read, so a query must not create handoffs.
+    return _with_relays(
+        session,
+        actor=actor,
+        req=req,
+        view=_plan_request_view(session, req=req),
+        now=now,
+        create=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Nextcloud online relay (#171)
+# ---------------------------------------------------------------------------
+
+
+def _check_online_plan(
+    session: Session,
+    *,
+    actor: HubActor,
+    expansion: Any,
+    now: datetime | None,
+) -> bool:
+    """Refuse online plans that could never finish; report whether it has any."""
+
+    spec_ids = {spec.step_id for spec in expansion.specs}
+    online = {
+        entry["step_id"]
+        for entry in expansion.resolutions
+        if entry["step_id"] in spec_ids
+        and nextcloud_requests.is_online_nextcloud_capability(
+            entry["driver_kind"], entry["identity"].tool_contract_id
+        )
+    }
+    if not online:
+        return False
+    if not nextcloud_requests.get_nextcloud_relay_config().enabled:
+        raise ApiError(
+            403, "driver_not_supported", "online Nextcloud relay is not enabled"
+        )
+    # The preview is a read and the write a write, both under this origin.
+    _permissions, live_scopes = _live_rbac_window(session, actor, now=now)
+    if not has_required_scopes(live_scopes, ("hub.read", "hub.write")):
+        raise ApiError(403, "forbidden", "insufficient token scopes")
+    reason = nextcloud_requests.unsupported_online_plan(expansion.specs, online)
+    if reason is not None:
+        raise ApiError(422, "nextcloud_plan_unsupported", reason)
+    declarations = {
+        entry["step_id"]: entry["declaration"] for entry in expansion.resolutions
+    }
+    for spec in expansion.specs:
+        _check_relay_arguments(spec.argument_template, declarations[spec.step_id])
+    return True
+
+
+def _check_relay_arguments(arguments: Any, declaration: Any) -> None:
+    reason = nextcloud_requests.find_schema_violation(
+        dict(arguments), (declaration or {}).get("input_schema")
+    )
+    if reason is not None:
+        raise ApiError(422, "invalid_request", reason)
+    # A catalog schema may declare these names; callers still cannot set them.
+    from app.api import hub_service
+
+    hub_service._reject_server_owned_keys(arguments)
+    forbidden = nextcloud_requests.find_forbidden_relay_key(arguments)
+    if forbidden is not None:
+        raise ApiError(
+            400, "invalid_request", f"payload must not include {forbidden!r}"
+        )
+
+
+def _relay_applies(req: HubRequest) -> bool:
+    """Leave every other request untouched while the switch is off."""
+
+    return nextcloud_requests.get_nextcloud_relay_config().enabled or bool(
+        (req.normalized_input or {}).get("nextcloud_relay")
+    )
+
+
+def _is_requester(actor: HubActor, plan: Plan) -> bool:
+    return (
+        plan.company_id == actor.company_id
+        and plan.requester_principal_id == actor.governance.principal_id
+        and plan.requester_employee_id == actor.employee_id
+    )
+
+
+def _with_relays(
+    session: Session,
+    *,
+    actor: HubActor,
+    req: HubRequest,
+    view: dict[str, Any],
+    now: datetime | None,
+    create: bool = True,
+) -> dict[str, Any]:
+    """Attach handoff state to a plan view; submit paths also create them."""
+
+    if not _relay_applies(req) or view.get("revision") is None:
+        return view
+    plan = session.scalar(
+        select(Plan).where(
+            Plan.company_id == req.company_id,
+            Plan.request_id == req.id,
+            Plan.revision == view["revision"],
+        )
+    )
+    if plan is None:
+        return view
+    pairs = nextcloud_requests.find_relay_steps(session, plan=plan)
+    if not pairs:
+        return view
+    config = nextcloud_requests.get_nextcloud_relay_config()
+    current = now or _utcnow()
+    _permissions, live_scopes = _live_rbac_window(session, actor, now=now)
+    is_requester = _is_requester(actor, plan)
+    open_plan = (
+        plan.revision_state == "active"
+        and req.status not in _TERMINAL_REQUEST_STATUSES
+    )
+    may_create = (
+        create
+        and config.enabled
+        and is_requester
+        and open_plan
+        and has_required_scopes(live_scopes, ("hub.write",))
+    )
+    relays: list[dict[str, Any]] = []
+    completed_handoff_id: str | None = None
+    for write_step, preview_step in pairs:
+        try:
+            handoff = nextcloud_requests.ensure_relay_handoff(
+                session,
+                actor=actor.governance,
+                plan=plan,
+                write_step=write_step,
+                preview_step=preview_step,
+                may_create=may_create,
+                now=current,
+            )
+        except (TaskError, PlanError) as exc:
+            relays.append(
+                {
+                    "step_id": write_step.step_id,
+                    "status": "UNAVAILABLE",
+                    "reason_code": exc.reason_code,
+                }
+            )
+            continue
+        if handoff is None:
+            continue
+        if handoff.status == "COMPLETED":
+            completed_handoff_id = handoff.handoff_id
+        link_allowed = config.enabled and is_requester and open_plan
+        reason_code = None
+        if link_allowed and handoff.status in {"PENDING", "BOUND"}:
+            # A revoked originating token or binding must not yield a link.
+            try:
+                handoffs.require_live_origin(
+                    session,
+                    actor=actor.governance,
+                    handoff_id=handoff.handoff_id,
+                    now=current,
+                )
+            except TaskError as exc:
+                link_allowed = False
+                reason_code = exc.reason_code
+        entry = nextcloud_requests.project_relay(
+            config=config,
+            step_id=write_step.step_id,
+            handoff=handoff,
+            is_requester=is_requester,
+            link_allowed=link_allowed,
+            now=current,
+        )
+        if reason_code is not None:
+            entry["reason_code"] = reason_code
+        relays.append(entry)
+    view["relays"] = relays
+    view["direct_access_bypass_possible"] = True
+    # The B2 callback normally completes the request; a resubmission repairs a
+    # missed callback.  Queries stay read-only.
+    if (
+        create
+        and completed_handoff_id is not None
+        and nextcloud_requests.complete_relay_request(
+            session, handoff_id=completed_handoff_id, now=current
+        )
+    ):
+        view["status"] = req.status
+    return view
+
+
+def _close_relays(
+    session: Session,
+    *,
+    actor: HubActor,
+    req: HubRequest,
+    plan: Plan,
+    now: datetime | None,
+) -> list[str]:
+    """Close open handoffs of a revoked plan; report those that must stay open."""
+
+    if not _relay_applies(req):
+        return []
+    rows = session.scalars(
+        select(OnlineHandoff.handoff_id)
+        .where(
+            OnlineHandoff.company_id == req.company_id,
+            OnlineHandoff.request_id == req.id,
+            OnlineHandoff.plan_row_id == plan.id,
+            OnlineHandoff.status.in_(("PENDING", "BOUND")),
+        )
+        .order_by(OnlineHandoff.id.asc())
+    ).all()
+    return _close_handoffs(session, actor=actor, handoff_ids=rows, now=now)
+
+
+def _reclaim_rejected_relays(
+    session: Session, *, actor: HubActor, req: HubRequest, now: datetime | None
+) -> list[str] | None:
+    """Close the unsent sibling relays of a request terminated by a rejection.
+
+    Runs under the requester's own cancel authority.  close_handoff refuses
+    anything sent, in flight or unknown, which keeps its writer slot.  The
+    rejected handoffs stay as the record of the decision.  Returns None when
+    there is nothing this caller may reclaim.
+    """
+    if (
+        req.requester_principal_id != actor.governance.principal_id
+        or req.requester_employee_id != actor.employee_id
+    ):
+        return None
+    # HubRequest comes first in the lock order.  NO KEY UPDATE serializes with
+    # decisions and other cancels without blocking foreign-key checks made while
+    # a sibling call settles.
+    session.execute(
+        select(HubRequest.id)
+        .where(HubRequest.id == req.id, HubRequest.company_id == req.company_id)
+        .with_for_update(key_share=True)
+    )
+    rejected = handoffs.rejected_relay_handoff_ids(
+        session, request_id=req.id, company_id=req.company_id
+    )
+    if not rejected:
+        return None
+    rows = session.scalars(
+        select(OnlineHandoff.handoff_id)
+        .where(
+            OnlineHandoff.company_id == req.company_id,
+            OnlineHandoff.request_id == req.id,
+            OnlineHandoff.status.in_(("PENDING", "BOUND")),
+            OnlineHandoff.handoff_id.not_in(rejected),
+        )
+        .order_by(OnlineHandoff.id.asc())
+    ).all()
+    return _close_handoffs(session, actor=actor, handoff_ids=rows, now=now)
+
+
+def _close_handoffs(
+    session: Session,
+    *,
+    actor: HubActor,
+    handoff_ids: Sequence[str],
+    now: datetime | None,
+) -> list[str]:
+    pending: list[str] = []
+    for handoff_id in handoff_ids:
+        try:
+            handoffs.close_handoff(
+                session, actor=actor.governance, handoff_id=handoff_id, now=now
+            )
+        except (TaskError, PlanError) as exc:
+            pending.append(f"{handoff_id}:close_refused:{exc.reason_code}")
+    return pending
+
+
+
+# ---------------------------------------------------------------------------
+# Nextcloud one-time read (#229)
+# ---------------------------------------------------------------------------
+
+
+def _is_read_request(req: HubRequest) -> bool:
+    return (req.normalized_input or {}).get("mode") == read_handoffs.REQUEST_MODE
+
+
+def _submit_read_request(
+    session: Session,
+    *,
+    actor: HubActor,
+    cap_row: Any,
+    idempotency_key: str,
+    payload: Mapping[str, Any],
+    source: str,
+    registry: Any | None,
+    now: datetime | None,
+    normalized_extra: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Create or replay a one-time read.  Nothing is read here.
+
+    Only the idempotency key deduplicates: the same content under a new key is
+    a new read, because upstream data changes.
+    """
+
+    if not nextcloud_requests.get_nextcloud_relay_config().read_enabled:
+        raise ApiError(
+            409, "nextcloud_relay_unsupported", "online reads are not enabled"
+        )
+    _check_relay_arguments(payload, cap_row.declaration)
+    capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
+    if not (
+        cap_row.hub_tool_name
+        and cap_row.upstream_tool_name
+        and cap_row.mapping_version
+        and per_tool_row_matches(capability_id, cap_row)
+    ):
+        raise ApiError(403, "tool_mapping_invalid", "tool name mapping is incomplete")
+    # Arguments live on the handoff only; the request keeps their digest.
+    normalized_input: dict[str, Any] = {
+        "mode": read_handoffs.REQUEST_MODE,
+        "tool_contract_id": cap_row.tool_contract_id,
+        "tool_contract_version": cap_row.tool_contract_version,
+        "arguments_hash": canonical_request_input_hash(dict(payload)),
+    }
+    if normalized_extra:
+        normalized_input.update(dict(normalized_extra))
+    try:
+        registration = register_or_get_request(
+            session,
+            company_id=actor.company_id,
+            requester_principal_id=actor.governance.principal_id,
+            source=source,
+            idempotency_key=idempotency_key,
+            normalized_input=normalized_input,
+            requester_employee_id=actor.employee_id,
+            source_channel_binding_id=actor.auth_source.channel_binding_id,
+            source_token_id=actor.auth_source.token_id,
+            now=now,
+        )
+    except PlanError as exc:
+        code = exc.reason_code
+        raise ApiError(
+            409 if code == "request_idempotency_conflict" else 400, code, str(exc)
+        ) from exc
+    req = registration.request
+    current = now or datetime.now(UTC)
+    create = registration.created
+    if not create:
+        latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
+        if (
+            latest is not None
+            and latest.status == "PENDING"
+            and read_handoffs.is_expired(latest, current)
+        ):
+            # Waits if the idle sweeper holds the row.
+            read_handoffs.cancel(
+                session, handoff_id=latest.handoff_id, expired=True, now=current
+            )
+            latest = read_handoffs.load(session, latest.handoff_id)
+        # Only an unused, expired handoff of an open request is renewed.
+        create = (
+            latest is not None
+            and req.status == "in_progress"
+            and latest.status == "EXPIRED"
+        )
+    # After any blocking handoff lock: the sweep keeps other requests' handoffs
+    # locked, so waiting on one while holding them could deadlock.
+    read_handoffs.expire_stale(session, company_id=actor.company_id, now=current)
+    if create:
+        read_handoffs.create(
+            session, request=req, capability=cap_row, arguments=payload, now=current
+        )
+    view = _read_request_view(
+        session, actor=actor, req=req, registry=registry, now=now
+    )
+    view["replayed"] = not registration.created
+    return view
+
+
+def _read_request_view(
+    session: Session,
+    *,
+    actor: HubActor,
+    req: HubRequest,
+    registry: Any | None = None,
+    now: datetime | None,
+) -> dict[str, Any]:
+    """Refuse the query unless the requester is still authorized for the tool."""
+
+    view: dict[str, Any] = {
+        "request_id": req.request_id,
+        "status": req.status,
+        "source": req.source,
+        "idempotency_key": req.idempotency_key,
+        "created_at": req.created_at.astimezone(UTC).isoformat(),
+        "updated_at": req.updated_at.astimezone(UTC).isoformat(),
+        "direct_access_bypass_possible": True,
+    }
+    handoff = read_handoffs.latest_for_request(session, request_row_id=req.id)
+    if (
+        handoff is None
+        or handoff.requester_principal_id != actor.governance.principal_id
+        or handoff.employee_id != actor.employee_id
+    ):
+        raise ApiError(403, "forbidden", "actor cannot access this request")
+    # Revocation of the tool or of the originating authorization ends queries.
+    resolve_callable_hub_capability(
+        session,
+        actor=actor,
+        tool_contract_id=handoff.tool_contract_id,
+        tool_contract_version=handoff.tool_contract_version,
+        registry=registry,
+        now=now,
+    )
+    current = now or datetime.now(UTC)
+    try:
+        read_handoffs.require_live_origin(
+            session, handoff_id=handoff.handoff_id, now=current
+        )
+    except TaskError as exc:
+        raise ApiError(403, exc.reason_code, "authorization is no longer valid") from exc
+    expired = read_handoffs.is_expired(handoff, current)
+    entry: dict[str, Any] = {
+        "status": "EXPIRED" if expired else handoff.status,
+        "handoff_id": handoff.handoff_id,
+        "expires_at": handoff.expires_at.astimezone(UTC).isoformat(),
+    }
+    view["read"] = entry
+    if handoff.reason_code is not None:
+        entry["reason_code"] = handoff.reason_code
+    if req.status == "cancelled":
+        return view
+    config = nextcloud_requests.get_nextcloud_relay_config()
+    if (
+        handoff.status == "PENDING"
+        and not expired
+        and config.enabled
+        and config.read_enabled
+    ):
+        entry["url"] = config.base_url.rstrip("/") + _READ_PATH + handoff.handoff_id
+    if handoff.status == "COMPLETED" and handoff.result is not None:
+        refusal = read_handoffs.result_access_refusal(
+            session,
+            handoff_id=handoff.handoff_id,
+            actor=actor.governance,
+            task_id=handoff.task_id,
+        )
+        if refusal is not None:
+            raise ApiError(403, refusal, "authorization is no longer valid")
+        entry["result"] = handoff.result
+    return view
+
+
+def _cancel_read_request(
+    session: Session, *, actor: HubActor, req: HubRequest, now: datetime | None
+) -> dict[str, Any]:
+    """Cancel without returning any link or result, even after revocation."""
+
+    # Request first (the read_handoffs lock order), and before looking up the
+    # handoff so that a concurrent replay cannot renew it behind this cancel.
+    session.refresh(req, with_for_update=True)
+    latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
+    if (
+        latest is None
+        or latest.requester_principal_id != actor.governance.principal_id
+        or latest.employee_id != actor.employee_id
+    ):
+        raise ApiError(403, "forbidden", "actor cannot cancel this request")
+    closed = read_handoffs.cancel(session, handoff_id=latest.handoff_id, now=now)
+    pending: list[str] = []
+    if req.status not in _TERMINAL_REQUEST_STATUSES:
+        latest = read_handoffs.load(session, latest.handoff_id)
+        # A claimed read may already be at Nextcloud; report it.
+        if not closed and latest is not None and latest.status == "CLAIMED":
+            pending.append(f"{latest.handoff_id}:read_in_flight")
+        _persist_cancel_marker(session, req=req)
+    latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
+    return {
+        "request_id": req.request_id,
+        "status": req.status,
+        "read": {"status": latest.status},
+        "cancelled": req.status == "cancelled",
+        "side_effects": False,
+        "pending_reconciliation": pending,
+    }
+
+
+def submit_nextcloud_relay_request(
+    session: Session,
+    *,
+    actor: HubActor,
+    svc_row: Any,
+    cap_row: Any,
+    idempotency_key: str,
+    payload: Mapping[str, Any],
+    summary: str | None,
+    source: str,
+    registry: Any | None,
+    now: datetime | None,
+    normalized_extra: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Turn one online Nextcloud call into a handoff.
+
+    A write becomes a static plan plus handoff, a read a one-time read handoff.
+
+    The caller has already resolved ``cap_row`` through the live publication,
+    RBAC and catalog gates.  Nothing is executed here.
+    """
+
+    if contract_declaration_is_read_only(
+        cap_row.declaration, driver_kind=svc_row.driver_kind
+    ):
+        # A preview is read-only too, but only exists as part of its write.
+        if cap_row.tool_contract_id.endswith(".preview"):
+            raise ApiError(
+                409,
+                "nextcloud_relay_unsupported",
+                "a preview runs only as part of its write",
+            )
+        forbidden = nextcloud_requests.find_forbidden_relay_key(payload)
+        if forbidden is not None:
+            raise ApiError(
+                400, "invalid_request", f"payload must not include {forbidden!r}"
+            )
+        return _submit_read_request(
+            session,
+            actor=actor,
+            cap_row=cap_row,
+            idempotency_key=idempotency_key,
+            payload=payload,
+            source=source,
+            registry=registry,
+            now=now,
+            normalized_extra=normalized_extra,
+        )
+    _permissions, live_scopes = _live_rbac_window(session, actor, now=now)
+    if not has_required_scopes(live_scopes, ("hub.read", "hub.write")):
+        raise ApiError(403, "forbidden", "insufficient token scopes")
+    forbidden = nextcloud_requests.find_forbidden_relay_key(payload)
+    if forbidden is not None:
+        raise ApiError(
+            400, "invalid_request", f"payload must not include {forbidden!r}"
+        )
+    if any(
+        value is None or (isinstance(value, str) and not value.strip())
+        for value in payload.values()
+    ):
+        raise ApiError(422, "invalid_request", "payload values must be filled")
+    try:
+        _preview_svc, preview_cap = resolve_callable_hub_capability(
+            session,
+            actor=actor,
+            tool_contract_id=f"{cap_row.tool_contract_id}.preview",
+            tool_contract_version=cap_row.tool_contract_version,
+            registry=registry,
+            now=now,
+        )
+    except ApiError as exc:
+        if exc.status_code != 404:
+            raise
+        raise ApiError(
+            409,
+            "nextcloud_relay_unsupported",
+            "no published preview capability for this tool",
+        ) from exc
+    if (
+        preview_cap.service_id != cap_row.service_id
+        or not cap_row.hub_tool_name
+        or not preview_cap.hub_tool_name
+        or not cap_row.upstream_tool_name
+        or not cap_row.mapping_version
+        or preview_cap.upstream_tool_name != cap_row.upstream_tool_name
+        or preview_cap.mapping_version != cap_row.mapping_version
+    ):
+        raise ApiError(403, "tool_mapping_invalid", "tool name mapping is incomplete")
+    for capability in (cap_row, preview_cap):
+        capability_id = (
+            f"{capability.tool_contract_id}@{capability.tool_contract_version}"
+        )
+        if not per_tool_row_matches(capability_id, capability):
+            raise ApiError(
+                403, "tool_mapping_invalid", "per-tool mapping does not match"
+            )
+    for capability in (cap_row, preview_cap):
+        _check_relay_arguments(payload, capability.declaration)
+
+    steps = nextcloud_requests.static_relay_steps(
+        write_hub_tool_name=cap_row.hub_tool_name,
+        preview_hub_tool_name=preview_cap.hub_tool_name,
+        arguments=payload,
+    )
+    try:
+        # Same structural and credential-key screening as client-sent plans.
+        steps = parse_plan_proposal(
+            {
+                "proposed_steps": [
+                    {
+                        "step_id": s.step_id,
+                        "action_id": s.action_id,
+                        "depends_on": list(s.depends_on),
+                        "arguments": s.arguments,
+                    }
+                    for s in steps
+                ]
+            }
+        )
+    except PlanProposalError as exc:
+        raise _translate_proposal_error(exc) from exc
+    normalized_input: dict[str, Any] = {
+        "mode": "plan",
+        "plan": {
+            "proposed_steps": [
+                {
+                    "step_id": s.step_id,
+                    "action_id": s.action_id,
+                    "depends_on": list(s.depends_on),
+                    "arguments": s.arguments,
+                }
+                for s in steps
+            ]
+        },
+        "nextcloud_relay": {
+            "tool_contract_id": cap_row.tool_contract_id,
+            "tool_contract_version": cap_row.tool_contract_version,
+            "hub_tool_name": cap_row.hub_tool_name,
+            "upstream_tool_name": cap_row.upstream_tool_name,
+            "mapping_version": cap_row.mapping_version,
+            "summary": (summary or "").strip()[:500],
+        },
+    }
+    if normalized_extra:
+        normalized_input.update(dict(normalized_extra))
+    input_hash = canonical_request_input_hash(normalized_input)
+
+    def replayed(existing: HubRequest) -> dict[str, Any]:
+        view = _with_relays(
+            session,
+            actor=actor,
+            req=existing,
+            view=_plan_request_view(session, req=existing),
+            now=now,
+        )
+        view["replayed"] = True
+        return view
+
+    same_requester = (
+        HubRequest.company_id == actor.company_id,
+        HubRequest.requester_principal_id == actor.governance.principal_id,
+    )
+    by_key = session.scalar(
+        select(HubRequest).where(
+            *same_requester,
+            HubRequest.source == source,
+            HubRequest.idempotency_key == idempotency_key,
+        )
+    )
+    if by_key is None:
+        # Same content under a new key returns the live original.
+        by_content = session.scalar(
+            select(HubRequest)
+            .where(
+                *same_requester,
+                HubRequest.input_hash == input_hash,
+                HubRequest.status.not_in(("cancelled", "failed")),
+            )
+            .order_by(HubRequest.id.asc())
+            .limit(1)
+        )
+        if by_content is not None:
+            return replayed(by_content)
+    try:
+        registration = register_or_get_request(
+            session,
+            company_id=actor.company_id,
+            requester_principal_id=actor.governance.principal_id,
+            source=source,
+            idempotency_key=idempotency_key,
+            normalized_input=normalized_input,
+            requester_employee_id=actor.employee_id,
+            # The originating authorization is frozen here and never replaced.
+            source_channel_binding_id=actor.auth_source.channel_binding_id,
+            source_token_id=actor.auth_source.token_id,
+            now=now,
+        )
+    except PlanError as exc:
+        code = exc.reason_code
+        raise ApiError(
+            409 if code == "request_idempotency_conflict" else 400, code, str(exc)
+        ) from exc
+    if not registration.created:
+        return replayed(registration.request)
+    view = _activate_plan(
+        session,
+        actor=actor,
+        req=registration.request,
+        steps=steps,
+        registry=registry,
+        now=now,
+    )
+    view["replayed"] = False
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -1513,9 +2262,14 @@ def cancel_request(
 
     _reverify_hub_actor(session, actor, now=now)
     req = _load_request(session, actor=actor, request_id=request_id)
+    if _is_read_request(req):
+        return _cancel_read_request(session, actor=actor, req=req, now=now)
     if req.status in _TERMINAL_REQUEST_STATUSES:
+        reclaimed = _reclaim_rejected_relays(session, actor=actor, req=req, now=now)
         view = _plan_request_view(session, req=req)
         view["cancelled"] = req.status == "cancelled"
+        if reclaimed is not None:
+            view["pending_reconciliation"] = reclaimed
         return view
 
     plans = session.scalars(
@@ -1579,6 +2333,9 @@ def cancel_request(
         )
     except PlanCoordinatorError:
         pending = _cancel_linked_tasks(session, actor=actor, req=req, now=now)
+        pending += _close_relays(
+            session, actor=actor, req=req, plan=target, now=now
+        )
         _persist_cancel_marker(session, req=req)
         view = _plan_request_view(session, req=req)
         view.update(
@@ -1596,6 +2353,9 @@ def cancel_request(
     summary = closed.summary
     req.status = "cancelled"
     session.flush()
+    unclosed_relays = _close_relays(
+        session, actor=actor, req=req, plan=closed.plan, now=now
+    )
     view = _plan_request_view(session, req=req)
     view.update(
         {
@@ -1611,7 +2371,8 @@ def cancel_request(
             "side_effects": bool(summary.has_side_effects)
             or bool(completed_steps),
             "pending_reconciliation": list(summary.unknown_steps or ())
-            + list(summary.needs_human_steps or ()),
+            + list(summary.needs_human_steps or ())
+            + unclosed_relays,
         }
     )
     return view

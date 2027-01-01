@@ -1122,6 +1122,16 @@ async def test_record_delivery_error_settles_both_leases_or_rejects_lost_notific
     assert audits[0].details["attempt"] == 1
 
     # 2) Post-network exception when only notification lease was lost writes nothing.
+    # Keep the retried event from section 1 out of later claims: its 2s backoff
+    # can elapse on a slow runner. Use the database clock, as claim_batch does.
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE outbox_events SET available_at = now() + interval '1 hour' "
+                "WHERE id = :event_id"
+            ),
+            {"event_id": ev_atomic},
+        )
     monkeypatch.setattr(
         worker_module, "settle_governance_notification", real_settle
     )

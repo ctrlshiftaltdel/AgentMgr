@@ -125,6 +125,7 @@ from app.tasks.auth_source import (
 )
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskConfirmation
+from app.tasks.sealed_payload import is_sealed, payload_intact
 from app.tasks.service import (
     confirm_task,
     record_approval,
@@ -338,6 +339,8 @@ def _task_payload_hash_matches(task: Task, expected_hash: str) -> bool:
     if not expected_hash or not cached or not _ct_eq(expected_hash, cached):
         return False
     try:
+        if is_sealed(task):
+            return payload_intact(task)
         recomputed = payload_hash(dict(task.payload or {}))
     except (TypeError, ValueError):
         return False

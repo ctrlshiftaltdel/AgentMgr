@@ -72,9 +72,10 @@ Nextcloud-specific invariants (ADR-011 §3.1 / §3.10):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NoReturn, Protocol
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_principal
@@ -88,10 +89,12 @@ from app.governance.principal import (
 from app.identity.authorization import Principal
 from app.identity.channel_routing import (
     ChannelIdentityRejectedError,
+    VerifiedBinding,
     hash_channel_identity,
     record_rejection_audit,
     resolve_principal,
 )
+from app.identity.models import EmployeeChannelBinding
 from app.integrations.nextcloud import (
     IdentityVerification,
     NextcloudConfigError,
@@ -121,6 +124,8 @@ class TrustedActor:
 
     identity: Principal
     governance: GovernancePrincipal
+    #: Set only for Nextcloud-authenticated actors.
+    nextcloud_binding: VerifiedBinding | None = field(default=None, repr=False)
 
     @property
     def principal_id(self) -> str:
@@ -421,7 +426,25 @@ def actor_from_nextcloud_identity(
             session, reason=exc.reason_code, external_user_id=uid
         )
     _record_resolution_audit(session, uid=uid, governance=governance)
-    return TrustedActor(identity=principal, governance=governance)
+    binding = session.scalar(
+        select(EmployeeChannelBinding)
+        .where(
+            EmployeeChannelBinding.channel_type == NEXTCLOUD_CHANNEL_TYPE,
+            EmployeeChannelBinding.external_user_id == uid,
+        )
+        .execution_options(populate_existing=True)
+    )
+    return TrustedActor(
+        identity=principal,
+        governance=governance,
+        nextcloud_binding=None
+        if binding is None or binding.verified_at is None
+        else VerifiedBinding(
+            binding_id=binding.id,
+            external_user_id=uid,
+            verified_at=binding.verified_at,
+        ),
+    )
 
 
 def _record_resolution_audit(

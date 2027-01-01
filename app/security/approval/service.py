@@ -78,6 +78,7 @@ from app.identity.authorization import Principal
 from app.identity.channel_routing import hash_channel_identity
 from app.identity.models import EmployeeChannelBinding
 from app.integrations.nextcloud import NextcloudConfigError
+from app.plans.errors import PlanError
 from app.security.approval.config import (
     TrustedPageConfigError,
     TrustedPageSettings,
@@ -113,6 +114,10 @@ from app.security.approval.session import (
 )
 from app.security.approval.store import OneTimeStore, OneTimeStoreFull
 from app.security.approval.summary import build_operation_summary
+from app.security.decisions.service import (
+    _finalize_operation_and_requests,
+    _lock_task_for_decision,
+)
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskConfirmation
 from app.tasks.service import (
@@ -323,6 +328,15 @@ def _notice(
     )
 
 
+def _save_failed() -> HtmlPageResult:
+    return _notice(
+        500,
+        "提交失败",
+        "服务暂时无法保存该决定，请稍后重试。",
+        reminder=True,
+    )
+
+
 def _verify_page(
     status_code: int,
     *,
@@ -490,6 +504,31 @@ class TrustedGovernanceService:
             session.rollback()
 
     # -- 查询辅助 -------------------------------------------------------------
+
+    @staticmethod
+    def _settle_denial(session: Session, locked: tuple | None) -> bool:
+        """决定结果为拒绝时，按 Hub 决策页的规则收尾请求与写占用。
+
+        须在同一事务内、以 _lock_task_for_decision 取得的锁调用。只有从未尝试
+        执行（attempt == 0）的拒绝任务才释放写占用。失败时回滚整个决定。
+        """
+        if locked is None:
+            return True
+        task, operation, _confirmations, requests = locked
+        if task.state != "denied":
+            return True
+        try:
+            _finalize_operation_and_requests(
+                session,
+                updated_task=task,
+                active_op=operation,
+                locked_requests=requests,
+                now_dt=_utcnow(),
+            )
+        except Exception:  # noqa: BLE001 - 不泄露内部细节
+            session.rollback()
+            return False
+        return True
 
     @staticmethod
     def _load_task(session: Session, task_id: str) -> Task | None:
@@ -1221,7 +1260,13 @@ class TrustedGovernanceService:
         else:
             return reject("confirmation_missing", 409)
 
+        locked = None
         try:
+            locked = _lock_task_for_decision(
+                session,
+                task.task_id,
+                confirmation_id=confirmation.confirmation_id,
+            )
             confirm_task(
                 session,
                 task_id=task.task_id,
@@ -1229,9 +1274,11 @@ class TrustedGovernanceService:
                 confirmation_id=confirmation.confirmation_id,
                 channel="web",
             )
-        except (TaskError, GovernanceError) as exc:
+        except (TaskError, GovernanceError, PlanError) as exc:
             reason = getattr(exc, "reason_code", None) or "task_rejected"
             # 服务层可能已写入拒绝后的状态迁移/审计（如 T16 denied），先提交再记页面拒绝。
+            if not self._settle_denial(session, locked):
+                return _save_failed()
             self._commit_quietly(session)
             status_code = (
                 409
@@ -1245,16 +1292,13 @@ class TrustedGovernanceService:
                 else 403
             )
             return reject(reason, status_code)
+        if not self._settle_denial(session, locked):
+            return _save_failed()
         try:
             session.commit()
         except Exception:  # noqa: BLE001 - 不泄露内部细节
             session.rollback()
-            return _notice(
-                500,
-                "提交失败",
-                "服务暂时无法保存该决定，请稍后重试。",
-                reminder=True,
-            )
+            return _save_failed()
         return RedirectPageResult(
             location=trusted_decision_path(
                 task.task_id, confirmation_id=confirmation.confirmation_id
@@ -1327,15 +1371,20 @@ class TrustedGovernanceService:
         if denial is not None:
             return reject(denial, 403)
 
+        locked = None
         try:
+            if decision == "reject":
+                locked = _lock_task_for_decision(session, task.task_id)
             record_approval(
                 session,
                 task_id=task.task_id,
                 actor=actor.governance,
                 decision=decision,
             )
-        except (TaskError, GovernanceError) as exc:
+        except (TaskError, GovernanceError, PlanError) as exc:
             reason = getattr(exc, "reason_code", None) or "task_rejected"
+            if not self._settle_denial(session, locked):
+                return _save_failed()
             self._commit_quietly(session)
             status_code = (
                 403
@@ -1348,16 +1397,13 @@ class TrustedGovernanceService:
                 else 409
             )
             return reject(reason, status_code)
+        if not self._settle_denial(session, locked):
+            return _save_failed()
         try:
             session.commit()
         except Exception:  # noqa: BLE001 - 不泄露内部细节
             session.rollback()
-            return _notice(
-                500,
-                "提交失败",
-                "服务暂时无法保存该决定，请稍后重试。",
-                reminder=True,
-            )
+            return _save_failed()
         return RedirectPageResult(
             location=trusted_decision_path(task.task_id), status_code=303
         )

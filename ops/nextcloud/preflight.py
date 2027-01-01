@@ -5,7 +5,7 @@ Intended to be run as ``ExecStartPre`` by the dedicated service account using
 the service virtual environment.  It validates the same non-secret deployment
 configuration loaders as the application, plus two deployment invariants the
 runtime otherwise tolerates by defaulting (an explicit database DSN and an
-explicit ``AJAIMGR_MCP_ALLOWED_HOSTS`` list instead of the loopback fallback).
+explicit ``AJAIMGR_B2_ALLOWED_HOSTS`` list instead of the loopback fallback).
 
 The recheck-cache salt ``AJAIMGR_NEXTCLOUD_RECHECK_SALT`` is deliberately NOT
 required: when it is missing the cache is disabled and every request re-verifies
@@ -51,7 +51,7 @@ def _has_placeholder(value: str | None) -> bool:
 
 
 def _allowed_hosts_error(raw: str) -> str | None:
-    """Minimal shape check for ``AJAIMGR_MCP_ALLOWED_HOSTS`` entries.
+    """Minimal shape check for ``AJAIMGR_B2_ALLOWED_HOSTS`` entries.
 
     Every entry is a ``host`` or ``host:port`` value exactly as forwarded in the
     HTTP ``Host`` header; ``host:*`` is the SDK's wildcard-port form.  Schemes,
@@ -76,7 +76,7 @@ def _allowed_hosts_error(raw: str) -> str | None:
 def main() -> int:
     for name in (
         "AJAIMGR_DB_URL",
-        "AJAIMGR_MCP_ALLOWED_HOSTS",
+        "AJAIMGR_B2_ALLOWED_HOSTS",
         "AJAIMGR_NEXTCLOUD_UPSTREAM_URL",
         "AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL",
     ):
@@ -86,7 +86,7 @@ def main() -> int:
     # Reject copied-but-unedited template values before deeper validation.
     for name in (
         "AJAIMGR_DB_URL",
-        "AJAIMGR_MCP_ALLOWED_HOSTS",
+        "AJAIMGR_B2_ALLOWED_HOSTS",
         "AJAIMGR_NEXTCLOUD_UPSTREAM_URL",
         "AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL",
         "AJAIMGR_NEXTCLOUD_RECHECK_SALT",
@@ -97,6 +97,7 @@ def main() -> int:
         "AJAIMGR_TRUSTED_PAGE_OAUTH_REDIRECT_URI",
         "AJAIMGR_TRUSTED_PAGE_SESSION_SECRET",
         "AJAIMGR_IDENTITY_HASH_SALT",
+        "AJAIMGR_NEXTCLOUD_AWEB_OAUTH_REDIRECT_URI",
     ):
         if _has_placeholder(os.environ.get(name)):
             return _fail(name, "placeholder_not_replaced")
@@ -105,9 +106,9 @@ def main() -> int:
     if not db_url.startswith("postgresql+psycopg://"):
         return _fail("AJAIMGR_DB_URL", "invalid_dsn")
 
-    hosts_error = _allowed_hosts_error(os.environ.get("AJAIMGR_MCP_ALLOWED_HOSTS", ""))
+    hosts_error = _allowed_hosts_error(os.environ.get("AJAIMGR_B2_ALLOWED_HOSTS", ""))
     if hosts_error is not None:
-        return _fail("AJAIMGR_MCP_ALLOWED_HOSTS", hosts_error)
+        return _fail("AJAIMGR_B2_ALLOWED_HOSTS", hosts_error)
 
     from app.integrations.nextcloud.config import config_from_env
     from app.integrations.nextcloud.errors import NextcloudConfigError
@@ -144,6 +145,21 @@ def main() -> int:
         gateway_config_from_env()
     except NextcloudConfigError as exc:
         return _fail("AJAIMGR_NEXTCLOUD_B2_*", exc.code)
+
+    from app.integrations.nextcloud_b2.factory import (
+        aweb_settings_from_env,
+        is_aweb_enabled,
+        is_b2_enabled,
+    )
+
+    if not is_b2_enabled():
+        return _fail("AJAIMGR_ENABLE_NEXTCLOUD_B2", "disabled")
+
+    if is_aweb_enabled():
+        try:
+            aweb_settings_from_env()
+        except TrustedPageConfigError as exc:
+            return _fail("AJAIMGR_NEXTCLOUD_AWEB_OAUTH_REDIRECT_URI", exc.code)
 
     return 0
 

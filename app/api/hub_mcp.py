@@ -323,6 +323,8 @@ def visible_catalog_summary(
     gate re-verification.
     """
 
+    from app.api.hub_service import _discoverable_entries
+
     live_permissions, live_scopes = _reverify_hub_actor(session, actor, now=now)
     company_id = actor.company_id
     if company_id is None:
@@ -333,7 +335,7 @@ def visible_catalog_summary(
         raise ApiError(403, "forbidden", "insufficient permissions")
     if not has_required_scopes(live_scopes, ("hub.read",)):
         raise ApiError(403, "forbidden", "insufficient token scopes")
-    entries = _visible_entries(
+    entries = _discoverable_entries(
         session,
         company_id=company_id,
         effective_permissions=live_permissions,
@@ -512,6 +514,7 @@ def build_hub_mcp_server(
         query: Annotated[str | None, Field(default=None, max_length=128)] = None,
         service_key: Annotated[str | None, Field(default=None, max_length=128)] = None,
         limit: Annotated[int, Field(default=50, ge=1, le=100)] = 50,
+        cursor: Annotated[str | None, Field(default=None, max_length=1024)] = None,
     ) -> dict[str, Any]:
         """Search published capabilities visible to the authenticated Hub actor."""
         session = session_factory()
@@ -525,6 +528,7 @@ def build_hub_mcp_server(
                 query=query,
                 service_key=service_key,
                 limit=limit,
+                cursor=cursor,
                 registry=registry,
             )
         except ApiError as exc:

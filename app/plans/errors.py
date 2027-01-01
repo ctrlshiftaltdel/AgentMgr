@@ -20,6 +20,9 @@ PLAN_REASON_CODES: frozenset[str] = frozenset(
         "business_operation_company_mismatch",
         "invalid_business_operation",
         "invalid_request",
+        "handoff_closed",
+        "handoff_expired",
+        "identity_mismatch",
     }
 )
 
