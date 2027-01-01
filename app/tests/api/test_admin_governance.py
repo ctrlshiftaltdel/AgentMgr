@@ -915,7 +915,6 @@ def test_positive_confirmation_flow_summary_prompt_and_audit(
     assert page_actions == [AUDIT_IDENTITY_VERIFIED]
 
 
-def test_accountable_owner_can_satisfy_confirmation_bound_to_owner_binding(
 @pytest.mark.parametrize("count", [5, 151])
 def test_confirmation_page_shows_every_target_or_refuses(
     harness: Harness,
