@@ -1478,9 +1478,16 @@ def _submit_read_request(
     # locked, so waiting on one while holding them could deadlock.
     read_handoffs.expire_stale(session, company_id=actor.company_id, now=current)
     if create:
-        read_handoffs.create(
-            session, request=req, capability=cap_row, arguments=payload, now=current
-        )
+        try:
+            read_handoffs.create(
+                session,
+                request=req,
+                capability=cap_row,
+                arguments=payload,
+                now=current,
+            )
+        except TaskError as exc:
+            raise ApiError(409, exc.reason_code, str(exc)) from None
     view = _read_request_view(
         session, actor=actor, req=req, registry=registry, now=now
     )
