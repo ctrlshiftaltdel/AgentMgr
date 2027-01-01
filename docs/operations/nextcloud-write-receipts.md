@@ -41,3 +41,96 @@
 - `tables_create_row` 和 `tables_update_row` 在服务端改写了值时仍记为完成。上游只用翻译后的说明文字提示差异。
 - 上游版本升级时须重新核对回执形状。
 - 查重把同一员工、同一工具、除 `plan_state` 外参数相同的写入视为同一业务调用，直连与接力互相查重。重新预览得到新的 `plan_state` 不能绕过 `unknown` 的阻断。其他参数有任何变化即为另一次调用，仍须经过确认。
+
+## #240 验收场景与判定边界
+
+本节是 #240 的目标行为，依据上游 `v1.4.0`（提交 `b3220e96c4f0674d323f99c7c75eedd2fc47cdfa`）源码静态阅读写成。本节场景尚未运行，也没有对照真实实例。代码落地后，本节的正向证据要求取代上文「没有这类字段的 JSON 对象记为完成」一条。
+
+判定边界是只有读到该工具规定的终态证据才记 `done`。缺字段、类型不对、值不认识或工具没有登记规则时记 `uncertain`。上文已有的 `refused` 规则保持不变。直传工具 `files_upload` 和 `files_checkout` 仍不走本判定，本项不启用直传。
+
+### 场景
+
+| 编号 | 上游回复（不带 `isError`，另有说明的除外） | 期望 |
+| --- | --- | --- |
+| A1 | `{}`，覆盖每个受判定的写工具 | `uncertain` |
+| A2 | 非 JSON 文本、JSON 数组或标量，且没有结构化内容 | `uncertain` |
+| A3 | 只有说明字段，例如 `{"message": "..."}` 或 `{"notice": "..."}` | `uncertain` |
+| A4 | 排队或处理中，例如 `{"status": "queued"}`、`pending`、`accepted`。即使同时带有编号字段也一样 | `uncertain` |
+| A5 | `files_copy` 带非空 `conflicts`、`not_copied`，或 `partial` 为真，或 `idAfter` 为空值 | `uncertain` |
+| A6 | `files_undo_batch` 带非空 `conflicts`，包括 `undone` 为 0 | `uncertain` |
+| A7 | `files_move_batch` 带 `failed` 和 `not_attempted` | `uncertain` |
+| A8 | 成功证据与缺口字段同时出现，例如 `status` 为成功值但带 `error` | 缺口优先，`uncertain` |
+| A9 | 证据类型不对，例如 `messageId` 为字符串或布尔、`deleted` 为 `"true"` | `uncertain` |
+| A10 | `requiresConfirmation` 为真 | `refused` |
+| A11 | `files_delete` 返回 `preserved` 或 `uncertain`（上游带 `isError`） | `uncertain` |
+| A12 | 下文各工具的合法成功回执，含合法的无变化回执 | `done`，内容原样返回 |
+
+上游 1.4.0 的写回执没有发现取值为 `queued` 的状态。A4 是对异常或改版回复的防御。两个名字相近的字段属于合法回执，判定时不能当作排队或缺口。
+
+- `forms_delete_question` 的回执可能在清理信息里带 `queuedByNativeDeletion`。它描述附带的文件清理，问题是否删除仍看顶层 `status`。
+- `deck_edit_card_labels` 成功时带 `pending`，其中 `add` 和 `remove` 为空列表。只有非空才是缺口。
+
+同理，`conflicts`、`failed`、`invitations_failed`、`not_copied` 为空列表时是合法值。
+
+### 两条入口
+
+以下场景须在旧直连入口和 A-Web 接力上分别验收。授权模型、确认流程和旧直连的请求与回复格式保持现状。
+
+| 编号 | 场景 | 期望 |
+| --- | --- | --- |
+| B1 | 确认写入收到 A1 至 A9 的回复 | Task 为 `unknown`，错误码 `upstream_write_unverified`，不写 `write_not_applied`。客户端收到的错误标记为真。投票工具的直连回复仍按上文保持上游原样 |
+| B2 | B1 之后在同一入口重发同一业务调用 | 上游调用次数不增加 |
+| B3 | B1 之后换另一入口重发，或重新预览拿到新的 `plan_state` 后重发 | 上游调用次数不增加 |
+| B4 | 收到合法成功回执 | Task 为 `succeeded`，回复内容与上游一致 |
+| B5 | 预览调用和只读调用返回空对象 | 不受本项规则影响 |
+
+### 合法成功证据
+
+下表是给编码的建议。字段取自上游处理器的返回语句，实现时每个工具都应有一个按上游形状构造的成功样例。「编号」指正整数或该工具原有类型的非空标识。
+
+| 工具 | 记 `done` 所需证据 |
+| --- | --- |
+| `files_create`、`files_edit`、`files_replace`、`mail_save_attachment`、`mail_send_message`、`notifications_dismiss` | 沿用上文的 `outcome` 规则 |
+| `files_delete`、`forms_create_form`、`routines_create_mail_card`、`routines_create_meeting`、投票工具、表格结构与表格共享工具 | 沿用现有的固定 `status` 值 |
+| 其他 `forms_*`、全部 `collectives_*` | `status` 为 `applied`，或 `not_attempted` 且 `nativeCallAttempted` 为假 |
+| `files_mkdir` | `created` 为真 |
+| `files_copy`、`files_move` | `idAfter` 为编号 |
+| `files_move_batch` | 有 `batch_id`，`moved` 为非空列表，没有 `failed` |
+| `files_undo_batch` | 有 `batch_id`，`undone` 为整数，`conflicts` 为空列表 |
+| `files_share` | `action` 为 `create`、`update` 或 `none`，`changed` 为布尔。`none` 且 `changed` 为假是合法的无变化 |
+| `files_unshare` | `removed` 为非空字符串 |
+| `files_set_tag` | `assigned` 为布尔且没有 `error`。`changed` 为假可以是合法的无变化 |
+| `files_add_comment` | `added` 为真且 `comment` 为对象 |
+| `files_version_restore` | 有 `path`、`etag` 和 `version` |
+| `calendar_create_event`、`calendar_update_event` | 有 `uid` 和 `etag`。带 `alarmReceipt` 时其 `status` 须为 `applied` |
+| `calendar_move_event`、`calendar_transfer_event` | 有 `uid`、`etag`、`from`、`to` |
+| `contacts_create_contact`、`contacts_edit_contact` | 有 `uid`、`uri`，整数 `status` 分别为 201 和 204 |
+| `calendar_delete_event`、`contacts_delete_contact`、`notes_delete`、`tasks_delete_task` | `deleted` 为真 |
+| `notes_create`、`notes_edit`、`notes_move` | 有编号 `id` 和 `etag` |
+| `tasks_create_task`、`tasks_edit_task`、`tasks_complete_task` | 有 `uid` 和 `etag` |
+| `mail_create_draft` | `created` 为真且有 `uid`。回执中的 `sent` 为假是正常值 |
+| `mail_set_flags` | 有 `messageId`，`changed` 为列表，空列表是合法的无变化 |
+| `mail_move_message` | 有 `messageId`，`moved` 为布尔。`moved` 为假表示邮件已在目标邮箱 |
+| `talk_reply`、`talk_message_user`、`talk_quote_file` | 有 `conversation_token` 和编号 `messageId` |
+| `talk_attach_file` | 有编号 `attachmentId`，`captionSent` 为真或空值。空值表示没有附言 |
+| `talk_send_batch` | `sent` 为非空列表，`failed` 为空列表 |
+| `talk_create_group` | 有 `conversation_token`，`invitations_failed` 为空列表 |
+| `deck_create_card`、`deck_edit_card`、`deck_move_card`、`deck_delete_card`、`deck_create_stack` | 有编号 `id`。没有 `warnings`，`confirmed` 不是假或 `probable` |
+| `deck_set_card_done`、`deck_set_card_archived`、`deck_edit_card_labels`、`deck_link_card_file`、`deck_unlink_card_file`、`deck_add_card_dependency`、`deck_remove_card_dependency` | `confirmed` 为真。`changed` 为假可以是合法的无变化 |
+| `deck_create_board` | `complete` 为真且 `created.board.id` 为编号 |
+| `deck_create_label` | `confirmed` 为真且 `label` 为对象 |
+| `deck_update_label` | `label` 为对象且 `changed` 为布尔 |
+| `deck_delete_board`、`deck_delete_stack`、`deck_delete_label` | `deleted` 为真 |
+| `tables_create_row`、`tables_update_row` | `target.rowId` 为正整数且带 `cells` |
+| `availability_set_absence` | `saved` 为真且 `configured` 为真。回读失败时上游给出空值，记 `uncertain` |
+| `status_set_message`、`status_set_type` | `snapshot` 为 `configured` 且 `configured` 为布尔。`status_set_type` 在 `configured` 为真时带 `status` |
+
+这些工具的 `status` 字段含义各不相同（联系人是 HTTP 状态码，状态工具是在线状态值），所以成功值要按工具判断。
+
+### 仍有的局限
+
+- 当前判定只看回执，不比对调用参数。`files_set_tag` 的 `assigned`、`status_set_type` 的 `status` 与请求值是否一致没有核对。如需核对，须把参数传入判定函数。
+- 编号存在只说明上游返回了写入对象，不能证明每个请求字段都按原值保存。
+- 建议的证据要求比现状严格。上游版本或插件返回别的形状时，实际成功的写入会记为 `unknown`，需要人工核对。
+- 带 `isError` 的例程 `refused` 回执按现有非投票规则记 `uncertain`。本项不放宽这一条。
+- 排队态不能只凭顶层 `status` 一刀切判断。任务工具回执的 `status` 是日程任务状态（例如 `NEEDS-ACTION`、`IN-PROCESS`），属于合法成功回执。`queued` 等值应加入未证实状态集合，上述日程任务状态不应加入。
