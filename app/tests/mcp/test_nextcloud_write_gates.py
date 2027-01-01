@@ -37,6 +37,7 @@ import httpx2
 import pytest
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -1786,11 +1787,17 @@ async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_exec
             gate["confirmation_id"],
             employee_id=write_world.org.employee.id,
         )
-        failed = await session.call_tool("files_mkdir", args)
-        assert failed.is_error is True
-        assert _tool_error_code(failed) == error_code
+        if error_code == "upstream_forbidden":
+            # 上游 403 按 HTTP 403 透传，SDK 会话抛异常；错误码从任务记录核对。
+            with pytest.raises(MCPError, match="Server returned an error response"):
+                await session.call_tool("files_mkdir", args)
+        else:
+            failed = await session.call_tool("files_mkdir", args)
+            assert failed.is_error is True
+            assert _tool_error_code(failed) == error_code
         first_task = _task(engine, gate["task_id"])
         assert first_task.state == "failed"
+        assert first_task.result["error_code"] == error_code
         assert len(_forwarded_calls(fake)) == 1
         fake.tool_behaviors.clear()
         # 通用错误码靠回执判定标记放行，HTTP 403 靠错误码放行。
