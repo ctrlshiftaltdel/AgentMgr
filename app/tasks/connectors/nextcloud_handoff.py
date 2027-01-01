@@ -81,6 +81,9 @@ ARCHIVE_VERIFICATION_CONTRACT_V1 = "agentmgr.nextcloud.archive-verification.v1"
 ARCHIVE_UPLOAD_EVIDENCE_SOURCE_V1 = "synthetic_versioned_verifier_v1"
 
 _ARCHIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+#: Their result hands out bearer transfer links, so issuing is not completing.
+_LINK_RESULT_TOOLS = frozenset({"files_upload", "files_checkout"})
+_LINK_UNVERIFIED_CODE = "upstream_link_unverified"
 _ARCHIVE_OBJECT_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+~=/-]{0,255}$")
 _ARCHIVE_CONTENT_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -862,18 +865,23 @@ def _require_mapped_tool(
 ) -> None:
     """Hold relay calls to the locked dual-name map; other B2 flows are unchanged."""
     if not handoffs.is_relay_request(session, request_id=handoff.request_id):
+        if tool_name in nc.HUB_RELAY_ONLY_TOOLS:
+            raise nc.ConnectorRejected("policy_denied")
         return
     try:
         mapping = tool_map.mapping_for_upstream_name(
             tool_name,
             upstream_version=upstream_version or "",
-            mapping_version=tool_map.TOOL_NAME_MAPPING_VERSION,
+            mapping_version=tool_map.mapping_version_of(tool_name),
         )
     except tool_map.NextcloudToolMapError as exc:
         raise nc.ConnectorRejected(exc.code) from None
     expected = mapping.preview_capability if preview else mapping.capability
     spec = per_tool_spec_for_tool(tool_name, preview=preview)
     accepted = {expected, None if spec is None else spec.capability}
+    if tool_name in nc.HUB_RELAY_ONLY_TOOLS:
+        # The shared id would open creation through an existing wildcard.
+        accepted.discard(expected)
     if mapping.gate_class == "read" or capability not in accepted:
         raise nc.ConnectorRejected("tool_contract_mismatch")
 
@@ -1075,6 +1083,95 @@ def _dispatch_handoff_write(
             str(approval_ref["approval_id"]) if approval_ref.get("approval_id") else None
         ),
         state_revision=task.state_revision,
+    )
+
+
+def _record_link_result(
+    factory: Callable[[], Session],
+    prepared: nc.PreparedReadCall,
+    *,
+    actor: GovernancePrincipal,
+    config: nc.B2ConnectorConfig,
+    plan: nc.WriteCallPlan,
+    issued: bool,
+    upstream_version: str | None,
+    now: datetime | None,
+) -> nc.WriteCallOutcome:
+    """Record a link-tool answer without completing the task or storing content.
+
+    An issued link leaves the task ``verifying``.  Anything else is ``unknown``:
+    a rejected link may still exist upstream.  The handoff is not settled.
+    """
+    kind = "link_issued" if issued else "unknown"
+    code = None if issued else _LINK_UNVERIFIED_CODE
+    with factory() as session:
+        updated = record_attempt_result(
+            session,
+            task_id=prepared.task_id,
+            actor=actor,
+            outcome="completed" if issued else "lost",
+            worker_id=prepared.worker_id,
+            fencing_token=prepared.fencing_token,
+            result_ref=prepared.result_ref if issued else None,
+            evidence_refs=(
+                prepared.evidence_ref
+                if issued
+                else nc._stop_evidence_ref(prepared.call_id),  # noqa: SLF001
+            ),
+            stop_confirmed=False,
+            error_code=code,
+            reason=code,
+            expected_revision=prepared.state_revision,
+            boundary=nc.B2_BOUNDARY,
+            now=now,
+        )
+        worker.release_lease(
+            session,
+            task_id=prepared.task_id,
+            worker_id=prepared.worker_id,
+            fencing_token=prepared.fencing_token,
+            expected_revision=updated.state_revision,
+            now=now,
+        )
+        nc._record_audit(  # noqa: SLF001
+            session,
+            actor=actor,
+            action=nc.AUDIT_CALL,
+            call_id=prepared.call_id,
+            details=nc._audit_details(  # noqa: SLF001
+                config=config,
+                actor=actor,
+                call_id=prepared.call_id,
+                tool_name=prepared.tool_name,
+                capability=prepared.capability,
+                outcome_code=code or kind,
+                task_id=prepared.task_id,
+                decision_id=prepared.decision_id,
+                grant_id=prepared.grant_id,
+                policy_version=prepared.policy_version,
+                confirmation_id=prepared.confirmation_id,
+                approval_id=prepared.approval_id,
+                consumed_grant_keys=nc._consume_keys(prepared.tool_name, plan.arguments),  # noqa: SLF001
+                arguments_hash=nc._arguments_hash(plan.arguments),  # noqa: SLF001
+                upstream_version=upstream_version,
+            ),
+        )
+        session.commit()
+        state = str(updated.state or "")
+    return nc.WriteCallOutcome(
+        kind="terminal",
+        connector=nc.ConnectorOutcome(
+            kind=kind,
+            error_code=code,
+            outcome=None,
+            task_id=prepared.task_id,
+            task_state=state,
+            call_id=prepared.call_id,
+            decision_id=prepared.decision_id,
+            grant_id=prepared.grant_id,
+        ),
+        task_id=prepared.task_id,
+        payload_hash=plan.payload_hash,
     )
 
 
@@ -1500,8 +1597,12 @@ async def execute_handoff_write(
     archive_verification: ArchiveReadbackVerifier | None = None,
     session_factory: Callable[[], Session] | None = None,
     now: datetime | None = None,
+    link_check: Callable[[ToolCallOutcome], bool] | None = None,
 ) -> nc.WriteCallOutcome:
     """Execute only the exact bound write task of ``handoff_id`` (never opens a new task)."""
+    # Without a link check the result would be recorded as plain success.
+    if tool_name in _LINK_RESULT_TOOLS and link_check is None:
+        raise nc.ConnectorRejected("policy_denied")
     factory = session_factory or SessionLocal
     prep_now = now or datetime.now(UTC)
     prepared: nc.PreparedReadCall | None = None
@@ -1742,7 +1843,19 @@ async def execute_handoff_write(
             upstream_version=upstream_version,
             now=now,
         )
-    if outcome.is_error:
+    if link_check is not None and not outcome.is_error:
+        return _record_link_result(
+            factory,
+            prepared,
+            actor=actor,
+            config=config,
+            plan=effective_plan,
+            issued=link_check(outcome),
+            upstream_version=upstream_version,
+            now=now,
+        )
+    # Only a proven write may settle the handoff.
+    if outcome.is_error or nc._write_verdict(prepared, outcome) not in (None, "done"):  # noqa: SLF001
         return nc.WriteCallOutcome(
             kind="terminal",
             connector=nc._record_tool_outcome(  # noqa: SLF001

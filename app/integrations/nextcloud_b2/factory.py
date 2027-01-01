@@ -31,6 +31,7 @@ from app.api.entry_security import EntrySecurityConfig
 from app.api.mcp.nextcloud_gateway import create_b2_app, is_b2_enabled
 from app.integrations.nextcloud import NextcloudMcpAdapter
 from app.integrations.nextcloud_b2.aweb import create_aweb_router
+from app.integrations.nextcloud_b2.link_delivery import link_delivery_from_env
 from app.integrations.nextcloud_b2.read_relay import NextcloudReadRelayService
 from app.integrations.nextcloud_b2.relay import NextcloudRelayService
 from app.security.approval.config import (
@@ -122,7 +123,9 @@ def create_relay_app(
         session_factory=session_factory,
     )
     service = NextcloudRelayService(
-        app.state.nextcloud_gateway, session_factory=session_factory
+        app.state.nextcloud_gateway,
+        session_factory=session_factory,
+        link_delivery=link_delivery_from_env(resolved.authorize_url),
     )
     read_service = (
         NextcloudReadRelayService(

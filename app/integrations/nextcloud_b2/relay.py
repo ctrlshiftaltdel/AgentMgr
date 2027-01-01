@@ -31,6 +31,7 @@ from app.api.rest.principal import TrustedActor, resolve_actor_from_nextcloud
 from app.db.session import SessionLocal
 from app.governance.errors import GovernanceError
 from app.governance.nextcloud_catalog import NextcloudCatalogError
+from app.governance.nextcloud_arguments import scoped_value_names
 from app.governance.nextcloud_tool_ids import per_tool_spec_for_tool
 from app.integrations.nextcloud import (
     NextcloudConfigError,
@@ -42,6 +43,11 @@ from app.integrations.nextcloud_b2.aweb import (
     AWebOutcome,
     AWebRejected,
     aweb_handoff_path,
+)
+from app.integrations.nextcloud_b2.link_delivery import (
+    LINK_TOOLS,
+    LinkDeliveryPolicy,
+    TransferLinks,
 )
 from app.plans import handoffs
 from app.plans.errors import PlanError
@@ -84,6 +90,20 @@ class _Handoff:
     preview_expires_at: datetime | None
     preview: _Step
     write: _Step
+
+
+def _screened_arguments(step: _Step) -> dict[str, Any]:
+    """Rename the exact per-tool business name before the identity key scan.
+
+    Only that top-level name is exempt; its value is still scanned.  The caller
+    has already checked the step identity with ``_require_published``.
+    """
+
+    allowed = scoped_value_names(step.capability, step.arguments)
+    return {
+        (f"scoped:{name}" if name in allowed else name): value
+        for name, value in step.arguments.items()
+    }
 
 
 def _aware(value: datetime) -> datetime:
@@ -133,10 +153,13 @@ class NextcloudRelayService:
         *,
         session_factory: Callable[[], Session] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        link_delivery: LinkDeliveryPolicy | None = None,
     ) -> None:
         self._gateway = gateway
         self._session_factory = session_factory
         self._clock = clock
+        #: None keeps the link tools refused.
+        self._link_delivery = link_delivery
         #: handoff_id -> (monotonic deadline, upstream plan_state or None)
         self._plan_states: dict[str, tuple[float, str | None]] = {}
 
@@ -223,13 +246,29 @@ class NextcloudRelayService:
             )
             if row is None:
                 raise AWebRejected("handoff_not_found", status_code=404)
+            write = session.get(PlanStep, row.step_row_id)
+            # Before the completion compensation below: a refused or earlier
+            # record of the link tools must not advance the Hub request.
+            if write is not None and write.action_id in LINK_TOOLS:
+                refusal = None
+                if self._link_delivery is None:
+                    refusal = "link_delivery_not_authorized"
+                elif not self._link_delivery.allows(session, row.employee_id):
+                    refusal = "link_delivery_account_denied"
+                if refusal is not None:
+                    raise AWebRejected(
+                        refusal,
+                        status_code=403,
+                        write_outcome_unknown=row.write_call_id is not None,
+                    )
+                if row.status not in _OPEN_STATUSES:
+                    raise AWebRejected("handoff_closed", status_code=410)
             if row.status not in _OPEN_STATUSES:
                 if row.status == "COMPLETED":
                     # Compensates a completion callback lost after the write.
                     self._complete_request(handoff_id)
                 raise AWebRejected("handoff_closed", status_code=410)
             preview = session.get(PlanStep, row.preview_step_row_id)
-            write = session.get(PlanStep, row.step_row_id)
             if preview is None or write is None:
                 raise AWebRejected("handoff_not_found", status_code=404)
             return _Handoff(
@@ -465,7 +504,10 @@ class NextcloudRelayService:
         # stored step arguments get the same check before any forward.
         found: set[str] = set()
         b2._find_keys(  # noqa: SLF001
-            [handoff.preview.arguments, handoff.write.arguments],
+            [
+                _screened_arguments(handoff.preview),
+                _screened_arguments(handoff.write),
+            ],
             b2._FORBIDDEN_IDENTITY_ARGUMENT_KEYS  # noqa: SLF001
             | b2._FORBIDDEN_SCOPE_ARGUMENT_KEYS,  # noqa: SLF001
             found,
@@ -537,8 +579,21 @@ class NextcloudRelayService:
         write_args["confirm"] = True
         if plan_state is not None:
             write_args["plan_state"] = plan_state
+        links: list[TransferLinks] = []
+        link_check = None
+        policy = self._link_delivery
+        tool_name = handoff.write.tool_name
+        if tool_name in LINK_TOOLS and policy is not None:
+
+            def link_check(outcome: ToolCallOutcome) -> bool:
+                parsed = policy.parse(tool_name, outcome)
+                if parsed is not None:
+                    links.append(parsed)
+                return parsed is not None
+
         written = await nextcloud_handoff.execute_handoff_write(
             handoff_id=handoff_id,
+            link_check=link_check,
             actor=governance,
             capability=handoff.write.capability,
             tool_name=handoff.write.tool_name,
@@ -557,6 +612,11 @@ class NextcloudRelayService:
                 next_url=written.gate.decision_url or written.gate.decision_path,
             )
         self._plan_states.pop(handoff_id, None)
+        if written.connector is not None and written.connector.kind == "link_issued":
+            # Revocation during the upstream call withholds the links.
+            self._require_live_origin(handoff_id, actor=actor)
+            # Not settled: the handoff stays BOUND until the transfer is verified.
+            return AWebOutcome(code="link_issued_unverified", links=links[0])
         if (
             written.kind == "terminal"
             and written.connector is not None
@@ -564,7 +624,11 @@ class NextcloudRelayService:
         ):
             self._complete_request(handoff_id)
             return AWebOutcome(code="completed")
-        # Includes changed plans and unknown results: never retried here.
+        if written.connector is not None and written.connector.kind == "unknown":
+            raise AWebRejected(
+                "write_result_unknown", status_code=409, write_outcome_unknown=True
+            )
+        # Includes changed plans: never retried here.
         raise AWebRejected(
             "plan_changed" if written.kind == "plan_changed" else "write_not_completed",
             status_code=409,

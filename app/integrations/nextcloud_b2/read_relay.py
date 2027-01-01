@@ -21,6 +21,7 @@ from app.api.mcp import nextcloud_gateway as b2
 from app.api.rest.principal import TrustedActor, resolve_actor_from_nextcloud
 from app.db.session import SessionLocal
 from app.governance.errors import GovernanceError
+from app.governance.nextcloud_arguments import scoped_value_names
 from app.governance.nextcloud_catalog import NextcloudCatalogError
 from app.governance.nextcloud_tool_map import (
     UPSTREAM_VERSION,
@@ -243,14 +244,20 @@ class NextcloudReadRelayService:
         except NextcloudToolMapError:
             raise AWebRejected("tool_contract_mismatch", status_code=409) from None
         if (
-            mapping.operation != "read"
+            mapping.gate_class != "read"
             or mapping.hub_tool_name != handoff.hub_tool_name
             or handoff.upstream_tool_name not in READ_PROJECTIONS
         ):
             raise AWebRejected("tool_contract_mismatch", status_code=409)
+        # The exact per-tool business name is renamed so that only its value is
+        # scanned.  ``_require_published`` checks the row before the read.
+        allowed = scoped_value_names(handoff.capability, handoff.arguments)
         found: set[str] = set()
         b2._find_keys(  # noqa: SLF001
-            handoff.arguments,
+            {
+                (f"scoped:{name}" if name in allowed else name): value
+                for name, value in handoff.arguments.items()
+            },
             b2._FORBIDDEN_IDENTITY_ARGUMENT_KEYS  # noqa: SLF001
             | b2._FORBIDDEN_SCOPE_ARGUMENT_KEYS  # noqa: SLF001
             | _CONTROL_KEYS,
@@ -271,7 +278,7 @@ class NextcloudReadRelayService:
             or tool is None
             or tool.has_confirm
             or entry is None
-            or entry.operation != "read"
+            or not entry.is_read
             or entry.capability != mapping.capability
         ):
             raise AWebRejected("tool_contract_mismatch", status_code=409)

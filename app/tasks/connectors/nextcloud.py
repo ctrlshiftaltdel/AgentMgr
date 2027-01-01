@@ -72,7 +72,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -89,6 +89,7 @@ from app.dispatch.contracts import (
     SanitizedEvidence,
     SideEffectDisposition,
 )
+from app.governance import nextcloud_tool_map as tool_map
 from app.governance.errors import GovernanceError
 from app.governance.models import GovernanceDecisionRecord
 from app.governance.nextcloud_catalog import (
@@ -123,6 +124,8 @@ from app.security.approval.links import trusted_decision_path
 from app.tasks import worker
 from app.tasks._service.execution_ops import _start_attempt_impl
 from app.tasks._service.verification_ops import _recheck_execution_impl
+from app.tasks.connectors.nextcloud_poll_receipts import POLL_DONE_STATUS, Verdict
+from app.tasks.connectors.nextcloud_receipts import judge_write_receipt
 from app.tasks.errors import TaskError
 from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskConfirmation, TaskEvent
 from app.tasks.sealed_payload import STORED_PAYLOAD_HASH_KEY, seal_payload
@@ -207,6 +210,20 @@ EVENT_GATE_DECIDED = "governance.gate_decided"
 #: Upstream new-plan envelope on a confirm call (ADR-011 §3.4 第 2 条 /
 #: §3.5 第 1 条: nothing was written, a fresh plan was returned).
 PLAN_CHANGED_CODE = "upstream_plan_changed"
+
+#: Writes that only the Hub's per-tool relay may run (#233).  The direct B2
+#: entry refuses them.
+HUB_RELAY_ONLY_TOOLS = frozenset({"polls_create_poll"})
+#: A confirmed write whose effect cannot be proven either way.
+WRITE_UNVERIFIED_CODE = "upstream_write_unverified"
+#: The upstream answered without an error flag but wrote nothing.
+WRITE_REFUSED_CODE = "upstream_write_refused"
+#: Errors after dispatch that still prove the write did not happen.
+_NOT_SENT_ERROR_CODES = frozenset(
+    {"upstream_unauthorized", "upstream_forbidden", "upstream_config_invalid"}
+)
+#: Direct-upload tools hand out transfer links and are judged by their own path.
+_DIRECT_UPLOAD_TOOLS = frozenset({"files_upload", "files_checkout"})
 
 
 @dataclass(frozen=True)
@@ -373,7 +390,7 @@ class WriteCallOutcome:
 class ConnectorOutcome:
     """Result of one governed read call after the task facts were recorded."""
 
-    kind: str  # completed | tool_error | jsonrpc_error | failed | timed_out
+    kind: str  # completed | tool_error | jsonrpc_error | failed | timed_out | unknown
     error_code: str | None
     outcome: ToolCallOutcome | None
     upstream_status: int | None = None
@@ -874,6 +891,8 @@ async def execute_read_call(
     factory = session_factory or SessionLocal
     prepared: PreparedReadCall | None = None
     rejection: ConnectorRejected | None = None
+    if tool_name in HUB_RELAY_ONLY_TOOLS:
+        raise ConnectorRejected("policy_denied")
     protocol_error: Exception | None = None
     with factory() as session:
         try:
@@ -1010,16 +1029,23 @@ def _record_upstream_error(
 ) -> ConnectorOutcome:
     """Record ``execution.timed_out`` / ``execution.failed`` and release the lease."""
     kind = "timed_out" if timed_out else "failed"
+    # Only a refusal that proves nothing was created may stay a failure.
+    unknown = (
+        _is_confirmed_write(prepared)
+        and error_code not in _NOT_SENT_ERROR_CODES
+    )
+    if unknown:
+        kind, error_code = "unknown", WRITE_UNVERIFIED_CODE
     with factory() as session:
         updated = record_attempt_result(
             session,
             task_id=prepared.task_id,
             actor=actor,
-            outcome=kind,
+            outcome="lost" if unknown else kind,
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
             evidence_refs=(_stop_evidence_ref(prepared.call_id),),
-            stop_confirmed=True,
+            stop_confirmed=not unknown,
             error_code=error_code,
             reason=error_code,
             expected_revision=prepared.state_revision,
@@ -1110,16 +1136,26 @@ def _record_tool_outcome_in_session(
         else:
             error_code = "upstream_tool_error"
             kind = "tool_error"
-    if is_tool_error:
+    verdict = _write_verdict(prepared, outcome)
+    unknown = verdict == "uncertain"
+    if unknown:
+        kind, error_code = "unknown", WRITE_UNVERIFIED_CODE
+    elif verdict == "refused" and not is_tool_error:
+        kind, error_code = "tool_error", WRITE_REFUSED_CODE
+    # A reply passed back to the client must not look like success.  Poll
+    # replies stay exactly as the upstream sent them.
+    if verdict in ("refused", "uncertain") and prepared.tool_name not in POLL_DONE_STATUS:
+        outcome = replace(outcome, is_error=True)
+    if kind != "completed":
         updated = record_attempt_result(
             session,
             task_id=prepared.task_id,
             actor=actor,
-            outcome="failed",
+            outcome="lost" if unknown else "failed",
             worker_id=prepared.worker_id,
             fencing_token=prepared.fencing_token,
             evidence_refs=(_stop_evidence_ref(prepared.call_id),),
-            stop_confirmed=True,
+            stop_confirmed=not unknown,
             error_code=error_code,
             reason=error_code,
             expected_revision=prepared.state_revision,
@@ -1580,6 +1616,12 @@ def _open_write_task_impl(
                 )
             if latest.state in _B2_ADVANCEABLE_STATES:
                 return latest, effective, False
+            if latest.state in {"unknown", "needs_human"}:
+                # The earlier send may have taken effect: a person reconciles it.
+                raise ConnectorRejected(
+                    WRITE_UNVERIFIED_CODE,
+                    message="an earlier attempt has an unverified result",
+                )
             if latest.state in _B2_IN_FLIGHT_STATES:
                 raise ConnectorRejected(
                     "task_in_flight",
@@ -2343,6 +2385,11 @@ def _denied_code(session: Session, task: Task) -> str:
 
 def _state_error_code(task: Task) -> str:
     result = dict(task.result or {})
+    if (
+        task.state in {"unknown", "needs_human"}
+        and result.get("error_code") == WRITE_UNVERIFIED_CODE
+    ):
+        return WRITE_UNVERIFIED_CODE
     if task.state in {"failed", "timed_out"}:
         code = result.get("error_code")
         if isinstance(code, str) and code:
@@ -2409,6 +2456,26 @@ def _is_new_plan_outcome(outcome: ToolCallOutcome) -> bool:
         return False
     structured = outcome.structured_content
     return isinstance(structured, Mapping) and structured.get("requiresConfirmation") is True
+
+
+def _is_confirmed_write(prepared: PreparedReadCall) -> bool:
+    """A confirmed (non-preview) write whose result this module judges."""
+    name = prepared.tool_name
+    return (
+        name in tool_map.tool_map()
+        and not tool_map.is_read_tool(name)
+        and name not in _DIRECT_UPLOAD_TOOLS
+        and not prepared.capability.split("@", 1)[0].endswith(".preview")
+    )
+
+
+def _write_verdict(
+    prepared: PreparedReadCall, outcome: ToolCallOutcome
+) -> Verdict | None:
+    """The receipt verdict of a confirmed write; ``None`` for any other call."""
+    if not _is_confirmed_write(prepared):
+        return None
+    return judge_write_receipt(prepared.tool_name, outcome)
 
 
 def _new_plan_state(outcome: ToolCallOutcome) -> str | None:
@@ -2599,6 +2666,8 @@ async def execute_write_call(
     and its outcome recorded.  Every refusal before forwarding is audited in
     its own transaction and raised with a stable code.
     """
+    if tool_name in HUB_RELAY_ONLY_TOOLS:
+        raise ConnectorRejected("policy_denied")
     factory = session_factory or SessionLocal
     timestamp = now or datetime.now(UTC)
     plan = build_write_call_plan(
@@ -2847,7 +2916,7 @@ def connector_outcome_to_execution_result(
             SideEffectDisposition.NONE if read_only else SideEffectDisposition.PRESENT
         )
         reason_code = "ok"
-    elif outcome.kind == "timed_out":
+    elif outcome.kind in {"timed_out", "unknown"}:
         category = ConnectorOutcomeCategory.UNKNOWN
         disposition = (
             SideEffectDisposition.NONE if read_only else SideEffectDisposition.UNKNOWN
@@ -2855,7 +2924,7 @@ def connector_outcome_to_execution_result(
         reason_code = outcome.error_code or "upstream_timeout"
     else:
         category = ConnectorOutcomeCategory.FAILED
-        if read_only or outcome.error_code == PLAN_CHANGED_CODE:
+        if read_only or outcome.error_code in {PLAN_CHANGED_CODE, WRITE_REFUSED_CODE}:
             disposition = SideEffectDisposition.NONE
         else:
             # Non-read-only failures without explicit pre-write proof (e.g.

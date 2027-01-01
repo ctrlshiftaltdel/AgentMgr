@@ -224,12 +224,14 @@ def _company_id(session: Session, world: WriteWorld) -> int:
     return int(company_id)
 
 
-def _ensure_share_preview_cap(engine, world: WriteWorld) -> None:
-    """Publish ``nextcloud.files.share.preview@1.4.0`` on the same service as ``share``."""
+def _ensure_share_preview_cap(
+    engine, world: WriteWorld, base: str = "nextcloud.files.share"
+) -> None:
+    """Publish ``<base>.preview@1.4.0`` on the same service as ``base``."""
     with Session(engine) as session:
         existing = session.scalar(
             select(DispatchCapability).where(
-                DispatchCapability.tool_contract_id == "nextcloud.files.share.preview",
+                DispatchCapability.tool_contract_id == f"{base}.preview",
                 DispatchCapability.tool_contract_version == "1.4.0",
             )
         )
@@ -237,7 +239,7 @@ def _ensure_share_preview_cap(engine, world: WriteWorld) -> None:
             return
         share_cap = session.scalar(
             select(DispatchCapability).where(
-                DispatchCapability.tool_contract_id == "nextcloud.files.share",
+                DispatchCapability.tool_contract_id == base,
                 DispatchCapability.tool_contract_version == "1.4.0",
             )
         )
@@ -245,7 +247,7 @@ def _ensure_share_preview_cap(engine, world: WriteWorld) -> None:
         cap_row = register_capability(
             session,
             service_id=share_cap.service_id,
-            tool_contract_id="nextcloud.files.share.preview",
+            tool_contract_id=f"{base}.preview",
             tool_contract_version="1.4.0",
             declaration=capability_declaration(
                 risk={"level": "low", "side_effects": ["read_only"]}
@@ -281,8 +283,8 @@ def _create_plan_and_handoff(
     ttl_seconds: int = 300,
 ) -> HandoffBundle:
     """Build a real HubRequest, BusinessOperation, active Plan DAG, and OnlineHandoff."""
-    if write_contract_id == "nextcloud.files.share":
-        _ensure_share_preview_cap(engine, world)
+    if write_contract_id in {"nextcloud.files.share", "nextcloud.files.edit"}:
+        _ensure_share_preview_cap(engine, world, write_contract_id)
 
     preview_contract_id = f"{write_contract_id}.preview"
     suffix = uuid.uuid4().hex[:10]
@@ -1019,20 +1021,10 @@ async def test_handoff_idempotent_bind_and_safe_close(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("case_name", "fault_factory", "expected_task_state", "expected_error_code"),
+    ("case_name", "fault_factory"),
     [
-        (
-            "timeout",
-            lambda: httpx2.ReadTimeout("synthetic upstream timeout"),
-            "timed_out",
-            "upstream_timeout",
-        ),
-        (
-            "lost-response",
-            lambda: httpx2.RemoteProtocolError("synthetic lost response"),
-            "failed",
-            "upstream_connection_error",
-        ),
+        ("timeout", lambda: httpx2.ReadTimeout("synthetic upstream timeout")),
+        ("lost-response", lambda: httpx2.RemoteProtocolError("synthetic lost response")),
     ],
 )
 async def test_handoff_write_timeout_and_lost_response_stay_bound(
@@ -1041,9 +1033,8 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
     monkeypatch,
     case_name,
     fault_factory,
-    expected_task_state,
-    expected_error_code,
 ):
+    expected_error_code = "upstream_write_unverified"
     _base_env(monkeypatch)
     fake = ConfirmFaultUpstream(confirm_error=fault_factory(), preview_plan_state=None)
     adapter = make_adapter(fake)
@@ -1129,8 +1120,8 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
     # reused after the upstream timeout or lost response.
     expected_stop_ref = f"evidence:nextcloud:stop:{hof.write_call_id}"
     failed_task = _task(engine, hof.task_id)
-    assert failed_task.state == expected_task_state
-    assert failed_task.stop_confirmed is True
+    assert failed_task.state == "unknown"
+    assert failed_task.stop_confirmed is False
     assert failed_task.grant_status == "consumed"
     assert failed_task.grant_id is not None
     with Session(engine) as db:
@@ -1144,13 +1135,13 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
         assert grant.usable is False
         assert grant.consumed_by_call_id == hof.write_call_id
     assert failed_task.result["error_code"] == expected_error_code
-    assert failed_task.result["outcome"] == expected_task_state
-    assert failed_task.result["stop_confirmed"] is True
+    assert failed_task.result["outcome"] == "lost"
+    assert failed_task.result["stop_confirmed"] is False
     assert expected_stop_ref in failed_task.result["evidence_refs"]
-    assert expected_stop_ref in failed_task.result["stop_evidence_refs"]
-    assert failed_task.result["no_side_effects"] is False
+    assert failed_task.result["stop_evidence_refs"] == []
+    assert "no_side_effects" not in failed_task.result
     assert failed_task.result["side_effects_reconciled"] is False
-    assert failed_task.result["side_effect_conclusion"] == "UNKNOWN"
+    assert "side_effect_conclusion" not in failed_task.result
 
     with Session(engine) as db:
         attempt = db.scalar(
@@ -1159,12 +1150,9 @@ async def test_handoff_write_timeout_and_lost_response_stay_bound(
             .order_by(TaskAttempt.id.desc())
         )
         assert attempt is not None
-        assert attempt.state == expected_task_state
+        assert attempt.ended_at is None
         assert attempt.call_id == hof.write_call_id
-        assert attempt.stop_confirmed is True
-        assert attempt.error_code == expected_error_code
-        assert attempt.side_effect_conclusion == "UNKNOWN"
-        assert expected_stop_ref in (attempt.evidence_refs or ())
+        assert attempt.stop_confirmed is False
 
         leases = list(
             db.scalars(select(TaskLease).where(TaskLease.task_id == hof.task_id))

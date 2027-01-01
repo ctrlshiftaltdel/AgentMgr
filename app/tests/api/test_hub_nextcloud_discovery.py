@@ -13,6 +13,7 @@ import pytest
 from app.api import hub_requests, hub_service
 from app.api.errors import ApiError
 from app.api.mcp import nextcloud_gateway
+from app.governance import nextcloud_link_gate
 from app.governance.nextcloud_tool_ids import (
     per_tool_spec_for_tool,
     per_tool_specs,
@@ -113,7 +114,7 @@ def _search(
         hub_service, "active_nextcloud_policy", lambda *a, **k: policy
     )
     return hub_service.search_hub_capabilities(
-        None, actor=SimpleNamespace(company_id=1), **kwargs
+        None, actor=SimpleNamespace(company_id=1, employee_id=7), **kwargs
     )
 
 
@@ -232,7 +233,7 @@ def test_switch_off_lists_no_nextcloud_tool(
     entries = [_row(WRITE), _row(PREVIEW)]
     assert _search(monkeypatch, entries, _policy())["capabilities"] == []
     assert hub_service.list_hub_services(
-        None, actor=SimpleNamespace(company_id=1)
+        None, actor=SimpleNamespace(company_id=1, employee_id=7)
     ) == {"services": []}
 
 
@@ -270,7 +271,7 @@ def _submit(
     )
     return hub_service.submit_hub_request(
         None,
-        actor=SimpleNamespace(company_id=1),
+        actor=SimpleNamespace(company_id=1, employee_id=7),
         idempotency_key="synthetic",
         payload=payload,
         hub_tool_name=cap.hub_tool_name,
@@ -466,3 +467,219 @@ def test_every_mapped_read_tool_has_a_result_projection() -> None:
         if spec.gate_class == "read" and not spec.is_preview
     }
     assert reads <= set(READ_PROJECTIONS)
+
+
+# ---------------------------------------------------------------------------
+# Transfer-link gate (#233)
+# ---------------------------------------------------------------------------
+
+LINK_UID = "synthetic-link-tester"
+
+
+class _Bindings:
+    """Stands in for the session: the employee's active Nextcloud identities."""
+
+    def __init__(self, *uids: str) -> None:
+        self.uids = list(uids)
+
+    def scalars(self, _statement: Any) -> Any:
+        return SimpleNamespace(all=lambda: self.uids)
+
+
+def _link_rows(tool: str) -> tuple[Any, Any, PolicyDocument]:
+    write = per_tool_spec_for_tool(tool)
+    preview = per_tool_spec_for_tool(tool, preview=True)
+    policy = PolicyDocument(
+        policy_set_id="polset_nextcloud",
+        version="1.0.0",
+        default_effect="deny",
+        rules=(
+            PolicyRule(
+                rule_id="write",
+                capability=write.base_capability,
+                required_confirmation=True,
+            ),
+            PolicyRule(rule_id="preview", capability=preview.base_capability),
+        ),
+    )
+    return _row(write), _row(preview), policy
+
+
+def _set_gate(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    for name, value in (
+        (nextcloud_link_gate.ENV_LINK_DELIVERY_ENABLED, "true" if enabled else ""),
+        (
+            nextcloud_link_gate.ENV_LINK_DELIVERY_SANDBOX_URL,
+            "https://sandbox.example.com",
+        ),
+        (nextcloud_link_gate.ENV_LINK_DELIVERY_TEST_UID, LINK_UID),
+    ):
+        monkeypatch.setenv(name, value)
+
+
+LINK_CASES = [
+    (False, (LINK_UID,), "link_delivery_not_authorized"),
+    (True, (), "link_delivery_account_denied"),
+    (True, ("synthetic-other",), "link_delivery_account_denied"),
+    (True, (LINK_UID, "synthetic-other"), "link_delivery_account_denied"),
+    (True, (LINK_UID,), None),
+]
+
+
+@pytest.mark.parametrize("tool", sorted(nextcloud_link_gate.LINK_TOOLS))
+@pytest.mark.parametrize(("enabled", "uids", "refusal"), LINK_CASES)
+def test_link_tool_discovery_and_submit_follow_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    enabled: bool,
+    uids: tuple[str, ...],
+    refusal: str | None,
+) -> None:
+    _set_gate(monkeypatch, enabled)
+    write, preview, policy = _link_rows(tool)
+    monkeypatch.setattr(
+        hub_service,
+        "_reverify_hub_actor",
+        lambda *a, **k: (frozenset(), frozenset({"hub.read", "hub.write"})),
+    )
+    monkeypatch.setattr(
+        hub_service, "_visible_entries", lambda *a, **k: [write, preview]
+    )
+    monkeypatch.setattr(hub_service, "active_nextcloud_policy", lambda *a, **k: policy)
+    monkeypatch.setattr(
+        hub_service,
+        "resolve_callable_hub_capability",
+        lambda *a, **k: (write[0], write[1]),
+    )
+    submitted: list[Any] = []
+    monkeypatch.setattr(
+        hub_requests,
+        "submit_nextcloud_relay_request",
+        lambda *a, **k: submitted.append(k) or {},
+    )
+    session = _Bindings(*uids)
+    actor = SimpleNamespace(company_id=1, employee_id=7)
+
+    listed = hub_service.search_hub_capabilities(session, actor=actor)
+    assert len(listed["capabilities"]) == (1 if refusal is None else 0)
+
+    def submit() -> None:
+        hub_service.submit_hub_request(
+            session,
+            actor=actor,
+            idempotency_key="synthetic",
+            payload={"path": "synthetic"},
+            hub_tool_name=write[1].hub_tool_name,
+        )
+
+    if refusal is None:
+        submit()
+        assert len(submitted) == 1
+    else:
+        with pytest.raises(ApiError) as caught:
+            submit()
+        assert (caught.value.status_code, caught.value.code) == (403, refusal)
+        assert submitted == []
+
+
+@pytest.mark.parametrize(("enabled", "uids", "refusal"), LINK_CASES)
+def test_client_plans_follow_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    uids: tuple[str, ...],
+    refusal: str | None,
+) -> None:
+    _set_gate(monkeypatch, enabled)
+    spec = per_tool_spec_for_tool("files_upload")
+    expansion = SimpleNamespace(
+        specs=[SimpleNamespace(step_id="write", argument_template={})],
+        resolutions=[
+            {
+                "step_id": "write",
+                "driver_kind": "mcp_streamable_http",
+                "identity": SimpleNamespace(tool_contract_id=spec.contract_id),
+                "declaration": {},
+                "capability_name": spec.capability,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        hub_requests,
+        "_live_rbac_window",
+        lambda *a, **k: (frozenset(), frozenset({"hub.read", "hub.write"})),
+    )
+    monkeypatch.setattr(
+        hub_requests.nextcloud_requests, "unsupported_online_plan", lambda *a: None
+    )
+    monkeypatch.setattr(hub_requests, "_check_relay_arguments", lambda *a, **k: None)
+
+    def check() -> bool:
+        return hub_requests._check_online_plan(
+            _Bindings(*uids),
+            actor=SimpleNamespace(employee_id=7),
+            expansion=expansion,
+            now=None,
+        )
+
+    if refusal is None:
+        assert check()
+    else:
+        with pytest.raises(ApiError) as caught:
+            check()
+        assert caught.value.code == refusal
+
+
+@pytest.mark.parametrize(("enabled", "uids", "refusal"), LINK_CASES)
+def test_replayed_relay_follows_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    uids: tuple[str, ...],
+    refusal: str | None,
+) -> None:
+    _set_gate(monkeypatch, enabled)
+    spec = per_tool_spec_for_tool("files_checkout")
+    step = SimpleNamespace(step_id="write", tool_contract_id=spec.contract_id)
+    seen: dict[str, Any] = {}
+
+    class _Session(_Bindings):
+        def scalar(self, _statement: Any) -> Any:
+            return SimpleNamespace(revision_state="active")
+
+    for name, value in (
+        ("_relay_applies", lambda req: True),
+        ("_is_requester", lambda *a: True),
+        (
+            "_live_rbac_window",
+            lambda *a, **k: (frozenset(), frozenset({"hub.write"})),
+        ),
+    ):
+        monkeypatch.setattr(hub_requests, name, value)
+    monkeypatch.setattr(hub_requests.handoffs, "require_live_origin", lambda *a, **k: None)
+    monkeypatch.setattr(
+        hub_requests.nextcloud_requests,
+        "find_relay_steps",
+        lambda *a, **k: [(step, step)],
+    )
+    monkeypatch.setattr(
+        hub_requests.nextcloud_requests,
+        "ensure_relay_handoff",
+        lambda *a, **k: seen.update(may_create=k["may_create"])
+        or SimpleNamespace(status="PENDING", handoff_id="synthetic"),
+    )
+    monkeypatch.setattr(
+        hub_requests.nextcloud_requests,
+        "project_relay",
+        lambda **k: seen.update(link_allowed=k["link_allowed"]) or {},
+    )
+
+    view = hub_requests._with_relays(
+        _Session(*uids),
+        actor=SimpleNamespace(company_id=1, employee_id=7, governance=None),
+        req=SimpleNamespace(company_id=1, id=1, status="in_progress"),
+        view={"revision": 1},
+        now=None,
+    )
+
+    allowed = refusal is None
+    assert seen == {"may_create": allowed, "link_allowed": allowed}
+    assert view["relays"][0].get("reason_code") == refusal

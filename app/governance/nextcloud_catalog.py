@@ -33,7 +33,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from app.governance.nextcloud_tool_map import tool_map
+from app.governance.nextcloud_tool_map import (
+    capability_operation,
+    is_read_tool,
+    tool_map,
+)
 from app.governance.policies import CAPABILITY_PATTERN
 from app.integrations.nextcloud.normalize import NormalizedTool
 
@@ -109,6 +113,11 @@ class NextcloudCapability:
     is_preview: bool
     #: 目录生成时间（调用方传入的观察时间，ISO-8601 UTC 字符串）。
     observed_at: str
+
+    @property
+    def is_read(self) -> bool:
+        """读写分类。``operation`` 是能力名段，不能用来判断。"""
+        return is_read_tool(self.tool_name)
 
 
 @dataclass(frozen=True)
@@ -203,6 +212,7 @@ def build_catalog(
                 context={"tool_name_length": len(name)},
             )
         module, operation, _grant_any_of = mapped
+        operation = capability_operation(name, operation)
         tool_names.append(name)
         has_confirm = seen[name].has_confirm
         entries.append(
@@ -218,7 +228,7 @@ def build_catalog(
                 observed_at=observed_at,
             )
         )
-        if has_confirm and operation != "read":
+        if has_confirm and not is_read_tool(name):
             entries.append(
                 NextcloudCapability(
                     capability=capability_name(

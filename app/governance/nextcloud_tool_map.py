@@ -53,6 +53,17 @@ Hub 双名映射（Issue #226）
 ``TOOL_MAPPINGS`` 为上表每个工具锁定 Hub 名、上游名、能力版本与治理
 分类。它是离线核对清单，不注册、授权或发布工具；三项只读预检仍由
 :mod:`app.governance.nextcloud_read_candidates` 单独限定。
+
+投票查询的能力名（Issue #233）
+------------------------------
+
+``polls_list_links`` / ``polls_list_votes`` / ``polls_read_results`` 在上游是
+``operation: 'read'`` 加 ``grantAnyOf`` ``links`` / ``results``。它们按读处理，
+能力名仍取授权键（``polls.links`` / ``polls.results``），原有的 ``polls.read``
+规则因此不会覆盖投票明细与参与链接。
+
+映射版本按条目锁定：本次新增或改类的 4 条为 1.1.0，其余保持 1.0.0，
+已登记的契约不因此漂移。
 """
 
 from __future__ import annotations
@@ -71,8 +82,11 @@ __all__ = [
     "UPSTREAM_VERSION",
     "NextcloudToolMapError",
     "NextcloudToolMapping",
+    "capability_operation",
+    "is_read_tool",
     "mapping_for_hub_name",
     "mapping_for_upstream_name",
+    "mapping_version_of",
     "tool_map",
     "verify_tool_mappings",
 ]
@@ -247,12 +261,13 @@ TOOL_DEFINITIONS: tuple[tuple[str, str, str, tuple[str, ...] | None], ...] = (
     ('notifications_list', 'notifications', 'read', None),
     ('polls_add_option', 'polls', 'options', None),
     ('polls_add_share', 'polls', 'share', None),
+    ('polls_create_poll', 'polls', 'create', None),
     ('polls_invite_share', 'polls', 'invite', None),
-    ('polls_list_links', 'polls', 'links', None),
+    ('polls_list_links', 'polls', 'read', ('links',)),
     ('polls_list_polls', 'polls', 'read', None),
-    ('polls_list_votes', 'polls', 'results', None),
+    ('polls_list_votes', 'polls', 'read', ('results',)),
     ('polls_read_poll', 'polls', 'read', None),
-    ('polls_read_results', 'polls', 'results', None),
+    ('polls_read_results', 'polls', 'read', ('results',)),
     ('polls_remove_option', 'polls', 'options.remove', None),
     ('polls_reorder_options', 'polls', 'options', None),
     ('polls_restore_option', 'polls', 'options.remove', None),
@@ -335,11 +350,54 @@ def tool_map() -> dict[str, tuple[str, str, tuple[str, ...] | None]]:
     return index
 
 
-#: Hub 名与上游名映射的版本，与上游版本各自独立锁定。
-TOOL_NAME_MAPPING_VERSION = "1.0.0"
+#: 整张映射表的版本，与上游版本各自独立锁定。
+TOOL_NAME_MAPPING_VERSION = "1.1.0"
+
+#: 单个条目的映射版本。只有新增或变更过的条目离开基线版本。
+_BASELINE_MAPPING_VERSION = "1.0.0"
+_ENTRY_MAPPING_VERSIONS: Mapping[str, str] = MappingProxyType(
+    {
+        "polls_create_poll": "1.1.0",
+        "polls_list_links": "1.1.0",
+        "polls_list_votes": "1.1.0",
+        "polls_read_results": "1.1.0",
+    }
+)
+_KNOWN_MAPPING_VERSIONS = frozenset(
+    {_BASELINE_MAPPING_VERSION, TOOL_NAME_MAPPING_VERSION}
+)
+
+#: 能力名取授权键而非定义 ``operation`` 的只读工具（见模块 docstring）。
+_GRANT_NAMED_READS: Mapping[str, str] = MappingProxyType(
+    {
+        "polls_list_links": "links",
+        "polls_list_votes": "results",
+        "polls_read_results": "results",
+    }
+)
+
+_READ_TOOLS = frozenset(
+    name for name, _, operation, _ in TOOL_DEFINITIONS if operation == "read"
+)
+
+
+def is_read_tool(upstream_tool_name: str) -> bool:
+    """上游定义为 ``read`` 的工具；未知工具返回 False。"""
+    return upstream_tool_name in _READ_TOOLS
+
+
+def capability_operation(upstream_tool_name: str, operation: str) -> str:
+    """能力名里的 operation 段。它不决定读写。"""
+    return _GRANT_NAMED_READS.get(upstream_tool_name, operation)
+
+
+def mapping_version_of(upstream_tool_name: str) -> str:
+    """条目锁定的映射版本。"""
+    return _ENTRY_MAPPING_VERSIONS.get(upstream_tool_name, _BASELINE_MAPPING_VERSION)
 
 #: ``(Hub 名, 上游名)`` 的显式清单，按上游名排序。运行时只查此表，
-#: 不做前缀拼接或截取。新增或改名须同时提升 ``TOOL_NAME_MAPPING_VERSION``。
+#: 不做前缀拼接或截取。新增、改名或改类须提升 ``TOOL_NAME_MAPPING_VERSION``，
+#: 并在 ``_ENTRY_MAPPING_VERSIONS`` 登记受影响的条目。
 HUB_TOOL_NAMES: tuple[tuple[str, str], ...] = (
     ("nextcloud.activity.list_events", "activity_list_events"),
     ("nextcloud.availability.read_absence", "availability_read_absence"),
@@ -466,6 +524,7 @@ HUB_TOOL_NAMES: tuple[tuple[str, str], ...] = (
     ("nextcloud.notifications.list", "notifications_list"),
     ("nextcloud.polls.add_option", "polls_add_option"),
     ("nextcloud.polls.add_share", "polls_add_share"),
+    ("nextcloud.polls.create_poll", "polls_create_poll"),
     ("nextcloud.polls.invite_share", "polls_invite_share"),
     ("nextcloud.polls.list_links", "polls_list_links"),
     ("nextcloud.polls.list_polls", "polls_list_polls"),
@@ -576,6 +635,8 @@ def _build_tool_mappings() -> tuple[NextcloudToolMapping, ...]:
     entries: list[NextcloudToolMapping] = []
     for upstream_name in sorted(definitions):
         module, operation, grant_any_of = definitions[upstream_name]
+        operation = capability_operation(upstream_name, operation)
+        is_read = is_read_tool(upstream_name)
         prefix = f"nextcloud.{module}.{operation}"
         entries.append(
             NextcloudToolMapping(
@@ -584,14 +645,14 @@ def _build_tool_mappings() -> tuple[NextcloudToolMapping, ...]:
                 module=module,
                 operation=operation,
                 upstream_version=UPSTREAM_VERSION,
-                mapping_version=TOOL_NAME_MAPPING_VERSION,
+                mapping_version=mapping_version_of(upstream_name),
                 capability=f"{prefix}@{UPSTREAM_VERSION}",
                 preview_capability=(
                     None
-                    if operation == "read"
+                    if is_read
                     else f"{prefix}.preview@{UPSTREAM_VERSION}"
                 ),
-                gate_class=_gate_class(operation),
+                gate_class="read" if is_read else _gate_class(operation),
                 grant_any_of=grant_any_of,
             )
         )
@@ -612,7 +673,7 @@ _BY_UPSTREAM_NAME: Mapping[str, NextcloudToolMapping] = MappingProxyType(
 def _check_versions(upstream_version: str, mapping_version: str) -> None:
     if upstream_version != UPSTREAM_VERSION:
         raise NextcloudToolMapError("nextcloud_mapping_upstream_version_mismatch")
-    if mapping_version != TOOL_NAME_MAPPING_VERSION:
+    if mapping_version not in _KNOWN_MAPPING_VERSIONS:
         raise NextcloudToolMapError("nextcloud_mapping_version_mismatch")
 
 
@@ -625,20 +686,42 @@ def _lookup(
     return entry
 
 
+def _locked_lookup(
+    index: Mapping[str, NextcloudToolMapping],
+    name: str,
+    *,
+    upstream_version: str,
+    mapping_version: str,
+) -> NextcloudToolMapping:
+    _check_versions(upstream_version, mapping_version)
+    entry = _lookup(index, name)
+    if entry.mapping_version != mapping_version:
+        raise NextcloudToolMapError("nextcloud_mapping_version_mismatch")
+    return entry
+
+
 def mapping_for_hub_name(
     hub_tool_name: str, *, upstream_version: str, mapping_version: str
 ) -> NextcloudToolMapping:
     """按 Hub 名精确查找；版本不符或名字未知即拒绝。"""
-    _check_versions(upstream_version, mapping_version)
-    return _lookup(_BY_HUB_NAME, hub_tool_name)
+    return _locked_lookup(
+        _BY_HUB_NAME,
+        hub_tool_name,
+        upstream_version=upstream_version,
+        mapping_version=mapping_version,
+    )
 
 
 def mapping_for_upstream_name(
     upstream_tool_name: str, *, upstream_version: str, mapping_version: str
 ) -> NextcloudToolMapping:
     """按上游名精确查找；版本不符或名字未知即拒绝。"""
-    _check_versions(upstream_version, mapping_version)
-    return _lookup(_BY_UPSTREAM_NAME, upstream_tool_name)
+    return _locked_lookup(
+        _BY_UPSTREAM_NAME,
+        upstream_tool_name,
+        upstream_version=upstream_version,
+        mapping_version=mapping_version,
+    )
 
 
 def verify_tool_mappings(
@@ -649,10 +732,13 @@ def verify_tool_mappings(
 ) -> tuple[NextcloudToolMapping, ...]:
     """核对一份清单恰好覆盖全量锁定映射（顺序无关），返回锁定映射。
 
+    ``mapping_version`` 是整张表的版本，各条目另锁自己的版本。
     任一条目版本不符、名字未知、重复或字段漂移即拒绝；最后检查遗漏。
     本函数只做离线核对，不发布也不授权。
     """
     _check_versions(upstream_version, mapping_version)
+    if mapping_version != TOOL_NAME_MAPPING_VERSION:
+        raise NextcloudToolMapError("nextcloud_mapping_version_mismatch")
     seen_hub: set[str] = set()
     seen_upstream: set[str] = set()
     for entry in entries:

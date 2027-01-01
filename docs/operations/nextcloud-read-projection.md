@@ -8,7 +8,7 @@
 
 ## 默认拒绝
 
-69 项读工具都在名单内登记。下面两张表列出的 55 项会解析结果，其余 14 项的 `fields` 为空。日志的两项读取 `structuredContent`，其他工具读取文本块。JSON 无法解析、键重复、类型不符、缺少必需字段或文本块数量不符时，整个 `fields` 为空。正文只能在受信页面查看。
+72 项读工具都在名单内登记。下面两张表列出的 55 项会解析结果，其余 17 项的 `fields` 为空。日志的两项读取 `structuredContent`，其他工具读取文本块。JSON 无法解析、键重复、类型不符、缺少必需字段或文本块数量不符时，整个 `fields` 为空。正文只能在受信页面查看。
 
 ## 返回字段
 
@@ -65,7 +65,9 @@
 
 ## 只在受信页面查看
 
-`collectives_read`、`contacts_read_contact`、`files_read`、`files_version_read`、`files_image_search`、`files_image_view`、`files_images_view`、`forms_read_submission`、`mail_read_message`、`mail_read_attachment`、`notes_read`、`mcp_guide`、`mcp_status`、`routines_prepare_meeting`。
+`collectives_read`、`contacts_read_contact`、`files_read`、`files_version_read`、`files_image_search`、`files_image_view`、`files_images_view`、`forms_read_submission`、`mail_read_message`、`mail_read_attachment`、`notes_read`、`mcp_guide`、`mcp_status`、`routines_prepare_meeting`、`polls_list_links`、`polls_list_votes`、`polls_read_results`。
+
+`polls_list_links` 返回参与链接，直连 B2 入口不列出也不执行它。三项投票查询的放行条件见[投票工具说明](nextcloud-polls.md)。
 
 ## 限量
 

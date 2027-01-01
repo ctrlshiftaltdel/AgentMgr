@@ -1762,9 +1762,9 @@ async def test_upstream_forbidden_after_gate_maps_task_and_preserves_headers(
 async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_executes(
     write_world, engine, monkeypatch
 ):
-    """M1(a)：上游瞬时失败后，同样参数重试 → 新任务 + 新门禁，确认后可执行。"""
+    """M1(a)：上游明确拒绝后，同样参数重试 → 新任务 + 新门禁，确认后可执行。"""
     _base_env(monkeypatch)
-    fake = FakeUpstream(force_status_by_method={"tools/call": [500]})
+    fake = FakeUpstream(tool_behaviors={"files_mkdir": "jsonrpc_error"})
     adapter = make_adapter(fake)
     app = _app(monkeypatch, adapter)
     args = {"path": "/synthetic-retry-target", "confirm": True}
@@ -1778,10 +1778,11 @@ async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_exec
         )
         failed = await session.call_tool("files_mkdir", args)
         assert failed.is_error is True
-        assert _tool_error_code(failed) == "upstream_unexpected_status"
+        assert _tool_error_code(failed) == "upstream_jsonrpc_error"
         first_task = _task(engine, gate["task_id"])
         assert first_task.state == "failed"
         assert len(_forwarded_calls(fake)) == 1
+        fake.tool_behaviors.clear()
 
         # Retry with the identical arguments: the failed task is terminal, so
         # a fresh governed attempt opens its own gate (not a replay error).
@@ -1824,6 +1825,33 @@ async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_exec
     assert len(audits) == 1
     assert audits[0].details["outcome_code"] == "ok"
     assert audits[0].details["confirmation_id"] == retry_gate["confirmation_id"]
+    await adapter.aclose()
+
+
+@pytest.mark.anyio
+async def test_unverified_write_is_unknown_and_the_same_call_is_not_resent(
+    write_world, engine, monkeypatch
+):
+    """#233：发出后结果不明时记 unknown，同一调用不再开门禁或转发。"""
+    _base_env(monkeypatch)
+    fake = FakeUpstream(force_status_by_method={"tools/call": [500]})
+    adapter = make_adapter(fake)
+    app = _app(monkeypatch, adapter)
+    args = {"path": "/synthetic-unverified-target", "confirm": True}
+    async with open_b2_session(app, headers=B2_BASIC) as session:
+        gate = _tool_json(await session.call_tool("files_mkdir", args))
+        _confirm_on_trusted_page(
+            engine,
+            gate["task_id"],
+            gate["confirmation_id"],
+            employee_id=write_world.org.employee.id,
+        )
+        for _ in range(2):
+            answered = await session.call_tool("files_mkdir", args)
+            assert answered.is_error is True
+            assert _tool_error_code(answered) == "upstream_write_unverified"
+            assert _task(engine, gate["task_id"]).state == "unknown"
+            assert len(_forwarded_calls(fake)) == 1
     await adapter.aclose()
 
 
