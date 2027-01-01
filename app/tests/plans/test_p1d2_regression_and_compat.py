@@ -70,6 +70,7 @@ from app.tests.integrations.nextcloud.fake_upstream import (
     SYNTHETIC_BASIC,
     SYNTHETIC_UID,
     FakeUpstream,
+    write_receipt,
 )
 from app.tests.integrations.nextcloud.helpers import make_adapter
 from app.tests.tasks.helpers import EVIDENCE_REF, evidence, goal
@@ -1508,7 +1509,9 @@ async def test_legacy_b2_governed_write_coexists_with_layered_records(
                         # 3) Confirmed call executes exactly once.
                         exec_res = await mcp_sess.call_tool("files_mkdir", args)
                         assert exec_res.is_error is False, exec_res.content[0].text
-                        assert exec_res.content[0].text == "synthetic ok"
+                        assert json.loads(exec_res.content[0].text) == write_receipt(
+                            "files_mkdir", args
+                        )
                         assert len([i for i in fake.received if i["rpc_method"] == "tools/call"]) == 1
 
                         # 4) Replaying confirmed call must NOT forward again.

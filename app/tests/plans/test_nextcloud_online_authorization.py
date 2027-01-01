@@ -39,6 +39,7 @@ from app.tasks.sealed_payload import is_sealed, unseal_payload
 from app.tasks.service import confirm_task
 from app.tests.dispatch.helpers import capability_declaration
 from app.tests.governance.helpers import make_org
+from app.tests.integrations.nextcloud.fake_upstream import write_receipt
 from app.tests.plans import test_p4_3_handoffs as p43
 from app.tests.plans.test_p4_3_handoffs import _schema, engine, session  # noqa: F401
 from app.tests.plans.test_p4_4_proposals import _publish_mcp_service
@@ -68,6 +69,15 @@ def _preview_forward() -> _Forward:
                 "plan_state": _PLAN_STATE,
             },
         )
+    )
+
+
+def _written() -> ToolCallOutcome:
+    """确认写入的成功回执。"""
+    receipt = write_receipt("files_mkdir", {"path": "/synthetic"})
+    return ToolCallOutcome(
+        is_error=False,
+        content=({"type": "text", "text": json.dumps(receipt)},),
     )
 
 
@@ -314,7 +324,7 @@ def test_token_revoked_after_write_sends_no_readback(
     handoff_id = _create_handoff(session, world)
     _run_preview(session, world, handoff_id, _preview_forward())
     _confirm_pending_write(session, world)
-    write = _Forward(ToolCallOutcome(is_error=False, structured_content={}))
+    write = _Forward(_written())
     _run_write(session, world, handoff_id, write)
     assert write.calls == 1
     _revoke(session, world)
@@ -712,7 +722,7 @@ def test_live_handoff_is_not_released(
 @pytest.mark.parametrize(
     "outcome",
     [
-        ToolCallOutcome(is_error=False, structured_content={}),
+        _written(),
         ToolCallOutcome(is_error=True, error_kind="tool_error"),
     ],
     ids=["sent", "unknown_result"],

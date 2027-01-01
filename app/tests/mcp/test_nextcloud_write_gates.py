@@ -79,6 +79,7 @@ from app.tests.integrations.nextcloud.fake_upstream import (
     SYNTHETIC_BASIC,
     SYNTHETIC_UID,
     FakeUpstream,
+    write_receipt,
 )
 from app.tests.integrations.nextcloud.helpers import make_adapter
 from app.tests.tasks.conftest import reset_task_state
@@ -679,7 +680,7 @@ async def test_confirm_gate_satisfied_on_web_then_executes_once_and_replay_rejec
 
         result = await session.call_tool("files_mkdir", args)
         assert result.is_error is False, _tool_text(result)
-        assert _tool_text(result) == "synthetic ok"
+        assert _tool_json(result) == write_receipt("files_mkdir", args)
 
         # Replaying the same confirmed call must not forward again: the
         # succeeded task is terminal, so a fresh governed attempt opens its
@@ -1149,7 +1150,7 @@ async def test_dual_gate_confirm_then_independent_approval_then_execute(
 
         result = await session.call_tool("files_share", args)
         assert result.is_error is False, _tool_text(result)
-        assert _tool_text(result) == "synthetic ok"
+        assert _tool_json(result) == write_receipt("files_share", args)
         task_view = _tool_json(
             await session.call_tool("governance.get_task", {"task_id": waiting.task_id})
         )
@@ -1496,7 +1497,7 @@ async def test_upstream_new_plan_reopens_confirmation_with_new_payload_hash(
         )
         applied = await session.call_tool("files_share", new_args)
         assert applied.is_error is False, _tool_text(applied)
-        assert _tool_text(applied) == "synthetic ok"
+        assert _tool_json(applied) == write_receipt("files_share", new_args)
         assert len(_forwarded_calls(fake)) == 2
         forwarded = json.loads(_forwarded_calls(fake)[1]["body"])
         assert forwarded["params"]["arguments"] == new_args
@@ -1830,7 +1831,7 @@ async def test_terminal_attempt_upstream_failure_retry_opens_fresh_gate_and_exec
         )
         ok = await session.call_tool("files_mkdir", args)
         assert ok.is_error is False, _tool_text(ok)
-        assert _tool_text(ok) == "synthetic ok"
+        assert _tool_json(ok) == write_receipt("files_mkdir", args)
 
     assert len(_forwarded_calls(fake)) == 2
     second = json.loads(_forwarded_calls(fake)[1]["body"])

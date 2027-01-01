@@ -101,6 +101,23 @@ def run(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
+#: 确认写入按上游 1.4.0 回执形状作答的工具；其余调用仍回 "synthetic ok"。
+WRITE_RECEIPT_TOOLS = frozenset({"files_mkdir", "files_share"})
+
+
+def write_receipt(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """合成的成功回执，字段与上游处理器的返回一致。"""
+    path = arguments.get("path")
+    if name == "files_mkdir":
+        return {"path": path, "created": True, "created_paths": [path]}
+    return {
+        "action": "create",
+        "changed": True,
+        "shareId": "ocinternal:1",
+        "path": path,
+    }
+
+
 class FakeUpstream:
     """「MCP for Cloud」1.4.0 的进程内 ASGI 替身。
 
@@ -327,6 +344,15 @@ class FakeUpstream:
             "content": [{"type": "text", "text": "synthetic ok"}],
             "structuredContent": {"synthetic": True, "tool": name},
         }
+        arguments = params.get("arguments") or {}
+        if arguments.get("confirm") is True and name in WRITE_RECEIPT_TOOLS:
+            receipt = write_receipt(name, arguments)
+            result = {
+                "isError": False,
+                "content": [{"type": "text", "text": json.dumps(receipt)}],
+            }
+            if name == "files_share":
+                result["structuredContent"] = receipt
         return self._result_response(request.get("id"), result, response_headers)
 
     def _result_response(

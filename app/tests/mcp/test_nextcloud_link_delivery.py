@@ -121,6 +121,33 @@ def test_missing_link_is_never_issued(result) -> None:
     assert policy().parse("files_checkout", result) is None
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"status": "queued"},
+        {"outcome": "queued"},
+        {"requiresConfirmation": True},
+        {"requiresSharedConfirmation": True},
+        {"error": "synthetic"},
+        {"partial": True},
+    ],
+)
+def test_legal_link_with_contrary_evidence_is_not_issued(extra) -> None:
+    document = {"uploadUrl": url("c"), "expiresAt": EXPIRES}
+    assert policy().parse("files_upload", outcome(document)) is not None
+    assert policy().parse("files_upload", outcome({**document, **extra})) is None
+
+
+def test_legal_link_with_contradicting_structure_is_not_issued() -> None:
+    document = {"uploadUrl": url("c"), "expiresAt": EXPIRES}
+    answered = ToolCallOutcome(
+        is_error=False,
+        content=({"type": "text", "text": json.dumps(document)},),
+        structured_content={"status": "queued"},
+    )
+    assert policy().parse("files_upload", answered) is None
+
+
 def test_page_shows_links_without_caching_or_repr() -> None:
     links = link_delivery.TransferLinks(EXPIRES, url("u"), url("d"))
     result = aweb.AWebOutcome(code="link_issued_unverified", links=links)
