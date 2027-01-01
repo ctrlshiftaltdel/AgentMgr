@@ -46,6 +46,7 @@ __all__ = [
 
 _ENABLED_ENV = "AJAIMGR_HUB_NEXTCLOUD_RELAY_ENABLED"
 _BASE_URL_ENV = "AJAIMGR_HUB_NEXTCLOUD_RELAY_BASE_URL"
+_READ_ENABLED_ENV = "AJAIMGR_HUB_NEXTCLOUD_READ_RELAY_ENABLED"
 # Mirrors aweb_handoff_path() of the B2 A-Web router; app.plans cannot import it.
 _RELAY_PATH = "/aweb/nextcloud/handoffs/"
 _FORBIDDEN_RELAY_KEYS = frozenset(
@@ -68,6 +69,8 @@ class NextcloudRelayConfig:
 
     enabled: bool = False
     base_url: str | None = None
+    #: One-time reads (#229) additionally require this second switch.
+    read_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not self.enabled:
@@ -100,9 +103,14 @@ def get_nextcloud_relay_config() -> NextcloudRelayConfig:
     if _injected is not None:
         return _injected
     enabled = os.environ.get(_ENABLED_ENV, "").strip().lower() in {"1", "true"}
+    read_enabled = os.environ.get(_READ_ENABLED_ENV, "").strip().lower() in {
+        "1",
+        "true",
+    }
     try:
         return NextcloudRelayConfig(
             enabled=enabled,
+            read_enabled=read_enabled,
             base_url=os.environ.get(_BASE_URL_ENV, "").strip() or None,
         )
     except ValueError:

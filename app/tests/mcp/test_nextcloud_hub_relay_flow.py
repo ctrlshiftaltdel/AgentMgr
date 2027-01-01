@@ -43,7 +43,11 @@ from app.governance.nextcloud_tool_ids import per_tool_specs
 from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeChannelBinding
 from app.integrations.nextcloud_b2 import relay as nextcloud_relay
-from app.integrations.nextcloud_b2.factory import AWEB_CALLBACK_PATH, create_relay_app
+from app.integrations.nextcloud_b2.factory import (
+    AWEB_CALLBACK_PATH,
+    ENABLE_NEXTCLOUD_AWEB_READ_ENV,
+    create_relay_app,
+)
 from app.plans import handoffs
 from app.plans.models import OnlineHandoff
 from app.plans.nextcloud_requests import (
@@ -478,6 +482,57 @@ def test_sent_write_stays_reconciling_after_preview_ttl(
         handoff = _handoff(engine)
         assert (handoff.status, handoff.write_call_id) == ("BOUND", call_id)
         assert len(_forwarded_calls(upstream)) == 2
+
+
+def test_hub_read_is_consumed_once_and_only_projected_to_mcp(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv(ENABLE_NEXTCLOUD_AWEB_READ_ENV, "true")
+    with _hub_and_relay(engine, session, monkeypatch) as (
+        hub,
+        browser,
+        issued,
+        upstream,
+        access_token,
+    ):
+        configure_nextcloud_relay(
+            NextcloudRelayConfig(enabled=True, base_url=ORIGIN, read_enabled=True)
+        )
+        submitted = _submit(
+            hub, issued, _body("nc-read", tool="nextcloud.files.list")
+        )
+        assert submitted.status_code == 200, submitted.text
+        request_id = submitted.json()["request_id"]
+        url = submitted.json()["read"]["url"]
+        assert _forwarded_calls(upstream) == []
+
+        opened = _open_relay(browser, url)
+        assert opened.status_code == 200, opened.text
+        assert opened.headers[RESULT_HEADER] == "completed"
+        # 正文只出现在受信页面。
+        assert "synthetic ok" in opened.text
+
+        queried = _get(hub, issued, request_id)
+        reopened = browser.get(url)
+
+    assert queried.json()["status"] == "completed"
+    assert queried.json()["read"]["result"] == {
+        "schema_version": 1,
+        "tool": "files_list",
+        "fields": {},
+        "content_location": "trusted_page_only",
+    }
+    assert "synthetic ok" not in queried.text
+    assert access_token not in opened.text + queried.text
+    assert reopened.status_code == 410
+    assert reopened.headers[RESULT_HEADER] == "handoff_closed"
+    assert len(_forwarded_calls(upstream)) == 1
+    with Session(engine) as db:
+        [task] = db.scalars(select(Task)).all()
+        assert task.state == "succeeded"
+        assert db.scalars(select(OnlineHandoff)).all() == []
 
 
 def _assert_unknown_write_page(page: str) -> None:

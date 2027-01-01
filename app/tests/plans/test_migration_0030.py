@@ -13,7 +13,6 @@ from app.tests.api.test_nextcloud_requests import (
     READ_TOOL,
     _body,
     _client,
-    _relay_enabled,  # noqa: F401 - autouse fixture
     _schema,  # noqa: F401 - fixture
     _submit,
     _token,
@@ -21,6 +20,9 @@ from app.tests.api.test_nextcloud_requests import (
     session,  # noqa: F401 - fixture
 )
 from app.tests.conftest import alembic_config
+from app.tests.plans.test_nextcloud_read_handoffs import (
+    _reads_enabled,  # noqa: F401 - autouse fixture
+)
 
 TABLE = "nextcloud_read_handoffs"
 

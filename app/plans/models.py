@@ -1902,8 +1902,8 @@ _READ_HANDOFF_STATUSES_SQL = (
 class NextcloudReadHandoff(Base):
     """One read request, consumed at most once.  Matches migration 0030.
 
-    ``arguments`` is the exact upstream call and ``result`` the redacted
-    projection.  Full content and credentials are never stored here.
+    ``arguments`` is the exact upstream call, cleared once the row leaves
+    PENDING, and ``result`` the redacted projection.  Full content and credentials are never stored here.
     """
 
     __tablename__ = "nextcloud_read_handoffs"
@@ -1983,6 +1983,10 @@ class NextcloudReadHandoff(Base):
             f"status IN ({_READ_HANDOFF_STATUSES_SQL})", name="status_allowed"
         ),
         CheckConstraint("jsonb_typeof(arguments) = 'object'", name="arguments_object"),
+        CheckConstraint(
+            "status = 'PENDING' OR arguments = '{}'::jsonb",
+            name="arguments_temporary",
+        ),
         CheckConstraint(
             "result IS NULL OR (jsonb_typeof(result) = 'object' "
             "AND octet_length(result::text) <= 16384)",

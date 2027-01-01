@@ -10,6 +10,10 @@ Closed by default.  ``AJAIMGR_ENABLE_NEXTCLOUD_B2=true`` serves the B2 MCP
 endpoint and the trusted decision page.  The A-Web relay routes are added only
 when ``AJAIMGR_ENABLE_NEXTCLOUD_AWEB`` is also ``true``; otherwise no relay
 configuration is read and its paths answer 404.
+
+The one-time read routes need ``AJAIMGR_ENABLE_NEXTCLOUD_AWEB_READ=true`` on
+top of both.  While it is off they answer 404 and no read handoff can be
+consumed.
 """
 
 from __future__ import annotations
@@ -38,15 +42,18 @@ from app.security.approval.config import (
 __all__ = [
     "AWEB_CALLBACK_PATH",
     "ENABLE_NEXTCLOUD_AWEB_ENV",
+    "ENABLE_NEXTCLOUD_AWEB_READ_ENV",
     "ENV_AWEB_REDIRECT_URI",
     "aweb_settings_from_env",
     "create_governed_b2_app",
     "create_relay_app",
     "is_aweb_enabled",
+    "is_aweb_read_enabled",
     "relay_asgi_app",
 ]
 
 ENABLE_NEXTCLOUD_AWEB_ENV = "AJAIMGR_ENABLE_NEXTCLOUD_AWEB"
+ENABLE_NEXTCLOUD_AWEB_READ_ENV = "AJAIMGR_ENABLE_NEXTCLOUD_AWEB_READ"
 ENV_AWEB_REDIRECT_URI = "AJAIMGR_NEXTCLOUD_AWEB_OAUTH_REDIRECT_URI"
 AWEB_CALLBACK_PATH = "/aweb/nextcloud/oauth/callback"
 #: The relay router stays disabled for any other authorization endpoint.
@@ -56,6 +63,11 @@ _AUTHORIZE_SUFFIX = "/apps/mcp/oauth/authorize"
 def is_aweb_enabled(env: Mapping[str, str] | None = None) -> bool:
     source = os.environ if env is None else env
     return source.get(ENABLE_NEXTCLOUD_AWEB_ENV, "").strip().lower() == "true"
+
+
+def is_aweb_read_enabled(env: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if env is None else env
+    return source.get(ENABLE_NEXTCLOUD_AWEB_READ_ENV, "").strip().lower() == "true"
 
 
 def aweb_settings_from_env() -> TrustedPageSettings:
@@ -112,8 +124,12 @@ def create_relay_app(
     service = NextcloudRelayService(
         app.state.nextcloud_gateway, session_factory=session_factory
     )
-    read_service = NextcloudReadRelayService(
-        app.state.nextcloud_gateway, session_factory=session_factory
+    read_service = (
+        NextcloudReadRelayService(
+            app.state.nextcloud_gateway, session_factory=session_factory
+        )
+        if is_aweb_read_enabled()
+        else None
     )
     app.include_router(
         create_aweb_router(

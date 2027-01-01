@@ -13,6 +13,10 @@ import pytest
 from app.governance.nextcloud_tool_map import TOOL_MAPPINGS
 from app.integrations.nextcloud import ToolCallOutcome
 from app.integrations.nextcloud_b2 import aweb
+from app.integrations.nextcloud_b2.factory import (
+    ENABLE_NEXTCLOUD_AWEB_READ_ENV,
+    is_aweb_read_enabled,
+)
 from app.integrations.nextcloud_b2.read_projection import (
     MAX_COUNT,
     READ_PROJECTIONS,
@@ -113,3 +117,21 @@ def test_read_path_accepts_only_read_ids() -> None:
     assert aweb.aweb_read_path("rdh_synthetic").endswith("/reads/rdh_synthetic")
     with pytest.raises(ValueError):
         aweb.aweb_read_path("hof_synthetic")
+
+
+@pytest.mark.parametrize("value", ["", "false", "1", "yes"])
+def test_read_switch_is_off_unless_exactly_true(value: str) -> None:
+    assert not is_aweb_read_enabled({})
+    assert not is_aweb_read_enabled({ENABLE_NEXTCLOUD_AWEB_READ_ENV: value})
+    assert is_aweb_read_enabled({ENABLE_NEXTCLOUD_AWEB_READ_ENV: "true"})
+
+
+def test_rejection_messages_keep_read_and_write_guidance_apart() -> None:
+    closed = aweb.AWebRejected("handoff_closed", status_code=410)
+    unknown = aweb.AWebRejected(
+        "write_result_unknown", status_code=409, write_outcome_unknown=True
+    )
+    message = aweb._rejection_message  # noqa: SLF001
+    assert "新的幂等键" in message(closed, "default", read=True)
+    assert "原幂等键" in message(closed, "default")
+    assert "请勿重复提交" in message(unknown, "default")

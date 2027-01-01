@@ -1292,11 +1292,17 @@ def _submit_read_request(
     a new read, because upstream data changes.
     """
 
+    if not nextcloud_requests.get_nextcloud_relay_config().read_enabled:
+        raise ApiError(
+            409, "nextcloud_relay_unsupported", "online reads are not enabled"
+        )
     _check_relay_arguments(payload, cap_row.declaration)
+    capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
     if not (
         cap_row.hub_tool_name
         and cap_row.upstream_tool_name
         and cap_row.mapping_version
+        and per_tool_row_matches(capability_id, cap_row)
     ):
         raise ApiError(403, "tool_mapping_invalid", "tool name mapping is incomplete")
     # Arguments live on the handoff only; the request keeps their digest.
@@ -1328,18 +1334,16 @@ def _submit_read_request(
         ) from exc
     req = registration.request
     current = now or datetime.now(UTC)
+    read_handoffs.expire_stale(session, company_id=actor.company_id, now=current)
     create = registration.created
     if not create:
         latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
         # Only an unused, expired handoff of an open request is renewed.
+        # The sweep above has already expired an unused, overdue handoff.
         create = (
             latest is not None
             and req.status == "in_progress"
-            and latest.status == "PENDING"
-            and read_handoffs.is_expired(latest, current)
-            and read_handoffs.cancel(
-                session, handoff_id=latest.handoff_id, expired=True, now=current
-            )
+            and latest.status == "EXPIRED"
         )
     if create:
         read_handoffs.create(
@@ -1360,7 +1364,7 @@ def _read_request_view(
     registry: Any | None = None,
     now: datetime | None,
 ) -> dict[str, Any]:
-    """Only the requester, still allowed to use the tool, gets link or result."""
+    """Refuse the query unless the requester is still authorized for the tool."""
 
     view: dict[str, Any] = {
         "request_id": req.request_id,
@@ -1372,46 +1376,48 @@ def _read_request_view(
         "direct_access_bypass_possible": True,
     }
     handoff = read_handoffs.latest_for_request(session, request_row_id=req.id)
-    if handoff is None:
-        return view
-    current = now or datetime.now(UTC)
-    expired = read_handoffs.is_expired(handoff, current)
-    entry: dict[str, Any] = {"status": "EXPIRED" if expired else handoff.status}
-    view["read"] = entry
     if (
-        handoff.requester_principal_id != actor.governance.principal_id
+        handoff is None
+        or handoff.requester_principal_id != actor.governance.principal_id
         or handoff.employee_id != actor.employee_id
     ):
-        return view
-    entry["handoff_id"] = handoff.handoff_id
-    entry["expires_at"] = handoff.expires_at.astimezone(UTC).isoformat()
+        raise ApiError(403, "forbidden", "actor cannot access this request")
+    # Revocation of the tool or of the originating authorization ends queries.
+    resolve_callable_hub_capability(
+        session,
+        actor=actor,
+        tool_contract_id=handoff.tool_contract_id,
+        tool_contract_version=handoff.tool_contract_version,
+        registry=registry,
+        now=now,
+    )
+    current = now or datetime.now(UTC)
+    try:
+        read_handoffs.require_live_origin(
+            session, handoff_id=handoff.handoff_id, now=current
+        )
+    except TaskError as exc:
+        raise ApiError(403, exc.reason_code, "authorization is no longer valid") from exc
+    expired = read_handoffs.is_expired(handoff, current)
+    entry: dict[str, Any] = {
+        "status": "EXPIRED" if expired else handoff.status,
+        "handoff_id": handoff.handoff_id,
+        "expires_at": handoff.expires_at.astimezone(UTC).isoformat(),
+    }
+    view["read"] = entry
     if handoff.reason_code is not None:
         entry["reason_code"] = handoff.reason_code
     if req.status == "cancelled":
         return view
-    try:
-        resolve_callable_hub_capability(
-            session,
-            actor=actor,
-            tool_contract_id=handoff.tool_contract_id,
-            tool_contract_version=handoff.tool_contract_version,
-            registry=registry,
-            now=now,
-        )
-        if handoff.status == "PENDING" and not expired:
-            read_handoffs.require_live_origin(
-                session, handoff_id=handoff.handoff_id, now=current
-            )
-    except ApiError as exc:
-        entry["reason_code"] = exc.code
-        return view
-    except TaskError as exc:
-        entry["reason_code"] = exc.reason_code
-        return view
     config = nextcloud_requests.get_nextcloud_relay_config()
-    if handoff.status == "PENDING" and not expired and config.enabled:
+    if (
+        handoff.status == "PENDING"
+        and not expired
+        and config.enabled
+        and config.read_enabled
+    ):
         entry["url"] = config.base_url.rstrip("/") + _READ_PATH + handoff.handoff_id
-    if handoff.status == "COMPLETED":
+    if handoff.status == "COMPLETED" and handoff.result is not None:
         entry["result"] = handoff.result
     return view
 
@@ -1419,28 +1425,34 @@ def _read_request_view(
 def _cancel_read_request(
     session: Session, *, actor: HubActor, req: HubRequest, now: datetime | None
 ) -> dict[str, Any]:
+    """Cancel without returning any link or result, even after revocation."""
+
+    latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
+    if (
+        latest is None
+        or latest.requester_principal_id != actor.governance.principal_id
+        or latest.employee_id != actor.employee_id
+    ):
+        raise ApiError(403, "forbidden", "actor cannot cancel this request")
+    # Takes the handoff lock first, the same order as settlement.
+    closed = read_handoffs.cancel(session, handoff_id=latest.handoff_id, now=now)
+    session.refresh(req, with_for_update=True)
     pending: list[str] = []
     if req.status not in _TERMINAL_REQUEST_STATUSES:
-        latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
+        latest = read_handoffs.load(session, latest.handoff_id)
         # A claimed read may already be at Nextcloud; report it.
-        if (
-            latest is not None
-            and latest.status in {"PENDING", "CLAIMED"}
-            and not read_handoffs.cancel(
-                session, handoff_id=latest.handoff_id, now=now
-            )
-        ):
+        if not closed and latest is not None and latest.status == "CLAIMED":
             pending.append(f"{latest.handoff_id}:read_in_flight")
         _persist_cancel_marker(session, req=req)
-    view = _read_request_view(session, actor=actor, req=req, now=now)
-    view.update(
-        {
-            "cancelled": req.status == "cancelled",
-            "side_effects": False,
-            "pending_reconciliation": pending,
-        }
-    )
-    return view
+    latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
+    return {
+        "request_id": req.request_id,
+        "status": req.status,
+        "read": {"status": latest.status},
+        "cancelled": req.status == "cancelled",
+        "side_effects": False,
+        "pending_reconciliation": pending,
+    }
 
 
 def submit_nextcloud_relay_request(

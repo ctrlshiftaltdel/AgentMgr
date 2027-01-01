@@ -2,7 +2,8 @@
 
 A read is its own record, never a write ``OnlineHandoff``.  The B2 bridge
 claims it, commits, performs one governed upstream read and settles it with a
-redacted projection.  A claimed handoff is never reopened.  No function here
+redacted projection.  A claimed handoff is never reopened.  Call arguments are
+kept only while PENDING: claim, cancel and expiry clear them.  No function here
 commits; callers own the transaction.
 """
 
@@ -12,7 +13,7 @@ import json
 import re
 import secrets
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -35,6 +36,7 @@ __all__ = [
     "cancel",
     "claim",
     "create",
+    "expire_stale",
     "is_expired",
     "latest_for_request",
     "load",
@@ -258,10 +260,12 @@ def claim(
         raise PlanError("handoff_closed", "read handoff was already used or closed")
     if current >= _aware(row.expires_at):
         raise PlanError("handoff_expired", "read handoff has expired")
+    claimed = replace(_snapshot(row), status="CLAIMED")
     row.status = "CLAIMED"
     row.claimed_at = current
+    row.arguments = {}
     session.flush()
-    return _snapshot(row)
+    return claimed
 
 
 def _checked_result(result: Any, *, tool: str) -> dict[str, Any]:
@@ -293,7 +297,7 @@ def settle(
     """Record the end of a claimed read and close its Hub request.
 
     A late settlement is accepted.  If the request was cancelled meanwhile it
-    stays cancelled and the projection is dropped from view by the Hub.
+    stays cancelled and the projection is checked but not stored.
     """
     current = now or datetime.now(UTC)
     row = _required_row(session, handoff_id, lock=True)
@@ -316,19 +320,22 @@ def settle(
             or (status == "COMPLETED" and task.state != "succeeded")
         ):
             raise PlanError("invalid_request", "task does not prove this read")
+    # Locked before the projection is written so a cancellation cannot race it.
+    request = session.get(
+        HubRequest, row.request_id, with_for_update=True, populate_existing=True
+    )
     if status == "COMPLETED":
         if task_id is None or reason_code is not None:
             raise PlanError("invalid_request", "completion requires a task")
-        row.result = _checked_result(result, tool=row.upstream_tool_name)
+        projection = _checked_result(result, tool=row.upstream_tool_name)
+        if request.status != "cancelled":
+            row.result = projection
     elif result is not None or reason_code is None:
         raise PlanError("invalid_request", "a failure carries only a reason code")
     row.status = status
     row.task_id = task_id
     row.reason_code = reason_code
     row.settled_at = current
-    request = session.get(
-        HubRequest, row.request_id, with_for_update=True, populate_existing=True
-    )
     if request.status == "in_progress":
         request.status = "completed" if status == "COMPLETED" else "failed"
         request.updated_at = current
@@ -344,6 +351,33 @@ def cancel(
     if row.status != "PENDING":
         return False
     row.status = "EXPIRED" if expired else "CANCELLED"
+    row.arguments = {}
     row.settled_at = now or datetime.now(UTC)
     session.flush()
     return True
+
+
+def expire_stale(
+    session: Session, *, company_id: int, now: datetime | None = None
+) -> int:
+    """Expire unused handoffs past their deadline, which clears their arguments.
+
+    Rows another transaction holds are skipped.
+    """
+    current = now or datetime.now(UTC)
+    rows = session.scalars(
+        select(NextcloudReadHandoff)
+        .where(
+            NextcloudReadHandoff.company_id == company_id,
+            NextcloudReadHandoff.status == "PENDING",
+            NextcloudReadHandoff.expires_at <= current,
+        )
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    ).all()
+    for row in rows:
+        row.status = "EXPIRED"
+        row.arguments = {}
+        row.settled_at = current
+    session.flush()
+    return len(rows)

@@ -56,10 +56,10 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
     IF (to_jsonb(NEW) - ARRAY['status','task_id','result','reason_code',
-                              'claimed_at','settled_at'])
+                              'claimed_at','settled_at','arguments'])
        IS DISTINCT FROM
        (to_jsonb(OLD) - ARRAY['status','task_id','result','reason_code',
-                              'claimed_at','settled_at']) THEN
+                              'claimed_at','settled_at','arguments']) THEN
         RAISE EXCEPTION 'nextcloud_read_handoffs identity is immutable'
             USING ERRCODE = 'restrict_violation';
     END IF;
@@ -70,6 +70,11 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'nextcloud_read_handoffs transition % -> % is not allowed',
             OLD.status, NEW.status
+            USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF NEW.arguments IS DISTINCT FROM OLD.arguments
+       AND NEW.arguments <> '{}'::jsonb THEN
+        RAISE EXCEPTION 'nextcloud_read_handoffs arguments can only be cleared'
             USING ERRCODE = 'restrict_violation';
     END IF;
     IF OLD.claimed_at IS NOT NULL
@@ -178,6 +183,10 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "jsonb_typeof(arguments) = 'object'",
             name=op.f("ck_nextcloud_read_handoffs_arguments_object"),
+        ),
+        sa.CheckConstraint(
+            "status = 'PENDING' OR arguments = '{}'::jsonb",
+            name=op.f("ck_nextcloud_read_handoffs_arguments_temporary"),
         ),
         sa.CheckConstraint(
             "result IS NULL OR (jsonb_typeof(result) = 'object' "

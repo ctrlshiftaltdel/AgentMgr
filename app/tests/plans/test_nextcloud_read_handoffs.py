@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -18,6 +19,10 @@ from app.identity.hub_tokens import revoke_token
 from app.plans import read_handoffs
 from app.plans.errors import PlanError
 from app.plans.models import HubRequest, NextcloudReadHandoff, OnlineHandoff
+from app.plans.nextcloud_requests import (
+    NextcloudRelayConfig,
+    configure_nextcloud_relay,
+)
 from app.tasks.errors import TaskError
 from app.tasks.models import Task
 from app.tests.api.test_nextcloud_requests import (
@@ -29,7 +34,6 @@ from app.tests.api.test_nextcloud_requests import (
     _client,
     _count,
     _get,
-    _relay_enabled,  # noqa: F401 - autouse fixture
     _schema,  # noqa: F401 - fixture
     _stored_request,
     _submit,
@@ -37,6 +41,27 @@ from app.tests.api.test_nextcloud_requests import (
     _world,
     session,  # noqa: F401 - fixture
 )
+
+
+@pytest.fixture(autouse=True)
+def _reads_enabled():
+    configure_nextcloud_relay(
+        NextcloudRelayConfig(enabled=True, base_url=RELAY_BASE, read_enabled=True)
+    )
+    try:
+        yield
+    finally:
+        configure_nextcloud_relay(None)
+
+
+def _stored_arguments(session: Session, handoff_id: str) -> dict:
+    value = session.scalar(
+        select(NextcloudReadHandoff.arguments).where(
+            NextcloudReadHandoff.handoff_id == handoff_id
+        )
+    )
+    session.commit()
+    return value
 
 
 def _read_body(key: str, path: str = PATH) -> dict:
@@ -97,6 +122,8 @@ def test_claim_is_single_use_and_failure_closes_the_request(
         claimed = read_handoffs.claim(session, handoff_id=handoff_id, actor=actor)
         session.commit()
         assert claimed.status == "CLAIMED"
+        assert claimed.arguments == {"path": PATH}
+        assert _stored_arguments(session, handoff_id) == {}
         with pytest.raises(PlanError) as second:
             read_handoffs.claim(session, handoff_id=handoff_id, actor=actor)
         session.rollback()
@@ -177,4 +204,56 @@ def test_cancel_closes_a_pending_read(
     assert cancelled.json()["cancelled"] is True
     assert cancelled.json()["read"]["status"] == "CANCELLED"
     assert "url" not in cancelled.json()["read"]
+    assert _stored_arguments(session, body["read"]["handoff_id"]) == {}
     assert _count(session, HubRequest) == 1
+
+
+def test_read_switch_is_separate_and_off_by_default(
+    engine: Engine, session: Session  # noqa: F811
+) -> None:
+    assert NextcloudRelayConfig().read_enabled is False
+    configure_nextcloud_relay(NextcloudRelayConfig(enabled=True, base_url=RELAY_BASE))
+    org = _world(session)
+    issued = _token(session, org)
+    with _client(engine) as client:
+        response = _submit(client, issued, _read_body("read-off"))
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "nextcloud_relay_unsupported"
+    assert _count(session, HubRequest) == 0
+
+
+def test_revoked_authorization_refuses_queries(
+    engine: Engine, session: Session  # noqa: F811
+) -> None:
+    org = _world(session)
+    origin = _token(session, org)
+    other = _token(session, org)
+    with _client(engine) as client:
+        body = _submit(client, origin, _read_body("read-query-revoke")).json()
+        assert _get(client, other, body["request_id"]).status_code == 200
+        revoke_token(
+            session,
+            principal=Principal(employee_id=org.admin.id, company_id=org.company.id),
+            token_id=origin.token_id,
+            reason="synthetic_test",
+        )
+        session.commit()
+        refused = _get(client, other, body["request_id"])
+
+    assert refused.status_code == 403, refused.text
+    assert "read" not in refused.json()
+
+
+def test_expiry_sweep_clears_arguments(
+    engine: Engine, session: Session  # noqa: F811
+) -> None:
+    org = _world(session)
+    issued = _token(session, org)
+    with _client(engine) as client:
+        body = _submit(client, issued, _read_body("read-sweep")).json()
+    later = datetime.now(UTC) + timedelta(seconds=read_handoffs.TTL_SECONDS + 1)
+    swept = read_handoffs.expire_stale(session, company_id=org.company.id, now=later)
+    session.commit()
+    assert swept == 1
+    assert _stored_arguments(session, body["read"]["handoff_id"]) == {}

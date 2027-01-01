@@ -36,6 +36,11 @@
 
 两个开关默认都是 `false`。原有的纯 B2 工厂 `app.api.mcp.nextcloud_gateway:b2_asgi_app` 保持不变，仍可单独启动（见 [独立入口手册](./independent-hub-entry.md)），但它不带受信决策页。
 
+独立只读接力另有两个默认关闭的开关，Hub 和 B2 各一个，与写接力分开。
+
+- B2 进程的 `AJAIMGR_ENABLE_NEXTCLOUD_AWEB_READ` 只认字面值 `true`，且要求 `AJAIMGR_ENABLE_NEXTCLOUD_B2` 与 `AJAIMGR_ENABLE_NEXTCLOUD_AWEB` 都是 `true`。关闭时 `/aweb/nextcloud/reads/*` 返回 404，已建读单无法消费，300 秒后过期。写接力不受影响。
+- Hub 进程的 `AJAIMGR_HUB_NEXTCLOUD_READ_RELAY_ENABLED` 还要求 `AJAIMGR_HUB_NEXTCLOUD_RELAY_ENABLED` 已开启，链接基地址沿用 `AJAIMGR_HUB_NEXTCLOUD_RELAY_BASE_URL`。关闭时不新建或续建读单，查询不给链接。已发出的链接能否消费由 B2 开关控制。
+
 A-Web 还需要：
 
 - `AJAIMGR_NEXTCLOUD_AWEB_OAUTH_REDIRECT_URI`，取值为 `https://<agentmgr-host>/aweb/nextcloud/oauth/callback`，并登记到受信页面使用的同一个 OAuth 公共客户端；
@@ -50,7 +55,7 @@ A-Web 还需要：
 
 真实上游的只读工具经 B2 MCP 端点调用：客户端连接 `/apps/mcp/`，携带用户自己的 Nextcloud 凭据，不带 `X-AgentMgr-Handoff-Id`，`tools/list` 后直接 `tools/call`。可见工具是上游已发布工具与公司生效策略的交集，每次调用都经治理与审计。A-Web 开关不影响这条路径。
 
-Hub 令牌目前不能发起这类读取：在线接力只支持"预览加写入"，B2 也拒绝 Hub 令牌。经 Hub 发起独立只读需要另立一次性只读接力记录，可能涉及数据库迁移，须项目所有者确认后另行实现。
+经 Hub 发起独立只读需打开 §1.1 的两个只读开关，并已应用迁移 `0030`。Hub 只建一次性读单，发起人在 B2 重新认证后读取。完整内容只在受信页面显示一次，Hub 查询只返回脱敏结果。工具权限或原授权撤销后查询被拒绝。读单里的调用参数在领取、取消或过期清理时清空。过期清理在下一次只读提交时执行，在那之前参数仍然保留。B2 执行读取时建立的任务记录仍按既有规则保存参数。
 
 ### 1.3 从旧环境文件升级
 
