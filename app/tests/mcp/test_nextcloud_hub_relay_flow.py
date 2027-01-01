@@ -256,7 +256,7 @@ def test_hub_submit_to_relay_execution_and_query(
         reopened = browser.get(relay["url"])
         assert reopened.status_code == 410, reopened.text
         assert reopened.headers[RESULT_HEADER] == "handoff_completed"
-        assert "该请求已完成，无需重新提交" in reopened.text
+        assert "该步骤已完成，无需重新提交" in reopened.text
         assert "原幂等键" not in reopened.text
         responses = [submitted, previewed, executed, queried]
 

@@ -227,6 +227,9 @@ class NextcloudRelayService:
                     # Compensates a completion callback lost after the write.
                     self._complete_request(handoff_id)
                     raise AWebRejected("handoff_completed", status_code=410)
+                if row.status == "CANCELLED":
+                    # Only an expired handoff is renewed by resubmission.
+                    raise AWebRejected("handoff_cancelled", status_code=410)
                 raise AWebRejected("handoff_closed", status_code=410)
             preview = session.get(PlanStep, row.preview_step_row_id)
             write = session.get(PlanStep, row.step_row_id)

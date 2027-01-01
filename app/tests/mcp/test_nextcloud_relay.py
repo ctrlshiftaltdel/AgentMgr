@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.api.mcp.nextcloud_gateway import build_nextcloud_gateway
 from app.db.models.organization import Company, Employee
+from app.governance.principal import resolve_employee_principal
 from app.identity.authorization import Principal
 from app.identity.hub_tokens import issue_token, revoke_token
 from app.identity.models import EmployeeChannelBinding
@@ -667,6 +668,34 @@ async def test_lost_or_expired_preview_releases_handoff_without_write(
 
 
 @pytest.mark.anyio
+async def test_cancelled_handoff_does_not_invite_resubmission(
+    write_world, engine, monkeypatch
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        with Session(engine) as session:
+            handoffs.close_handoff(
+                session,
+                actor=resolve_employee_principal(
+                    session, employee_id=write_world.employee_id
+                ),
+                handoff_id=relay.bundle.handoff_id,
+            )
+            session.commit()
+        before = relay.snapshot()
+
+        with pytest.raises(AWebRejected) as caught:
+            await relay.preflight()
+
+        assert (caught.value.status_code, caught.value.code) == (
+            410,
+            "handoff_cancelled",
+        )
+        await relay.refused(410, "handoff_cancelled")
+        assert relay.snapshot() == before
+        assert _write_arguments(relay) == []
+
+
+@pytest.mark.anyio
 async def test_preview_without_plan_state_survives_restart(
     write_world, engine, monkeypatch
 ):
@@ -692,11 +721,23 @@ async def test_preview_without_plan_state_survives_restart(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("approval", [True, False])
+@pytest.mark.parametrize(
+    ("approval", "runtime_budget"),
+    # 600 秒即 Hub 中继两步各 300 秒组装出的计划运行预算。
+    [(True, 600), (False, 300), (True, 300)],
+)
 async def test_only_approval_gated_relay_waits_past_the_preview_ttl(
-    write_world, engine, monkeypatch, approval
+    write_world, engine, monkeypatch, approval, runtime_budget
 ):
-    """需审批的 A-Web 接力按任务期限等待，仅确认的仍在 300 秒后过期。"""
+    """需审批的 A-Web 接力在预算内按任务期限等待，仅确认或预算用尽则过期。"""
+    budget_spec = flow.PlanBudgetSpec
+    monkeypatch.setattr(
+        flow,
+        "PlanBudgetSpec",
+        lambda **kwargs: budget_spec(
+            **{**kwargs, "max_runtime_seconds": runtime_budget}
+        ),
+    )
     options: dict[str, Any] = (
         {
             "tool_name": "files_share",
@@ -728,7 +769,7 @@ async def test_only_approval_gated_relay_waits_past_the_preview_ttl(
             handoffs, "_utcnow", lambda now=None: original_utcnow(now) + shift
         )
 
-        if not approval:
+        if not approval or runtime_budget <= shift.total_seconds():
             await relay.refused(410, "grant_expired")
             assert relay.handoff().status == "EXPIRED"
             assert _write_arguments(relay) == []

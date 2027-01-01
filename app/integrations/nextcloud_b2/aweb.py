@@ -105,9 +105,13 @@ _RESUBMIT_MESSAGE = "请回到客户端，用原幂等键和原内容重新提�
 _WRITE_UNKNOWN_MESSAGE = "写入可能已经发生。请勿重复提交，请等待核对结果。"
 # Resubmitting the original request changes nothing for these outcomes.
 _FINAL_MESSAGES = {
-    "handoff_completed": "该请求已完成，无需重新提交。请回到客户端查看状态。",
+    "handoff_completed": "该步骤已完成，无需重新提交。请回到客户端查看状态。",
+    "handoff_cancelled": (
+        "该步骤已取消，重新提交原请求不会恢复。"
+        "如仍需操作，请回到客户端发起新请求。"
+    ),
     "plan_changed": (
-        "本次写入已失败：Nextcloud 内容已变化，未写入。"
+        "本次未写入：Nextcloud 内容已变化，操作已失败。"
         "需由授权人员核对后才能解除阻断，请勿重新提交，系统不会重发。"
     ),
 }

@@ -246,6 +246,15 @@ def test_slow_approval_still_ends_at_the_task_limits(
     assert world["task"].state == "cancelled"
 
 
+def test_slow_approval_send_deadline_ignores_the_pending_decision_ttl(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mark_relay(monkeypatch)
+    world = _bound_share(session, plan_state=None)
+    # The plan of this world has a 3600 second runtime budget and deadline.
+    assert handoffs.bound_send_deadline(session, handoff=world["handoff"]) == _at(3600)
+
+
 def test_lost_plan_state_voids_the_bound_approval(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:

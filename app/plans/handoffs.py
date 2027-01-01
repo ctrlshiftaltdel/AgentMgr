@@ -2130,8 +2130,9 @@ def bound_send_deadline(session: Session, *, handoff: OnlineHandoff) -> datetime
     """Latest time at which a ``BOUND`` handoff may still send its write.
 
     Normally ``preview_expires_at``.  Design 4.2: an approval-gated A-Web relay
-    write waits by its task's own limits (decision, approval, grant, task and
-    plan deadlines), with or without ``plan_state``: upstream documents no
+    write waits by its task's own limits (plan runtime budget and deadline,
+    task deadline, approval, grant and authorizing decision), with or without
+    ``plan_state``: upstream documents no
     separate expiry for it, and a changed state is answered with a new plan.
     Every gate, hash and authorization check, including the confirmation's own
     expiry, still runs before the send.
@@ -2146,10 +2147,28 @@ def bound_send_deadline(session: Session, *, handoff: OnlineHandoff) -> datetime
     record = _task_limit_decision(session, handoff=handoff, task=task)
     if record is None:
         return _to_utc(handoff.preview_expires_at)
-    limits = [_to_utc(record.expires_at)]
-    plan_deadline = session.scalar(
-        select(Plan.deadline_at).where(Plan.id == handoff.plan_row_id)
+    plan_deadline, runtime_budget = session.execute(
+        select(Plan.deadline_at, Plan.budget_max_runtime_seconds).where(
+            Plan.id == handoff.plan_row_id
+        )
+    ).one()
+    # Same clock as assert_plan_ready: wall time since the first activation.
+    activated_at = session.scalar(
+        select(Plan.activated_at)
+        .where(
+            Plan.request_id == handoff.request_id,
+            Plan.activated_at.is_not(None),
+        )
+        .order_by(Plan.activated_at)
+        .limit(1)
     )
+    if activated_at is None:
+        return _to_utc(handoff.preview_expires_at)
+    limits = [_to_utc(activated_at) + timedelta(seconds=int(runtime_budget))]
+    # A needs_approval / needs_confirmation record authorizes nothing; its short
+    # TTL does not limit the task.  The decision that queues the task does.
+    if record.decision_type not in {"needs_approval", "needs_confirmation"}:
+        limits.append(_to_utc(record.expires_at))
     limits.extend(_to_utc(v) for v in (task.due_at, plan_deadline) if v is not None)
     approval_expires = (task.approval_ref or {}).get("expires_at")
     if isinstance(approval_expires, str):
