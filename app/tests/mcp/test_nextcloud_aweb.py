@@ -1,7 +1,8 @@
 """A-Web 受信浏览器接力路由：功能与 TH-39 回归（#171）。
 
-范围是路由层。授权服务为内存替身，令牌端点为 httpx2.MockTransport，
-应用是只挂载本路由的裸 FastAPI，全程不访问网络。
+范围是路由层与部署入口。路由用例的授权服务为内存替身，令牌端点为
+httpx2.MockTransport，应用是只挂载本路由的裸 FastAPI。入口用例直接调用
+factory 的启动函数，只请求不访问数据库和上游的路径。全程不访问网络。
 
 员工与企业核对、摘要校验和原子绑定由授权服务实现，本文件只验证路由在服务
 拒绝时停止处理并透传稳定码。这些校验本身需要在服务层另行测试。
@@ -29,7 +30,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.api.mcp.nextcloud_gateway import ENABLE_NEXTCLOUD_B2_ENV
 from app.integrations.nextcloud.credentials import NextcloudCredentials
+from app.integrations.nextcloud_b2 import factory
 from app.integrations.nextcloud_b2.aweb import (
     AWebOutcome,
     AWebRejected,
@@ -37,7 +40,7 @@ from app.integrations.nextcloud_b2.aweb import (
     create_aweb_router,
 )
 from app.security.approval import config as page_config
-from app.security.approval.config import TrustedPageSettings
+from app.security.approval.config import TrustedPageConfigError, TrustedPageSettings
 from app.security.approval.store import OneTimeStore
 
 BASE_URL = "https://agentmgr.example.invalid"
@@ -724,3 +727,182 @@ def test_final_outcome_page_never_invites_resubmitting_the_original(
     _assert_result(response, status_code, code)
     assert expected in response.text
     assert "原幂等键" not in response.text
+
+
+# --- 部署入口 ----------------------------------------------------------------
+
+PAGE_REDIRECT_URI = BASE_URL + "/admin/governance/oauth/callback"
+ENTRY_CONFIG_NAMES = (
+    factory.ENV_AWEB_REDIRECT_URI,
+    page_config.ENV_AUTHORIZE_URL,
+    page_config.ENV_TOKEN_URL,
+    page_config.ENV_CLIENT_ID,
+    page_config.ENV_REDIRECT_URI,
+    page_config.ENV_SESSION_SECRET,
+)
+
+
+@pytest.fixture()
+def entry_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """清掉宿主环境的影响，写入一套完整的合成配置，两个开关保持未设置。"""
+    for name in (
+        ENABLE_NEXTCLOUD_B2_ENV,
+        factory.ENABLE_NEXTCLOUD_AWEB_ENV,
+        page_config.ENV_SESSION_TTL,
+        page_config.ENV_STATE_TTL,
+        page_config.ENV_TOKEN_TIMEOUT,
+        "AJAIMGR_B2_ALLOWED_ORIGINS",
+        "AJAIMGR_B2_TRUSTED_PROXIES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AJAIMGR_B2_ALLOWED_HOSTS", urlsplit(BASE_URL).netloc)
+    values = dict(
+        zip(
+            ENTRY_CONFIG_NAMES,
+            (
+                REDIRECT_URI,
+                CLOUD_URL + "/apps/mcp/oauth/authorize",
+                CLOUD_URL + "/apps/mcp/oauth/token",
+                "synthetic-public-client",
+                PAGE_REDIRECT_URI,
+                secrets.token_hex(32),
+            ),
+            strict=True,
+        )
+    )
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    return values
+
+
+@pytest.mark.parametrize("b2_switch", [None, "", "false", "1"])
+def test_entry_refuses_to_start_without_b2(
+    entry_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, b2_switch: str | None
+) -> None:
+    if b2_switch is not None:
+        monkeypatch.setenv(ENABLE_NEXTCLOUD_B2_ENV, b2_switch)
+    monkeypatch.setenv(factory.ENABLE_NEXTCLOUD_AWEB_ENV, "true")
+
+    with pytest.raises(RuntimeError, match="disabled"):
+        factory.relay_asgi_app()
+
+
+@pytest.mark.parametrize("configured", [True, False])
+@pytest.mark.parametrize("aweb_switch", [None, "", "false", "1"])
+def test_entry_without_aweb_switch_has_no_relay_paths(
+    entry_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    aweb_switch: str | None,
+    configured: bool,
+) -> None:
+    monkeypatch.setenv(ENABLE_NEXTCLOUD_B2_ENV, "true")
+    if aweb_switch is not None:
+        monkeypatch.setenv(factory.ENABLE_NEXTCLOUD_AWEB_ENV, aweb_switch)
+    if not configured:
+        for name in ENTRY_CONFIG_NAMES:
+            monkeypatch.delenv(name)
+
+    browser = _client(factory.relay_asgi_app())
+
+    assert browser.get("/health").status_code == 200
+    for path in (aweb_handoff_path(HANDOFF_ID), CALLBACK_PATH):
+        response = browser.get(path)
+        assert response.status_code == 404
+        assert RESULT_HEADER not in response.headers
+        assert "location" not in response.headers
+        assert "set-cookie" not in response.headers
+
+
+@pytest.mark.parametrize("missing", ENTRY_CONFIG_NAMES)
+def test_entry_with_aweb_switch_blocks_on_missing_config(
+    entry_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    monkeypatch.setenv(ENABLE_NEXTCLOUD_B2_ENV, "true")
+    monkeypatch.setenv(factory.ENABLE_NEXTCLOUD_AWEB_ENV, "true")
+    monkeypatch.delenv(missing)
+
+    with pytest.raises(TrustedPageConfigError):
+        factory.relay_asgi_app()
+
+
+def test_entry_with_aweb_switch_mounts_relay_paths(
+    entry_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(ENABLE_NEXTCLOUD_B2_ENV, "true")
+    monkeypatch.setenv(factory.ENABLE_NEXTCLOUD_AWEB_ENV, "true")
+
+    browser = _client(factory.relay_asgi_app())
+
+    # 两个请求都在查库和访问上游之前被拒绝。
+    _assert_result(
+        browser.get("/aweb/nextcloud/handoffs/synthetic"), 400, "invalid_handoff_id"
+    )
+    _assert_result(
+        browser.get(CALLBACK_PATH, params={"code": "x", "state": "y"}),
+        400,
+        "state_invalid",
+    )
+
+
+def test_aweb_settings_use_the_relay_redirect_uri(
+    entry_env: dict[str, str],
+) -> None:
+    settings = factory.aweb_settings_from_env()
+
+    assert settings.redirect_uri == REDIRECT_URI
+    assert settings.authorize_url == entry_env[page_config.ENV_AUTHORIZE_URL]
+    assert settings.token_url == entry_env[page_config.ENV_TOKEN_URL]
+    assert settings.client_id == entry_env[page_config.ENV_CLIENT_ID]
+
+
+@pytest.mark.parametrize(
+    ("missing", "code"),
+    [
+        (factory.ENV_AWEB_REDIRECT_URI, "invalid_config"),
+        *((name, "missing_config") for name in ENTRY_CONFIG_NAMES[1:]),
+    ],
+)
+def test_aweb_settings_require_every_value(
+    entry_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    missing: str,
+    code: str,
+) -> None:
+    monkeypatch.delenv(missing)
+
+    with pytest.raises(TrustedPageConfigError) as raised:
+        factory.aweb_settings_from_env()
+
+    assert raised.value.code == code
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        (factory.ENV_AWEB_REDIRECT_URI, "  "),
+        (
+            factory.ENV_AWEB_REDIRECT_URI,
+            "http://agentmgr.example.invalid" + CALLBACK_PATH,
+        ),
+        (
+            factory.ENV_AWEB_REDIRECT_URI,
+            "https://" + "synthetic" + "@" + "agentmgr.example.invalid" + CALLBACK_PATH,
+        ),
+        (factory.ENV_AWEB_REDIRECT_URI, REDIRECT_URI + "?synthetic=1"),
+        (factory.ENV_AWEB_REDIRECT_URI, REDIRECT_URI + "#synthetic"),
+        (factory.ENV_AWEB_REDIRECT_URI, PAGE_REDIRECT_URI),
+        (page_config.ENV_AUTHORIZE_URL, CLOUD_URL + "/oauth/authorize"),
+    ],
+)
+def test_aweb_settings_reject_invalid_values(
+    entry_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    value: str,
+) -> None:
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(TrustedPageConfigError) as raised:
+        factory.aweb_settings_from_env()
+
+    assert raised.value.code == "invalid_config"
