@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
+import concurrent.futures
 import gc
 import hashlib
 import logging
@@ -29,13 +29,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api.mcp.nextcloud_aweb import (
+from app.integrations.nextcloud.credentials import NextcloudCredentials
+from app.integrations.nextcloud_b2.aweb import (
     AWebOutcome,
     AWebRejected,
     aweb_handoff_path,
     create_aweb_router,
 )
-from app.integrations.nextcloud.credentials import NextcloudCredentials
 from app.security.approval import config as page_config
 from app.security.approval.config import TrustedPageSettings
 from app.security.approval.store import OneTimeStore
@@ -497,10 +497,13 @@ def test_cancelled_online_call_releases_credentials(harness: Harness) -> None:
     state = harness.begin()["state"]
     harness.service.run_error = asyncio.CancelledError()
 
-    with contextlib.suppress(asyncio.CancelledError):
+    # 服务内抛出 asyncio 的取消异常，TestClient 的跨线程调用把它转成这一类型。
+    with pytest.raises(concurrent.futures.CancelledError):
         harness.callback(state)
 
     assert harness.service.run_ids == [HANDOFF_ID]
+    # 服务确实收到了这份凭据，下面的释放检查才有意义。
+    assert harness.service.credentials_matched == [True]
     harness.service.run_error = None
     _assert_credentials_released(harness.markers)
 

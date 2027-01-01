@@ -1684,10 +1684,9 @@ def origin_auth_source(
         "source_kind": "channel_binding",
         "channel_binding_id": int(binding_id),
         "channel_type": binding.channel_type if binding is not None else "unknown",
-        # Channel requests persist no scope snapshot. Submitting the write
-        # required write access, its preview/read-back tasks need read access,
-        # and the binding itself is re-verified live.
-        "scopes": ["hub.read", "hub.write"],
+        # Channel requests persist no scope snapshot; submission already
+        # required write scope, and the binding itself is re-verified live.
+        "scopes": ["hub.write"],
     }
 
 
@@ -4343,6 +4342,25 @@ def authorize_call(
     locked, plan, write_step, preview_step, readback_step, _bindings, operation, _sibs = (
         _lock_handoff_graph(session, actor=actor, handoff_id=handoff.handoff_id)
     )
+
+    # The original Hub authorization is an extra revocation source only. It is
+    # deliberately not stored on the B2 task, whose confirmation channel stays
+    # the requester's Nextcloud identity binding.
+    origin = origin_auth_source(
+        session,
+        request_id=locked.request_id,
+        company_id=locked.company_id,
+        employee_id=locked.employee_id,
+    )
+    if origin is not None:
+        _verify_origin(
+            session,
+            origin,
+            company_id=locked.company_id,
+            employee_id=locked.employee_id,
+            lock=True,
+            now=timestamp,
+        )
 
     if task.state != "queued":
         raise TaskError(

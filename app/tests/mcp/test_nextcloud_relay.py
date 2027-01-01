@@ -24,14 +24,14 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from app.api.mcp import nextcloud_relay
-from app.api.mcp.nextcloud_aweb import AWebRejected
 from app.api.mcp.nextcloud_gateway import build_nextcloud_gateway
 from app.db.models.organization import Company, Employee
 from app.identity.authorization import Principal
 from app.identity.hub_tokens import issue_token, revoke_token
 from app.identity.models import EmployeeChannelBinding
 from app.integrations.nextcloud import NextcloudCredentials
+from app.integrations.nextcloud_b2 import relay as nextcloud_relay
+from app.integrations.nextcloud_b2.aweb import AWebRejected
 from app.plans import handoffs, nextcloud_requests
 from app.plans.models import BusinessOperation, HubRequest, PlanBudgetLedger
 from app.tasks.models import Task, TaskConfirmation

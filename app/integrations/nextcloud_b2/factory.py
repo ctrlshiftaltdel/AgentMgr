@@ -3,7 +3,7 @@
 Run as a single worker with access logging off (the OAuth callback query
 carries an authorization code)::
 
-    uvicorn app.api.mcp.nextcloud_relay_factory:relay_asgi_app --factory \
+    uvicorn app.integrations.nextcloud_b2.factory:relay_asgi_app --factory \
         --workers 1 --no-access-log
 
 Closed by default.  ``AJAIMGR_ENABLE_NEXTCLOUD_B2=true`` serves the B2 MCP
@@ -24,10 +24,10 @@ from sqlalchemy.orm import Session
 
 from app.api import admin_governance
 from app.api.entry_security import EntrySecurityConfig
-from app.api.mcp.nextcloud_aweb import create_aweb_router
 from app.api.mcp.nextcloud_gateway import create_b2_app, is_b2_enabled
-from app.api.mcp.nextcloud_relay import NextcloudRelayService
 from app.integrations.nextcloud import NextcloudMcpAdapter
+from app.integrations.nextcloud_b2.aweb import create_aweb_router
+from app.integrations.nextcloud_b2.relay import NextcloudRelayService
 from app.security.approval.config import (
     TrustedPageConfigError,
     TrustedPageSettings,

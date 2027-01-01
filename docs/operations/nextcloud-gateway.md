@@ -17,7 +17,7 @@
 
 ## 1 范围与边界
 
-本单元启动 `app.api.mcp.nextcloud_relay_factory:relay_asgi_app`，提供 B2 Nextcloud 治理面（客户端可见路径固定为 `/apps/mcp/`）及同进程的受信决策页面（`/admin/governance/...`）。开关见 §1.1。它：
+本单元启动 `app.integrations.nextcloud_b2.factory:relay_asgi_app`，提供 B2 Nextcloud 治理面（客户端可见路径固定为 `/apps/mcp/`）及同进程的受信决策页面（`/admin/governance/...`）。开关见 §1.1。它：
 
 - 以**专用非特权用户**运行（`<gateway-user>` / `<gateway-group>`，不得与 Nginx / PHP-FPM / Nextcloud Web 用户共用），只绑定 `127.0.0.1:<gateway-port>`；
 - 与 Nextcloud 同机运行，模板带资源上限（`MemoryHigh`、`MemoryMax`、`TasksMax`、`CPUQuota`、`LimitNOFILE`），避免 AgentMgr 拖垮宿主上的 Nextcloud；

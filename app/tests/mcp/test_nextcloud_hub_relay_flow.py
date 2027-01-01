@@ -25,10 +25,10 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.api.admin_governance import get_governance_service
-from app.api.mcp.nextcloud_relay_factory import AWEB_CALLBACK_PATH, create_relay_app
 from app.governance.nextcloud_policy import publish_initial_policy
 from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeChannelBinding
+from app.integrations.nextcloud_b2.factory import AWEB_CALLBACK_PATH, create_relay_app
 from app.plans.models import OnlineHandoff
 from app.plans.nextcloud_requests import (
     NextcloudRelayConfig,

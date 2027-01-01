@@ -1,7 +1,7 @@
 """Isolated B2 execution service behind the A-Web Nextcloud relay routes (#171).
 
 Implements the ``AWebHandoffService`` protocol of
-:mod:`app.api.mcp.nextcloud_aweb`.  Every upstream call goes through the
+:mod:`app.integrations.nextcloud_b2.aweb`.  Every upstream call goes through the
 existing governed handoff entry points in
 :mod:`app.tasks.connectors.nextcloud_handoff` (policy, grant, plan binding,
 lease and pre-send recheck); this module adds no other execution path.
@@ -27,7 +27,6 @@ from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError, AuthError, ServiceUnavailableError
 from app.api.mcp import nextcloud_gateway as b2
-from app.api.mcp.nextcloud_aweb import AWebOutcome, AWebRejected, aweb_handoff_path
 from app.api.rest.principal import TrustedActor, resolve_actor_from_nextcloud
 from app.db.session import SessionLocal
 from app.governance.errors import GovernanceError
@@ -37,6 +36,11 @@ from app.integrations.nextcloud import (
     NextcloudCredentials,
     NextcloudUpstreamError,
     ToolCallOutcome,
+)
+from app.integrations.nextcloud_b2.aweb import (
+    AWebOutcome,
+    AWebRejected,
+    aweb_handoff_path,
 )
 from app.plans import handoffs
 from app.plans.errors import PlanError
@@ -92,8 +96,17 @@ def _step(row: PlanStep) -> _Step:
     )
 
 
+_DISABLED_SUBJECT_REASONS = frozenset(
+    {"company_inactive", "employee_inactive", "employee_inactive_or_mismatch"}
+)
+
+
 def _rejected(exc: Exception) -> AWebRejected:
     """Map a governed refusal to its stable code (no message, no context)."""
+    # A disabled subject gets the same code whichever layer notices it first.
+    context = getattr(exc, "context", None) or {}
+    if context.get("reason") in _DISABLED_SUBJECT_REASONS:
+        return AWebRejected("identity_unverified", status_code=403)
     if isinstance(exc, connector.ConnectorRejected):
         code = exc.code
     else:

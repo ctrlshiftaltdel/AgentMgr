@@ -566,7 +566,6 @@ def _create_read_task(
     config: B2ConnectorConfig,
     upstream_version: str | None = None,
     now: datetime | None = None,
-    auth_source: Mapping[str, Any] | None = None,
 ) -> Task:
     """Create and PDP-gate one governed read/preview task (must be queued)."""
     policy = _active_policy(session, company_id=actor.company_id)
@@ -631,7 +630,6 @@ def _create_read_task(
         client_task_ref=call_id,
         correlation_id="corr_" + uuid.uuid4().hex[:24],
         now=now,
-        auth_source=auth_source,
     )
     if task.state != "queued":
         raise ConnectorRejected(_open_gate_code(task, session))
@@ -1503,7 +1501,6 @@ def _open_write_task_impl(
     now: datetime | None = None,
     base_url: str | None = None,
     reuse_existing: bool = True,
-    auth_source: Mapping[str, Any] | None = None,
 ) -> tuple[Task, WriteCallPlan, bool]:
     """Open (or, when ``reuse_existing`` is true, reuse) a governed write task."""
     timestamp = now or datetime.now(UTC)
@@ -1639,7 +1636,6 @@ def _open_write_task_impl(
                         client_task_ref=effective.client_task_ref,
                         correlation_id=effective.correlation_id,
                         now=timestamp,
-                        auth_source=auth_source,
                     )
                     was_created = any(obj is task for obj in created_tasks)
                     if not was_created:

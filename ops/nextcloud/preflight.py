@@ -146,7 +146,7 @@ def main() -> int:
     except NextcloudConfigError as exc:
         return _fail("AJAIMGR_NEXTCLOUD_B2_*", exc.code)
 
-    from app.api.mcp.nextcloud_relay_factory import (
+    from app.integrations.nextcloud_b2.factory import (
         aweb_settings_from_env,
         is_aweb_enabled,
         is_b2_enabled,

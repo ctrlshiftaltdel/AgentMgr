@@ -850,16 +850,6 @@ def _acquire_plan_locks(
     return plan_lock, plan_op_lock
 
 
-def _origin_auth_source(session: Session, handoff: Any) -> dict[str, Any] | None:
-    """Authorization of the original request, inherited by every B2 task."""
-    return handoffs.origin_auth_source(
-        session,
-        request_id=handoff.request_id,
-        company_id=handoff.company_id,
-        employee_id=handoff.employee_id,
-    )
-
-
 def _require_mapped_tool(
     session: Session,
     *,
@@ -935,7 +925,6 @@ def _prepare_handoff_read(
         call_id=call_id,
         config=config,
         upstream_version=upstream_version,
-        auth_source=_origin_auth_source(session, handoff),
         now=now,
     )
     if archive_output:
@@ -1321,7 +1310,6 @@ def _bind_write_after_preview(
         now=now,
         base_url=base_url,
         reuse_existing=False,
-        auth_source=_origin_auth_source(session, handoff),
     )
     handoffs.bind_write(
         session,

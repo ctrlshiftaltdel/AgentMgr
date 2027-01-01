@@ -41,7 +41,7 @@ ExecStartPre=<gateway-venv>/bin/python <repo-root>/ops/nextcloud/preflight.py
 # --no-access-log is required: the OAuth callback query carries a one-time code.
 # The host reverse proxy must not log that query either.
 # The factory refuses to start unless both enable switches are "true".
-ExecStart=/usr/bin/flock -n /run/ajaimgr-nextcloud-gateway/gateway.lock <gateway-venv>/bin/python -m uvicorn app.api.mcp.nextcloud_relay_factory:relay_asgi_app --factory --host 127.0.0.1 --port <gateway-port> --workers 1 --no-access-log --no-proxy-headers
+ExecStart=/usr/bin/flock -n /run/ajaimgr-nextcloud-gateway/gateway.lock <gateway-venv>/bin/python -m uvicorn app.integrations.nextcloud_b2.factory:relay_asgi_app --factory --host 127.0.0.1 --port <gateway-port> --workers 1 --no-access-log --no-proxy-headers
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30

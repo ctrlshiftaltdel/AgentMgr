@@ -223,7 +223,7 @@ def _confirm_pending_write(session: Session, world: dict[str, Any]) -> None:
 # -- 原授权来源 ---------------------------------------------------------------
 
 
-def test_preview_and_write_tasks_inherit_the_original_token(
+def test_b2_tasks_confirm_through_nextcloud_and_never_carry_the_hub_token(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = _build_world(session, monkeypatch)
@@ -235,10 +235,32 @@ def test_preview_and_write_tasks_inherit_the_original_token(
     assert forward.calls == 1
     tasks = _tasks(session)
     assert len(tasks) == 2
-    for task in tasks:
-        source = task.result["hub_authorization"]
-        assert source["source_kind"] == "hub_token"
-        assert source["token_id"] == world["token"].token_id
+    assert all("hub_authorization" not in task.result for task in tasks)
+    pending = session.scalar(
+        select(TaskConfirmation).where(TaskConfirmation.status == "pending")
+    )
+    assert pending is not None
+    assert pending.channel_binding["channel"] == "web"
+    assert pending.channel_binding["channel_identity_ref"].startswith("chan_nc_")
+
+
+def test_token_revoked_during_preview_binds_no_write_task(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _build_world(session, monkeypatch)
+    handoff_id = _create_handoff(session, world)
+    preview = _preview_forward()
+
+    async def revoke_then_answer() -> ToolCallOutcome:
+        _revoke(session, world)
+        return await preview()
+
+    with pytest.raises(TaskError) as refused:
+        _run_preview(session, world, handoff_id, revoke_then_answer)
+
+    assert refused.value.reason_code == "identity_unverified"
+    assert preview.calls == 1
+    assert len(_tasks(session)) == 1
 
 
 def test_token_revoked_before_preview_sends_nothing(

@@ -463,7 +463,8 @@ def project_relay(
     entry["handoff_id"] = handoff.handoff_id
     deadline = _deadline(handoff)
     if deadline is not None:
-        entry["expires_at"] = _aware(deadline).isoformat()
+        # The database returns the session time zone; always publish UTC.
+        entry["expires_at"] = _aware(deadline).astimezone(UTC).isoformat()
     if (
         link_allowed
         and config.enabled

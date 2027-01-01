@@ -204,7 +204,7 @@ def check_unit(failures: list[str]) -> None:
     required_exec = (
         "/usr/bin/flock -n /run/ajaimgr-nextcloud-gateway/gateway.lock",
         "<gateway-venv>/bin/python -m uvicorn "
-        "app.api.mcp.nextcloud_relay_factory:relay_asgi_app --factory",
+        "app.integrations.nextcloud_b2.factory:relay_asgi_app --factory",
         "--host 127.0.0.1",
         "--port <gateway-port>",
         "--workers 1",
