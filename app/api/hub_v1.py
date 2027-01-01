@@ -202,6 +202,7 @@ def build_hub_v1_router(
         query: str | None = Query(default=None, max_length=128),
         service_key: str | None = Query(default=None, max_length=128),
         limit: int = Query(default=50, ge=1, le=100),
+        cursor: str | None = Query(default=None, max_length=1024),
     ) -> dict[str, Any]:
         session = session_factory()
         try:
@@ -212,6 +213,7 @@ def build_hub_v1_router(
                 query=query,
                 service_key=service_key,
                 limit=limit,
+                cursor=cursor,
                 registry=registry,
             )
         finally:
