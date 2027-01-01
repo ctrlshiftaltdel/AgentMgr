@@ -31,6 +31,7 @@ from app.api.rest.principal import TrustedActor, resolve_actor_from_nextcloud
 from app.db.session import SessionLocal
 from app.governance.errors import GovernanceError
 from app.governance.nextcloud_catalog import NextcloudCatalogError
+from app.governance.nextcloud_tool_ids import per_tool_spec_for_tool
 from app.integrations.nextcloud import (
     NextcloudConfigError,
     NextcloudCredentials,
@@ -78,6 +79,7 @@ class _Handoff:
     employee_id: int
     requester_principal_id: str
     task_id: str | None
+    write_call_id: str | None
     expires_at: datetime
     preview_expires_at: datetime | None
     preview: _Step
@@ -99,6 +101,14 @@ def _step(row: PlanStep) -> _Step:
 _DISABLED_SUBJECT_REASONS = frozenset(
     {"company_inactive", "employee_inactive", "employee_inactive_or_mismatch"}
 )
+
+
+def _accepted_ids(shared: str, tool_name: str, *, preview: bool) -> set[str]:
+    """The shared capability plus this tool's own per-tool capability."""
+    spec = per_tool_spec_for_tool(tool_name, preview=preview)
+    if spec is None or spec.base_capability != shared:
+        return {shared}
+    return {shared, spec.capability}
 
 
 def _rejected(exc: Exception) -> AWebRejected:
@@ -138,9 +148,20 @@ class NextcloudRelayService:
     async def preflight(self, *, handoff_id: str) -> None:
         """Refuse unknown, closed, expired or revoked handoffs (no identity)."""
         handoff = self._load(handoff_id)
+        # Checked first: an expired origin must not turn a sent write into a
+        # refusal that invites resubmission.
+        sent = handoff.status == "BOUND" and handoff.write_call_id is not None
+        if sent and self._task_state(handoff.task_id) != "succeeded":
+            raise AWebRejected(
+                "task_not_executable", status_code=409, write_outcome_unknown=True
+            )
         if handoff.status == "PENDING" and datetime.now(UTC) >= handoff.expires_at:
             raise AWebRejected("grant_expired", status_code=410)
-        self._require_live_origin(handoff_id, actor=None)
+        try:
+            self._require_live_origin(handoff_id, actor=None)
+        except AWebRejected as exc:
+            exc.write_outcome_unknown = sent
+            raise
 
     async def run_online(
         self,
@@ -217,6 +238,7 @@ class NextcloudRelayService:
                 employee_id=row.employee_id,
                 requester_principal_id=row.requester_principal_id,
                 task_id=row.task_id,
+                write_call_id=row.write_call_id,
                 expires_at=_aware(row.expires_at),
                 preview_expires_at=(
                     _aware(row.preview_expires_at)
@@ -226,6 +248,15 @@ class NextcloudRelayService:
                 preview=_step(preview),
                 write=_step(write),
             )
+
+    def _write_dispatched(self, handoff_id: str) -> bool:
+        with self._factory() as session:
+            call_id = session.scalar(
+                select(OnlineHandoff.write_call_id).where(
+                    OnlineHandoff.handoff_id == handoff_id
+                )
+            )
+        return call_id is not None
 
     def _complete_request(self, handoff_id: str) -> None:
         """Advance the Hub request in its own transaction, after settlement.
@@ -341,6 +372,43 @@ class NextcloudRelayService:
             or handoff.requester_principal_id != governance.principal_id
         ):
             raise AWebRejected("handoff_not_found", status_code=404)
+        # Only for the owner: any failure once a write is registered, by this
+        # request or a concurrent one, leaves its result to be reconciled.
+        try:
+            return await self._run_owned(
+                handoff_id=handoff_id,
+                handoff=handoff,
+                actor=actor,
+                config=config,
+                credentials=credentials,
+                client_addr=client_addr,
+                forwarded_for=forwarded_for,
+            )
+        except Exception as exc:
+            if not self._write_dispatched(handoff_id):
+                raise
+            if isinstance(exc, AWebRejected):
+                exc.write_outcome_unknown = True
+                raise
+            logger.warning(
+                "nextcloud relay write result unknown: %s", type(exc).__name__
+            )
+            raise AWebRejected(
+                "write_result_unknown", status_code=409, write_outcome_unknown=True
+            ) from None
+
+    async def _run_owned(
+        self,
+        *,
+        handoff_id: str,
+        handoff: _Handoff,
+        actor: TrustedActor,
+        config: Any,
+        credentials: NextcloudCredentials,
+        client_addr: str | None,
+        forwarded_for: str | None,
+    ) -> AWebOutcome:
+        governance = actor.governance
         self._require_live_origin(handoff_id, actor=actor)
 
         self._prune_plan_states()
@@ -349,6 +417,9 @@ class NextcloudRelayService:
             if state == "succeeded":
                 self._plan_states.pop(handoff_id, None)
                 return AWebOutcome(code="completed")
+            if handoff.write_call_id is not None:
+                # Sent once: never release, preview or send again.
+                raise AWebRejected("task_not_executable", status_code=409)
             expired = (
                 handoff.preview_expires_at is not None
                 and datetime.now(UTC) >= handoff.preview_expires_at
@@ -511,8 +582,10 @@ class NextcloudRelayService:
             or write is None
             or preview is None
             or write.operation == "read"
-            or write.capability != handoff.write.capability
-            or preview.capability != handoff.preview.capability
+            or handoff.write.capability
+            not in _accepted_ids(write.capability, tool_name, preview=False)
+            or handoff.preview.capability
+            not in _accepted_ids(preview.capability, tool_name, preview=True)
         ):
             raise AWebRejected("tool_contract_mismatch", status_code=409)
         if not {write.capability, preview.capability} <= view.allowed_capabilities:

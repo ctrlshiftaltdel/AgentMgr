@@ -39,6 +39,7 @@ from app.dispatch.catalog.models import (
     DispatchService,
     DispatchServiceCompany,
 )
+from app.governance.tool_contract import per_tool_call_role, per_tool_row_matches
 from app.plans.dag import PlanBudgetSpec, PlanDagSpec, PlanStepSpec
 from app.plans.keys import (
     _strip_sha256_prefix,
@@ -331,6 +332,9 @@ def resolve_call_role(action_id: str, internal_operation: str | None) -> str:
     roles follow sections 3.1 and 5.3 verbatim.
     """
 
+    role = per_tool_call_role(action_id)
+    if role is not None:
+        return role
     lowered = action_id.lower()
     operation = (internal_operation or "").lower()
     if "preview" in lowered or "preview" in operation:
@@ -697,6 +701,16 @@ def expand_plan_proposal(
             )
             continue
         svc_row, cap_row = match
+        capability_id = f"{cap_row.tool_contract_id}@{cap_row.tool_contract_version}"
+        if not per_tool_row_matches(capability_id, cap_row):
+            findings.append(
+                {
+                    "step_id": step.step_id,
+                    "reason_code": "capability_gate_denied",
+                    "detail": "per-tool contract does not match its pinned tool",
+                }
+            )
+            continue
         gate = check_dispatch_gate(
             session,
             company_id=company_id,

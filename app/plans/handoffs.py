@@ -71,7 +71,10 @@ from app.governance.principal import (
     resolve_employee_principal,
     system_recovery_principal,
 )
-from app.governance.tool_contract import tool_contract_hash_matches
+from app.governance.tool_contract import (
+    per_tool_row_matches,
+    tool_contract_hash_matches,
+)
 from app.identity.models import EmployeeChannelBinding, HubToken
 from app.plans.errors import PlanError
 from app.plans.execution import (
@@ -793,6 +796,13 @@ def _verify_live_step_catalog(
         raise TaskError(
             "tool_contract_mismatch",
             "dispatch capability contract is unavailable or drifted",
+            context={"step_id": step.step_id},
+        )
+    capability_id = f"{cap.tool_contract_id}@{cap.tool_contract_version}"
+    if not per_tool_row_matches(capability_id, cap):
+        raise TaskError(
+            "tool_contract_mismatch",
+            "per-tool contract does not match its pinned tool",
             context={"step_id": step.step_id},
         )
     if cap.upstream_tool_name is not None and cap.upstream_tool_name != step.action_id:

@@ -111,21 +111,31 @@ _READ_RESUBMIT_CODES = frozenset(
     {"handoff_expired", "grant_expired", "handoff_closed", "read_not_completed"}
 )
 _READ_RESUBMIT_MESSAGE = "请回到客户端，用新的幂等键重新提交读取请求。"
+_WRITE_UNKNOWN_MESSAGE = "写入可能已经发生。请勿重复提交，请等待核对结果。"
 
 
 class AWebRejected(Exception):
     """A stable refusal raised by the injected service.
 
     ``code`` is shown to the browser, so it must never carry request data.
+    ``write_outcome_unknown`` marks a refusal after a write may have been
+    sent; the page then never reports it as refused or asks to resubmit.
     """
 
-    def __init__(self, code: str, status_code: int = 403) -> None:
+    def __init__(
+        self,
+        code: str,
+        status_code: int = 403,
+        *,
+        write_outcome_unknown: bool = False,
+    ) -> None:
         if not _RESULT_CODE_RE.fullmatch(code):
             raise ValueError("invalid rejection code")
         if status_code not in _REJECTION_STATUSES:
             raise ValueError("invalid rejection status")
         self.code = code
         self.status_code = status_code
+        self.write_outcome_unknown = write_outcome_unknown
         super().__init__(code)
 
 
@@ -329,10 +339,14 @@ def _disabled() -> HTMLResponse:
     return _page(404, "aweb_disabled", "在线授权未启用。")
 
 
-def _rejection_message(code: str, default: str, *, read: bool = False) -> str:
+def _rejection_message(
+    exc: AWebRejected, default: str, *, read: bool = False
+) -> str:
+    if exc.write_outcome_unknown:
+        return _WRITE_UNKNOWN_MESSAGE
     if read:
-        return _READ_RESUBMIT_MESSAGE if code in _READ_RESUBMIT_CODES else default
-    return _RESUBMIT_MESSAGE if code in _RESUBMIT_CODES else default
+        return _READ_RESUBMIT_MESSAGE if exc.code in _READ_RESUBMIT_CODES else default
+    return _RESUBMIT_MESSAGE if exc.code in _RESUBMIT_CODES else default
 
 
 async def _preflight(
@@ -342,7 +356,7 @@ async def _preflight(
         await service.preflight(handoff_id=handoff_id)
     except AWebRejected as exc:
         message = _rejection_message(
-            exc.code,
+            exc,
             "当前无法进行在线授权。",
             read=handoff_id.startswith("rdh_"),
         )
@@ -497,7 +511,7 @@ def create_aweb_router(
                 exc.status_code,
                 exc.code,
                 _rejection_message(
-                    exc.code,
+                    exc,
                     "请求未被接受，请回到客户端查看状态。",
                     read=flow.handoff_id.startswith("rdh_"),
                 ),

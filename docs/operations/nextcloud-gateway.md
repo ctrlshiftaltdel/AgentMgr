@@ -13,7 +13,7 @@
   - `<upstream-internal-base-url>`：AgentMgr → 上游的**内部非拦截入口**基址（`scheme://host[:port]`，无尾斜杠）。其实际形态由 #117 部署证据确定并记录，不得使用公网 `<nextcloud-url>`；
   - 单元模板中的 `<repo-root>`、`<gateway-user>`、`<gateway-group>`、`<gateway-venv>`、`<gateway-port>`、`<nextcloud-gateway-env-file>` 由部署方替换。
 
-> 模板静态检查状态：接力工厂与 A-Web 开关的改动**尚未运行** `uv run --no-sync python ops/nextcloud/verify_templates.py`，也未运行 `systemd-analyze verify`。合入前须先运行前者。在 Linux 宿主上替换占位符后、启动前，运维仍应执行一次 `sudo systemd-analyze verify /etc/systemd/system/ajaimgr-nextcloud-gateway.service`。
+> 隔离环境已在提交 `4943ef2` 上运行 `uv run --no-sync python ops/nextcloud/verify_templates.py`，退出码为 0。最终提交的复测记录见 PR #228。此检查不含系统服务管理器的单元验证。部署前仍应在目标环境替换占位符并验证单元。
 
 ## 1 范围与边界
 
@@ -43,7 +43,7 @@ A-Web 还需要：
 - Hub 进程另设 `AJAIMGR_HUB_NEXTCLOUD_RELAY_ENABLED` 与 `AJAIMGR_HUB_NEXTCLOUD_RELAY_BASE_URL`（见 [`hub-nextcloud-relay.env.example`](../../ops/nextcloud/hub-nextcloud-relay.env.example)）；
 - 反向代理把 `/aweb/nextcloud/` 转到网关，且访问日志不得记录回调的查询串。
 
-接力限制：预览值只存进程内存，网关必须单进程，否则另一个进程会把有效接力判为丢失。预览后进程重启或超过 300 秒未完成确认，该接力不能继续执行。发起人重新打开原链接时，B2 释放从未发送的旧接力并拒绝本次请求；Hub 查询是只读的，只显示 EXPIRED、不带链接；发起人须用原幂等键和原内容重新提交原请求，取得新链接后重新预览并确认或审批。写入已发送、结果未知，或写任务已被拒绝、失败、取消的接力不释放。首版没有读回验证。
+接力限制：预览值只存进程内存，网关必须单进程，否则另一个进程会把有效接力判为丢失。预览后进程重启或超过 300 秒未完成确认，该接力不能继续执行。发起人重新打开原链接时，B2 释放从未发送的旧接力并拒绝本次请求；Hub 查询是只读的，只显示 EXPIRED、不带链接；发起人须用原幂等键和原内容重新提交原请求，取得新链接后重新预览并确认或审批。写入已发送、结果未知，或写任务已被拒绝、失败、取消的接力不释放。写入已发送且尚未结清的接力，超过预览期限后 Hub 查询仍显示 RECONCILING（待对账），不带链接；授权页面提示可能已经写入、请勿重复提交并等待核对。首版没有读回验证。
 接力还要求 Hub 令牌同时具有 `hub.read` 与 `hub.write`、上游版本为 1.4.0、`AJAIMGR_NEXTCLOUD_B2_DATA_CLASSIFICATIONS` 保持默认的 `public,internal,confidential`。
 
 ### 1.2 只读工具的独立调用

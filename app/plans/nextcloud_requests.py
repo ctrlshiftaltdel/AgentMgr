@@ -358,7 +358,11 @@ def ensure_relay_handoff(
                 expired=True,
                 now=now,
             )
-        elif latest.status == "BOUND" and _is_past(latest, now):
+        elif (
+            latest.status == "BOUND"
+            and latest.write_call_id is None
+            and _is_past(latest, now)
+        ):
             try:
                 with session.begin_nested():
                     handoffs.release_stale_handoff(
@@ -453,15 +457,18 @@ def project_relay(
 ) -> dict[str, Any]:
     """Project a handoff; only its requester sees the number and link."""
 
-    expired = _is_past(handoff, now)
+    # A registered write may have reached the upstream: no deadline ends it.
+    sent = handoff.status == "BOUND" and handoff.write_call_id is not None
+    expired = not sent and _is_past(handoff, now)
+    status = "EXPIRED" if expired else handoff.status
     entry: dict[str, Any] = {
         "step_id": step_id,
-        "status": "EXPIRED" if expired else handoff.status,
+        "status": "RECONCILING" if sent else status,
     }
     if not is_requester:
         return entry
     entry["handoff_id"] = handoff.handoff_id
-    deadline = _deadline(handoff)
+    deadline = None if sent else _deadline(handoff)
     if deadline is not None:
         # The database returns the session time zone; always publish UTC.
         entry["expires_at"] = _aware(deadline).astimezone(UTC).isoformat()

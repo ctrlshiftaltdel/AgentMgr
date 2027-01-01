@@ -24,6 +24,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.governance.errors import GovernanceError
+from app.governance.nextcloud_tool_ids import (
+    is_per_tool_capability,
+    per_tool_spec,
+    per_tool_spec_for_contract,
+)
 from app.governance.policies import CAPABILITY_PATTERN, RISK_LEVELS
 
 __all__ = [
@@ -35,6 +40,8 @@ __all__ = [
     "lookup_catalog_confirmation_policy",
     "normalize_tool_contract_hash",
     "normalized_tool_contract_hash",
+    "per_tool_call_role",
+    "per_tool_row_matches",
     "resolve_catalog_confirmation_policy",
     "resolve_tool_contract",
     "tool_contract_hash_matches",
@@ -206,6 +213,9 @@ def resolve_tool_contract(
             rejected.add(decision.reason_code or "catalog_rejected")
             continue
         risk = capability_row.risk_level
+        if not per_tool_row_matches(capability, capability_row):
+            rejected.add("per_tool_mapping_mismatch")
+            continue
         if not isinstance(risk, str) or risk not in RISK_LEVELS:
             rejected.add("risk_level_unavailable")
             continue
@@ -245,6 +255,46 @@ def resolve_tool_contract(
         tool_contract_version=tool_contract_version,
         gate_reasons=sorted(rejected),
     )
+
+
+def per_tool_row_matches(capability: str, row: Any) -> bool:
+    """Check a per-tool row against the pinned names and minimum gates.
+
+    Rows outside the per-tool namespace are not constrained here.
+    """
+
+    if not is_per_tool_capability(capability):
+        return True
+    spec = per_tool_spec(capability)
+    if spec is None:
+        return False
+    allowed_policies = {
+        "read": {"none", "confirm", "approve", "confirm_and_approve"},
+        "confirm": {"confirm", "confirm_and_approve"},
+        "approval": {"approve", "confirm_and_approve"},
+    }[spec.gate_class]
+    return (
+        row.hub_tool_name == spec.hub_tool_name
+        and row.upstream_tool_name == spec.upstream_tool_name
+        and row.mapping_version == spec.mapping_version
+        and row.confirmation_policy in allowed_policies
+    )
+
+
+def per_tool_call_role(contract_id: str) -> str | None:
+    """Plan call role of a per-tool contract, ``None`` for any other id.
+
+    Per-tool ids do not spell their operation, so the pinned map decides.
+    """
+
+    if not is_per_tool_capability(contract_id):
+        return None
+    spec = per_tool_spec_for_contract(contract_id)
+    if spec is not None and spec.is_preview:
+        return "preview"
+    if spec is not None and spec.gate_class == "read":
+        return "verify_readback"
+    return "primary_write"
 
 
 def _company_has_catalog_entry(

@@ -36,6 +36,7 @@ from app.api.hub_request_input import (
     provide_task_input,
     translate_clarification_error,
 )
+from app.governance.tool_contract import per_tool_row_matches
 from app.plans.clarifications import (
     ClarificationError,
     answer_clarification_question,
@@ -1530,6 +1531,14 @@ def submit_nextcloud_relay_request(
         or preview_cap.mapping_version != cap_row.mapping_version
     ):
         raise ApiError(403, "tool_mapping_invalid", "tool name mapping is incomplete")
+    for capability in (cap_row, preview_cap):
+        capability_id = (
+            f"{capability.tool_contract_id}@{capability.tool_contract_version}"
+        )
+        if not per_tool_row_matches(capability_id, capability):
+            raise ApiError(
+                403, "tool_mapping_invalid", "per-tool mapping does not match"
+            )
     for capability in (cap_row, preview_cap):
         _check_relay_arguments(payload, capability.declaration)
 

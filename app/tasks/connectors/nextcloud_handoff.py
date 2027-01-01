@@ -34,6 +34,7 @@ from app.db.session import SessionLocal
 from app.governance import nextcloud_tool_map as tool_map
 from app.governance.errors import GovernanceError
 from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
+from app.governance.nextcloud_tool_ids import per_tool_spec_for_tool
 from app.governance.principal import GovernancePrincipal
 from app.integrations.nextcloud import (
     NextcloudConfigError,
@@ -871,7 +872,9 @@ def _require_mapped_tool(
     except tool_map.NextcloudToolMapError as exc:
         raise nc.ConnectorRejected(exc.code) from None
     expected = mapping.preview_capability if preview else mapping.capability
-    if mapping.gate_class == "read" or capability != expected:
+    spec = per_tool_spec_for_tool(tool_name, preview=preview)
+    accepted = {expected, None if spec is None else spec.capability}
+    if mapping.gate_class == "read" or capability not in accepted:
         raise nc.ConnectorRejected("tool_contract_mismatch")
 
 
