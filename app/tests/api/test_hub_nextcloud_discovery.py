@@ -96,7 +96,7 @@ def _search(
     )
     monkeypatch.setattr(hub_service, "_visible_entries", lambda *a, **k: entries)
     monkeypatch.setattr(
-        hub_service, "_active_nextcloud_policy", lambda *a, **k: policy
+        hub_service, "active_nextcloud_policy", lambda *a, **k: policy
     )
     return hub_service.search_hub_capabilities(
         None, actor=SimpleNamespace(company_id=1), **kwargs
