@@ -54,6 +54,9 @@
   <h2>接入 Nextcloud</h2>
   <p>粘贴一次脱敏的工具清单，批量预览、登记和校验逐工具契约。</p>
   <a class="btn secondary" href="/admin/services/onboard/nextcloud">批量接入</a>
+  {% if initial_nextcloud_policy_enabled %}
+  <a class="btn secondary" href="/admin/governance/nextcloud/initial-policy">首次启用 Nextcloud 规则</a>
+  {% endif %}
 </div>
 
 <div class="card">
