@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.dispatch.catalog.models import DispatchService
 from app.governance.nextcloud_arguments import SAFE_PATTERNS, schema_types
@@ -367,10 +367,14 @@ def _aware(value: datetime) -> datetime:
 
 
 def _deadline(handoff: OnlineHandoff) -> datetime | None:
+    """Return when an unsent handoff stops being usable."""
     if handoff.status == "PENDING":
         return handoff.expires_at
     if handoff.status == "BOUND":
-        return handoff.preview_expires_at
+        session = object_session(handoff)
+        if session is None or handoff.preview_expires_at is None:
+            return handoff.preview_expires_at
+        return handoffs.bound_send_deadline(session, handoff=handoff)
     return None
 
 
@@ -517,6 +521,22 @@ def project_relay(
 ) -> dict[str, Any]:
     """Project a handoff; only its requester sees the number and link."""
 
+    session = object_session(handoff)
+    if (
+        handoff.status == "BOUND"
+        and session is not None
+        and handoffs.is_unwritten_plan_change(session, handoff)
+    ):
+        failed: dict[str, Any] = {
+            "step_id": step_id,
+            "status": "FAILED",
+            "reason_code": "upstream_plan_changed",
+            # Stays BOUND and blocking until an authorized reconciliation.
+            "reconciliation_required": True,
+        }
+        if is_requester:
+            failed["handoff_id"] = handoff.handoff_id
+        return failed
     # A registered write may have reached the upstream: no deadline ends it.
     sent = handoff.status == "BOUND" and handoff.write_call_id is not None
     expired = not sent and _is_past(handoff, now)

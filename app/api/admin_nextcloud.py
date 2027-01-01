@@ -1,9 +1,10 @@
 """Admin pages for batch onboarding of Nextcloud contracts (Issue #230).
 
 The operator pastes a sanitized ``tools/list``, previews it, registers the
-batch and runs technical verification.  There is no publish step here.  A pasted
-document is not a trusted upstream observation, so nothing is suspended and no
-observed hash is recorded.
+batch and runs technical verification.  The onboarding page has no publish step.
+A pasted document is not a trusted upstream observation, so nothing is suspended
+and no observed hash is recorded.  Publishing is a separate page that publishes
+only the tools the administrator selects and confirms.
 """
 
 from __future__ import annotations
@@ -23,6 +24,9 @@ from sqlalchemy.orm import Session
 from app.api.admin_auth import get_admin_principal
 from app.api.admin_services import (
     _CATALOG_ERROR_MESSAGES,
+    _is_service_visible,
+    _lock_and_authorize_service_write,
+    _message_page,
     _page_context,
     _render,
     _require_identity_manage,
@@ -33,6 +37,7 @@ from app.api.deps import get_request_id
 from app.db.session import get_session
 from app.dispatch.catalog.egress import EgressResolver
 from app.dispatch.catalog.errors import CatalogError
+from app.dispatch.catalog.models import DispatchService
 from app.dispatch.catalog.nextcloud_onboarding import (
     NextcloudBatchError,
     NextcloudBatchPlan,
@@ -41,6 +46,10 @@ from app.dispatch.catalog.nextcloud_onboarding import (
     sanitize_nextcloud_snapshot,
     stored_nextcloud_service_declaration,
     verify_nextcloud_batch,
+)
+from app.dispatch.catalog.nextcloud_publish import (
+    plan_nextcloud_publish,
+    publish_nextcloud_batch,
 )
 from app.identity.authorization import Principal
 from app.security.approval.store import OneTimeStore, OneTimeStoreFull
@@ -98,6 +107,24 @@ _MESSAGES: dict[str, str] = {
     "egress_policy_invalid": "出站访问配置无效。",
     "data_conflict": "目录被并发修改，请重新预览。",
 }
+#: Publish-page wording that differs from the onboarding page.
+_PUBLISH_MESSAGES: dict[str, str] = {
+    "csrf_invalid": "页面已过期或已提交过，请核对后重新勾选。",
+    "plan_stale": "目录状态已变化，请核对后重新勾选。",
+    "data_conflict": "目录被并发修改，请核对后重新勾选。",
+    "confirmation_required": "请勾选发布确认。",
+    "selection_required": "请至少勾选一个工具。",
+    "selection_invalid": "勾选项不在可发布范围内。",
+    "service_not_published": "请先在服务详情页发布服务。",
+    "service_driver_unsupported": "该服务不支持 Nextcloud 批量发布。",
+    "pair_incomplete": "写工具与 .preview 未成对。",
+    "not_verified": "含未校验、已停用或已退役的契约。",
+    "gate_mismatch": "契约与固定映射或最低门禁不一致。",
+    "other_company_scope": "适用范围包含其他企业。",
+    "published_out_of_scope": "已发布部分不适用于本企业。",
+    "hub_name_in_use": "Hub 工具名已被其他已发布能力占用。",
+}
+_TIER_LABELS = (("read", "只读"), ("confirm", "普通写入"), ("approval", "敏感写入"))
 _STATUS_LABELS: dict[str, str] = {
     "create": "将登记",
     "unchanged": "已登记且一致",
@@ -339,6 +366,135 @@ def _handle(
         snapshot, ensure_ascii=False, separators=(",", ":")
     )
     return _page(session, principal, plan=plan, fields=fields, notice=notice)
+
+
+def _publish_message(code: str) -> str:
+    return _PUBLISH_MESSAGES.get(code) or _message(code)
+
+
+def _publish_page(
+    session: Session,
+    principal: Principal,
+    service_id: int,
+    *,
+    status_code: int = 200,
+    selected_tier: str = "",
+    error: str | None = None,
+    notice: str | None = None,
+) -> HTMLResponse:
+    service = session.get(DispatchService, service_id, populate_existing=True)
+    if service is None or not _is_service_visible(
+        session, service, principal.company_id
+    )[0]:
+        return _message_page(
+            session,
+            principal,
+            status_code=404,
+            title="未找到服务",
+            heading="未找到该服务",
+            detail="目标服务不存在或不属于当前组织。",
+        )
+    plan = None
+    token = ""
+    try:
+        plan = plan_nextcloud_publish(
+            session, principal=principal, service_id=service_id
+        )
+        token = _issue(principal, f"publish:{service_id}", plan.plan_hash)
+    except NextcloudBatchError as exc:
+        status_code, error = 422, exc.code
+    except OneTimeStoreFull:
+        status_code, error = 503, "csrf_busy"
+    return _render(
+        "nextcloud_publish.html",
+        status_code=status_code,
+        **_page_context(session, principal, title="批量发布 Nextcloud 工具"),
+        service_id=service_id,
+        plan=plan,
+        csrf_token=token,
+        selected_tier=selected_tier,
+        tiers=_TIER_LABELS,
+        message=_publish_message,
+        error=None if error is None else _publish_message(error),
+        notice=notice,
+    )
+
+
+@router.get("/services/{service_id}/nextcloud-publish", response_class=HTMLResponse)
+def nextcloud_publish_form(
+    service_id: int,
+    select: str = "",
+    principal: Principal = Depends(get_admin_principal),
+    session: Session = Depends(get_session),
+    request_id: str | None = Depends(get_request_id),
+) -> HTMLResponse:
+    _require_identity_manage(
+        session,
+        principal,
+        resource_id=str(service_id),
+        attempted_action="nextcloud.batch_publish_form",
+        request_id=request_id,
+    )
+    return _publish_page(session, principal, service_id, selected_tier=select)
+
+
+@router.post("/services/{service_id}/nextcloud-publish", response_class=HTMLResponse)
+def nextcloud_publish(
+    service_id: int,
+    csrf_token: str = Form(""),
+    plan_hash: str = Form(""),
+    confirmed: str = Form(""),
+    capability_id: list[int] = Form(default=[]),
+    principal: Principal = Depends(get_admin_principal),
+    session: Session = Depends(get_session),
+    request_id: str | None = Depends(get_request_id),
+) -> HTMLResponse:
+    _require_identity_manage(
+        session,
+        principal,
+        resource_id=str(service_id),
+        attempted_action="nextcloud.batch_publish",
+        request_id=request_id,
+    )
+    try:
+        _consume(csrf_token, principal, f"publish:{service_id}", plan_hash)
+        if confirmed != "yes":
+            _refuse("confirmation_required")
+        with _unit_of_work(session):
+            _, refused = _lock_and_authorize_service_write(
+                session,
+                principal,
+                service_id,
+                request_id=request_id,
+                attempted_action="nextcloud.batch_publish",
+                back_detail_url=f"/admin/services/{service_id}",
+            )
+            if refused is not None:
+                return refused
+            published = publish_nextcloud_batch(
+                session,
+                principal=principal,
+                service_id=service_id,
+                selected=capability_id,
+                expected_plan_hash=plan_hash,
+            )
+    except (_Refused, NextcloudBatchError, CatalogError, IntegrityError) as exc:
+        session.rollback()
+        code = (
+            "data_conflict" if isinstance(exc, IntegrityError) else exc.code
+        )
+        status_code = {
+            "csrf_invalid": 403,
+            "plan_stale": 409,
+            "data_conflict": 409,
+            "tool_name_conflict": 409,
+        }.get(code, 422)
+        return _publish_page(
+            session, principal, service_id, status_code=status_code, error=code
+        )
+    return _publish_page(
+        session, principal, service_id, notice=f"已发布 {published} 项能力。"
+    )
 
 
 @router.get(_URL, response_class=HTMLResponse)

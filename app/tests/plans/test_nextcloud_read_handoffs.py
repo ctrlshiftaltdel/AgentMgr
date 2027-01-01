@@ -7,6 +7,9 @@ succeeded governed task) belongs to the B2 bridge tests.
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -14,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.api import hub_app
 from app.identity.authorization import Principal
 from app.identity.hub_tokens import revoke_token
 from app.plans import read_handoffs
@@ -258,3 +262,74 @@ def test_expiry_sweep_clears_arguments(
     session.commit()
     assert swept == 1
     assert _stored_arguments(session, body["read"]["handoff_id"]) == {}
+
+
+def _await_cleared(session: Session, handoff_id: str) -> None:
+    deadline = time.monotonic() + 10
+    while _stored_arguments(session, handoff_id) != {}:
+        assert time.monotonic() < deadline, "idle sweep did not clear arguments"
+        time.sleep(0.05)
+
+
+def test_idle_hub_clears_overdue_arguments(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    monkeypatch.setattr(read_handoffs, "TTL_SECONDS", 1)
+    monkeypatch.setattr(hub_app, "_READ_SWEEP_SECONDS", 0.05)
+    org = _world(session)
+    issued = _token(session, org)
+    with _client(engine) as client:
+        body = _submit(client, issued, _read_body("read-idle")).json()
+        handoff_id = body["read"]["handoff_id"]
+        # No further request arrives.
+        _await_cleared(session, handoff_id)
+
+    status = session.scalar(
+        select(NextcloudReadHandoff.status).where(
+            NextcloudReadHandoff.handoff_id == handoff_id
+        )
+    )
+    session.commit()
+    assert status == "EXPIRED"
+
+
+def test_hub_startup_clears_overdue_arguments_with_reads_off(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    monkeypatch.setattr(read_handoffs, "TTL_SECONDS", 1)
+    org = _world(session)
+    issued = _token(session, org)
+    # Without the context manager no lifespan, and so no sweeper, runs.
+    body = _submit(_client(engine), issued, _read_body("read-restart")).json()
+    handoff_id = body["read"]["handoff_id"]
+    time.sleep(1.1)
+    assert _stored_arguments(session, handoff_id) == {"path": PATH}
+
+    configure_nextcloud_relay(NextcloudRelayConfig())
+    with _client(engine):
+        _await_cleared(session, handoff_id)
+
+
+def test_resubmit_waits_for_a_sweep_holding_the_expired_handoff(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    monkeypatch.setattr(read_handoffs, "TTL_SECONDS", 1)
+    org = _world(session)
+    issued = _token(session, org)
+    client = _client(engine)
+    first = _submit(client, issued, _read_body("read-race")).json()
+    time.sleep(1.1)
+    monkeypatch.setattr(read_handoffs, "TTL_SECONDS", 300)
+
+    with ThreadPoolExecutor(max_workers=1) as pool, Session(engine) as sweeper:
+        assert read_handoffs.expire_stale(sweeper, company_id=None) == 1
+        try:
+            pending = pool.submit(_submit, client, issued, _read_body("read-race"))
+            with pytest.raises(FutureTimeoutError):
+                pending.result(timeout=0.5)
+        finally:
+            sweeper.commit()
+        renewed = pending.result(timeout=10).json()
+
+    assert renewed["read"]["status"] == "PENDING"
+    assert renewed["read"]["handoff_id"] != first["read"]["handoff_id"]

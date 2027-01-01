@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.api.mcp.nextcloud_gateway import build_nextcloud_gateway
 from app.db.models.organization import Company, Employee
+from app.governance.principal import resolve_employee_principal
 from app.identity.authorization import Principal
 from app.identity.hub_tokens import issue_token, revoke_token
 from app.identity.models import EmployeeChannelBinding
@@ -329,8 +330,8 @@ async def test_gated_write_executes_once_and_settles(
         before = relay.snapshot()
         with pytest.raises(AWebRejected) as caught:
             await relay.preflight()
-        assert caught.value.code == "handoff_closed"
-        await relay.refused(410, "handoff_closed")
+        assert caught.value.code == "handoff_completed"
+        await relay.refused(410, "handoff_completed")
         assert relay.snapshot() == before
 
         token = relay.credentials.secret.removeprefix("Bearer ")
@@ -409,7 +410,7 @@ async def test_failed_completion_callback_is_compensated_without_resend(
             else:
                 await relay.run()
 
-        assert (caught.value.status_code, caught.value.code) == (410, "handoff_closed")
+        assert (caught.value.status_code, caught.value.code) == (410, "handoff_completed")
         assert _request_status(relay) == "completed"
         assert relay.snapshot() == before
         assert len(_write_arguments(relay)) == 1
@@ -846,16 +847,19 @@ async def test_th39_6_upstream_plan_change_is_not_retried(
         task_id = relay.handoff().task_id
         tasks_before = relay.task_count()
 
-        await relay.refused(409, "plan_changed", "write_not_completed")
+        await relay.refused(409, "plan_changed")
 
         assert len(_write_arguments(relay)) == 1
-        assert relay.handoff().status != "COMPLETED"
+        assert relay.handoff().status == "BOUND"
+        assert relay.handoff().write_call_id is not None
         assert relay.handoff().task_id == task_id
         assert _task(engine, task_id).state == "failed"
         assert relay.task_count() == tasks_before
-        await relay.refused(
-            {409, 410}, "task_not_executable", "handoff_closed", "preview_state_lost"
-        )
+        task = _task(engine, task_id)
+        assert task.result["side_effect_conclusion"] == "UNKNOWN"
+        before = relay.snapshot()
+        await relay.refused(409, "plan_changed")
+        assert relay.snapshot() == before
         assert len(_write_arguments(relay)) == 1
         _assert_not_persisted(engine, PLAN_OLD, PLAN_NEW)
 
@@ -874,7 +878,7 @@ async def test_th39_8_reopening_keeps_one_binding(write_world, engine, monkeypat
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("loss", ["restart", "ttl", "db_expiry"])
+@pytest.mark.parametrize("loss", ["restart", "deadline"])
 async def test_lost_or_expired_preview_releases_handoff_without_write(
     write_world, engine, monkeypatch, loss
 ):
@@ -890,22 +894,11 @@ async def test_lost_or_expired_preview_releases_handoff_without_write(
                 relay.service._gateway,
                 session_factory=relay.service._session_factory,
             )
-        elif loss == "ttl":
-            later = relay.service._clock() + handoffs.PREVIEW_TTL_SECONDS + 1
-            relay.service._clock = lambda: later
         else:
-            # 执行桥与 handoff 层的时间一起后移，Hub 令牌仍有效。
-            shift = timedelta(seconds=handoffs.PREVIEW_TTL_SECONDS + 1)
-            original_utcnow = handoffs._utcnow
-
-            class Later(datetime):
-                @classmethod
-                def now(cls, tz=None):
-                    return datetime.now(tz) + shift
-
-            monkeypatch.setattr(nextcloud_relay, "datetime", Later)
+            # 期限的计算由 handoff 层测试覆盖，这里只验证到期后的处理。
+            passed = datetime.now(UTC) - timedelta(seconds=1)
             monkeypatch.setattr(
-                handoffs, "_utcnow", lambda now=None: original_utcnow(now) + shift
+                handoffs, "bound_send_deadline", lambda _session, *, handoff: passed
             )
             expected = (410, "grant_expired")
 
@@ -918,6 +911,121 @@ async def test_lost_or_expired_preview_releases_handoff_without_write(
         assert (relay.task_count(), relay.calls()) == (tasks_before, calls_before)
         assert _write_arguments(relay) == []
         await relay.refused(410, "handoff_closed", service=service)
+
+
+@pytest.mark.anyio
+async def test_cancelled_handoff_does_not_invite_resubmission(
+    write_world, engine, monkeypatch
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        with Session(engine) as session:
+            handoffs.close_handoff(
+                session,
+                actor=resolve_employee_principal(
+                    session, employee_id=write_world.employee_id
+                ),
+                handoff_id=relay.bundle.handoff_id,
+            )
+            session.commit()
+        before = relay.snapshot()
+
+        with pytest.raises(AWebRejected) as caught:
+            await relay.preflight()
+
+        assert (caught.value.status_code, caught.value.code) == (
+            410,
+            "handoff_cancelled",
+        )
+        await relay.refused(410, "handoff_cancelled")
+        assert relay.snapshot() == before
+        assert _write_arguments(relay) == []
+
+
+@pytest.mark.anyio
+async def test_preview_without_plan_state_survives_restart(
+    write_world, engine, monkeypatch
+):
+    """没有 plan_state 就没有可丢失的预览状态：重启后沿用原任务写一次。"""
+    async with relay_for(
+        engine, write_world, monkeypatch, preview_plan_state=None
+    ) as relay:
+        await relay.run()
+        relay.decide()
+        task_id = relay.handoff().task_id
+        tasks_before = relay.task_count()
+        restarted = nextcloud_relay.NextcloudRelayService(
+            relay.service._gateway,
+            session_factory=relay.service._session_factory,
+        )
+        relay.service = restarted
+
+        assert (await relay.run()).code == "completed"
+
+        assert relay.handoff().task_id == task_id
+        assert relay.task_count() == tasks_before
+        assert len(_write_arguments(relay)) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("approval", "runtime_budget"),
+    # 600 秒即 Hub 中继两步各 300 秒组装出的计划运行预算。
+    [(True, 600), (False, 300), (True, 300)],
+)
+async def test_only_approval_gated_relay_waits_past_the_preview_ttl(
+    write_world, engine, monkeypatch, approval, runtime_budget
+):
+    """需审批的 A-Web 接力在预算内按任务期限等待，仅确认或预算用尽则过期。"""
+    budget_spec = flow.PlanBudgetSpec
+    monkeypatch.setattr(
+        flow,
+        "PlanBudgetSpec",
+        lambda **kwargs: budget_spec(
+            **{**kwargs, "max_runtime_seconds": runtime_budget}
+        ),
+    )
+    options: dict[str, Any] = (
+        {
+            "tool_name": "files_share",
+            "contract_id": "nextcloud.files.share",
+            "args": SHARE_ARGS,
+        }
+        if approval
+        else {}
+    )
+    async with relay_for(engine, write_world, monkeypatch, **options) as relay:
+        await relay.run()
+        relay.decide()
+        if approval:
+            await relay.run()
+            relay.decide()
+        task_id = relay.handoff().task_id
+        shift = timedelta(seconds=handoffs.PREVIEW_TTL_SECONDS + 1)
+        original_utcnow = handoffs._utcnow
+        original_clock = relay.service._clock
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + shift
+
+        relay.service._clock = lambda: original_clock() + shift.total_seconds()
+        monkeypatch.setattr(nextcloud_relay, "datetime", Later)
+        monkeypatch.setattr(
+            handoffs, "_utcnow", lambda now=None: original_utcnow(now) + shift
+        )
+
+        if not approval or runtime_budget <= shift.total_seconds():
+            await relay.refused(410, "grant_expired")
+            assert relay.handoff().status == "EXPIRED"
+            assert _write_arguments(relay) == []
+            return
+
+        assert (await relay.run()).code == "completed"
+
+        assert relay.handoff().task_id == task_id
+        [arguments] = _write_arguments(relay)
+        assert arguments["plan_state"] == PLAN_OLD
 
 
 # --- 结果未知 -----------------------------------------------------------------
