@@ -98,6 +98,7 @@ from app.governance.nextcloud_catalog import (
     resolve_consumed_grant_keys,
 )
 from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
+from app.governance.nextcloud_targets import decision_targets
 from app.governance.nextcloud_tool_ids import (
     is_per_tool_capability,
     per_tool_spec,
@@ -1331,6 +1332,15 @@ def build_write_call_plan(
         "connector_ids": [B2_CONNECTOR_ID],
         "data_classifications": list(config.data_classifications),
     }
+    targets = decision_targets(
+        capability=capability, tool_name=tool_name, arguments=args
+    )
+    if targets.verified and not targets.presentable:
+        # No values in the message: it reaches MCP clients and logs.
+        raise ConnectorRejected(
+            "invalid_arguments",
+            message="send targets cannot be shown in full for a decision",
+        )
     try:
         content_digest = payload_hash(
             {

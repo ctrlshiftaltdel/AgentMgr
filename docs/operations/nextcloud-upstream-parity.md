@@ -46,6 +46,32 @@
 - 提交 `b864162` 的 845 项专项测试通过，该提交在 #234 上的 CI（`app-tests` 与 `privacy-scan`）通过。
 - 真实部署和真实实例行为未验证。
 - 上述结果不包含之后对写回执判定的修改，见[写回执判定](nextcloud-write-receipts.md)。
+- 上述结果也不包含决策页发送对象展示的修改。该修改的测试尚未运行。
+
+## 决策页的发送对象
+
+确认页和审批页在「发送对象（完整列表）」中逐项列出下列参数，不截断、不省略。清单定义在 `app/governance/nextcloud_targets.py`。
+
+| 工具 | 参数 |
+| --- | --- |
+| `talk_reply`、`talk_attach_file`、`talk_quote_file`、`talk_send_batch`、`talk_read_messages`、`talk_read_unread` | `conversation_token` |
+| `talk_message_user` | `user` |
+| `talk_create_group`、`routines_create_meeting` | `participants` |
+| `mail_send_message`、`mail_create_draft` | `to`、`cc`、`bcc` |
+| `calendar_create_event`、`calendar_update_event` | `attendees` |
+| `routines_create_mail_card`、`deck_create_card` | `assignees` |
+| `deck_edit_card` | `assign`、`unassign` |
+| `files_share`、`files_unshare` | `with` |
+| `polls_add_share`、`tables_share_node` | `recipient` |
+| `collectives_add_member` | `id` |
+| `collectives_remove_member`、`collectives_set_member_level` | `member_id` |
+| `availability_set_absence` | `replacement_user_id` |
+
+- 只有工具名与任务能力同锁定映射一致时才展示。不一致且带有上述参数时，页面拒绝批准和确认。
+- 单次调用最多 150 个对象，每个最长 512 字符。超出上限、含换行或不可见字符、结构不符时，页面返回 409 且不提供任何决定按钮，任务保持等待直至过期。写任务创建时也按同一规则拒绝。
+- 对象值只进入决策页。本功能不向 MCP 结果、日志、审计事件或模型输入写入这些值。
+
+页面展示的是调用参数原值。Talk 会话显示为 `conversation_token`，不解析会话名称。只带编号的操作（如 `polls_invite_share`、`tables_unshare_node`、仅带 `shareId` 的 `files_unshare`）不解析对应的人。日程工具未传 `attendees` 时，页面不列出日程上已有的参与人。
 
 ## 基线差距
 
@@ -71,6 +97,6 @@
 - Hub 发现结果是否列出每个工具及其必填参数。
 - 提交时的参数校验是否执行各项限制。
 - 预览与确认写入在真实上游上的行为。上游文件类预览在部分未挂载的共享目录上可能拒绝确认写入可以完成的操作。
-- 受信确认页目前只展示工具名和参数摘要，不展示上游预览的改动内容和共享影响。
+- 受信确认页目前只展示工具名、发送对象和参数摘要，不展示上游预览的改动内容和共享影响。
 - 读结果投影去掉了路径和 UID，会话列表只返回计数，客户端难以凭返回值发起后续调用。
 - 发布仍需逐项人工操作。本测试不发布能力，也不授予权限。

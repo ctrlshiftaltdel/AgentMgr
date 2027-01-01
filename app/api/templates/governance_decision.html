@@ -18,6 +18,14 @@
     {% if confirmation_id %}<tr><th>确认标识</th><td>{{ confirmation_id }}</td></tr>{% endif %}
     {% if confirmation_expires_at %}<tr><th>确认有效期至</th><td>{{ confirmation_expires_at }}</td></tr>{% endif %}
   </table>
+  {% if summary.targets %}
+  <h2 style="margin-top:14px">发送对象（完整列表）</h2>
+  <table>
+    {% for field, targets in summary.targets %}
+    <tr><th style="width:180px">{{ field }}（{{ targets|length }}）</th><td><ol>{% for target in targets %}<li style="white-space:pre-wrap;word-break:break-all">{{ target }}</li>{% endfor %}</ol></td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
   <h2 style="margin-top:14px">参数摘要</h2>
   {% if summary.parameters %}
   <table>
