@@ -2,6 +2,7 @@
 
 Adds one standalone table.  No existing table, constraint, trigger or grant is
 changed.  Frozen: no app.* imports.  Downgrade refuses while rows exist.
+A claimed row records the exact Nextcloud binding that performed the read.
 """
 
 from __future__ import annotations
@@ -56,10 +57,14 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
     IF (to_jsonb(NEW) - ARRAY['status','task_id','result','reason_code',
-                              'claimed_at','settled_at','arguments'])
+                              'claimed_at','settled_at','arguments',
+                              'read_binding_id','read_binding_verified_at',
+                              'read_binding_digest'])
        IS DISTINCT FROM
        (to_jsonb(OLD) - ARRAY['status','task_id','result','reason_code',
-                              'claimed_at','settled_at','arguments']) THEN
+                              'claimed_at','settled_at','arguments',
+                              'read_binding_id','read_binding_verified_at',
+                              'read_binding_digest']) THEN
         RAISE EXCEPTION 'nextcloud_read_handoffs identity is immutable'
             USING ERRCODE = 'restrict_violation';
     END IF;
@@ -70,6 +75,24 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'nextcloud_read_handoffs transition % -> % is not allowed',
             OLD.status, NEW.status
+            USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF OLD.status = 'PENDING' AND NEW.status = 'CLAIMED' THEN
+        PERFORM 1 FROM public.employee_channel_bindings AS b
+        WHERE b.id = NEW.read_binding_id
+          AND b.employee_id = NEW.employee_id
+          AND b.channel_type = 'nextcloud'
+          AND b.status = 'active'
+          AND b.verified_at = NEW.read_binding_verified_at;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'nextcloud_read_handoffs binding provenance mismatch'
+                USING ERRCODE = 'restrict_violation';
+        END IF;
+    ELSIF NEW.read_binding_id IS DISTINCT FROM OLD.read_binding_id
+       OR NEW.read_binding_verified_at
+          IS DISTINCT FROM OLD.read_binding_verified_at
+       OR NEW.read_binding_digest IS DISTINCT FROM OLD.read_binding_digest THEN
+        RAISE EXCEPTION 'nextcloud_read_handoffs binding is write-once'
             USING ERRCODE = 'restrict_violation';
     END IF;
     IF NEW.arguments IS DISTINCT FROM OLD.arguments
@@ -142,6 +165,11 @@ def upgrade() -> None:
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("claimed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("settled_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("read_binding_id", sa.BigInteger(), nullable=True),
+        sa.Column(
+            "read_binding_verified_at", sa.DateTime(timezone=True), nullable=True
+        ),
+        sa.Column("read_binding_digest", sa.Text(), nullable=True),
         sa.PrimaryKeyConstraint("id", name="pk_nextcloud_read_handoffs"),
         sa.ForeignKeyConstraint(
             ["request_id", "company_id"],
@@ -214,6 +242,22 @@ def upgrade() -> None:
             "AND (status IN ('COMPLETED', 'FAILED') OR task_id IS NULL) "
             "AND (status <> 'FAILED' OR reason_code IS NOT NULL)",
             name=op.f("ck_nextcloud_read_handoffs_state_outcome"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["read_binding_id"],
+            ["employee_channel_bindings.id"],
+            ondelete="RESTRICT",
+            name="fk_nextcloud_read_handoffs_read_binding",
+        ),
+        sa.CheckConstraint(
+            "(claimed_at IS NULL) = (read_binding_id IS NULL) "
+            "AND (claimed_at IS NULL) = (read_binding_verified_at IS NULL) "
+            "AND (claimed_at IS NULL) = (read_binding_digest IS NULL)",
+            name=op.f("ck_nextcloud_read_handoffs_read_binding_recorded"),
+        ),
+        sa.CheckConstraint(
+            "read_binding_digest IS NULL OR read_binding_digest ~ '^[0-9a-f]{64}$'",
+            name=op.f("ck_nextcloud_read_handoffs_read_binding_digest_format"),
         ),
     )
     op.create_index(

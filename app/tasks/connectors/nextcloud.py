@@ -599,6 +599,36 @@ def _check_tool_identity(
         raise ConnectorRejected("policy_denied")
 
 
+def require_read_still_allowed(
+    session: Session,
+    *,
+    actor: GovernancePrincipal,
+    capability: str,
+    tool_name: str,
+    data_classifications: tuple[str, ...],
+) -> None:
+    """Refuse unless the active policy would still let this read run ungated.
+
+    For handing out the content of an earlier read.  Records nothing.
+    """
+    policy = _active_policy(session, company_id=actor.company_id)
+    rule = _matched_rule(
+        policy,
+        capability,
+        B2ConnectorConfig(data_classifications=data_classifications),
+        tool_name=tool_name,
+    )
+    if policy.hard_deny_for(capability) is not None:
+        raise ConnectorRejected("policy_denied")
+    if rule.required_confirmation or rule.required_approval:
+        raise ConnectorRejected("policy_denied")
+    if any(
+        permission not in actor.effective_permissions
+        for permission in rule.required_permissions
+    ):
+        raise ConnectorRejected("capability_not_granted")
+
+
 def _create_read_task(
     session: Session,
     *,
