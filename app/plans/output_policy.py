@@ -54,6 +54,7 @@ from app.plans.handoffs import (
 from app.plans.models import OnlineHandoff
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt
+from app.tasks.sealed_payload import payload_intact
 
 __all__ = [
     "STEP_OUTPUT_SCHEMA_VERSION",
@@ -1633,7 +1634,7 @@ def _extract_nextcloud_archive_file_facts(
             "write task business arguments do not match the plan step",
             context={"reason": "task_payload_invalid", "step_id": step.step_id},
         )
-    if task.payload_hash != payload_hash(dict(raw_payload)):
+    if not payload_intact(task):
         raise TaskError(
             "payload_hash_mismatch",
             "task payload_hash does not match task payload",

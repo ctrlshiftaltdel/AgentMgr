@@ -83,6 +83,7 @@ from app.plans.keys import canonical_operation_fingerprint
 from app.plans.models import (
     BusinessOperation,
     BusinessOperationTask,
+    HubRequest,
     OnlineHandoff,
     Plan,
     PlanBudgetLedger,
@@ -98,10 +99,12 @@ from app.tasks.auth_source import (
     auth_source_identity,
     extract_task_auth_source,
     lock_auth_source_row,
+    verify_locked_auth_source,
 )
 from app.tasks.contracts import resolve_task_contract
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskEvent, TaskLease
+from app.tasks.sealed_payload import is_sealed, unseal_payload
 from app.tasks.service import (
     _live_approval_ref,
     _live_confirmation_ref,
@@ -128,12 +131,16 @@ __all__ = [
     "authorize_call",
     "bind_write",
     "close_handoff",
+    "release_stale_handoff",
     "create_handoff",
     "finish_preview",
     "lock_handoff",
+    "rejected_relay_handoff_ids",
     "record_archive_readback_fact",
     "record_verified_write_execution_facts",
     "RemoteReadbackOutcome",
+    "bound_send_deadline",
+    "is_unwritten_plan_change",
     "settle_call",
     "validate_archive_handoff_proof",
     "validate_archive_readback_fact",
@@ -149,6 +156,9 @@ HANDOFF_PHASES: frozenset[str] = frozenset(
 DEFAULT_HANDOFF_TTL_SECONDS = 300
 MAX_HANDOFF_TTL_SECONDS = 3600
 PREVIEW_TTL_SECONDS = 300
+# Mirrors the connector's stale-plan facts without importing it (parity tested).
+_PLAN_CHANGED_CODE = "upstream_plan_changed"
+_STOP_EVIDENCE_PREFIX = "evidence:nextcloud:stop:"
 
 _B2_BOUNDARY = "b2_pep"
 _B2_EXECUTION_MODE = "governed_resource_access"
@@ -277,6 +287,7 @@ class _HandoffCallGrant:
     _db_tx_key: tuple[int, Any] = field(repr=False)
     _nested_tx_ids: tuple[int, ...] = field(repr=False)
     _token: object = field(repr=False)
+    plan_state: str | None = field(default=None, repr=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1271,6 +1282,7 @@ def _verify_b2_write_task(
     handoff: OnlineHandoff,
     step: PlanStep,
     operation: BusinessOperation,
+    plan_state: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str | None, str]:
     """Recompute and verify complete B2 write task payload and hash."""
     _verify_task_base_identity(task=task, handoff=handoff, step=step)
@@ -1304,8 +1316,10 @@ def _verify_b2_write_task(
             context={"task_id": task.task_id, "step_id": step.step_id},
         )
 
-    raw_payload = task.payload
-    if not isinstance(raw_payload, Mapping) or set(raw_payload.keys()) != _WRITE_PAYLOAD_KEYS:
+    # A sealed row is rebuilt from the caller's in-memory plan_state, so every
+    # check below runs against the complete payload.
+    raw_payload = unseal_payload(task, plan_state) if is_sealed(task) else task.payload
+    if raw_payload is None or set(raw_payload.keys()) != _WRITE_PAYLOAD_KEYS:
         raise TaskError(
             "payload_hash_mismatch",
             "B2 write task payload schema is invalid",
@@ -1619,13 +1633,174 @@ def _lock_plan_graph(
     return plan, {s.id: s for s in steps}, {s.step_id: s for s in steps}, bindings
 
 
+#: ``HubRequest.normalized_input`` key marking a Hub-submitted A-Web relay request.
+_RELAY_MARKER_KEY = "nextcloud_relay"
+
+
+def is_relay_request(session: Session, *, request_id: int) -> bool:
+    """Whether the request was submitted for the Hub A-Web relay."""
+    normalized = session.scalar(
+        select(HubRequest.normalized_input).where(HubRequest.id == request_id)
+    )
+    return isinstance(normalized, Mapping) and _RELAY_MARKER_KEY in normalized
+
+
+def origin_auth_source(
+    session: Session, *, request_id: int, company_id: int, employee_id: int
+) -> dict[str, Any] | None:
+    """Rebuild the secret-free authorization binding of the original request.
+
+    Returns ``None`` only for requests with no recorded source that are not
+    relay requests (pre-existing non-Hub B2 flows).  Liveness is not decided
+    here; a missing source row yields a binding that fails verification.
+    """
+    peek = session.execute(
+        select(HubRequest.source_token_id, HubRequest.source_channel_binding_id).where(
+            HubRequest.id == request_id, HubRequest.company_id == company_id
+        )
+    ).one_or_none()
+    token_id, binding_id = peek if peek is not None else (None, None)
+    if token_id is None and binding_id is None:
+        if peek is not None and not is_relay_request(session, request_id=request_id):
+            return None
+        raise TaskError(
+            "identity_unverified",
+            "original request has no bound authorization source",
+            context={"reason": "request_auth_source_missing"},
+        )
+    if token_id is not None and binding_id is not None:
+        raise TaskError(
+            "identity_unverified",
+            "original request has ambiguous authorization sources",
+            context={"reason": "request_auth_source_ambiguous"},
+        )
+    # The relay only ever carries governed writes, so it needs write scope.
+    base: dict[str, Any] = {
+        "company_id": company_id,
+        "employee_id": employee_id,
+        "required_scopes": ["hub.write"],
+    }
+    if token_id is not None:
+        token = session.get(HubToken, token_id, populate_existing=True)
+        return {
+            **base,
+            "source_kind": "hub_token",
+            "token_id": int(token_id),
+            "audience": "hub",
+            "scopes": list(token.scopes) if token is not None else [],
+        }
+    binding = session.get(EmployeeChannelBinding, binding_id, populate_existing=True)
+    return {
+        **base,
+        "source_kind": "channel_binding",
+        "channel_binding_id": int(binding_id),
+        "channel_type": binding.channel_type if binding is not None else "unknown",
+        # Channel requests persist no scope snapshot; submission already
+        # required write scope, and the binding itself is re-verified live.
+        "scopes": ["hub.write"],
+    }
+
+
+def _verify_origin(
+    session: Session,
+    origin: Mapping[str, Any],
+    *,
+    company_id: int,
+    employee_id: int,
+    lock: bool,
+    now: datetime | None,
+) -> None:
+    if lock:
+        row = lock_auth_source_row(session, origin)
+    elif origin["source_kind"] == "hub_token":
+        row = session.get(HubToken, origin["token_id"], populate_existing=True)
+    else:
+        row = session.get(
+            EmployeeChannelBinding,
+            origin["channel_binding_id"],
+            populate_existing=True,
+        )
+    verify_locked_auth_source(
+        session,
+        task_company_id=company_id,
+        task_requester_employee_id=employee_id,
+        auth_source=origin,
+        locked_row=row,
+        required_scopes=("hub.write",),
+        now=now,
+    )
+
+
+def require_live_origin(
+    session: Session,
+    *,
+    handoff_id: str,
+    actor: GovernancePrincipal | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Relay gate: the handoff's original Hub authorization must still be live.
+
+    Usable before an actor is known (preflight).  Takes no row locks, and
+    raises :class:`TaskError` for a handoff without a recorded source.  It does
+    not replace the locked recheck in :func:`lock_handoff`.
+    """
+    hid = _require_handoff_id(handoff_id)
+    row = session.execute(
+        select(
+            OnlineHandoff.company_id,
+            OnlineHandoff.request_id,
+            OnlineHandoff.employee_id,
+            OnlineHandoff.requester_principal_id,
+        ).where(OnlineHandoff.handoff_id == hid)
+    ).one_or_none()
+    if row is None:
+        raise TaskError(
+            "task_not_found", "online handoff not found", context={"handoff_id": hid}
+        )
+    company_id, request_id, employee_id, requester = row
+    if actor is not None:
+        _require_actor(
+            session,
+            actor,
+            company_id=company_id,
+            expected_employee_id=employee_id,
+            expected_principal_id=requester,
+        )
+    origin = origin_auth_source(
+        session,
+        request_id=request_id,
+        company_id=company_id,
+        employee_id=employee_id,
+    )
+    if origin is None:
+        raise TaskError(
+            "identity_unverified",
+            "relay requires the original Hub authorization source",
+            context={"reason": "request_auth_source_missing"},
+        )
+    _verify_origin(
+        session,
+        origin,
+        company_id=company_id,
+        employee_id=employee_id,
+        lock=False,
+        now=now,
+    )
+
+
 def _lock_auth_sources_for_tasks(
-    session: Session, task_ids: Iterable[str | None]
+    session: Session,
+    task_ids: Iterable[str | None],
+    *,
+    origin: Mapping[str, Any] | None = None,
 ) -> None:
     ids = sorted({tid for tid in task_ids if tid})
-    if not ids:
+    if not ids and origin is None:
         return
     auth_docs: dict[tuple[str, int], dict[str, Any]] = {}
+    origin_ident = auth_source_identity(origin)
+    if origin_ident is not None and origin is not None:
+        auth_docs[origin_ident] = dict(origin)
     with session.no_autoflush:
         for result_doc in session.scalars(
             select(Task.result)
@@ -1774,7 +1949,18 @@ def _lock_handoff_graph(
         handoff.readback_task_id,
         *(b.task_id for b in bindings if b.step_row_id in step_row_ids and b.binding_status == "active"),
     ]
-    _lock_auth_sources_for_tasks(session, relevant_task_ids)
+    try:
+        origin = origin_auth_source(
+            session,
+            request_id=handoff.request_id,
+            company_id=handoff.company_id,
+            employee_id=handoff.employee_id,
+        )
+    except TaskError:
+        # Late settlement and safe close must still work; ``lock_handoff``
+        # raises the same error before any phase that can send.
+        origin = None
+    _lock_auth_sources_for_tasks(session, relevant_task_ids, origin=origin)
 
     _require_actor(
         session,
@@ -1914,6 +2100,91 @@ def _check_grant_active(
             context={"task_id": task.task_id},
         )
     return grant
+
+
+def _task_limit_decision(
+    session: Session, *, handoff: OnlineHandoff, task: Task | None
+) -> GovernanceDecisionRecord | None:
+    """Return the decision if this write may outlive ``preview_expires_at``.
+
+    Only approval-gated writes of requests marked for the Hub A-Web relay.
+    Unmarked B2 handoffs and writes without approval keep the preview deadline.
+    """
+    if (
+        task is None
+        or not task.decision_id
+        or not is_relay_request(session, request_id=handoff.request_id)
+    ):
+        return None
+    record = session.scalar(
+        select(GovernanceDecisionRecord)
+        .where(GovernanceDecisionRecord.decision_id == task.decision_id)
+        .execution_options(populate_existing=True)
+    )
+    if record is None or record.task_id != task.task_id:
+        return None
+    required = bool((record.constraints or {}).get("required_approval"))
+    return record if required or task.approval_ref else None
+
+
+def bound_send_deadline(session: Session, *, handoff: OnlineHandoff) -> datetime:
+    """Latest time at which a ``BOUND`` handoff may still send its write.
+
+    Normally ``preview_expires_at``.  Design 4.2: an approval-gated A-Web relay
+    write waits by its task's own limits (plan runtime budget and deadline,
+    task deadline, approval, grant and authorizing decision), with or without
+    ``plan_state``: upstream documents no
+    separate expiry for it, and a changed state is answered with a new plan.
+    Every gate, hash and authorization check, including the confirmation's own
+    expiry, still runs before the send.
+    """
+    if handoff.preview_expires_at is None:
+        raise TaskError(
+            "evidence_missing",
+            "online handoff has not completed governed preview",
+            context={"handoff_id": handoff.handoff_id},
+        )
+    task = session.scalar(select(Task).where(Task.task_id == handoff.task_id))
+    record = _task_limit_decision(session, handoff=handoff, task=task)
+    if record is None:
+        return _to_utc(handoff.preview_expires_at)
+    plan_deadline, runtime_budget = session.execute(
+        select(Plan.deadline_at, Plan.budget_max_runtime_seconds).where(
+            Plan.id == handoff.plan_row_id
+        )
+    ).one()
+    # Same clock as assert_plan_ready: wall time since the first activation.
+    activated_at = session.scalar(
+        select(Plan.activated_at)
+        .where(
+            Plan.request_id == handoff.request_id,
+            Plan.activated_at.is_not(None),
+        )
+        .order_by(Plan.activated_at)
+        .limit(1)
+    )
+    if activated_at is None:
+        return _to_utc(handoff.preview_expires_at)
+    limits = [_to_utc(activated_at) + timedelta(seconds=int(runtime_budget))]
+    # A needs_approval / needs_confirmation record authorizes nothing; its short
+    # TTL does not limit the task.  The decision that queues the task does.
+    if record.decision_type not in {"needs_approval", "needs_confirmation"}:
+        limits.append(_to_utc(record.expires_at))
+    limits.extend(_to_utc(v) for v in (task.due_at, plan_deadline) if v is not None)
+    approval_expires = (task.approval_ref or {}).get("expires_at")
+    if isinstance(approval_expires, str):
+        limits.append(
+            _to_utc(datetime.fromisoformat(approval_expires.replace("Z", "+00:00")))
+        )
+    if task.grant_id:
+        grant_expires = session.scalar(
+            select(ExecutionGrant.expires_at).where(
+                ExecutionGrant.grant_id == task.grant_id
+            )
+        )
+        if grant_expires is not None:
+            limits.append(_to_utc(grant_expires))
+    return min(limits)
 
 
 def _check_write_gates(
@@ -3253,6 +3524,22 @@ def create_handoff(
             context={"step_id": write_step.step_id, "reason": exc.reason_code},
         ) from exc
 
+    origin = origin_auth_source(
+        session,
+        request_id=plan.request_id,
+        company_id=plan.company_id,
+        employee_id=employee_id,
+    )
+    if origin is not None:
+        _verify_origin(
+            session,
+            origin,
+            company_id=plan.company_id,
+            employee_id=employee_id,
+            lock=True,
+            now=timestamp,
+        )
+
     if (
         operation.service_id != write_step.service_id
         or operation.operation_key != write_step.operation_key
@@ -3343,6 +3630,70 @@ def create_handoff(
     return handoff
 
 
+def rejected_relay_handoff_ids(
+    session: Session, *, request_id: int, company_id: int
+) -> frozenset[str]:
+    """Handoffs whose rejection terminated this failed relay request.
+
+    Empty unless the relay request is failed and one of its write tasks is
+    denied.  Read-only.
+    """
+    request = session.execute(
+        select(HubRequest.status, HubRequest.normalized_input).where(
+            HubRequest.id == request_id, HubRequest.company_id == company_id
+        )
+    ).one_or_none()
+    if (
+        request is None
+        or request.status != "failed"
+        or _RELAY_MARKER_KEY not in (request.normalized_input or {})
+    ):
+        return frozenset()
+    return frozenset(
+        session.scalars(
+            select(OnlineHandoff.handoff_id)
+            .join(Task, Task.task_id == OnlineHandoff.task_id)
+            .where(
+                OnlineHandoff.request_id == request_id,
+                OnlineHandoff.company_id == company_id,
+                Task.company_id == company_id,
+                Task.state == "denied",
+            )
+        )
+    )
+
+
+def _refuse_send_after_rejection(session: Session, *, handoff_id: str) -> None:
+    """Refuse a preview, bind or write once a rejection has failed the request.
+
+    Any other failed request stays dispatchable, as in assert_plan_ready.
+    Locks the request row before the plan graph (HubRequest -> Plan), so a
+    concurrent rejection either commits first and is seen here, or waits until
+    this transaction has committed.
+    """
+    peek = session.execute(
+        select(OnlineHandoff.request_id, OnlineHandoff.company_id).where(
+            OnlineHandoff.handoff_id == handoff_id
+        )
+    ).one_or_none()
+    if peek is None:
+        return  # The graph lock reports the missing handoff.
+    request_id, company_id = peek
+    session.execute(
+        select(HubRequest.id)
+        .where(HubRequest.id == request_id, HubRequest.company_id == company_id)
+        .with_for_update(read=True, key_share=True)
+    )
+    if rejected_relay_handoff_ids(
+        session, request_id=request_id, company_id=company_id
+    ):
+        raise TaskError(
+            "task_terminal_state_immutable",
+            "the request was terminated by a rejection",
+            context={"handoff_id": handoff_id, "reason": "request_rejected"},
+        )
+
+
 def lock_handoff(
     session: Session,
     *,
@@ -3359,12 +3710,32 @@ def lock_handoff(
             context={"field": "phase"},
         )
     timestamp = _utcnow(now)
+    if phase in {"preview", "bind", "write"}:
+        _refuse_send_after_rejection(session, handoff_id=handoff_id)
     handoff, _plan, _ws, _ps, _rs, _bindings, _op, _sibs = _lock_handoff_graph(
         session,
         actor=actor,
         handoff_id=handoff_id,
         allow_system_recovery=(phase == "settle"),
     )
+    if phase != "settle":
+        # Late evidence is always accepted; every phase that precedes an
+        # upstream send requires the original authorization to be live.
+        origin = origin_auth_source(
+            session,
+            request_id=handoff.request_id,
+            company_id=handoff.company_id,
+            employee_id=handoff.employee_id,
+        )
+        if origin is not None:
+            _verify_origin(
+                session,
+                origin,
+                company_id=handoff.company_id,
+                employee_id=handoff.employee_id,
+                lock=True,
+                now=timestamp,
+            )
     if phase == "preview":
         if handoff.status != "PENDING":
             raise TaskError(
@@ -3404,7 +3775,7 @@ def lock_handoff(
                 "write phase requires a BOUND online handoff with completed preview",
                 context={"handoff_id": handoff.handoff_id, "status": handoff.status},
             )
-        if timestamp >= _to_utc(handoff.preview_expires_at):
+        if timestamp >= bound_send_deadline(session, handoff=handoff):
             raise TaskError(
                 "grant_expired",
                 "online handoff preview has expired",
@@ -3945,6 +4316,7 @@ def bind_write(
     actor: GovernancePrincipal,
     handoff: OnlineHandoff,
     task: Task,
+    plan_state: str | None = None,
     now: datetime | None = None,
 ) -> OnlineHandoff:
     """Verify full B2 write payload/hash and preview consistency, then bind ``BOUND``."""
@@ -3981,6 +4353,7 @@ def bind_write(
         handoff=locked,
         step=write_step,
         operation=operation,
+        plan_state=plan_state,
     )
     preview_completed_at = _verify_preview_consistency(
         session, handoff=locked, plan_state=plan_state
@@ -4134,6 +4507,25 @@ def authorize_call(
         _lock_handoff_graph(session, actor=actor, handoff_id=handoff.handoff_id)
     )
 
+    # The original Hub authorization is an extra revocation source only. It is
+    # deliberately not stored on the B2 task, whose confirmation channel stays
+    # the requester's Nextcloud identity binding.
+    origin = origin_auth_source(
+        session,
+        request_id=locked.request_id,
+        company_id=locked.company_id,
+        employee_id=locked.employee_id,
+    )
+    if origin is not None:
+        _verify_origin(
+            session,
+            origin,
+            company_id=locked.company_id,
+            employee_id=locked.employee_id,
+            lock=True,
+            now=timestamp,
+        )
+
     if task.state != "queued":
         raise TaskError(
             "task_invalid_transition",
@@ -4226,8 +4618,8 @@ def authorize_call(
                 "write call_id has already been issued for this handoff",
                 context={"handoff_id": locked.handoff_id},
             )
-        if locked.preview_expires_at is None or timestamp >= _to_utc(
-            locked.preview_expires_at
+        if locked.preview_expires_at is None or timestamp >= bound_send_deadline(
+            session, handoff=locked
         ):
             raise TaskError(
                 "grant_expired",
@@ -4253,6 +4645,7 @@ def authorize_call(
             handoff=locked,
             step=target_step,
             operation=operation,
+            plan_state=arguments.get("plan_state"),
         )
         if p_hash != locked.payload_hash:
             raise TaskError(
@@ -4339,6 +4732,7 @@ def authorize_call(
         tool_name=tool_name,
         payload_hash=p_hash,
         arguments_hash=args_hash,
+        plan_state=arguments.get("plan_state") if phase == "write" else None,
         _session=session,
         _transaction=current_tx,
         _connection=session.connection(),
@@ -4539,7 +4933,7 @@ def verify_online_execution(
                 "write binding or call_id does not match online handoff",
                 context={"handoff_id": handoff.handoff_id},
             )
-        if timestamp >= _to_utc(handoff.preview_expires_at):
+        if timestamp >= bound_send_deadline(session, handoff=handoff):
             raise TaskError(
                 "grant_expired",
                 "online handoff preview has expired",
@@ -4573,6 +4967,7 @@ def verify_online_execution(
             handoff=handoff,
             step=step,
             operation=operation,
+            plan_state=proof.plan_state,
         )
         if p_hash != handoff.payload_hash:
             raise TaskError(
@@ -4761,6 +5156,7 @@ def close_handoff(
     actor: GovernancePrincipal,
     handoff_id: str,
     expired: bool = False,
+    reason: str | None = None,
     now: datetime | None = None,
 ) -> OnlineHandoff:
     """Safely expire or cancel an online handoff only when zero writes were dispatched."""
@@ -4797,7 +5193,7 @@ def close_handoff(
             or (
                 locked.status == "BOUND"
                 and locked.preview_expires_at is not None
-                and timestamp >= _to_utc(locked.preview_expires_at)
+                and timestamp >= bound_send_deadline(session, handoff=locked)
             )
         )
         if not expired or not is_genuinely_expired:
@@ -4980,9 +5376,172 @@ def close_handoff(
 
         locked.status = target_status
         locked.closed_at = timestamp
-        locked.close_reason = close_reason
+        locked.close_reason = reason or close_reason
         locked.updated_at = timestamp
         session.flush()
 
     _clear_auth_grant(session, task_ids)
     return locked
+
+
+def release_stale_handoff(
+    session: Session,
+    *,
+    actor: GovernancePrincipal,
+    handoff_id: str,
+    preview_state_lost: bool = False,
+    now: datetime | None = None,
+) -> OnlineHandoff:
+    """Expire a handoff that can no longer be executed and was never sent.
+
+    Stale means past its own deadline (for ``BOUND``,
+    :func:`bound_send_deadline`), or, for a ``BOUND`` handoff, that the
+    B2 process reports it no longer holds the preview's ``plan_state``
+    (``preview_state_lost``, requester only; ignored for a write that waits by
+    task limits and has no ``plan_state`` to lose).  The write task must still be
+    waiting (confirmation, approval or queue): a rejected, failed or cancelled
+    write is left for a human and never re-asked here.  ``close_handoff`` then
+    refuses anything sent, in flight or unknown, cancels the old task and voids
+    its grant and gates.  Nothing is replayed: a new handoff needs a new preview
+    and new confirmation or approval.  Sends nothing upstream.
+    """
+    timestamp = _utcnow(now)
+    locked = _lock_handoff_graph(
+        session,
+        actor=actor,
+        handoff_id=handoff_id,
+        allow_system_recovery=not preview_state_lost,
+    )[0]
+    if locked.status == "EXPIRED":
+        return locked
+    if locked.status == "PENDING":
+        stale = not preview_state_lost and timestamp >= _to_utc(locked.expires_at)
+    elif locked.status == "BOUND":
+        state_lost = preview_state_lost
+        if state_lost:
+            bound_task = session.scalar(
+                select(Task).where(Task.task_id == locked.task_id)
+            )
+            state_lost = (
+                bound_task is None
+                or (bound_task.payload or {}).get("plan_state") is not None
+                or _task_limit_decision(session, handoff=locked, task=bound_task)
+                is None
+            )
+        stale = state_lost or (
+            locked.preview_expires_at is not None
+            and timestamp >= bound_send_deadline(session, handoff=locked)
+        )
+    else:
+        stale = False
+    if not stale:
+        raise TaskError(
+            "task_invalid_transition",
+            "online handoff is not stale",
+            context={"handoff_id": locked.handoff_id, "status": locked.status},
+        )
+    if locked.status == "BOUND":
+        state = session.scalar(
+            select(Task.state).where(Task.task_id == locked.task_id).with_for_update()
+        )
+        if state not in _ADVANCEABLE_WRITE_STATES:
+            raise TaskError(
+                "task_active_attempt_unreconciled",
+                "only a waiting write task may be released",
+                context={"handoff_id": locked.handoff_id, "state": state},
+            )
+    return close_handoff(
+        session,
+        actor=actor,
+        handoff_id=handoff_id,
+        expired=True,
+        reason="preview_state_lost" if preview_state_lost else None,
+        now=timestamp,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Read-only evidence of a stale-plan answer to a sent write
+# ---------------------------------------------------------------------------
+
+
+def _unwritten_plan_change_attempt(
+    session: Session,
+    *,
+    handoff: OnlineHandoff,
+    task: Task | None,
+    operation: BusinessOperation | None,
+) -> TaskAttempt | None:
+    """Return the sole stopped attempt only if every recorded fact agrees."""
+    if (
+        handoff.status != "BOUND"
+        or not handoff.write_call_id
+        or handoff.readback_task_id is not None
+        or task is None
+        or task.task_id != handoff.task_id
+        or task.company_id != handoff.company_id
+        or task.state != "failed"
+        or not task.stop_confirmed
+        or task.attempt != 1
+        or operation is None
+        or operation.company_id != handoff.company_id
+        or operation.status != "in_flight"
+        or operation.active_writer_task_id != task.task_id
+    ):
+        return None
+    result = task.result or {}
+    if (
+        result.get("plan_changed") is not True
+        or result.get("error_code") != _PLAN_CHANGED_CODE
+        or result.get("side_effect_conclusion") == "PRESENT"
+    ):
+        return None
+    attempts = session.scalars(
+        select(TaskAttempt)
+        .where(TaskAttempt.task_id == task.task_id)
+        .execution_options(populate_existing=True)
+    ).all()
+    if len(attempts) != 1:
+        return None
+    attempt = attempts[0]
+    if (
+        attempt.attempt_number != task.attempt
+        or attempt.state != "failed"
+        or attempt.ended_at is None
+        or not attempt.stop_confirmed
+        or attempt.call_id not in (None, handoff.write_call_id)
+        or f"{_STOP_EVIDENCE_PREFIX}{handoff.write_call_id}"
+        not in (attempt.evidence_refs or ())
+        or attempt.side_effect_conclusion == "PRESENT"
+    ):
+        return None
+    live_lease = session.scalar(
+        select(TaskLease.id)
+        .where(TaskLease.task_id == task.task_id, TaskLease.released_at.is_(None))
+        .limit(1)
+    )
+    return None if live_lease is not None else attempt
+
+
+def is_unwritten_plan_change(session: Session, handoff: OnlineHandoff) -> bool:
+    """Read-only: recorded facts show the sent write answered with a new plan.
+
+    True only while ``BOUND``.  It changes no conclusion and releases nothing:
+    the handoff stays blocked until authorized reconciliation (design 5.2).
+    """
+    task = session.scalar(
+        select(Task)
+        .where(Task.task_id == handoff.task_id)
+        .execution_options(populate_existing=True)
+    )
+    operation = session.scalar(
+        select(BusinessOperation)
+        .where(BusinessOperation.id == handoff.operation_id)
+        .execution_options(populate_existing=True)
+    )
+    return (
+        _unwritten_plan_change_attempt(
+            session, handoff=handoff, task=task, operation=operation
+        )
+        is not None
+    )
