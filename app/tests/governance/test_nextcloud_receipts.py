@@ -112,6 +112,54 @@ def test_refusals_without_the_error_flag(tool_name: str, document: dict) -> None
     assert judge_write_receipt(tool_name, _answer(document)) == "refused"
 
 
+@pytest.mark.parametrize("field", ["status", "outcome"])
+@pytest.mark.parametrize(
+    "value",
+    [{}, {"value": "applied"}, [], ["applied"], None, True, 1, 201, 1.5],
+)
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "mail_send_message",  # fixed outcome
+        "files_create",  # fixed outcome that also needs ``verified``
+        "files_delete",  # fixed status
+        "forms_add_option",  # prefix rule
+        "talk_reply",  # no fixed success value
+        "polls_add_option",  # poll judge
+    ],
+)
+def test_non_string_verdict_fields_never_succeed(
+    tool_name: str, value: object, field: str
+) -> None:
+    document = {field: value, "verified": True}
+    assert judge_write_receipt(tool_name, _answer(document)) == "uncertain"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "status", "verdict"),
+    [
+        ("contacts_create_contact", 201, "done"),
+        ("contacts_edit_contact", 204, "done"),
+        ("contacts_create_contact", 204, "uncertain"),
+        ("contacts_edit_contact", 201, "uncertain"),
+        ("contacts_create_contact", 201.0, "uncertain"),
+        ("contacts_create_contact", {"code": 201}, "uncertain"),
+        ("contacts_edit_contact", [204], "uncertain"),
+    ],
+)
+def test_contact_writes_answer_with_a_numeric_status(
+    tool_name: str, status: object, verdict: str
+) -> None:
+    answer = _answer({"status": status})
+    assert judge_write_receipt(tool_name, answer) == verdict
+
+
+@pytest.mark.parametrize("status", [{}, ["applied"], None, 1])
+def test_non_string_alarm_status_is_uncertain(status: object) -> None:
+    answer = _answer({"alarmReceipt": {"status": status}})
+    assert judge_write_receipt("calendar_create_event", answer) == "uncertain"
+
+
 def test_error_flag_does_not_prove_that_nothing_was_written() -> None:
     failed = ToolCallOutcome(is_error=True, error_kind="tool_error")
     assert judge_write_receipt("mail_send_message", failed) == "uncertain"

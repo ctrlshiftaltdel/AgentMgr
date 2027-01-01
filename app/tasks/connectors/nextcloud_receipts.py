@@ -24,6 +24,11 @@ __all__ = ["judge_write_receipt"]
 #: JSON-RPC codes raised before a tool runs.
 _PRE_EXECUTION_CODES = frozenset({-32700, -32600, -32601, -32602})
 
+#: Upstream answers these writes with the native CardDAV HTTP status.
+_NUMERIC_STATUSES: Mapping[str, int] = {
+    "contacts_create_contact": 201,
+    "contacts_edit_contact": 204,
+}
 _REFUSED_STATUSES = frozenset({"refused", "not_applied"})
 _UNPROVEN_STATUSES = frozenset(
     "partial uncertain unconfirmed unverified different stopped preserved".split()
@@ -93,6 +98,8 @@ def judge_write_receipt(tool_name: str, outcome: ToolCallOutcome) -> Verdict:
     # For example a shared target that still needs ``confirm_shared``.
     if document.get("requiresConfirmation") is True:
         return "refused"
+    if _has_malformed_verdict_field(tool_name, document):
+        return "uncertain"
     status = document.get("status")
     result = document.get("outcome")
     if status in _REFUSED_STATUSES or result in ("refused", "notSent"):
@@ -113,6 +120,20 @@ def judge_write_receipt(tool_name: str, outcome: ToolCallOutcome) -> Verdict:
     if tool_name.startswith(("forms_", "collectives_")):
         return "done" if status == "applied" else "uncertain"
     return "uncertain" if _reports_shortfall(tool_name, document) else "done"
+
+
+def _has_malformed_verdict_field(tool_name: str, document: Mapping[str, Any]) -> bool:
+    """Whether ``status`` or ``outcome`` is present with an unexpected type.
+
+    The receipt is untrusted: a list or object cannot be looked up in a set, and
+    no such value may count as success.
+    """
+    if "outcome" in document and not isinstance(document["outcome"], str):
+        return True
+    if "status" not in document or isinstance(document["status"], str):
+        return False
+    status = document["status"]
+    return not (type(status) is int and status == _NUMERIC_STATUSES.get(tool_name))
 
 
 def _reports_shortfall(tool_name: str, document: Mapping[str, Any]) -> bool:
