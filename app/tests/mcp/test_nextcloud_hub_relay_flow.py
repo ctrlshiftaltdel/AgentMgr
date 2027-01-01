@@ -13,8 +13,10 @@ import html
 import json
 import re
 import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -24,11 +26,14 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.api import hub_requests
 from app.api.admin_governance import get_governance_service
 from app.governance.nextcloud_policy import publish_initial_policy
 from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeChannelBinding
+from app.integrations.nextcloud_b2 import relay as nextcloud_relay
 from app.integrations.nextcloud_b2.factory import AWEB_CALLBACK_PATH, create_relay_app
+from app.plans import handoffs
 from app.plans.models import OnlineHandoff
 from app.plans.nextcloud_requests import (
     NextcloudRelayConfig,
@@ -55,7 +60,10 @@ from app.tests.mcp.test_nextcloud_write_gates import (
     _base_env,
     _forwarded_calls,
 )
-from app.tests.mcp.test_p4_3_handoff_flow import PreviewPlanUpstream
+from app.tests.mcp.test_p4_3_handoff_flow import (
+    ConfirmFaultUpstream,
+    PreviewPlanUpstream,
+)
 
 # 与 _base_env 配置的受信页面回调同源。
 ORIGIN = "https://agentmgr.example"
@@ -112,11 +120,16 @@ def _task(engine: Engine, task_id: str) -> Task:
         return db.scalars(select(Task).where(Task.task_id == task_id)).one()
 
 
-def test_hub_submit_to_relay_execution_and_query(
+@contextmanager
+def _hub_and_relay(
     engine: Engine,
-    session: Session,  # noqa: F811
+    session: Session,
     monkeypatch,
-) -> None:
+    *,
+    upstream_class: type = PreviewPlanUpstream,
+    **upstream_options: Any,
+) -> Iterator[tuple[TestClient, TestClient, Any, Any, str]]:
+    """装配真实 Hub 与执行桥，返回 (hub, browser, issued, upstream, access_token)。"""
     _base_env(monkeypatch)
     monkeypatch.setenv("AJAIMGR_B2_ALLOWED_HOSTS", "agentmgr.example")
 
@@ -140,9 +153,10 @@ def test_hub_submit_to_relay_execution_and_query(
 
     access_token = "synthetic-access-" + secrets.token_hex(24)
     # 假上游的 files_mkdir 未声明 plan_state，预览不返回它。
-    upstream = PreviewPlanUpstream(
+    upstream = upstream_class(
         accepted_authorization="Bearer " + access_token,
         preview_plan_state=None,
+        **upstream_options,
     )
     adapter = make_adapter(upstream)
     token_transport = httpx2.MockTransport(
@@ -168,7 +182,6 @@ def test_hub_submit_to_relay_execution_and_query(
     )
     relay_app.dependency_overrides[get_governance_service] = lambda: trusted_page
 
-    responses: list[Any] = []
     configure_nextcloud_relay(NextcloudRelayConfig(enabled=True, base_url=ORIGIN))
     try:
         with (
@@ -180,50 +193,66 @@ def test_hub_submit_to_relay_execution_and_query(
                 client=("127.0.0.1", 43210),
             ) as browser,
         ):
-            # 1. Hub 提交只建计划和接力。
-            submitted = _submit(hub, issued, _body("nc-end-to-end"))
-            assert submitted.status_code == 200, submitted.text
-            request_id = submitted.json()["request_id"]
-            [relay] = submitted.json()["relays"]
-            assert relay["status"] == "PENDING"
-            assert _forwarded_calls(upstream) == []
-
-            # 2. 首次打开链接完成预览，停在确认门禁。
-            previewed = _open_relay(browser, relay["url"])
-            assert previewed.status_code == 200, previewed.text
-            assert previewed.headers[RESULT_HEADER] == "awaiting_confirmation"
-            assert len(_forwarded_calls(upstream)) == 1
-            handoff = _handoff(engine)
-            assert handoff.status == "BOUND"
-            assert handoff.write_call_id is None
-            assert _task(engine, handoff.task_id).state == "awaiting_confirmation"
-            link = re.search(r'href="([^"]+)"', previewed.text)
-            assert link is not None
-            assert handoff.task_id in html.unescape(link.group(1))
-
-            # 3. 在受信页面确认，此时仍没有写入。
-            with Session(engine) as db:
-                confirmation_id = db.scalars(
-                    select(TaskConfirmation.confirmation_id).where(
-                        TaskConfirmation.task_id == handoff.task_id,
-                        TaskConfirmation.status == "pending",
-                    )
-                ).one()
-            _confirm(browser, handoff.task_id, confirmation_id)
-            assert _task(engine, handoff.task_id).state == "queued"
-            assert len(_forwarded_calls(upstream)) == 1
-
-            # 4. 重新授权后执行一次。
-            executed = _open_relay(browser, relay["url"])
-            assert executed.status_code == 200, executed.text
-            assert executed.headers[RESULT_HEADER] == "completed"
-
-            # 5. Hub 查询看到完成状态，且不再给出链接。
-            queried = _get(hub, issued, request_id)
-            assert queried.status_code == 200, queried.text
-            responses = [submitted, previewed, executed, queried]
+            yield hub, browser, issued, upstream, access_token
     finally:
         configure_nextcloud_relay(None)
+
+
+def test_hub_submit_to_relay_execution_and_query(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+) -> None:
+    responses: list[Any] = []
+    with _hub_and_relay(engine, session, monkeypatch) as (
+        hub,
+        browser,
+        issued,
+        upstream,
+        access_token,
+    ):
+        # 1. Hub 提交只建计划和接力。
+        submitted = _submit(hub, issued, _body("nc-end-to-end"))
+        assert submitted.status_code == 200, submitted.text
+        request_id = submitted.json()["request_id"]
+        [relay] = submitted.json()["relays"]
+        assert relay["status"] == "PENDING"
+        assert _forwarded_calls(upstream) == []
+
+        # 2. 首次打开链接完成预览，停在确认门禁。
+        previewed = _open_relay(browser, relay["url"])
+        assert previewed.status_code == 200, previewed.text
+        assert previewed.headers[RESULT_HEADER] == "awaiting_confirmation"
+        assert len(_forwarded_calls(upstream)) == 1
+        handoff = _handoff(engine)
+        assert handoff.status == "BOUND"
+        assert handoff.write_call_id is None
+        assert _task(engine, handoff.task_id).state == "awaiting_confirmation"
+        link = re.search(r'href="([^"]+)"', previewed.text)
+        assert link is not None
+        assert handoff.task_id in html.unescape(link.group(1))
+
+        # 3. 在受信页面确认，此时仍没有写入。
+        with Session(engine) as db:
+            confirmation_id = db.scalars(
+                select(TaskConfirmation.confirmation_id).where(
+                    TaskConfirmation.task_id == handoff.task_id,
+                    TaskConfirmation.status == "pending",
+                )
+            ).one()
+        _confirm(browser, handoff.task_id, confirmation_id)
+        assert _task(engine, handoff.task_id).state == "queued"
+        assert len(_forwarded_calls(upstream)) == 1
+
+        # 4. 重新授权后执行一次。
+        executed = _open_relay(browser, relay["url"])
+        assert executed.status_code == 200, executed.text
+        assert executed.headers[RESULT_HEADER] == "completed"
+
+        # 5. Hub 查询看到完成状态，且不再给出链接。
+        queried = _get(hub, issued, request_id)
+        assert queried.status_code == 200, queried.text
+        responses = [submitted, previewed, executed, queried]
 
     assert queried.json()["status"] == "completed"
     [finished] = queried.json()["relays"]
@@ -247,3 +276,84 @@ def test_hub_submit_to_relay_execution_and_query(
         for response in responses
     ):
         raise AssertionError("sensitive value returned to client")
+
+
+def test_sent_write_stays_reconciling_after_preview_ttl(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """写入已发送且结果未知：跨过预览期限后只能等待对账。"""
+    with _hub_and_relay(
+        engine,
+        session,
+        monkeypatch,
+        upstream_class=ConfirmFaultUpstream,
+        confirm_error=httpx2.ReadTimeout("synthetic write fault"),
+    ) as (hub, browser, issued, upstream, _access_token):
+        body = _body("nc-unknown-write")
+        submitted = _submit(hub, issued, body)
+        assert submitted.status_code == 200, submitted.text
+        request_id = submitted.json()["request_id"]
+        [relay] = submitted.json()["relays"]
+        previewed = _open_relay(browser, relay["url"])
+        assert previewed.headers[RESULT_HEADER] == "awaiting_confirmation"
+        task_id = _handoff(engine).task_id
+        with Session(engine) as db:
+            confirmation_id = db.scalars(
+                select(TaskConfirmation.confirmation_id).where(
+                    TaskConfirmation.task_id == task_id,
+                    TaskConfirmation.status == "pending",
+                )
+            ).one()
+        _confirm(browser, task_id, confirmation_id)
+
+        executed = _open_relay(browser, relay["url"])
+        assert executed.status_code == 409, executed.text
+        assert executed.headers[RESULT_HEADER] == "write_not_completed"
+        _assert_unknown_write_page(executed.text)
+        call_id = _handoff(engine).write_call_id
+        assert call_id is not None
+        assert len(_forwarded_calls(upstream)) == 2
+
+        # Hub 查询、重复提交和接力链接都跨过预览期限；Hub 令牌仍有效。
+        shift = timedelta(seconds=handoffs.PREVIEW_TTL_SECONDS + 1)
+        original_utcnow = handoffs._utcnow
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + shift
+
+        monkeypatch.setattr(hub_requests, "_utcnow", lambda: datetime.now(UTC) + shift)
+        monkeypatch.setattr(nextcloud_relay, "datetime", Later)
+        monkeypatch.setattr(
+            handoffs, "_utcnow", lambda now=None: original_utcnow(now) + shift
+        )
+
+        queried = _get(hub, issued, request_id)
+        replayed = _submit(hub, issued, body)
+        for response in (queried, replayed):
+            assert response.status_code == 200, response.text
+            [pending] = response.json()["relays"]
+            assert pending["status"] == "RECONCILING"
+            assert pending["handoff_id"] == relay["handoff_id"]
+            assert "url" not in pending
+            assert "expires_at" not in pending
+
+        reopened = browser.get(relay["url"])
+        assert reopened.status_code == 409, reopened.text
+        assert reopened.headers[RESULT_HEADER] == "task_not_executable"
+        _assert_unknown_write_page(reopened.text)
+
+        handoff = _handoff(engine)
+        assert (handoff.status, handoff.write_call_id) == ("BOUND", call_id)
+        assert len(_forwarded_calls(upstream)) == 2
+
+
+def _assert_unknown_write_page(page: str) -> None:
+    assert "写入可能已经发生" in page
+    assert "请勿重复提交" in page
+    assert "等待核对" in page
+    assert "请求未被接受" not in page
+    assert "重新提交原请求" not in page

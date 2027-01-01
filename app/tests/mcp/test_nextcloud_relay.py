@@ -34,6 +34,7 @@ from app.integrations.nextcloud_b2 import relay as nextcloud_relay
 from app.integrations.nextcloud_b2.aweb import AWebRejected
 from app.plans import handoffs, nextcloud_requests
 from app.plans.models import BusinessOperation, HubRequest, PlanBudgetLedger
+from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskConfirmation
 from app.tests.governance.helpers import make_org
 from app.tests.integrations.nextcloud.fake_upstream import SYNTHETIC_UID
@@ -709,3 +710,31 @@ async def test_unknown_write_result_is_never_resent(
         before = relay.snapshot()
         await relay.refused(409, "task_not_executable")
         assert relay.snapshot() == before
+
+
+@pytest.mark.anyio
+async def test_settle_failure_after_send_is_reported_as_unknown(
+    write_world, engine, monkeypatch
+):
+    """上游已返回成功但结算失败：不能按未接受处理，也不能重发。"""
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        await relay.run()
+        relay.decide()
+
+        def fail_settle(*_args: Any, **_kwargs: Any) -> None:
+            raise TaskError("evidence_missing", "synthetic settle failure")
+
+        monkeypatch.setattr(handoffs, "settle_call", fail_settle)
+
+        with pytest.raises(AWebRejected) as caught:
+            await relay.run()
+
+        assert (caught.value.status_code, caught.value.code) == (
+            409,
+            "write_result_unknown",
+        )
+        assert caught.value.write_outcome_unknown is True
+        row = relay.handoff()
+        assert row.status == "BOUND"
+        assert row.write_call_id is not None
+        assert len(_write_arguments(relay)) == 1
