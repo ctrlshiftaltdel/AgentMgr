@@ -2,6 +2,8 @@
 
 It adds one page that publishes the first ``polset_nextcloud`` version of the
 administrator's company.  The production entry points never import this module.
+It lives with the Nextcloud composition factories because core layers must not
+import the Nextcloud policy module.
 Run ``sandbox_admin_asgi_app`` only against an isolated sandbox, with a single
 worker because CSRF tokens live in process memory.
 """

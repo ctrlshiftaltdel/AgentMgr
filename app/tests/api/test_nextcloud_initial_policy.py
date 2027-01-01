@@ -23,7 +23,6 @@ from sqlalchemy.orm import Session
 
 from app.api.app import create_app
 from app.api.entry_security import EntrySecurityConfig
-from app.api.sandbox_admin import create_sandbox_admin_app
 from app.audit.models import AuditEvent
 from app.db.models.organization import Employee
 from app.governance import nextcloud_policy
@@ -36,6 +35,7 @@ from app.governance.nextcloud_policy import (
 )
 from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeRole, Role
+from app.integrations.nextcloud_b2.sandbox_admin import create_sandbox_admin_app
 from app.tests.api.conftest import TEST_TOKEN, TOKEN_ENV
 from app.tests.api.test_admin_nextcloud_onboarding import org  # noqa: F401
 from app.tests.governance.helpers import Org, make_org
@@ -218,7 +218,7 @@ def test_only_the_sandbox_module_refers_to_itself() -> None:
         and "sandbox_admin" in path.read_text(encoding="utf-8")
     }
 
-    assert referring == {"api/sandbox_admin.py"}
+    assert referring == {"integrations/nextcloud_b2/sandbox_admin.py"}
 
 
 # --- Preview -----------------------------------------------------------------
@@ -422,7 +422,9 @@ def test_expired_token_is_refused(
     login: Login,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("app.api.sandbox_admin._CSRF_TTL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        "app.integrations.nextcloud_b2.sandbox_admin._CSRF_TTL_SECONDS", 0.01
+    )
     client = login(org.admin.employee_no)
     data = _form(client)
     time.sleep(0.05)
@@ -509,7 +511,8 @@ def test_a_version_committed_after_the_first_check_rolls_the_publication_back(
     client = login(org.admin.employee_no)
     data = _form(client)
     monkeypatch.setattr(
-        "app.api.sandbox_admin.publish_initial_policy", _publish_after_another_writer
+        "app.integrations.nextcloud_b2.sandbox_admin.publish_initial_policy",
+        _publish_after_another_writer,
     )
 
     assert _submit(client, data).status_code == 409
@@ -537,7 +540,8 @@ def test_two_concurrent_submissions_publish_once(
         client = login(org.admin.employee_no)
         submissions.append((client, _form(client)))
     monkeypatch.setattr(
-        "app.api.sandbox_admin.publish_initial_policy", _publish_while_the_other_waits
+        "app.integrations.nextcloud_b2.sandbox_admin.publish_initial_policy",
+        _publish_while_the_other_waits,
     )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
