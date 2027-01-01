@@ -22,6 +22,7 @@ Covers:
 from __future__ import annotations
 
 import ast
+import json
 import threading
 from datetime import timedelta
 from pathlib import Path
@@ -46,6 +47,7 @@ from app.tasks.errors import TaskError, TaskStateConflict
 from app.tasks.models import Task, TaskAttempt, TaskLease
 from app.tasks.verification import EvidenceRecord
 from app.tests.governance.helpers import alembic_config, scope
+from app.tests.integrations.nextcloud.fake_upstream import write_receipt
 from app.tests.tasks.conftest import TaskWorld, reset_task_state
 from app.tests.tasks.helpers import (
     EVIDENCE_REF,
@@ -1757,7 +1759,12 @@ def test_r2_h2_execute_write_call_resamples_post_network_clock(
         await asyncio.sleep(0.03)
         return ToolCallOutcome(
             is_error=False,
-            content=({"type": "text", "text": "synthetic ok"},),
+            content=(
+                {
+                    "type": "text",
+                    "text": json.dumps(write_receipt("files_mkdir", args)),
+                },
+            ),
             structured_content=None,
         )
 

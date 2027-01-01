@@ -48,7 +48,10 @@ def test_mail_send_message(answer: object, verdict: str) -> None:
         ("files_edit", {"outcome": "replaced", "verified": True}),
         ("files_delete", {"status": "removed_destination_unconfirmed"}),
         ("files_mkdir", {"path": "/synthetic", "created": False}),
-        ("files_move_batch", {"moved": [{"from": "/a", "to": "/b"}]}),
+        (
+            "files_move_batch",
+            {"batch_id": 1, "moved": [{"from": "/a", "to": "/b", "toId": 2}]},
+        ),
         ("forms_create_form", {"status": "complete"}),
         ("forms_add_option", {"status": "applied"}),
         ("forms_add_option", {"status": "not_attempted", "nativeCallAttempted": False}),
@@ -57,9 +60,22 @@ def test_mail_send_message(answer: object, verdict: str) -> None:
         ("routines_create_meeting", {"status": "completed"}),
         ("notifications_dismiss", {"outcome": "dismissed", "partial": False}),
         ("deck_set_card_done", {"confirmed": True, "changed": True}),
-        ("talk_send_batch", {"sent": [{"index": 0}], "failed": []}),
-        ("mail_create_draft", {"created": True, "sent": False}),
-        ("mail_move_message", {"moved": False, "notes": ["synthetic"]}),
+        (
+            "talk_send_batch",
+            {
+                "conversation_token": "synthetic",
+                "sent": [{"index": 0, "messageId": 1}],
+                "failed": [],
+            },
+        ),
+        (
+            "mail_create_draft",
+            {"created": True, "draftsMailboxId": 1, "uid": 2, "sent": False},
+        ),
+        (
+            "mail_move_message",
+            {"messageId": 1, "moved": False, "notes": ["synthetic"]},
+        ),
     ],
 )
 def test_finished_receipts(tool_name: str, document: dict) -> None:
@@ -150,7 +166,9 @@ def test_non_string_verdict_fields_never_succeed(
 def test_contact_writes_answer_with_a_numeric_status(
     tool_name: str, status: object, verdict: str
 ) -> None:
-    answer = _answer({"status": status})
+    answer = _answer(
+        {"uid": "synthetic", "uri": "synthetic.vcf", "status": status}
+    )
     assert judge_write_receipt(tool_name, answer) == verdict
 
 
@@ -181,8 +199,9 @@ def test_jsonrpc_errors(code: int, verdict: str) -> None:
         ("mail_send_message", "nextcloud.mail.send@1.4.0", True),
         ("mail_send_message", "nextcloud.mail.send.preview@1.4.0", False),
         ("files_list", "nextcloud.files.read@1.4.0", False),
-        ("files_upload", "nextcloud.files.create@1.4.0", False),
-        ("files_checkout", "nextcloud.files.edit@1.4.0", False),
+        ("files_upload", "nextcloud.files.create@1.4.0", True),
+        ("files_checkout", "nextcloud.files.edit@1.4.0", True),
+        ("files_upload", "nextcloud.files.create.preview@1.4.0", False),
     ],
 )
 def test_only_confirmed_writes_are_judged(

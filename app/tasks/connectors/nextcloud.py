@@ -123,8 +123,15 @@ from app.security.approval.links import trusted_decision_path
 from app.tasks import worker
 from app.tasks._service.execution_ops import _start_attempt_impl
 from app.tasks._service.verification_ops import _recheck_execution_impl
+from app.tasks.connectors.nextcloud_link_receipts import (
+    mentions_transfer_link,
+    parse_transfer_links,
+)
 from app.tasks.connectors.nextcloud_poll_receipts import POLL_DONE_STATUS, Verdict
-from app.tasks.connectors.nextcloud_receipts import judge_write_receipt
+from app.tasks.connectors.nextcloud_receipts import (
+    judge_write_receipt,
+    receipt_contradicts,
+)
 from app.tasks.errors import TaskError
 from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskConfirmation, TaskEvent
 from app.tasks.sealed_payload import STORED_PAYLOAD_HASH_KEY, seal_payload
@@ -221,8 +228,8 @@ WRITE_REFUSED_CODE = "upstream_write_refused"
 _NOT_SENT_ERROR_CODES = frozenset(
     {"upstream_unauthorized", "upstream_forbidden", "upstream_config_invalid"}
 )
-#: Direct-upload tools hand out transfer links.  Their successful answers are
-#: judged by the link check; errors follow the ordinary write rules.
+#: Direct-upload tools hand out transfer links.  Only an answer with valid links
+#: succeeds, and that means issued: the transfer itself is never verified.
 _DIRECT_UPLOAD_TOOLS = frozenset({"files_upload", "files_checkout"})
 #: Ended attempts with these codes are proven to have written nothing.
 _NO_WRITE_ERROR_CODES = _NOT_SENT_ERROR_CODES | {WRITE_REFUSED_CODE, PLAN_CHANGED_CODE}
@@ -1177,6 +1184,13 @@ def _record_tool_outcome_in_session(
             ],
             now=now,
         )
+        if _is_link_issue(prepared):
+            updated.result = {
+                **dict(updated.result or {}),
+                "link_issued": True,
+                "transfer_verified": False,
+            }
+            session.flush()
     worker.release_lease(
         session,
         task_id=prepared.task_id,
@@ -1196,7 +1210,8 @@ def _record_tool_outcome_in_session(
             call_id=prepared.call_id,
             tool_name=prepared.tool_name,
             capability=prepared.capability,
-            outcome_code=error_code or "ok",
+            outcome_code=error_code
+            or ("link_issued" if _is_link_issue(prepared) else "ok"),
             task_id=prepared.task_id,
             decision_id=prepared.decision_id,
             grant_id=prepared.grant_id,
@@ -2576,7 +2591,7 @@ def _is_new_plan_outcome(outcome: ToolCallOutcome) -> bool:
     state went stale writes nothing and returns such a plan instead
     (``PlanChanged``).  A successful write result never carries that flag.
     """
-    if outcome.is_error:
+    if outcome.is_error or receipt_contradicts(outcome):
         return False
     structured = outcome.structured_content
     return isinstance(structured, Mapping) and structured.get("requiresConfirmation") is True
@@ -2592,15 +2607,26 @@ def _is_confirmed_write(prepared: PreparedReadCall) -> bool:
     )
 
 
+def _is_link_issue(prepared: PreparedReadCall) -> bool:
+    """A confirmed call whose success is only the issuing of transfer links."""
+    return prepared.tool_name in _DIRECT_UPLOAD_TOOLS and _is_confirmed_write(prepared)
+
+
 def _write_verdict(
     prepared: PreparedReadCall, outcome: ToolCallOutcome
 ) -> Verdict | None:
     """The receipt verdict of a confirmed write; ``None`` for any other call."""
     if not _is_confirmed_write(prepared):
         return None
-    if prepared.tool_name in _DIRECT_UPLOAD_TOOLS and not outcome.is_error:
+    if prepared.tool_name not in _DIRECT_UPLOAD_TOOLS:
+        return judge_write_receipt(prepared.tool_name, outcome)
+    if parse_transfer_links(prepared.tool_name, outcome) is not None:
         return None
-    return judge_write_receipt(prepared.tool_name, outcome)
+    verdict = judge_write_receipt(prepared.tool_name, outcome)
+    # A refusal that still carries a link cannot prove that none was issued.
+    if verdict == "refused" and mentions_transfer_link(outcome):
+        return "uncertain"
+    return verdict
 
 
 def _new_plan_state(outcome: ToolCallOutcome) -> str | None:

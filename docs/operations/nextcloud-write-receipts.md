@@ -8,6 +8,7 @@
 - 真实部署和真实实例行为未验证。
 - 上述结果不包含之后加入的非字符串 `status` / `outcome` 处理及其测试，这部分尚未运行。
 - 也不包含与 #232 合并后的代码。跨入口查重、`write_not_applied` 标记及相关测试尚未运行。
+- #240 的判定代码、新增测试和旧测试夹具的修改均未运行。
 
 ## 判定结果
 
@@ -17,7 +18,7 @@
 | 拒绝 | 能确认没有写入 | `failed` | 错误标记为真。不自动重试，用户重新发起需要重新确认 |
 | 不确定 | 无法证明写没写或写了多少 | `unknown` | 错误标记为真。同一调用不再转发，由人工核对 |
 
-投票工具的直连回复保持上游原样，包括错误标记。因此直连调用收到不确定的投票回执时，错误标记可能为假，但 Task 仍记为 `unknown`。直传工具 `files_upload` 和 `files_checkout` 不走本判定。
+投票工具的直连回复保持上游原样，包括错误标记。因此直连调用收到不确定的投票回执时，错误标记可能为假，但 Task 仍记为 `unknown`。直传工具 `files_upload` 和 `files_checkout` 按下文「直传链接的判定」处理。
 
 上游未带错误标记的拒绝使用错误码 `upstream_write_refused`，不确定使用 `upstream_write_unverified`。带错误标记或 JSON-RPC 错误的拒绝沿用原有错误码。
 
@@ -28,11 +29,13 @@
 - 超时、断连、5xx 等发出后的传输故障记为不确定。401、403 和本地配置错误记为失败。
 - JSON-RPC 的解析、请求、方法和参数错误发生在执行前，记为拒绝。其他 JSON-RPC 错误记为不确定。
 - 非投票工具带 `isError` 的回复记为不确定。上游在发信失败、意外异常等写后场景也返回它。
-- 非投票工具的回执中出现 `status` 或 `outcome`，但它不是字符串（对象、列表、空值、布尔或数字）时，记为不确定。例外是 `contacts_create_contact` 的整数 `status` 201 和 `contacts_edit_contact` 的 204，上游在此返回 CardDAV 的 HTTP 状态码。带 `requiresConfirmation` 的回复仍记为拒绝。投票工具只按 `status` 判定。
+- 非投票工具的回执中出现 `status` 或 `outcome`，但它不是字符串（对象、列表、空值、布尔或数字）时，记为不确定。例外是 `contacts_create_contact` 的整数 `status` 201 和 `contacts_edit_contact` 的 204，上游在此返回 CardDAV 的 HTTP 状态码。带 `requiresConfirmation` 的回复仍记为拒绝。投票工具须 `status` 为该工具的成功值且没有缺口字段，例如 `partial` 为真时记为不确定。
+- 回执取自文本块中的 JSON，没有 JSON 文本时取结构化内容。多份 JSON（多个文本块、文本与结构化内容）不一致时记为不确定，这种回复也不会被当作新的预览计划。说明性文字不参与比较。
 - 不带 `isError` 但要求确认（`requiresConfirmation`，常见于共享目标缺 `confirm_shared`）记为拒绝。
 - 邮件发送只有 `sent` 和 `sentNotCopied` 记为完成。后者已经发出，只是没有存入已发送，重发会重复。`refused` 和 `notSent` 记为拒绝。
 - 文件创建与改写、删除、附件保存、表单、团队空间、表格结构、例程和通知有固定的成功值，缺少该值时记为不确定。
-- 其他工具按回执里的缺口字段判定，例如部分完成、失败清单、冲突和 Deck 告警。没有这类字段的 JSON 对象记为完成。
+- 每个受判定的写工具都须给出下文「合法成功证据」规定的字段。缺口字段（部分完成、失败清单、冲突、排队态、Deck 告警等）优先于成功字段。没有登记规则的工具记为不确定。
+- 回复声明拒绝但同时声明已写入（`changed`、`created`、`saved`、`sent` 或 `verified` 为真）时记为不确定。
 
 代码在 `app/tasks/connectors/nextcloud_receipts.py`，投票规则在同目录的 `nextcloud_poll_receipts.py`。
 
@@ -44,9 +47,24 @@
 
 ## #240 验收场景与判定边界
 
-本节是 #240 的目标行为，依据上游 `v1.4.0`（提交 `b3220e96c4f0674d323f99c7c75eedd2fc47cdfa`）源码静态阅读写成。本节场景尚未运行，也没有对照真实实例。代码落地后，本节的正向证据要求取代上文「没有这类字段的 JSON 对象记为完成」一条。
+本节依据上游 `v1.4.0`（提交 `b3220e96c4f0674d323f99c7c75eedd2fc47cdfa`）源码静态阅读写成，判定代码已按本节实现。本节场景尚未运行，也没有对照真实实例。
 
-判定边界是只有读到该工具规定的终态证据才记 `done`。缺字段、类型不对、值不认识或工具没有登记规则时记 `uncertain`。上文已有的 `refused` 规则保持不变。直传工具 `files_upload` 和 `files_checkout` 仍不走本判定，本项不启用直传。
+判定边界是只有读到该工具规定的终态证据才记 `done`。缺字段、类型不对、值不认识或工具没有登记规则时记 `uncertain`。直传工具 `files_upload` 和 `files_checkout` 不按本表判定，规则见下一节。
+
+### 直传链接的判定
+
+两条入口用同一套检查（`app/tasks/connectors/nextcloud_link_receipts.py`）。合法链接回执须同时满足以下条件。
+
+- 没有错误标记，文本是单个 JSON 对象，与结构化内容一致。
+- `files_upload` 有 `uploadUrl` 和 `expiresAt`。`files_checkout` 有 `download_url`、`upload_url` 和 `expires_at`。
+- 链接是 HTTPS，不带账号、查询串或片段，路径以 `/apps/mcp/checkout/` 加对应类型的一次性令牌结尾。
+- 不带 `status`、`outcome`、确认要求、错误或其他缺口字段。
+
+合法链接只表示签发成功。文件是否传输没有验证。旧直连把任务记为 `succeeded`，同时在 Task 结果写入 `link_issued: true` 和 `transfer_verified: false`，审计结果码为 `link_issued`。链接和令牌不写入这两处。重复调用的回复里 `previous_attempt.state` 仍是 `succeeded`，含义同样限于签发。A-Web 接力签发后任务停在 `verifying`。
+
+其余回复一律不记成功。只有要求确认且不带任何链接字段的回复记为拒绝，其他记为不确定。
+
+旧直连不校验链接的主机名，因为它没有公开的 Nextcloud 地址配置，链接主机以受信上游的回复为准。A-Web 接力另外要求链接指向配置的沙箱。
 
 ### 场景
 
@@ -90,11 +108,13 @@
 
 | 工具 | 记 `done` 所需证据 |
 | --- | --- |
-| `files_create`、`files_edit`、`files_replace`、`mail_save_attachment`、`mail_send_message`、`notifications_dismiss` | 沿用上文的 `outcome` 规则 |
+| `mail_save_attachment`、`mail_send_message`、`notifications_dismiss` | 沿用上文的 `outcome` 规则 |
+| `files_create` | 有 `path`、`etag` 和编号 `fileId`。带 `outcome` 或 `verified` 时须为 `saved` 且 `verified` 为真 |
+| `files_edit`、`files_replace` | 有 `path`、`etag`、`backup` 和字符串 `diff`。带 `outcome` 或 `verified` 时须为 `replaced` 且 `verified` 为真 |
 | `files_delete`、`forms_create_form`、`routines_create_mail_card`、`routines_create_meeting`、投票工具、表格结构与表格共享工具 | 沿用现有的固定 `status` 值 |
 | 其他 `forms_*`、全部 `collectives_*` | `status` 为 `applied`，或 `not_attempted` 且 `nativeCallAttempted` 为假 |
-| `files_mkdir` | `created` 为真 |
-| `files_copy`、`files_move` | `idAfter` 为编号 |
+| `files_mkdir` | 有 `path`，`created` 为布尔。为假时不得带非空 `created_paths` |
+| `files_copy`、`files_move` | 有 `to`，`idAfter` 为编号 |
 | `files_move_batch` | 有 `batch_id`，`moved` 为非空列表，没有 `failed` |
 | `files_undo_batch` | 有 `batch_id`，`undone` 为整数，`conflicts` 为空列表 |
 | `files_share` | `action` 为 `create`、`update` 或 `none`，`changed` 为布尔。`none` 且 `changed` 为假是合法的无变化 |
@@ -108,7 +128,7 @@
 | `calendar_delete_event`、`contacts_delete_contact`、`notes_delete`、`tasks_delete_task` | `deleted` 为真 |
 | `notes_create`、`notes_edit`、`notes_move` | 有编号 `id` 和 `etag` |
 | `tasks_create_task`、`tasks_edit_task`、`tasks_complete_task` | 有 `uid` 和 `etag` |
-| `mail_create_draft` | `created` 为真且有 `uid`。回执中的 `sent` 为假是正常值 |
+| `mail_create_draft` | `created` 为真，`draftsMailboxId` 为编号，带 `uid` 字段（编号或空值）。回执中的 `sent` 为假是正常值 |
 | `mail_set_flags` | 有 `messageId`，`changed` 为列表，空列表是合法的无变化 |
 | `mail_move_message` | 有 `messageId`，`moved` 为布尔。`moved` 为假表示邮件已在目标邮箱 |
 | `talk_reply`、`talk_message_user`、`talk_quote_file` | 有 `conversation_token` 和编号 `messageId` |
@@ -129,6 +149,9 @@
 
 ### 仍有的局限
 
+- `files_create`、`files_edit`、`files_replace` 的上游处理器返回文件元数据，不带 `outcome`。带 `outcome` 的形状来自附件保存，现有测试仍在使用，所以两种都接受。
+- 上游只在共享目录需要确认时返回 `created: false`，同时带 `requiresConfirmation`，记为拒绝。不带确认标记的 `created: false` 按现有测试记为完成。
+- `files_add_comment` 写入后回读失败时 `comment` 为空值，记为不确定。
 - 当前判定只看回执，不比对调用参数。`files_set_tag` 的 `assigned`、`status_set_type` 的 `status` 与请求值是否一致没有核对。如需核对，须把参数传入判定函数。
 - 编号存在只说明上游返回了写入对象，不能证明每个请求字段都按原值保存。
 - 建议的证据要求比现状严格。上游版本或插件返回别的形状时，实际成功的写入会记为 `unknown`，需要人工核对。
