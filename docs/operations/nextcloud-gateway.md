@@ -13,11 +13,11 @@
   - `<upstream-internal-base-url>`：AgentMgr → 上游的**内部非拦截入口**基址（`scheme://host[:port]`，无尾斜杠）。其实际形态由 #117 部署证据确定并记录，不得使用公网 `<nextcloud-url>`；
   - 单元模板中的 `<repo-root>`、`<gateway-user>`、`<gateway-group>`、`<gateway-venv>`、`<gateway-port>`、`<nextcloud-gateway-env-file>` 由部署方替换。
 
-> 模板静态检查状态：本交付环境为 Windows，没有 `systemd-analyze`，因此**未运行** `systemd-analyze verify`；已运行等价静态检查 `uv run --no-sync python ops/nextcloud/verify_templates.py`（结构检查、环境变量示例检查、preflight 失败关闭用例、相对链接检查）。在 Linux 宿主上替换占位符后、启动前，运维仍应执行一次 `sudo systemd-analyze verify /etc/systemd/system/ajaimgr-nextcloud-gateway.service`。
+> 模板静态检查状态：接力工厂与 A-Web 开关的改动**尚未运行** `uv run --no-sync python ops/nextcloud/verify_templates.py`，也未运行 `systemd-analyze verify`。合入前须先运行前者。在 Linux 宿主上替换占位符后、启动前，运维仍应执行一次 `sudo systemd-analyze verify /etc/systemd/system/ajaimgr-nextcloud-gateway.service`。
 
 ## 1 范围与边界
 
-本单元提供 `app.api.main:app` 的 B2 Nextcloud 治理面（客户端可见路径固定为 `/apps/mcp/`）及同进程的受信决策页面（`/admin/governance/...`）。它：
+本单元启动 `app.api.mcp.nextcloud_relay_factory:relay_asgi_app`，提供 B2 Nextcloud 治理面（客户端可见路径固定为 `/apps/mcp/`）及同进程的受信决策页面（`/admin/governance/...`）。开关见 §1.1。它：
 
 - 以**专用非特权用户**运行（`<gateway-user>` / `<gateway-group>`，不得与 Nginx / PHP-FPM / Nextcloud Web 用户共用），只绑定 `127.0.0.1:<gateway-port>`；
 - 与 Nextcloud 同机运行，模板带资源上限（`MemoryHigh`、`MemoryMax`、`TasksMax`、`CPUQuota`、`LimitNOFILE`），避免 AgentMgr 拖垮宿主上的 Nextcloud；
@@ -25,6 +25,40 @@
 - 单进程单实例（`--workers 1` + `flock -n`）：MCP 会话、失败计数/封禁、调用配额与回验缓存都是进程内状态，多 worker 会破坏会话一致性与限流语义。
 
 本单元**不**修改 `app/**` 或 `config/**`；Nextcloud 接入的非秘密配置全部是 `AJAIMGR_*` 环境变量。本单元不做通知投递（通知 Worker 在微信 Bridge 进程内，见 §6.4）。
+
+### 1.1 启动开关与运行模式
+
+| `AJAIMGR_ENABLE_NEXTCLOUD_B2` | `AJAIMGR_ENABLE_NEXTCLOUD_AWEB` | 结果 |
+|---|---|---|
+| 非 `true` | 任意 | preflight 与工厂都拒绝启动 |
+| `true` | 非 `true` | 只提供 B2 MCP 端点、受信决策页与 `/health`。不读取 A-Web 配置，`/aweb/nextcloud/*` 返回 404 |
+| `true` | `true` | 另外提供 A-Web 接力路径 `/aweb/nextcloud/*` |
+
+两个开关默认都是 `false`。原有的纯 B2 工厂 `app.api.mcp.nextcloud_gateway:b2_asgi_app` 保持不变，仍可单独启动（见 [独立入口手册](./independent-hub-entry.md)），但它不带受信决策页。
+
+A-Web 还需要：
+
+- `AJAIMGR_NEXTCLOUD_AWEB_OAUTH_REDIRECT_URI`，取值为 `https://<agentmgr-host>/aweb/nextcloud/oauth/callback`，并登记到受信页面使用的同一个 OAuth 公共客户端；
+- `AJAIMGR_TRUSTED_PAGE_OAUTH_AUTHORIZE_URL` 以 `/apps/mcp/oauth/authorize` 结尾；
+- Hub 进程另设 `AJAIMGR_HUB_NEXTCLOUD_RELAY_ENABLED` 与 `AJAIMGR_HUB_NEXTCLOUD_RELAY_BASE_URL`（见 [`hub-nextcloud-relay.env.example`](../../ops/nextcloud/hub-nextcloud-relay.env.example)）；
+- 反向代理把 `/aweb/nextcloud/` 转到网关，且访问日志不得记录回调的查询串。
+
+接力限制：预览值只存进程内存，必须单进程；预览后重启或超过 300 秒未完成确认，该接力无法继续，目前 Hub 不会为它换新号。首版没有读回验证。
+接力还要求 Hub 令牌同时具有 `hub.read` 与 `hub.write`、上游版本为 1.4.0、`AJAIMGR_NEXTCLOUD_B2_DATA_CLASSIFICATIONS` 保持默认的 `public,internal,confidential`。
+
+### 1.2 只读工具的独立调用
+
+真实上游的只读工具经 B2 MCP 端点调用：客户端连接 `/apps/mcp/`，携带用户自己的 Nextcloud 凭据，不带 `X-AgentMgr-Handoff-Id`，`tools/list` 后直接 `tools/call`。可见工具是上游已发布工具与公司生效策略的交集，每次调用都经治理与审计。A-Web 开关不影响这条路径。
+
+Hub 令牌目前不能发起这类读取：在线接力只支持"预览加写入"，B2 也拒绝 Hub 令牌。经 Hub 发起独立只读需要另立一次性只读接力记录，可能涉及数据库迁移，须项目所有者确认后另行实现。
+
+### 1.3 从旧环境文件升级
+
+旧单元启动的 `app.api.main:app` 已不再挂载 B2。沿用旧环境文件前须补齐：
+
+- `AJAIMGR_ENABLE_NEXTCLOUD_B2=true`；
+- `AJAIMGR_B2_ALLOWED_HOSTS`（B2 面不读取 `AJAIMGR_MCP_ALLOWED_HOSTS`）与 `AJAIMGR_B2_TRUSTED_PROXIES`；
+- 按新模板更新单元的 `ExecStart`。
 
 ## 2 拓扑、路由与转发链
 
@@ -63,11 +97,11 @@ MCP 客户端 (Authorization: 用户自己的 Nextcloud 凭据)
 - **原样转发 `Host`**：代理把客户端可见的 `<nextcloud-host>` 原样转发给 AgentMgr，**不得改写为内部名**（如 `127.0.0.1` 或内部主机名）。理由是同源语义与 Origin 校验；改写会使 AgentMgr 的 Host/Origin 校验失真（ADR-011 §3.9 第 2 条）。
 - **路径原样转发**：`/apps/mcp/` 不改写、不剥离前缀；AgentMgr 在该路径上提供 B2 面。
 - **`X-Forwarded-Proto: https`**：代理显式设置。AgentMgr 不信任 `X-Forwarded-Host`、`X-Real-IP`、`Forwarded` 等其它转发头；不要依赖它们传递身份或来源。
-- **`AJAIMGR_MCP_ALLOWED_HOSTS` 必须与代理实际转发的 `Host` 逐字符匹配**：无端口时写精确的 `<nextcloud-host>`；若 `Host` 带端口（如非默认端口或代理使用 `$http_host`），加入精确的 `<nextcloud-host>:<port>`。`host:*` 只在 `Host` **带端口**时匹配，不会匹配不带端口的裸主机名。Origins 由允许列表按 `http://` 与 `https://` 派生。
+- **`AJAIMGR_B2_ALLOWED_HOSTS` 必须与代理实际转发的 `Host` 逐字符匹配**（同时列出 `<nextcloud-host>` 与 `<agentmgr-host>`）：无端口时写精确的 `<nextcloud-host>`；若 `Host` 带端口（如非默认端口或代理使用 `$http_host`），加入精确的 `<nextcloud-host>:<port>`。`host:*` 只在 `Host` **带端口**时匹配，不会匹配不带端口的裸主机名。Origins 由允许列表按 `http://` 与 `https://` 派生。
 - **`X-Forwarded-For` 只追加、不覆盖（TH-36 / ADR-011 §3.1 第 6 条）**：
   - 宿主代理在 AgentMgr 流量经过的**每个站点块**（公网 `/apps/mcp/` 转发与内部上游入口）必须使用 `$proxy_add_x_forwarded_for` 这类**追加**语义；
   - **禁止**在这些站点块使用 `proxy_set_header X-Forwarded-For $remote_addr`——它会丢弃到达之前的转发链，上游会把所有失败归因到 AgentMgr 的出口地址，一次口令爆破会连坐全部用户；
-  - AgentMgr 进程以 `--proxy-headers --forwarded-allow-ips 127.0.0.1` 启动：只信任回环代理送来的 `X-Forwarded-For`，从中解析真实客户端地址用于按来源限流；转发上游时再把该真实客户端地址**追加**到现有 `X-Forwarded-For` 链之后（`append_forwarded_for`，绝不覆盖）。
+  - AgentMgr 进程以 `--no-proxy-headers` 启动，由 B2 入口按 `AJAIMGR_B2_TRUSTED_PROXIES`（回环代理）判断是否信任 `X-Forwarded-For`，从中解析真实客户端地址用于按来源限流；转发上游时再把该真实客户端地址**追加**到现有 `X-Forwarded-For` 链之后（`append_forwarded_for`，绝不覆盖）。
 - **上游受信代理解析链（ADR-011 §3.9；W3-38 §3.13）**：
   - Nextcloud 核心 `Request::getRemoteAddress()` 仅当直连对端 `REMOTE_ADDR` 命中系统配置 `trusted_proxies` 时才读取 `forwarded_for_headers`（默认 `X-Forwarded-For`），并逆序跳过仍属受信代理的项；
   - 因此从上游回溯的代理链（宿主 Nginx → AgentMgr → 内部入口）**必须全部在 `trusted_proxies` 内**（包括 AgentMgr 到内部入口的实际连接地址、内部入口到上游的实际连接地址，通常涉及 `127.0.0.1`）；
@@ -131,7 +165,7 @@ server {
 ## 3 前置条件
 
 1. **Nextcloud 侧**：已安装并启用第三方应用「MCP for Cloud」1.4.0（本基线实测版本）；宿主 Nginx 由运维维护。上游 `trusted_proxies` / `forwarded_for_headers` 中已按 §2.2 补齐或记录待改项。
-2. **OAuth 公共客户端**（受信页面 #114 所需）：已在 Nextcloud 注册公共客户端（无客户端秘密，PKCE S256），重定向 URI 为 `https://<agentmgr-host>/admin/governance/oauth/callback`。模板的 preflight 将 `AJAIMGR_TRUSTED_PAGE_*` 视为必需配置；未注册前不要启动本单元（缺失时启动即失败关闭，而不是运行时静默 503）。
+2. **OAuth 公共客户端**（受信页面 #114 所需）：已在 Nextcloud 注册公共客户端（无客户端秘密，PKCE S256），重定向 URI 为 `https://<agentmgr-host>/admin/governance/oauth/callback`（启用 A-Web 时另加 §1.1 的接力回调）。模板的 preflight 将 `AJAIMGR_TRUSTED_PAGE_*` 视为必需配置；未注册前不要启动本单元（缺失时启动即失败关闭，而不是运行时静默 503）。
 3. **主机与账号**：
    - 宿主具备 Python 3.13 与 `uv`；
    - 创建专用系统用户/组 `<gateway-user>:<gateway-group>`（非交互、无登录 shell、非 root，**不与** Web 服务器用户共用）；
@@ -178,7 +212,7 @@ sudo systemctl daemon-reload
 1. **部署 AgentMgr 并通过健康检查**（本手册 §3、§5.1）：
    - 安装单元与环境文件，`systemctl enable --now ajaimgr-nextcloud-gateway.service`；
    - 确认 `ExecStartPre` 通过、服务 active、只监听 `127.0.0.1:<gateway-port>`；
-   - `curl -fsS http://127.0.0.1:<gateway-port>/health` 返回 `{"status":"ok"}`；`/health/db` 返回 `{"database":"ok"}`；
+   - `curl -fsS http://127.0.0.1:<gateway-port>/health` 返回 `{"status":"ok"}`；B2 应用不提供 `/health/db`；
    - 此时**尚未**改动反向代理，不拦截任何现有流量。
 2. **#117 同源拦截与直连阻断**（单独授权、单独变更窗口）：
    - 按 §2.3 在宿主反向代理把协议端点 `/apps/mcp/` 精确路由到网关；保留 OAuth、well-known、checkout、API 路径去上游；
@@ -200,7 +234,6 @@ sudo journalctl -u ajaimgr-nextcloud-gateway.service -n 100 --no-pager
 
 # 健康检查只返回固定状态，不含上游地址或任何配置值
 curl -fsS http://127.0.0.1:<gateway-port>/health        # {"status":"ok"}
-curl -fsS http://127.0.0.1:<gateway-port>/health/db     # {"database":"ok"}
 
 # 仅监听宿主回环地址（不得出现 0.0.0.0 或公网/LAN 监听）
 sudo ss -ltnp | grep ':<gateway-port>'
@@ -210,7 +243,7 @@ sudo ss -ltnp | grep ':<gateway-port>'
 - 缺失必需配置时 `ExecStartPre` 以非零退出，单元不启动（失败关闭）。`AJAIMGR_NEXTCLOUD_RECHECK_SALT` 缺失**不会**导致失败（缓存禁用）。
 - 健康检查端点不访问上游、不回显上游地址或配置；不要把 `systemctl show`、`/proc/<pid>/environ` 或环境文件内容贴进工单/日志。
 
-### 5.2 模板静态校验（本 PR 已运行）
+### 5.2 模板静态校验
 
 ```bash
 uv run --no-sync python ops/nextcloud/verify_templates.py
@@ -218,7 +251,7 @@ uv run --no-sync python ops/nextcloud/verify_templates.py
 
 检查项：单元文件结构、必需指令（专用用户、回环绑定、资源上限、硬化项、`ExecStartPre`、单实例）；环境变量示例无真实秘密且必需键齐全；preflight 失败关闭用例（缺失必需项非零退出、缺失回盐仍成功、TTL 越界失败、占位符未替换失败、输出不含取值）；手册与 README 的相对 Markdown 链接存在。
 
-本环境没有 `systemd-analyze`，**未运行** `systemd-analyze verify`；Linux 宿主替换占位符后应运行 `sudo systemd-analyze verify /etc/systemd/system/ajaimgr-nextcloud-gateway.service` 作为上线前门槛。
+当前改动**未运行**上述脚本与 `systemd-analyze verify`；Linux 宿主替换占位符后应运行 `sudo systemd-analyze verify /etc/systemd/system/ajaimgr-nextcloud-gateway.service` 作为上线前门槛。
 
 ### 5.3 拦截后的端到端验证（#117 执行）
 
@@ -294,17 +327,17 @@ sudo systemctl daemon-reload
 | 现象 | 可能原因 | 处置 |
 |---|---|---|
 | 单元启动失败，日志 `configuration_invalid: <VAR> (<code>)` | 必需配置缺失/非法，或 `ExecStartPre` 占位符未替换（`placeholder_not_replaced`） | 检查 `/etc/ajaimgr/nextcloud-gateway.env` 对应变量；日志只打印变量名与稳定码，不含取值；修复后重启 |
-| 日志 `configuration_invalid: AJAIMGR_MCP_ALLOWED_HOSTS (missing/empty/invalid_entry)` | 未显式设置允许的 Host，或条目含协议/路径/通配符 | 设置精确 `<nextcloud-host>`（或带端口的精确值）；去除 scheme/路径；不要在条目里写 `https://` |
+| 日志 `configuration_invalid: AJAIMGR_B2_ALLOWED_HOSTS (missing/empty/invalid_entry)` | 未显式设置允许的 Host，或条目含协议/路径/通配符 | 设置精确 `<nextcloud-host>`（或带端口的精确值）；去除 scheme/路径；不要在条目里写 `https://` |
 | 启动失败 `status=217/USER` 或权限错误 | 专用用户不存在，或 `<repo-root>`/`<gateway-venv>` 在 home 下被 `ProtectHome=yes` 遮蔽 | 创建 `<gateway-user>`；把仓库/虚拟环境放在系统路径；确认属主与权限 |
 | 启动失败 `flock` 无法获取锁 / 端口占用 | 已有实例在运行，或 `RuntimeDirectory` 残留 | `systemctl status`；检查 `fuser -v /run/ajaimgr-nextcloud-gateway/gateway.lock`、`ss -ltnp`；不要并行启两个实例 |
 | `/health` 正常但经代理访问 `/apps/mcp/` 返回 421 `Invalid Host header` | 代理改写了 `Host`（如改成 127.0.0.1/内部名），或 `Host` 带端口但允许列表只有裸主机名（`:*` 只匹配带端口的 Host） | 代理改为原样转发 `<nextcloud-host>`（`proxy_set_header Host $host`）；允许列表与转发值逐字符一致 |
 | 返回 403 `Invalid Origin header` | 代理改写了 Host/Host 与 Origin 不同源，或跨域 Origin 被拒 | 保持 Host 原样、路径不改写；客户端同源访问 `<nextcloud-url>/apps/mcp/` |
 | 所有请求都 401 且带固定挑战 | 凭据无效/已撤销、绑定未核验/解绑、员工停用、公司不匹配、或上游回验失败 | 对客户端始终统一 401；管理员在 `audit_events` 查 `channel_identity.rejected` 的 `details.reason`（见 [nextcloud.md §4](../integrations/resources/nextcloud.md)）；不要记录/回显凭据 |
 | 大量 503 `service_unavailable` | 上游不可达/超时/上游 503，或运行期配置缺失/非法 | 检查网关 health、上游内部入口可达性及上游服务状态；查看审计 `details.reason=upstream_unavailable` 与日志稳定码；不要用重启掩盖上游故障 |
-| 429 `rate_limited` 且多用户同时受影响 | 代理未使用 append 的 XFF，或网关 client 地址退化为 127.0.0.1，导致来源计数共享；或某来源触发封禁 | 确认代理使用 `$proxy_add_x_forwarded_for` 且单元包含 `--proxy-headers --forwarded-allow-ips 127.0.0.1`；检查 `AJAIMGR_NEXTCLOUD_B2_AUTH_*` 配置；等待 `Retry-After` 或临时封禁窗口 |
+| 429 `rate_limited` 且多用户同时受影响 | 代理未使用 append 的 XFF，或网关 client 地址退化为 127.0.0.1，导致来源计数共享；或某来源触发封禁 | 确认代理使用 `$proxy_add_x_forwarded_for` 且单元包含 `--no-proxy-headers`、`AJAIMGR_B2_TRUSTED_PROXIES` 含代理地址；检查 `AJAIMGR_NEXTCLOUD_B2_AUTH_*` 配置；等待 `Retry-After` 或临时封禁窗口 |
 | 写调用一直返回 `awaiting_confirmation` / `awaiting_approval` | 属于门禁正常行为：须请求人/合格审批人在受信页面完成 Nextcloud 身份核验与提交 | 确认 `<agentmgr-host>/admin/governance/...` 可从决策人浏览器访问、OAuth 回调可达；这不是网关故障；微信未验证前只依赖带内链接 |
 | 日志出现 `trusted page ... 503` / 受信页面不可用 | `AJAIMGR_TRUSTED_PAGE_*` 配置缺失/非法（preflight 正常应拦截）或 OAuth 客户端未注册/回调不匹配 | 核对受信页面环境变量与 Nextcloud OAuth 客户端注册、redirect URI 精确一致；修复后重启 |
-| `/health/db` 返回 503 `database` `unavailable` | 数据库不可达或 DSN 错误 | 检查 `AJAIMGR_DB_URL` 与数据库状态；模板默认只允许回环地址（`IPAddressAllow=localhost`），若数据库在其它受控内网地址，须按部署证据将 `IPAddressAllow` 改为该单个内部地址；使用本地 unix socket 时需增加受控 `ReadWritePaths` 或改用回环 TCP |
+| 请求返回 500 或 503，日志指向数据库 | 数据库不可达或 DSN 错误 | 检查 `AJAIMGR_DB_URL` 与数据库状态；模板默认只允许回环地址（`IPAddressAllow=localhost`），若数据库在其它受控内网地址，须按部署证据将 `IPAddressAllow` 改为该单个内部地址；使用本地 unix socket 时需增加受控 `ReadWritePaths` 或改用回环 TCP |
 | 上游日志显示所有失败都归因到 AgentMgr 出口地址 | 代理某站点块用了 `X-Forwarded-For $remote_addr`，或代理链未全部列入上游 `trusted_proxies` | 按 §2.2 / §5.3 核查站点块改为追加、补齐 `trusted_proxies`；这是 TH-36 共享封禁风险，优先修复 |
 | 通知未送达但 MCP 响应里仍有门禁文档 | 微信 Bridge Worker 未运行/冷用户/真实可达性未验证（#115/#119） | 不影响带内通道；按 [wechat-bridge.md](./wechat-bridge.md) §4.1、§6.1 排查；在 live 验证前不要声称微信推送可用 |
 
@@ -317,7 +350,7 @@ sudo systemctl daemon-reload
 | 运行前提 Python 3.13 via uv 装到服务用户目录，不改系统 Python | §1、§3、§3.1；示例环境不含秘密 |
 | 缺失必需配置（上游内部直连地址、允许的客户端可见 Host、B2 其它非秘密项）启动即 fail closed | `ExecStartPre=preflight.py`、`verify_templates.py` 失败关闭用例、§3、§5.2、§6.2 |
 | 回验缓存盐来自专用环境变量；示例只有占位符；盐缺失缓存禁用而非启动失败 | 环境示例 `AJAIMGR_NEXTCLOUD_RECHECK_SALT` 占位符；preflight 可选校验；`verify_templates.py` 缺盐成功用例；§6.2 |
-| 健康检查不泄露上游地址或配置值 | §5.1（`/health`、`/health/db` 固定状态；不在日志/输出回显配置） |
+| 健康检查不泄露上游地址或配置值 | §5.1（`/health` 固定状态；不在日志/输出回显配置） |
 | 代理原样转发 Host 与 `/apps/mcp/`、`X-Forwarded-Proto=https`、不信任其它转发头 | §2.2、§2.3、§5.3 |
 | 上游内部非拦截入口不经公网虚拟主机；形态由部署证据确定并记入手册 | §2.2 表格（待 #117 填写）、§2.3 示意 |
 | 转发链核查两项（全部在 `trusted_proxies`；站点块不得丢链） | §2.2、§5.3、§8；证据记入 #117 验收 |

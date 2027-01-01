@@ -33,12 +33,15 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # Fail closed before binding if required non-secret configuration is missing
 # or invalid. Prints variable names / stable codes only, never values.
 ExecStartPre=<gateway-venv>/bin/python <repo-root>/ops/nextcloud/preflight.py
-# 127.0.0.1 only: never bind a public or LAN address. --proxy-headers with a
-# loopback-only allow-list resolves the real client address from the host
-# proxy's X-Forwarded-For (per-source rate limiting); AgentMgr appends that
-# address when forwarding upstream (never overwrites the chain).
+# 127.0.0.1 only: never bind a public or LAN address. --no-proxy-headers keeps
+# the direct peer (the host proxy) visible to the B2 entry check, which trusts
+# X-Forwarded-For only from AJAIMGR_B2_TRUSTED_PROXIES and resolves the real
+# client address from it (per-source rate limiting, upstream attribution).
 # --workers 1 is required (in-process sessions/limits/cache).
-ExecStart=/usr/bin/flock -n /run/ajaimgr-nextcloud-gateway/gateway.lock <gateway-venv>/bin/python -m uvicorn app.api.main:app --host 127.0.0.1 --port <gateway-port> --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1
+# --no-access-log is required: the OAuth callback query carries a one-time code.
+# The host reverse proxy must not log that query either.
+# The factory refuses to start unless both enable switches are "true".
+ExecStart=/usr/bin/flock -n /run/ajaimgr-nextcloud-gateway/gateway.lock <gateway-venv>/bin/python -m uvicorn app.api.mcp.nextcloud_relay_factory:relay_asgi_app --factory --host 127.0.0.1 --port <gateway-port> --workers 1 --no-access-log --no-proxy-headers
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30

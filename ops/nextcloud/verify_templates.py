@@ -39,7 +39,9 @@ LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 REQUIRED_ENV = (
     "AJAIMGR_DB_URL",
     "AJAIMGR_ENV",
-    "AJAIMGR_MCP_ALLOWED_HOSTS",
+    "AJAIMGR_ENABLE_NEXTCLOUD_B2",
+    "AJAIMGR_ENABLE_NEXTCLOUD_AWEB",
+    "AJAIMGR_B2_ALLOWED_HOSTS",
     "AJAIMGR_NEXTCLOUD_UPSTREAM_URL",
     "AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL",
     "AJAIMGR_NEXTCLOUD_B2_GOVERNED_BYPASS_PROVEN",
@@ -201,11 +203,13 @@ def check_unit(failures: list[str]) -> None:
     exec_start = service.get("ExecStart", "")
     required_exec = (
         "/usr/bin/flock -n /run/ajaimgr-nextcloud-gateway/gateway.lock",
-        "<gateway-venv>/bin/python -m uvicorn app.api.main:app",
+        "<gateway-venv>/bin/python -m uvicorn "
+        "app.api.mcp.nextcloud_relay_factory:relay_asgi_app --factory",
         "--host 127.0.0.1",
         "--port <gateway-port>",
         "--workers 1",
-        "--proxy-headers --forwarded-allow-ips 127.0.0.1",
+        "--no-access-log",
+        "--no-proxy-headers",
     )
     for fragment in required_exec:
         if fragment not in exec_start:
@@ -258,7 +262,7 @@ def check_env_example(failures: list[str]) -> dict[str, str]:
             failures.append(f"env example: {key} must be a single placeholder")
     if values.get("AJAIMGR_NEXTCLOUD_B2_GOVERNED_BYPASS_PROVEN") != "false":
         failures.append("env example: bypass-proven switch must default to false")
-    if "<nextcloud-host>" not in values.get("AJAIMGR_MCP_ALLOWED_HOSTS", ""):
+    if "<nextcloud-host>" not in values.get("AJAIMGR_B2_ALLOWED_HOSTS", ""):
         failures.append("env example: allowed hosts must use the <nextcloud-host> placeholder")
     if "<upstream-internal-base-url>" not in values.get(
         "AJAIMGR_NEXTCLOUD_UPSTREAM_URL", ""
@@ -298,7 +302,8 @@ def check_preflight(failures: list[str], example: dict[str, str]) -> None:
         return
     base = {
         "AJAIMGR_DB_URL": "postgresql+psycopg://gateway:example@127.0.0.1:5432/ajaimgr_test",
-        "AJAIMGR_MCP_ALLOWED_HOSTS": "nextcloud.example",
+        "AJAIMGR_ENABLE_NEXTCLOUD_B2": "true",
+        "AJAIMGR_B2_ALLOWED_HOSTS": "nextcloud.example",
         "AJAIMGR_NEXTCLOUD_UPSTREAM_URL": "http://127.0.0.1:18080/apps/mcp/",
         "AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL": (
             "https://nextcloud.example/apps/mcp/.well-known/oauth-protected-resource"
@@ -334,7 +339,7 @@ def check_preflight(failures: list[str], example: dict[str, str]) -> None:
 
     for key in (
         "AJAIMGR_DB_URL",
-        "AJAIMGR_MCP_ALLOWED_HOSTS",
+        "AJAIMGR_B2_ALLOWED_HOSTS",
         "AJAIMGR_NEXTCLOUD_UPSTREAM_URL",
         "AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL",
         "AJAIMGR_TRUSTED_PAGE_OAUTH_CLIENT_ID",
@@ -361,10 +366,25 @@ def check_preflight(failures: list[str], example: dict[str, str]) -> None:
     ):
         failures.append("preflight: invalid TTL must report only the variable name")
 
-    bad_hosts = _run_preflight(
-        {**base, "AJAIMGR_MCP_ALLOWED_HOSTS": "https://nextcloud.example/apps/mcp"}
+    b2_off = _run_preflight({**base, "AJAIMGR_ENABLE_NEXTCLOUD_B2": "false"})
+    if b2_off.returncode == 0 or "AJAIMGR_ENABLE_NEXTCLOUD_B2" not in b2_off.stderr:
+        failures.append("preflight: disabled B2 switch must fail closed")
+
+    # A-Web is a second switch: B2 alone needs no relay configuration (the
+    # valid sample above), enabling it requires the relay redirect URI.
+    aweb = {**base, "AJAIMGR_ENABLE_NEXTCLOUD_AWEB": "true"}
+    if _run_preflight(aweb).returncode == 0:
+        failures.append("preflight: A-Web without redirect URI must fail closed")
+    aweb["AJAIMGR_NEXTCLOUD_AWEB_OAUTH_REDIRECT_URI"] = (
+        "https://agentmgr.example/aweb/nextcloud/oauth/callback"
     )
-    if bad_hosts.returncode == 0 or "AJAIMGR_MCP_ALLOWED_HOSTS" not in bad_hosts.stderr:
+    if _run_preflight(aweb).returncode != 0:
+        failures.append("preflight: valid A-Web sample configuration failed")
+
+    bad_hosts = _run_preflight(
+        {**base, "AJAIMGR_B2_ALLOWED_HOSTS": "https://nextcloud.example/apps/mcp"}
+    )
+    if bad_hosts.returncode == 0 or "AJAIMGR_B2_ALLOWED_HOSTS" not in bad_hosts.stderr:
         failures.append("preflight: malformed allowed hosts must fail closed")
 
     bad_bypass = _run_preflight(

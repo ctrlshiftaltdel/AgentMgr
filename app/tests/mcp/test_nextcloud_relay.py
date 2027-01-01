@@ -1,0 +1,605 @@
+"""A-Web 执行桥：真实服务层的 TH-39 与执行后状态回归（#171）。
+
+使用真实的 NextcloudRelayService、治理服务与隔离 PostgreSQL 测试库，只把
+Nextcloud 上游换成进程内假服务。与 test_nextcloud_aweb.py 的路由替身测试互补。
+
+建单复用 P4-3 的构造函数，并补上原 Hub 令牌来源和接力标记。Hub 的
+hub.requests.submit 入口不在本文件范围内。
+
+运行会清空业务表，只能指向隔离测试库。凭据和令牌均为合成值。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import secrets
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx2
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session
+
+from app.api.mcp import nextcloud_relay
+from app.api.mcp.nextcloud_aweb import AWebRejected
+from app.api.mcp.nextcloud_gateway import build_nextcloud_gateway
+from app.db.models.organization import Company, Employee
+from app.identity.authorization import Principal
+from app.identity.hub_tokens import issue_token, revoke_token
+from app.identity.models import EmployeeChannelBinding
+from app.integrations.nextcloud import NextcloudCredentials
+from app.plans import handoffs
+from app.plans.models import BusinessOperation, PlanBudgetLedger
+from app.tasks.models import Task, TaskConfirmation
+from app.tests.governance.helpers import make_org
+from app.tests.integrations.nextcloud.fake_upstream import SYNTHETIC_UID
+from app.tests.integrations.nextcloud.helpers import make_adapter
+from app.tests.mcp import test_p4_3_handoff_flow as flow
+from app.tests.mcp.test_nextcloud_write_gates import (
+    PLAN_NEW,
+    PLAN_OLD,
+    SECOND_UID,
+    _approve_on_trusted_page,
+    _base_env,
+    _clear_audit_ledger,  # noqa: F401 - autouse audit cleanup fixture
+    _confirm_on_trusted_page,
+    _forwarded_calls,
+    _task,
+    write_world,  # noqa: F401 - pytest fixture
+)
+from app.tests.tasks.conftest import _schema, engine  # noqa: F401 - pytest fixtures
+
+OTHER_COMPANY_UID = "synthetic-other-company"
+MKDIR_ARGS = {"path": "/synthetic-relay-dir"}
+SHARE_ARGS = {"path": "/synthetic/relay.pdf", "with": "user:synthetic-recipient"}
+
+
+@dataclass
+class Relay:
+    engine: Any
+    world: Any
+    fake: Any
+    service: nextcloud_relay.NextcloudRelayService
+    credentials: NextcloudCredentials
+    bundle: Any
+    token_id: int
+
+    async def preflight(self) -> None:
+        await self.service.preflight(handoff_id=self.bundle.handoff_id)
+
+    async def run(self, service: Any = None) -> Any:
+        return await (service or self.service).run_online(
+            handoff_id=self.bundle.handoff_id,
+            credentials=self.credentials,
+            client_addr="127.0.0.1",
+            forwarded_for=None,
+        )
+
+    async def refused(self, status_code: int | set[int], *codes: str, **kwargs: Any) -> str:
+        with pytest.raises(AWebRejected) as caught:
+            await self.run(**kwargs)
+        expected = status_code if isinstance(status_code, set) else {status_code}
+        assert caught.value.status_code in expected
+        assert caught.value.code in codes
+        return caught.value.code
+
+    def handoff(self) -> Any:
+        return flow._handoff_row(self.engine, self.bundle.handoff_id)
+
+    def task_count(self) -> int:
+        with Session(self.engine) as session:
+            return session.scalar(select(func.count()).select_from(Task))
+
+    def calls(self) -> int:
+        return len(_forwarded_calls(self.fake))
+
+    def snapshot(self) -> tuple[Any, ...]:
+        row = self.handoff()
+        return (
+            row.status,
+            row.task_id,
+            row.payload_hash,
+            row.write_call_id,
+            self.task_count(),
+            self.calls(),
+        )
+
+    def decide(self) -> None:
+        """在受信页面完成当前任务的确认，或独立审批。"""
+        task = _task(self.engine, self.handoff().task_id)
+        if task.state == "awaiting_approval":
+            _approve_on_trusted_page(
+                self.engine, task.task_id, employee_id=task.approver_employee_id
+            )
+            return
+        with Session(self.engine) as session:
+            confirmation_id = session.scalar(
+                select(TaskConfirmation.confirmation_id).where(
+                    TaskConfirmation.task_id == task.task_id,
+                    TaskConfirmation.status == "pending",
+                )
+            )
+        assert confirmation_id is not None
+        _confirm_on_trusted_page(
+            self.engine,
+            task.task_id,
+            confirmation_id,
+            employee_id=self.world.employee_id,
+        )
+
+    def revoke_origin(self) -> None:
+        with Session(self.engine) as session:
+            admin = session.get(Employee, self.world.admin_id)
+            revoke_token(
+                session,
+                principal=Principal(employee_id=admin.id, company_id=admin.company_id),
+                token_id=self.token_id,
+                reason="synthetic_test",
+            )
+            session.commit()
+
+
+@asynccontextmanager
+async def relay_for(
+    engine: Any,
+    world: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tool_name: str = "files_mkdir",
+    contract_id: str = "nextcloud.files.create",
+    args: dict[str, Any] = MKDIR_ARGS,
+    upstream: type = flow.PreviewPlanUpstream,
+    **upstream_options: Any,
+):
+    _base_env(monkeypatch)
+    authorization = "Bearer synthetic-" + secrets.token_hex(24)
+    upstream_options.setdefault("preview_plan_state", PLAN_OLD)
+    fake = upstream(accepted_authorization=authorization, **upstream_options)
+    adapter = make_adapter(fake)
+
+    def sessions() -> Session:
+        return Session(engine)
+
+    gateway = build_nextcloud_gateway(adapter=adapter, session_factory=sessions)
+    service = nextcloud_relay.NextcloudRelayService(gateway, session_factory=sessions)
+
+    with Session(engine) as session:
+        admin = session.get(Employee, world.admin_id)
+        issued = issue_token(
+            session,
+            principal=Principal(employee_id=admin.id, company_id=admin.company_id),
+            employee_id=world.employee_id,
+            scopes=("hub.read", "hub.write"),
+            ttl=3600,
+        )
+        token_id = issued.token_id
+        session.commit()
+
+    original = flow.register_or_get_request
+
+    def register_from_hub_token(session: Session, **kwargs: Any) -> Any:
+        kwargs["source_token_id"] = token_id
+        kwargs["normalized_input"] = {
+            **kwargs["normalized_input"],
+            "nextcloud_relay": {"origin": "plan"},
+        }
+        return original(session, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flow, "register_or_get_request", register_from_hub_token)
+        bundle = flow._create_plan_and_handoff(
+            engine,
+            world,
+            tool_name=tool_name,
+            write_contract_id=contract_id,
+            business_args=args,
+        )
+    try:
+        yield Relay(
+            engine,
+            world,
+            fake,
+            service,
+            NextcloudCredentials(authorization),
+            bundle,
+            token_id,
+        )
+    finally:
+        await adapter.aclose()
+
+
+def _assert_not_persisted(engine: Any, *values: str) -> None:
+    """扫描 public 下全部表；失败信息只给表名。"""
+    with engine.connect() as connection:
+        tables = connection.execute(
+            text(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+            )
+        ).scalars()
+        for table in list(tables):
+            for value in values:
+                found = connection.execute(
+                    text(
+                        f'SELECT count(*) FROM "{table}" AS r '
+                        "WHERE strpos(r::text, :value) > 0"
+                    ),
+                    {"value": value},
+                ).scalar_one()
+                if found:
+                    pytest.fail(f"sensitive value persisted in {table}", pytrace=False)
+
+
+def _write_arguments(relay: Relay) -> list[dict[str, Any]]:
+    """上游实际收到的带 confirm 的调用参数。"""
+    sent = [
+        json.loads(item["body"])["params"]["arguments"]
+        for item in _forwarded_calls(relay.fake)
+    ]
+    return [arguments for arguments in sent if arguments.get("confirm") is True]
+
+
+# --- 正常路径与执行后状态 -----------------------------------------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool_name", "contract_id", "args", "gates"),
+    [
+        ("files_mkdir", "nextcloud.files.create", MKDIR_ARGS, ["confirmation"]),
+        (
+            "files_share",
+            "nextcloud.files.share",
+            SHARE_ARGS,
+            ["confirmation", "approval"],
+        ),
+    ],
+)
+async def test_gated_write_executes_once_and_settles(
+    write_world, engine, monkeypatch, caplog, tool_name, contract_id, args, gates
+):
+    caplog.set_level(logging.DEBUG)
+    async with relay_for(
+        engine,
+        write_world,
+        monkeypatch,
+        tool_name=tool_name,
+        contract_id=contract_id,
+        args=args,
+    ) as relay:
+        await relay.preflight()
+        for gate in gates:
+            outcome = await relay.run()
+            assert outcome.code == f"awaiting_{gate}"
+            assert outcome.next_url
+            assert relay.handoff().status == "BOUND"
+            assert relay.handoff().write_call_id is None
+            assert relay.calls() == 1
+            assert _write_arguments(relay) == []
+            relay.decide()
+
+        assert (await relay.run()).code == "completed"
+
+        row = relay.handoff()
+        assert row.status == "COMPLETED"
+        assert row.completed_at is not None
+        assert row.write_call_id is not None
+        assert _task(engine, row.task_id).state == "succeeded"
+        assert _write_arguments(relay) == [
+            {**args, "confirm": True, "plan_state": PLAN_OLD}
+        ]
+        assert relay.calls() == 2
+        with Session(engine) as session:
+            operation = session.get(BusinessOperation, relay.bundle.operation_id)
+            assert operation.status == "succeeded"
+            roles = session.scalars(
+                select(PlanBudgetLedger.call_role).where(
+                    PlanBudgetLedger.request_id == relay.bundle.request_row_id
+                )
+            ).all()
+            assert sorted(roles) == ["preview", "primary_write"]
+
+        # 完成后重放：预检和执行都拒绝，状态与上游调用不变。
+        before = relay.snapshot()
+        with pytest.raises(AWebRejected) as caught:
+            await relay.preflight()
+        assert caught.value.code == "handoff_closed"
+        await relay.refused(410, "handoff_closed")
+        assert relay.snapshot() == before
+
+        token = relay.credentials.secret.removeprefix("Bearer ")
+        _assert_not_persisted(engine, token, PLAN_OLD)
+        if token in caplog.text or PLAN_OLD in caplog.text:
+            pytest.fail("sensitive value logged", pytrace=False)
+
+
+# --- TH-39-4 / 5：身份、企业、停用 --------------------------------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bound_first", [False, True])
+@pytest.mark.parametrize("intruder", ["same_company", "other_company"])
+async def test_th39_4_5_foreign_identity_cannot_use_handoff(
+    write_world, engine, monkeypatch, intruder, bound_first
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        if bound_first:
+            await relay.run()
+        uid = SECOND_UID
+        if intruder == "other_company":
+            uid = OTHER_COMPANY_UID
+            with Session(engine) as session:
+                other = make_org(session)
+                session.add(
+                    EmployeeChannelBinding(
+                        employee_id=other.employee.id,
+                        channel_type="nextcloud",
+                        external_user_id=uid,
+                        verified_at=datetime.now(UTC),
+                        status="active",
+                    )
+                )
+                session.commit()
+        relay.fake.user_id = uid
+        before = relay.snapshot()
+
+        await relay.refused(404, "handoff_not_found")
+
+        assert relay.snapshot() == before
+
+        # 被拒的尝试不得破坏本人的接力。
+        relay.fake.user_id = SYNTHETIC_UID
+        assert (await relay.run()).code == "awaiting_confirmation"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bound_first", [False, True])
+@pytest.mark.parametrize("disabled", ["employee", "company"])
+async def test_th39_5_disabled_subject_has_no_side_effect(
+    write_world, engine, monkeypatch, disabled, bound_first
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        if bound_first:
+            await relay.run()
+            relay.decide()
+        with Session(engine) as session:
+            employee = session.get(Employee, write_world.employee_id)
+            if disabled == "employee":
+                employee.status = "inactive"
+            else:
+                session.get(Company, employee.company_id).status = "suspended"
+            session.commit()
+        before = relay.snapshot()
+
+        with pytest.raises(AWebRejected) as caught:
+            await relay.preflight()
+        assert caught.value.code == "identity_unverified"
+        await relay.refused({403, 409}, "identity_unverified")
+
+        assert relay.snapshot() == before
+        assert _write_arguments(relay) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["no_uid", "unbound_uid"])
+async def test_unverified_upstream_identity_is_refused(
+    write_world, engine, monkeypatch, failure
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        relay.fake.user_id = None if failure == "no_uid" else "synthetic-unbound"
+        before = relay.snapshot()
+
+        await relay.refused(403, "identity_unverified")
+
+        assert relay.snapshot() == before
+        assert relay.calls() == 0
+
+
+# --- TH-39-7 / 9：过期与撤权 --------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_th39_7_expired_pending_handoff(write_world, engine, monkeypatch):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(hours=1)
+
+        # 只推进执行桥读取的时间，Hub 令牌仍在有效期内。
+        monkeypatch.setattr(nextcloud_relay, "datetime", Later)
+        before = relay.snapshot()
+
+        with pytest.raises(AWebRejected) as caught:
+            await relay.preflight()
+        assert (caught.value.status_code, caught.value.code) == (410, "grant_expired")
+        await relay.refused(410, "grant_expired")
+
+        assert relay.snapshot() == before
+        assert relay.calls() == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("phase", ["before_preview", "before_decision", "before_write"])
+async def test_th39_9_revoked_origin_token_stops_relay(
+    write_world, engine, monkeypatch, phase
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        await relay.preflight()
+        if phase != "before_preview":
+            await relay.run()
+        if phase == "before_write":
+            relay.decide()
+        relay.revoke_origin()
+        before = relay.snapshot()
+
+        with pytest.raises(AWebRejected) as caught:
+            await relay.preflight()
+        assert caught.value.code == "identity_unverified"
+        await relay.refused(409, "identity_unverified")
+
+        assert relay.snapshot() == before
+        assert _write_arguments(relay) == []
+
+
+@pytest.mark.anyio
+async def test_th39_9_revocation_during_preview_blocks_binding(
+    write_world, engine, monkeypatch
+):
+    """预览在途时撤权：上游只读调用已发出，但不得产生写入。"""
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        original = relay.fake._tools_call
+        revoked = []
+
+        def revoke_then_answer(request: Any, headers: Any) -> Any:
+            if not revoked:
+                revoked.append(True)
+                relay.revoke_origin()
+            return original(request, headers)
+
+        monkeypatch.setattr(relay.fake, "_tools_call", revoke_then_answer)
+
+        with pytest.raises(AWebRejected):
+            await relay.run()
+
+        assert revoked
+        assert relay.calls() == 1
+        assert _write_arguments(relay) == []
+        assert relay.handoff().write_call_id is None
+        assert relay.handoff().status != "COMPLETED"
+
+
+# --- TH-39-6 / 8：摘要漂移与重复绑定 ------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_th39_6_changed_plan_state_is_not_sent(
+    write_world, engine, monkeypatch
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        await relay.run()
+        relay.decide()
+        # plan_state 只在进程内存中，直接替换以模拟绑定后的漂移。
+        deadline, _ = relay.service._plan_states[relay.bundle.handoff_id]
+        relay.service._plan_states[relay.bundle.handoff_id] = (deadline, PLAN_NEW)
+        before = relay.snapshot()
+
+        await relay.refused(409, "payload_hash_mismatch")
+
+        assert relay.snapshot() == before
+        assert _write_arguments(relay) == []
+
+
+@pytest.mark.anyio
+async def test_th39_6_upstream_plan_change_is_not_retried(
+    write_world, engine, monkeypatch
+):
+    async with relay_for(
+        engine,
+        write_world,
+        monkeypatch,
+        tool_name="files_share",
+        contract_id="nextcloud.files.share",
+        args=SHARE_ARGS,
+        stale_on_confirm=True,
+    ) as relay:
+        await relay.run()
+        relay.decide()
+        await relay.run()
+        relay.decide()
+        task_id = relay.handoff().task_id
+        tasks_before = relay.task_count()
+
+        await relay.refused(409, "plan_changed", "write_not_completed")
+
+        assert len(_write_arguments(relay)) == 1
+        assert relay.handoff().status != "COMPLETED"
+        assert relay.handoff().task_id == task_id
+        assert _task(engine, task_id).state == "failed"
+        assert relay.task_count() == tasks_before
+        await relay.refused(
+            {409, 410}, "task_not_executable", "handoff_closed", "preview_state_lost"
+        )
+        assert len(_write_arguments(relay)) == 1
+        _assert_not_persisted(engine, PLAN_OLD, PLAN_NEW)
+
+
+@pytest.mark.anyio
+async def test_th39_8_reopening_keeps_one_binding(write_world, engine, monkeypatch):
+    """顺序重开接力链接。并发绑定由 handoff 层测试覆盖。"""
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        assert (await relay.run()).code == "awaiting_confirmation"
+        before = relay.snapshot()
+
+        assert (await relay.run()).code == "awaiting_confirmation"
+
+        assert relay.snapshot() == before
+        assert relay.calls() == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("loss", ["restart", "ttl"])
+async def test_lost_preview_state_fails_closed(
+    write_world, engine, monkeypatch, loss
+):
+    async with relay_for(engine, write_world, monkeypatch) as relay:
+        await relay.run()
+        relay.decide()
+        before = relay.snapshot()
+        service = None
+        if loss == "restart":
+            service = nextcloud_relay.NextcloudRelayService(
+                relay.service._gateway,
+                session_factory=relay.service._session_factory,
+            )
+        else:
+            later = relay.service._clock() + handoffs.PREVIEW_TTL_SECONDS + 1
+            relay.service._clock = lambda: later
+
+        await relay.refused(409, "preview_state_lost", service=service)
+
+        assert relay.snapshot() == before
+        assert _write_arguments(relay) == []
+
+
+# --- 结果未知 -----------------------------------------------------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("fault", "task_state", "code"),
+    [
+        (httpx2.ReadTimeout, "timed_out", "upstream_timeout"),
+        (httpx2.RemoteProtocolError, "failed", "upstream_connection_error"),
+    ],
+)
+async def test_unknown_write_result_is_never_resent(
+    write_world, engine, monkeypatch, fault, task_state, code
+):
+    async with relay_for(
+        engine,
+        write_world,
+        monkeypatch,
+        upstream=flow.ConfirmFaultUpstream,
+        confirm_error=fault("synthetic write fault"),
+        preview_plan_state=None,
+    ) as relay:
+        await relay.run()
+        relay.decide()
+
+        await relay.refused(409, "write_not_completed", code)
+
+        row = relay.handoff()
+        assert row.status == "BOUND"
+        assert row.write_call_id is not None
+        assert row.completed_at is None
+        assert _task(engine, row.task_id).state == task_state
+        assert len(_write_arguments(relay)) == 1
+        before = relay.snapshot()
+        await relay.refused(409, "task_not_executable")
+        assert relay.snapshot() == before

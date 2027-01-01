@@ -203,7 +203,8 @@ class Harness:
         return {name: values[0] for name, values in query.items()}
 
     def callback_params(self, state: str) -> dict[str, str]:
-        return {"code": self.markers.code, "state": state, "iss": CLOUD_URL}
+        # iss 须逐字等于授权端点去掉 /oauth/authorize 后的值。
+        return {"code": self.markers.code, "state": state, "iss": CLOUD_URL + "/apps/mcp"}
 
     def callback(self, state: str, browser: TestClient | None = None) -> Any:
         return (browser or self.browser).get(

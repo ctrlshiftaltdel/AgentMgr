@@ -83,6 +83,7 @@ from app.plans.keys import canonical_operation_fingerprint
 from app.plans.models import (
     BusinessOperation,
     BusinessOperationTask,
+    HubRequest,
     OnlineHandoff,
     Plan,
     PlanBudgetLedger,
@@ -98,6 +99,7 @@ from app.tasks.auth_source import (
     auth_source_identity,
     extract_task_auth_source,
     lock_auth_source_row,
+    verify_locked_auth_source,
 )
 from app.tasks.contracts import resolve_task_contract
 from app.tasks.errors import TaskError
@@ -1619,13 +1621,175 @@ def _lock_plan_graph(
     return plan, {s.id: s for s in steps}, {s.step_id: s for s in steps}, bindings
 
 
+#: ``HubRequest.normalized_input`` key marking a Hub-submitted A-Web relay request.
+_RELAY_MARKER_KEY = "nextcloud_relay"
+
+
+def is_relay_request(session: Session, *, request_id: int) -> bool:
+    """Whether the request was submitted for the Hub A-Web relay."""
+    normalized = session.scalar(
+        select(HubRequest.normalized_input).where(HubRequest.id == request_id)
+    )
+    return isinstance(normalized, Mapping) and _RELAY_MARKER_KEY in normalized
+
+
+def origin_auth_source(
+    session: Session, *, request_id: int, company_id: int, employee_id: int
+) -> dict[str, Any] | None:
+    """Rebuild the secret-free authorization binding of the original request.
+
+    Returns ``None`` only for requests with no recorded source that are not
+    relay requests (pre-existing non-Hub B2 flows).  Liveness is not decided
+    here; a missing source row yields a binding that fails verification.
+    """
+    peek = session.execute(
+        select(HubRequest.source_token_id, HubRequest.source_channel_binding_id).where(
+            HubRequest.id == request_id, HubRequest.company_id == company_id
+        )
+    ).one_or_none()
+    token_id, binding_id = peek if peek is not None else (None, None)
+    if token_id is None and binding_id is None:
+        if peek is not None and not is_relay_request(session, request_id=request_id):
+            return None
+        raise TaskError(
+            "identity_unverified",
+            "original request has no bound authorization source",
+            context={"reason": "request_auth_source_missing"},
+        )
+    if token_id is not None and binding_id is not None:
+        raise TaskError(
+            "identity_unverified",
+            "original request has ambiguous authorization sources",
+            context={"reason": "request_auth_source_ambiguous"},
+        )
+    # The relay only ever carries governed writes, so it needs write scope.
+    base: dict[str, Any] = {
+        "company_id": company_id,
+        "employee_id": employee_id,
+        "required_scopes": ["hub.write"],
+    }
+    if token_id is not None:
+        token = session.get(HubToken, token_id, populate_existing=True)
+        return {
+            **base,
+            "source_kind": "hub_token",
+            "token_id": int(token_id),
+            "audience": "hub",
+            "scopes": list(token.scopes) if token is not None else [],
+        }
+    binding = session.get(EmployeeChannelBinding, binding_id, populate_existing=True)
+    return {
+        **base,
+        "source_kind": "channel_binding",
+        "channel_binding_id": int(binding_id),
+        "channel_type": binding.channel_type if binding is not None else "unknown",
+        # Channel requests persist no scope snapshot. Submitting the write
+        # required write access, its preview/read-back tasks need read access,
+        # and the binding itself is re-verified live.
+        "scopes": ["hub.read", "hub.write"],
+    }
+
+
+def _verify_origin(
+    session: Session,
+    origin: Mapping[str, Any],
+    *,
+    company_id: int,
+    employee_id: int,
+    lock: bool,
+    now: datetime | None,
+) -> None:
+    if lock:
+        row = lock_auth_source_row(session, origin)
+    elif origin["source_kind"] == "hub_token":
+        row = session.get(HubToken, origin["token_id"], populate_existing=True)
+    else:
+        row = session.get(
+            EmployeeChannelBinding,
+            origin["channel_binding_id"],
+            populate_existing=True,
+        )
+    verify_locked_auth_source(
+        session,
+        task_company_id=company_id,
+        task_requester_employee_id=employee_id,
+        auth_source=origin,
+        locked_row=row,
+        required_scopes=("hub.write",),
+        now=now,
+    )
+
+
+def require_live_origin(
+    session: Session,
+    *,
+    handoff_id: str,
+    actor: GovernancePrincipal | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Relay gate: the handoff's original Hub authorization must still be live.
+
+    Usable before an actor is known (preflight).  Takes no row locks, and
+    raises :class:`TaskError` for a handoff without a recorded source.  It does
+    not replace the locked recheck in :func:`lock_handoff`.
+    """
+    hid = _require_handoff_id(handoff_id)
+    row = session.execute(
+        select(
+            OnlineHandoff.company_id,
+            OnlineHandoff.request_id,
+            OnlineHandoff.employee_id,
+            OnlineHandoff.requester_principal_id,
+        ).where(OnlineHandoff.handoff_id == hid)
+    ).one_or_none()
+    if row is None:
+        raise TaskError(
+            "task_not_found", "online handoff not found", context={"handoff_id": hid}
+        )
+    company_id, request_id, employee_id, requester = row
+    if actor is not None:
+        _require_actor(
+            session,
+            actor,
+            company_id=company_id,
+            expected_employee_id=employee_id,
+            expected_principal_id=requester,
+        )
+    origin = origin_auth_source(
+        session,
+        request_id=request_id,
+        company_id=company_id,
+        employee_id=employee_id,
+    )
+    if origin is None:
+        raise TaskError(
+            "identity_unverified",
+            "relay requires the original Hub authorization source",
+            context={"reason": "request_auth_source_missing"},
+        )
+    _verify_origin(
+        session,
+        origin,
+        company_id=company_id,
+        employee_id=employee_id,
+        lock=False,
+        now=now,
+    )
+
+
 def _lock_auth_sources_for_tasks(
-    session: Session, task_ids: Iterable[str | None]
+    session: Session,
+    task_ids: Iterable[str | None],
+    *,
+    origin: Mapping[str, Any] | None = None,
 ) -> None:
     ids = sorted({tid for tid in task_ids if tid})
-    if not ids:
+    if not ids and origin is None:
         return
     auth_docs: dict[tuple[str, int], dict[str, Any]] = {}
+    origin_ident = auth_source_identity(origin)
+    if origin_ident is not None and origin is not None:
+        auth_docs[origin_ident] = dict(origin)
     with session.no_autoflush:
         for result_doc in session.scalars(
             select(Task.result)
@@ -1774,7 +1938,18 @@ def _lock_handoff_graph(
         handoff.readback_task_id,
         *(b.task_id for b in bindings if b.step_row_id in step_row_ids and b.binding_status == "active"),
     ]
-    _lock_auth_sources_for_tasks(session, relevant_task_ids)
+    try:
+        origin = origin_auth_source(
+            session,
+            request_id=handoff.request_id,
+            company_id=handoff.company_id,
+            employee_id=handoff.employee_id,
+        )
+    except TaskError:
+        # Late settlement and safe close must still work; ``lock_handoff``
+        # raises the same error before any phase that can send.
+        origin = None
+    _lock_auth_sources_for_tasks(session, relevant_task_ids, origin=origin)
 
     _require_actor(
         session,
@@ -3253,6 +3428,22 @@ def create_handoff(
             context={"step_id": write_step.step_id, "reason": exc.reason_code},
         ) from exc
 
+    origin = origin_auth_source(
+        session,
+        request_id=plan.request_id,
+        company_id=plan.company_id,
+        employee_id=employee_id,
+    )
+    if origin is not None:
+        _verify_origin(
+            session,
+            origin,
+            company_id=plan.company_id,
+            employee_id=employee_id,
+            lock=True,
+            now=timestamp,
+        )
+
     if (
         operation.service_id != write_step.service_id
         or operation.operation_key != write_step.operation_key
@@ -3365,6 +3556,24 @@ def lock_handoff(
         handoff_id=handoff_id,
         allow_system_recovery=(phase == "settle"),
     )
+    if phase != "settle":
+        # Late evidence is always accepted; every phase that precedes an
+        # upstream send requires the original authorization to be live.
+        origin = origin_auth_source(
+            session,
+            request_id=handoff.request_id,
+            company_id=handoff.company_id,
+            employee_id=handoff.employee_id,
+        )
+        if origin is not None:
+            _verify_origin(
+                session,
+                origin,
+                company_id=handoff.company_id,
+                employee_id=handoff.employee_id,
+                lock=True,
+                now=timestamp,
+            )
     if phase == "preview":
         if handoff.status != "PENDING":
             raise TaskError(
