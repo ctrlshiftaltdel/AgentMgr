@@ -83,7 +83,7 @@ def test_duplicate_key_ignores_preview_and_entry_point() -> None:
     ],
 )
 def test_unsettled_write_states(state, result, expected) -> None:
-    task = SimpleNamespace(state=state, result=result)
+    task = SimpleNamespace(state=state, attempt=1, result=result)
     assert connector._unsettled_code(task) == expected
 
 

@@ -221,7 +221,8 @@ WRITE_REFUSED_CODE = "upstream_write_refused"
 _NOT_SENT_ERROR_CODES = frozenset(
     {"upstream_unauthorized", "upstream_forbidden", "upstream_config_invalid"}
 )
-#: Direct-upload tools hand out transfer links and are judged by their own path.
+#: Direct-upload tools hand out transfer links.  Their successful answers are
+#: judged by the link check; errors follow the ordinary write rules.
 _DIRECT_UPLOAD_TOOLS = frozenset({"files_upload", "files_checkout"})
 #: Ended attempts with these codes are proven to have written nothing.
 _NO_WRITE_ERROR_CODES = _NOT_SENT_ERROR_CODES | {WRITE_REFUSED_CODE, PLAN_CHANGED_CODE}
@@ -1548,14 +1549,28 @@ def _unsettled_code(task: Task) -> str | None:
         return WRITE_UNVERIFIED_CODE
     result = task.result if isinstance(task.result, Mapping) else {}
     if (
-        task.state in {"failed", "timed_out", "cancelled"}
-        and result.get("side_effect_conclusion") in {"UNKNOWN", "PRESENT"}
-        and result.get("error_code") not in _NO_WRITE_ERROR_CODES
-        and result.get(_NOT_WRITTEN_RESULT_KEY) is not True
-        and not result.get("plan_changed")
+        task.state in {"failed", "timed_out", "cancelled", "denied"}
+        and task.attempt >= 1
+        and not _proven_not_written(result)
     ):
         return WRITE_UNVERIFIED_CODE
     return None
+
+
+def _proven_not_written(result: Mapping[str, Any]) -> bool:
+    """Whether an ended attempt carries proof that nothing was written.
+
+    A human decision may end a task without any conclusion, which proves nothing.
+    """
+    conclusion = result.get("side_effect_conclusion")
+    if conclusion == "PRESENT":
+        return False
+    return (
+        conclusion == "NONE"
+        or result.get("error_code") in _NO_WRITE_ERROR_CODES
+        or result.get(_NOT_WRITTEN_RESULT_KEY) is True
+        or bool(result.get("plan_changed"))
+    )
 
 
 def _refuse_duplicate_write(
@@ -2573,7 +2588,6 @@ def _is_confirmed_write(prepared: PreparedReadCall) -> bool:
     return (
         name in tool_map.tool_map()
         and not tool_map.is_read_tool(name)
-        and name not in _DIRECT_UPLOAD_TOOLS
         and not prepared.capability.split("@", 1)[0].endswith(".preview")
     )
 
@@ -2583,6 +2597,8 @@ def _write_verdict(
 ) -> Verdict | None:
     """The receipt verdict of a confirmed write; ``None`` for any other call."""
     if not _is_confirmed_write(prepared):
+        return None
+    if prepared.tool_name in _DIRECT_UPLOAD_TOOLS and not outcome.is_error:
         return None
     return judge_write_receipt(prepared.tool_name, outcome)
 

@@ -744,6 +744,64 @@ async def test_answer_without_valid_link_is_not_success(
         assert len(_write_arguments(relay)) == 1
 
 
+class LinkFaultUpstream(LinkUpstream):
+    """确认调用发出后超时，或返回带错误标记的结果。"""
+
+    def __init__(self, *, fault: str, **kwargs: Any) -> None:
+        self.fault = fault
+        super().__init__(**kwargs)
+
+    def _tools_call(self, request, response_headers):
+        arguments = (request.get("params") or {}).get("arguments") or {}
+        if arguments.get("confirm") is not True:
+            return super()._tools_call(request, response_headers)
+        if self.fault == "timeout":
+            raise httpx2.ReadTimeout("synthetic link write timeout")
+        result = {
+            "isError": True,
+            "content": [{"type": "text", "text": "synthetic link error"}],
+        }
+        return self._result_response(request.get("id"), result, response_headers)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["timeout", "tool_error"])
+@pytest.mark.parametrize("case", _LINK_TOOL_CASES, ids=lambda case: case[0])
+async def test_failed_link_write_is_unknown_and_never_resent(
+    write_world, engine, monkeypatch, case, fault
+):
+    tool_name, contract_id, args = case
+    async with relay_for(
+        engine,
+        write_world,
+        monkeypatch,
+        tool_name=tool_name,
+        contract_id=contract_id,
+        args=args,
+        upstream=LinkFaultUpstream,
+        link_delivery=_link_policy(),
+        document={},
+        fault=fault,
+        tools=[
+            *DEFAULT_TOOLS,
+            _tool(tool_name, confirm=True, plan_state=True, read_only=False),
+        ],
+    ) as relay:
+        with pytest.raises(AWebRejected) as caught:
+            await _run_through_gates(relay)
+
+        assert caught.value.code == "write_result_unknown"
+        assert caught.value.write_outcome_unknown is True
+        row = relay.handoff()
+        assert row.status == "BOUND"
+        assert _task(engine, row.task_id).state == "unknown"
+        before = relay.snapshot()
+        with pytest.raises(AWebRejected):
+            await relay.run()
+        assert relay.snapshot() == before
+        assert len(_write_arguments(relay)) == 1
+
+
 @pytest.mark.anyio
 async def test_other_account_is_refused_at_preflight(write_world, engine, monkeypatch):
     async with _link_relay(

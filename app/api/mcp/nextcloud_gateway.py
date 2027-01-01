@@ -2152,7 +2152,7 @@ class NextcloudGateway:
             )
         if kind == "jsonrpc_error":
             raise _tool_error("upstream_jsonrpc_error", "upstream rejected the tool call")
-        # failed / timed_out
+        # failed / timed_out / unknown
         status = result.upstream_status
         if status == 401:
             challenge = result.www_authenticate
