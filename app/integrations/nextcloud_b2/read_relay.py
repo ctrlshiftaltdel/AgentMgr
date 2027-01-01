@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError, AuthError, ServiceUnavailableError
+from app.api.hub_mcp import _rbac_allows
 from app.api.mcp import nextcloud_gateway as b2
 from app.api.rest.principal import TrustedActor, resolve_actor_from_nextcloud
 from app.db.session import SessionLocal
+from app.dispatch.catalog.models import DispatchCapability
 from app.governance.errors import GovernanceError
 from app.governance.nextcloud_arguments import scoped_value_names
 from app.governance.nextcloud_catalog import NextcloudCatalogError
@@ -28,6 +31,7 @@ from app.governance.nextcloud_tool_map import (
     NextcloudToolMapError,
     mapping_for_upstream_name,
 )
+from app.governance.principal import resolve_employee_principal
 from app.integrations.nextcloud import (
     NextcloudConfigError,
     NextcloudCredentials,
@@ -171,17 +175,43 @@ class NextcloudReadRelayService:
             finally:
                 session.rollback()
 
+    def _reload_actor(self, actor: TrustedActor) -> TrustedActor:
+        """The same verified requester with roles and status as they are now."""
+        with self._factory() as session:
+            try:
+                governance = resolve_employee_principal(
+                    session,
+                    employee_id=actor.employee_id,
+                    identity_assurance=actor.governance.identity_assurance,
+                )
+            except _GOVERNED_ERRORS as exc:
+                session.commit()  # keeps the resolution audit event
+                raise _rejected(exc) from None
+        return replace(actor, governance=governance)
+
     def _require_result_access(
-        self, handoff_id: str, *, actor: TrustedActor, task_id: str | None
+        self, handoff: Any, *, actor: TrustedActor, task_id: str | None
     ) -> None:
         with self._factory() as session:
             try:
                 refusal = read_handoffs.result_access_refusal(
                     session,
-                    handoff_id=handoff_id,
+                    handoff_id=handoff.handoff_id,
                     actor=actor.governance,
                     task_id=task_id,
                 )
+                # Hub queries apply the same declared permissions.
+                capability = session.get(
+                    DispatchCapability, handoff.capability_row_id
+                )
+                if refusal is None and (
+                    capability is None
+                    or not _rbac_allows(
+                        capability.required_permissions,
+                        actor.governance.effective_permissions,
+                    )
+                ):
+                    refusal = "capability_not_granted"
             except _GOVERNED_ERRORS as exc:
                 raise _rejected(exc) from None
             finally:
@@ -231,11 +261,11 @@ class NextcloudReadRelayService:
         task_id: str | None,
         result: dict[str, Any] | None,
         reason_code: str | None,
-    ) -> bool:
+    ) -> read_handoffs.ReadHandoff | None:
         """Record the end state; a failure here never causes a second read."""
         try:
             with self._factory() as session:
-                read_handoffs.settle(
+                settled = read_handoffs.settle(
                     session,
                     handoff_id=handoff_id,
                     status=status,
@@ -246,8 +276,15 @@ class NextcloudReadRelayService:
                 session.commit()
         except Exception as exc:  # noqa: BLE001 - the claim stays consumed
             logger.warning("nextcloud read settle failed: %s", type(exc).__name__)
-            return False
-        return True
+            return None
+        return settled
+
+    def _request_cancelled(self, handoff_id: str) -> bool:
+        with self._factory() as session:
+            try:
+                return read_handoffs.request_cancelled(session, handoff_id=handoff_id)
+            finally:
+                session.rollback()
 
     # -- checks --------------------------------------------------------------
 
@@ -406,11 +443,12 @@ class NextcloudReadRelayService:
                 reason = executed.error_code or reason
                 raise AWebRejected("read_not_completed", status_code=409)
             # Revocation during the upstream call withholds the content.
+            actor = self._reload_actor(actor)
             self._require_live_origin(handoff_id, actor=actor)
             self._require_published(
                 view, handoff, mapping, company_id=governance.company_id
             )
-            self._require_result_access(handoff_id, actor=actor, task_id=task_id)
+            self._require_result_access(handoff, actor=actor, task_id=task_id)
             projection = project_read_result(
                 handoff.upstream_tool_name,
                 executed.outcome.content,
@@ -442,6 +480,15 @@ class NextcloudReadRelayService:
                     result=None,
                     reason_code=reason,
                 )
+        # A cancel that landed during the read withholds the page.  If the
+        # settlement failed, ask again; an error here returns no content.
+        cancelled = (
+            self._request_cancelled(handoff_id)
+            if recorded is None
+            else recorded.request_cancelled
+        )
+        if cancelled:
+            raise AWebRejected("request_cancelled", status_code=409)
         return AWebOutcome(
             code="completed" if recorded else "result_not_recorded", view=page
         )

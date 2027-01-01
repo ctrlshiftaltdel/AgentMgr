@@ -15,6 +15,8 @@ MAX_ITEMS = 50
 #: Encoded size of one item list.  The Hub stores at most 16 KiB per result.
 MAX_ITEMS_BYTES = 12 * 1024
 MAX_TITLE_CHARS = 80
+#: A longer title is withheld whole; cutting it first could split a secret.
+MAX_TITLE_INPUT_CHARS = 1024
 
 _WITHHELD = "[withheld]"
 _MASK = "[masked]"
@@ -23,8 +25,12 @@ _SECRET_WORDS = re.compile(
     r"|密码|口令|密钥|令牌",
     re.IGNORECASE,
 )
-_URL = re.compile(r"[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
-_EMAIL = re.compile(r"[^\s@/]+@[^\s@/]+")
+# Both patterns only start at the beginning of a run. Retrying inside a run
+# that does not match would take quadratic time.
+_URL = re.compile(
+    r"(?<![a-z0-9+.-])([0-9+.-]*)[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE
+)
+_EMAIL = re.compile(r"(?<![^\s@/])[^\s@/]+@[^\s@/]+")
 _LONG_WORD = re.compile(r"[A-Za-z0-9_+=-]{24,}")
 _DIGITS = re.compile(r"(?:\d[ .-]?){9,}\d|\d{6,}")
 _ISO = re.compile(
@@ -86,12 +92,17 @@ def _mask_long_word(match: re.Match[str]) -> str:
 
 
 def _title(value: str) -> dict[str, Any]:
+    if len(value) > MAX_TITLE_INPUT_CHARS:
+        return {"title": _WITHHELD, "masked": True}
     text = unicodedata.normalize("NFKC", value)
     # Drops control, format (including bidi overrides) and surrogate characters.
     text = "".join(c for c in text if not unicodedata.category(c).startswith("C"))
+    # NFKC can expand one character into many.
+    if len(text) > MAX_TITLE_INPUT_CHARS:
+        return {"title": _WITHHELD, "masked": True}
     if _SECRET_WORDS.search(text):
         return {"title": _WITHHELD, "masked": True}
-    masked = _URL.sub(_MASK, text)
+    masked = _URL.sub(lambda match: match.group(1) + _MASK, text)
     masked = _EMAIL.sub(_MASK, masked)
     masked = _LONG_WORD.sub(_mask_long_word, masked)
     masked = _DIGITS.sub(_MASK, masked)

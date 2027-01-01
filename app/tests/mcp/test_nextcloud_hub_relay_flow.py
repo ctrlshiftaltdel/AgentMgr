@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -51,7 +51,8 @@ from app.governance.nextcloud_tool_ids import per_tool_specs
 from app.governance.policies import create_draft, publish
 from app.governance.principal import resolve_employee_principal
 from app.identity.authorization import Principal
-from app.identity.models import EmployeeChannelBinding
+from app.identity.models import EmployeeChannelBinding, EmployeeRole
+from app.identity.permissions import ROLE_PERMISSION_NUMBERS, permission_by_number
 from app.integrations.nextcloud_b2 import relay as nextcloud_relay
 from app.integrations.nextcloud_b2.factory import (
     AWEB_CALLBACK_PATH,
@@ -426,6 +427,76 @@ def test_revocation_during_the_upstream_read_withholds_the_page(
     assert "synthetic ok" not in opened.text
     assert queried.json()["status"] == "failed"
     assert "result" not in queried.json()["read"]
+
+
+def _remove_roles(db: Session, employee: Employee) -> None:
+    db.execute(delete(EmployeeRole).where(EmployeeRole.employee_id == employee.id))
+
+
+def _disable_employee(db: Session, employee: Employee) -> None:
+    employee.status = "inactive"
+
+
+@pytest.mark.parametrize(
+    ("revoke", "code"),
+    [
+        pytest.param(None, None, id="unchanged"),
+        pytest.param(_remove_roles, "capability_not_granted", id="role"),
+        pytest.param(_disable_employee, "principal_disabled", id="disabled"),
+    ],
+)
+def test_page_uses_the_roles_held_when_it_is_returned(
+    engine: Engine,
+    session: Session,  # noqa: F811
+    monkeypatch,
+    revoke: Callable[[Session, Employee], None] | None,
+    code: str | None,
+) -> None:
+    """The read tool requires a permission that only the role grants."""
+    monkeypatch.setenv(ENABLE_NEXTCLOUD_AWEB_READ_ENV, "true")
+    employee_ids: list[int] = []
+
+    def build_world(db: Session) -> Org:
+        number = ROLE_PERMISSION_NUMBERS["employee"][0]
+        permission = "/".join(permission_by_number(number).key)
+        org = _world(db, read_permissions=(permission,))
+        employee_ids.append(org.employee.id)
+        return org
+
+    def change() -> None:
+        if revoke is not None:
+            with Session(engine) as db:
+                revoke(db, db.get(Employee, employee_ids[0]))
+                db.commit()
+
+    with _hub_and_relay(
+        engine,
+        session,
+        monkeypatch,
+        build_world=build_world,
+        upstream_class=HookedReadUpstream,
+    ) as (hub, browser, issued, upstream, _access_token):
+        configure_nextcloud_relay(
+            NextcloudRelayConfig(enabled=True, base_url=ORIGIN, read_enabled=True)
+        )
+        submitted = _submit(
+            hub, issued, _body("nc-read-roles", tool="nextcloud.files.list")
+        ).json()
+        upstream.on_read = change
+        opened = _open_relay(browser, submitted["read"]["url"])
+
+    assert len(_forwarded_calls(upstream)) == 1
+    with Session(engine) as db:
+        [row] = db.scalars(select(NextcloudReadHandoff)).all()
+    if code is None:
+        assert opened.status_code == 200, opened.text
+        assert "synthetic ok" in opened.text
+        assert row.status == "COMPLETED"
+    else:
+        assert opened.status_code == 409, opened.text
+        assert opened.headers[RESULT_HEADER] == code
+        assert "synthetic ok" not in opened.text
+        assert (row.status, row.reason_code, row.result) == ("FAILED", code, None)
 
 
 def _per_tool_world(session: Session) -> Org:

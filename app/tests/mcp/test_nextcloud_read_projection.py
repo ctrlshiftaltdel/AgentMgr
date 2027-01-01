@@ -609,3 +609,40 @@ def test_rejection_messages_keep_read_and_write_guidance_apart() -> None:
     assert "新的幂等键" in message(closed, "default", read=True)
     assert "原幂等键" in message(closed, "default")
     assert "请勿重复提交" in message(unknown, "default")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "a" * 1025,
+        "x" * (16 * 1024 * 1024),
+        # Short before NFKC, long after it.
+        "\ufdfa" * 100,
+        "a" * 1020 + " token",
+    ],
+    ids=["just-over", "huge", "expands", "secret-at-end"],
+)
+def test_overlong_titles_are_withheld_whole(name: str) -> None:
+    [item] = _fields("files_list", [_file_row(name=name)])["items"]
+    assert (item["title"], item["masked"]) == ("[withheld]", True)
+
+
+def test_title_at_the_input_limit_is_still_processed() -> None:
+    [item] = _fields("files_list", [_file_row(name="ab " * 341 + "c")])["items"]
+    assert item["title"] != "[withheld]"
+    assert item["cut"] is True
+
+
+@pytest.mark.parametrize(
+    ("name", "title"),
+    [
+        ("see https://example.invalid/a now", "see [masked] now"),
+        ("12+https://example.invalid/a", "12+[masked]"),
+        ("_ftp://example.invalid", "_[masked]"),
+        ("mail a.b@example.com now", "mail [masked] now"),
+        ("x/a@b@c", "x/[masked]@c"),
+    ],
+)
+def test_url_and_email_masking_is_unchanged(name: str, title: str) -> None:
+    [item] = _fields("files_list", [_file_row(name=name)])["items"]
+    assert (item["title"], item["masked"]) == (title, True)
