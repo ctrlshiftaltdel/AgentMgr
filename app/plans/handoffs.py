@@ -104,6 +104,7 @@ from app.tasks.auth_source import (
 from app.tasks.contracts import resolve_task_contract
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskAttempt, TaskConfirmation, TaskEvent, TaskLease
+from app.tasks.sealed_payload import is_sealed, unseal_payload
 from app.tasks.service import (
     _live_approval_ref,
     _live_confirmation_ref,
@@ -274,6 +275,7 @@ class _HandoffCallGrant:
     tool_name: str
     payload_hash: str
     arguments_hash: str
+    plan_state: str | None = field(default=None, repr=False)
     _session: Session = field(repr=False)
     _transaction: SessionTransaction = field(repr=False)
     _connection: Connection = field(repr=False)
@@ -1274,6 +1276,7 @@ def _verify_b2_write_task(
     handoff: OnlineHandoff,
     step: PlanStep,
     operation: BusinessOperation,
+    plan_state: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str | None, str]:
     """Recompute and verify complete B2 write task payload and hash."""
     _verify_task_base_identity(task=task, handoff=handoff, step=step)
@@ -1307,8 +1310,10 @@ def _verify_b2_write_task(
             context={"task_id": task.task_id, "step_id": step.step_id},
         )
 
-    raw_payload = task.payload
-    if not isinstance(raw_payload, Mapping) or set(raw_payload.keys()) != _WRITE_PAYLOAD_KEYS:
+    # A sealed row is rebuilt from the caller's in-memory plan_state, so every
+    # check below runs against the complete payload.
+    raw_payload = unseal_payload(task, plan_state) if is_sealed(task) else task.payload
+    if raw_payload is None or set(raw_payload.keys()) != _WRITE_PAYLOAD_KEYS:
         raise TaskError(
             "payload_hash_mismatch",
             "B2 write task payload schema is invalid",
@@ -4154,6 +4159,7 @@ def bind_write(
     actor: GovernancePrincipal,
     handoff: OnlineHandoff,
     task: Task,
+    plan_state: str | None = None,
     now: datetime | None = None,
 ) -> OnlineHandoff:
     """Verify full B2 write payload/hash and preview consistency, then bind ``BOUND``."""
@@ -4190,6 +4196,7 @@ def bind_write(
         handoff=locked,
         step=write_step,
         operation=operation,
+        plan_state=plan_state,
     )
     preview_completed_at = _verify_preview_consistency(
         session, handoff=locked, plan_state=plan_state
@@ -4481,6 +4488,7 @@ def authorize_call(
             handoff=locked,
             step=target_step,
             operation=operation,
+            plan_state=arguments.get("plan_state"),
         )
         if p_hash != locked.payload_hash:
             raise TaskError(
@@ -4567,6 +4575,7 @@ def authorize_call(
         tool_name=tool_name,
         payload_hash=p_hash,
         arguments_hash=args_hash,
+        plan_state=arguments.get("plan_state") if phase == "write" else None,
         _session=session,
         _transaction=current_tx,
         _connection=session.connection(),
@@ -4801,6 +4810,7 @@ def verify_online_execution(
             handoff=handoff,
             step=step,
             operation=operation,
+            plan_state=proof.plan_state,
         )
         if p_hash != handoff.payload_hash:
             raise TaskError(

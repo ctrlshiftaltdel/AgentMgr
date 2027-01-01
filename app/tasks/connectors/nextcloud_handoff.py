@@ -1310,12 +1310,14 @@ def _bind_write_after_preview(
         now=now,
         base_url=base_url,
         reuse_existing=False,
+        seal_plan_state=True,
     )
     handoffs.bind_write(
         session,
         actor=actor,
         handoff=handoff,
         task=write_task,
+        plan_state=plan_state,
         now=now,
     )
     if write_task.state == "awaiting_confirmation":

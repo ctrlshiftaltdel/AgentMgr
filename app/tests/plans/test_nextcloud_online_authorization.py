@@ -26,6 +26,7 @@ from app.dispatch.catalog import (
     verify_capability,
 )
 from app.identity.authorization import Principal
+from app.governance.policies import payload_hash
 from app.identity.hub_tokens import IssuedHubToken, issue_token, revoke_token
 from app.integrations.nextcloud import ToolCallOutcome
 from app.plans import handoffs
@@ -34,6 +35,7 @@ from app.tasks.connectors import nextcloud as nc
 from app.tasks.connectors import nextcloud_handoff
 from app.tasks.errors import TaskError
 from app.tasks.models import Task, TaskConfirmation
+from app.tasks.sealed_payload import is_sealed, unseal_payload
 from app.tasks.service import confirm_task
 from app.tests.dispatch.helpers import capability_declaration
 from app.tests.governance.helpers import make_org
@@ -180,7 +182,12 @@ def _run_preview(
 
 
 def _run_write(
-    session: Session, world: dict[str, Any], handoff_id: str, forward: _Forward
+    session: Session,
+    world: dict[str, Any],
+    handoff_id: str,
+    forward: _Forward,
+    *,
+    plan_state: str = _PLAN_STATE,
 ) -> Any:
     return asyncio.run(
         nextcloud_handoff.execute_handoff_write(
@@ -188,7 +195,7 @@ def _run_write(
             actor=world["actor"],
             capability=p43.WRITE_CAP,
             tool_name=p43.TOOL_NAME,
-            arguments={**p43.B2_ARGS, "confirm": True, "plan_state": _PLAN_STATE},
+            arguments={**p43.B2_ARGS, "confirm": True, "plan_state": plan_state},
             config=nc.B2ConnectorConfig(),
             forward=forward,
             upstream_version="1.4.0",
@@ -510,7 +517,7 @@ def test_th40_hub_token_plaintext_is_never_persisted(
     _run_preview(session, world, handoff_id, _preview_forward())
 
     dumped: list[Any] = []
-    for table in ("hub_requests", "online_handoffs", "outbox_events", "audit_events"):
+    for table in ("requests", "online_handoffs", "outbox_events", "audit_events"):
         dumped.extend(
             session.execute(text(f"SELECT to_jsonb(t) FROM {table} AS t")).scalars()
         )
@@ -519,6 +526,75 @@ def test_th40_hub_token_plaintext_is_never_persisted(
 
     leaked = world["token"].plaintext_token in serialized
     assert not leaked, "Hub token plaintext was persisted"
+    assert _PLAN_STATE not in serialized, "plan_state was persisted"
+
+
+# -- plan_state 不落库 ----------------------------------------------------------
+
+
+def _previewed_write(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> tuple[dict[str, Any], str, Task]:
+    world = _build_world(session, monkeypatch)
+    handoff_id = _create_handoff(session, world)
+    _run_preview(session, world, handoff_id, _preview_forward())
+    sealed = [task for task in _tasks(session) if is_sealed(task)]
+    assert len(sealed) == 1
+    return world, handoff_id, sealed[0]
+
+
+def test_write_task_stores_no_plan_state_and_keeps_the_full_payload_hash(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _world, _handoff_id, task = _previewed_write(session, monkeypatch)
+
+    assert _PLAN_STATE not in json.dumps([task.payload, task.result], default=str)
+    rebuilt = unseal_payload(task, _PLAN_STATE)
+    assert rebuilt is not None
+    assert rebuilt["plan_state"] == _PLAN_STATE
+    assert rebuilt["arguments"]["plan_state"] == _PLAN_STATE
+    assert task.payload_hash == payload_hash(rebuilt)
+    assert task.payload_hash != payload_hash(dict(task.payload))
+    assert unseal_payload(task, "SYNTHETIC-OTHER-STATE") is None
+    assert task.state == "awaiting_confirmation"
+    pending = session.scalar(
+        select(TaskConfirmation).where(TaskConfirmation.task_id == task.task_id)
+    )
+    assert pending is not None
+    assert pending.payload_hash == task.payload_hash
+
+
+@pytest.mark.parametrize(
+    ("confirmed", "plan_state", "tamper"),
+    [
+        (False, _PLAN_STATE, False),
+        (True, "SYNTHETIC-OTHER-STATE", False),
+        (True, _PLAN_STATE, True),
+    ],
+    ids=["unconfirmed", "other_plan_state", "tampered_row"],
+)
+def test_sealed_write_is_not_sent(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    confirmed: bool,
+    plan_state: str,
+    tamper: bool,
+) -> None:
+    world, handoff_id, task = _previewed_write(session, monkeypatch)
+    if confirmed:
+        _confirm_pending_write(session, world)
+    if tamper:
+        row = session.get(Task, task.id)
+        row.payload = {**row.payload, "tool_name": "files_copy"}
+        session.commit()
+    write = _Forward(ToolCallOutcome(is_error=False, structured_content={}))
+
+    try:
+        _run_write(session, world, handoff_id, write, plan_state=plan_state)
+    except (nc.ConnectorRejected, TaskError):
+        pass
+
+    assert write.calls == 0
 
 
 def test_th40_failed_write_is_sent_once_and_never_replayed(

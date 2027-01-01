@@ -15,7 +15,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api.mcp.nextcloud_aweb import aweb_handoff_path, create_aweb_router
+from app.integrations.nextcloud_b2.aweb import aweb_handoff_path, create_aweb_router
 from app.security.approval.config import TrustedPageSettings
 from app.security.approval.store import OneTimeStore
 

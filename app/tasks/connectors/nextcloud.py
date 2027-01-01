@@ -120,6 +120,7 @@ from app.tasks._service.execution_ops import _start_attempt_impl
 from app.tasks._service.verification_ops import _recheck_execution_impl
 from app.tasks.errors import TaskError
 from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskConfirmation, TaskEvent
+from app.tasks.sealed_payload import STORED_PAYLOAD_HASH_KEY, seal_payload
 from app.tasks.service import (
     APPROVAL_TTL_SECONDS,
     complete_task,
@@ -1501,6 +1502,7 @@ def _open_write_task_impl(
     now: datetime | None = None,
     base_url: str | None = None,
     reuse_existing: bool = True,
+    seal_plan_state: bool = False,
 ) -> tuple[Task, WriteCallPlan, bool]:
     """Open (or, when ``reuse_existing`` is true, reuse) a governed write task."""
     timestamp = now or datetime.now(UTC)
@@ -1605,9 +1607,30 @@ def _open_write_task_impl(
                 ):
                     created_tasks.append(instance)
 
+            sealed = (
+                seal_payload(effective.execution_payload) if seal_plan_state else None
+            )
+
+            def _seal_before_insert(pending: Session, *_: object) -> None:
+                # Swap before the INSERT so plan_state never reaches the
+                # database. payload_hash keeps covering the complete payload.
+                for obj in pending.new:
+                    if (
+                        isinstance(obj, Task)
+                        and obj.idempotency_key == effective.idempotency_key
+                        and obj.payload_hash == effective.payload_hash
+                    ):
+                        obj.payload = sealed
+                        obj.result = {
+                            **dict(obj.result or {}),
+                            STORED_PAYLOAD_HASH_KEY: payload_hash(sealed),
+                        }
+
             event.listen(
                 session, "pending_to_persistent", _on_pending_to_persistent
             )
+            if sealed is not None:
+                event.listen(session, "before_flush", _seal_before_insert)
             try:
                 with session.begin_nested():
                     task = submit_task(
@@ -1655,6 +1678,8 @@ def _open_write_task_impl(
                 event.remove(
                     session, "pending_to_persistent", _on_pending_to_persistent
                 )
+                if sealed is not None:
+                    event.remove(session, "before_flush", _seal_before_insert)
         except IntegrityError:
             # Concurrent identical first call: on the standalone path return
             # the winner's advanceable task; handoff binding never reuses one.
