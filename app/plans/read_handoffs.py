@@ -358,23 +358,26 @@ def cancel(
 
 
 def expire_stale(
-    session: Session, *, company_id: int, now: datetime | None = None
+    session: Session, *, company_id: int | None, now: datetime | None = None
 ) -> int:
     """Expire unused handoffs past their deadline, which clears their arguments.
 
+    ``company_id=None`` covers every company and is for the Hub's idle sweep.
     Rows another transaction holds are skipped.
     """
     current = now or datetime.now(UTC)
-    rows = session.scalars(
+    query = (
         select(NextcloudReadHandoff)
         .where(
-            NextcloudReadHandoff.company_id == company_id,
             NextcloudReadHandoff.status == "PENDING",
             NextcloudReadHandoff.expires_at <= current,
         )
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)
-    ).all()
+    )
+    if company_id is not None:
+        query = query.where(NextcloudReadHandoff.company_id == company_id)
+    rows = session.scalars(query).all()
     for row in rows:
         row.status = "EXPIRED"
         row.arguments = {}

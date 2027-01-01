@@ -1347,8 +1347,17 @@ def _submit_read_request(
     create = registration.created
     if not create:
         latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
+        if (
+            latest is not None
+            and latest.status == "PENDING"
+            and read_handoffs.is_expired(latest, current)
+        ):
+            # The sweep skips a row the idle sweeper holds. Wait for it.
+            read_handoffs.cancel(
+                session, handoff_id=latest.handoff_id, expired=True, now=current
+            )
+            latest = read_handoffs.load(session, latest.handoff_id)
         # Only an unused, expired handoff of an open request is renewed.
-        # The sweep above has already expired an unused, overdue handoff.
         create = (
             latest is not None
             and req.status == "in_progress"

@@ -17,8 +17,10 @@ Never constructs or mounts B1 (``/mcp/`` internal-token, ``/governance/``,
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from typing import TYPE_CHECKING, cast
 
@@ -42,6 +44,7 @@ from app.api.hub_mcp import build_hub_mcp_server
 from app.api.hub_v1 import build_hub_v1_router
 from app.db.session import SessionLocal
 from app.dispatch.registry import ConnectorRegistry
+from app.plans import read_handoffs
 from app.security.decisions.service import HubDecisionService
 
 if TYPE_CHECKING:
@@ -50,6 +53,33 @@ if TYPE_CHECKING:
 __all__ = ["create_hub_app"]
 
 _HUB_MCP_PATHS: frozenset[str] = frozenset({"/mcp", "/mcp/"})
+_READ_SWEEP_SECONDS = 60.0
+
+logger = logging.getLogger(__name__)
+
+
+def _expire_overdue_reads(session_factory: Callable[[], Session]) -> None:
+    with session_factory() as session:
+        read_handoffs.expire_stale(session, company_id=None)
+        session.commit()
+
+
+async def _sweep_overdue_reads(
+    session_factory: Callable[[], Session], stop: asyncio.Event
+) -> None:
+    """Clear unclaimed read arguments even when no request arrives.
+
+    Runs whether or not the read relay is switched on, so switching it off
+    does not strand arguments.
+    """
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(_expire_overdue_reads, session_factory)
+        except Exception as exc:  # noqa: BLE001 - retry on the next pass
+            # Exception text can carry connection details.
+            logger.warning("hub read handoff sweep failed: %s", type(exc).__name__)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), _READ_SWEEP_SECONDS)
 
 
 class _DecisionSecurityHeadersMiddleware:
@@ -149,7 +179,13 @@ def create_hub_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         async with mcp_server.session_manager.run():
-            yield
+            stop = asyncio.Event()
+            sweeper = asyncio.create_task(_sweep_overdue_reads(session_factory, stop))
+            try:
+                yield
+            finally:
+                stop.set()
+                await sweeper
 
     app = FastAPI(title="ajaimgr hub", version="0.1.0", lifespan=lifespan)
 
