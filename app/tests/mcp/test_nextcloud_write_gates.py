@@ -2714,12 +2714,12 @@ async def _confirmed_mkdir(session, engine, write_world, args) -> dict[str, Any]
     return gate
 
 
-def _reconcile_failed(engine, world, task_id: str, conclusion: str) -> None:
+def _reconcile_failed(engine, task_id: str, conclusion: str) -> None:
     """Reconcile an unknown write through the existing service entry."""
-    recovery = system_recovery_principal(world.org.company.id)
     with Session(engine) as db:
-        lease = acquire_recovery_lease(db, task_id=task_id, actor=recovery)
         task = db.scalar(select(Task).where(Task.task_id == task_id))
+        recovery = system_recovery_principal(task.company_id)
+        lease = acquire_recovery_lease(db, task_id=task_id, actor=recovery)
         attempt = db.scalar(
             select(TaskAttempt).where(
                 TaskAttempt.task_id == task_id,
@@ -2816,7 +2816,7 @@ async def test_only_a_proven_unwritten_reconciliation_releases_the_call(
     async with open_b2_session(app, headers=B2_BASIC) as session:
         gate = await _confirmed_mkdir(session, engine, write_world, args)
         await session.call_tool("files_mkdir", args)
-        _reconcile_failed(engine, write_world, gate["task_id"], conclusion)
+        _reconcile_failed(engine, gate["task_id"], conclusion)
 
         again = await session.call_tool("files_mkdir", args)
         if conclusion == "NONE":
