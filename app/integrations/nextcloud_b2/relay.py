@@ -31,6 +31,7 @@ from app.api.rest.principal import TrustedActor, resolve_actor_from_nextcloud
 from app.db.session import SessionLocal
 from app.governance.errors import GovernanceError
 from app.governance.nextcloud_catalog import NextcloudCatalogError
+from app.governance.nextcloud_tool_ids import per_tool_spec_for_tool
 from app.integrations.nextcloud import (
     NextcloudConfigError,
     NextcloudCredentials,
@@ -99,6 +100,14 @@ def _step(row: PlanStep) -> _Step:
 _DISABLED_SUBJECT_REASONS = frozenset(
     {"company_inactive", "employee_inactive", "employee_inactive_or_mismatch"}
 )
+
+
+def _accepted_ids(shared: str, tool_name: str, *, preview: bool) -> set[str]:
+    """The shared capability plus this tool's own per-tool capability."""
+    spec = per_tool_spec_for_tool(tool_name, preview=preview)
+    if spec is None or spec.base_capability != shared:
+        return {shared}
+    return {shared, spec.capability}
 
 
 def _rejected(exc: Exception) -> AWebRejected:
@@ -511,8 +520,10 @@ class NextcloudRelayService:
             or write is None
             or preview is None
             or write.operation == "read"
-            or write.capability != handoff.write.capability
-            or preview.capability != handoff.preview.capability
+            or handoff.write.capability
+            not in _accepted_ids(write.capability, tool_name, preview=False)
+            or handoff.preview.capability
+            not in _accepted_ids(preview.capability, tool_name, preview=True)
         ):
             raise AWebRejected("tool_contract_mismatch", status_code=409)
         if not {write.capability, preview.capability} <= view.allowed_capabilities:

@@ -97,6 +97,11 @@ from app.governance.nextcloud_catalog import (
     resolve_consumed_grant_keys,
 )
 from app.governance.nextcloud_policy import NEXTCLOUD_POLICY_SET_ID
+from app.governance.nextcloud_tool_ids import (
+    is_per_tool_capability,
+    per_tool_spec,
+    per_tool_spec_for_tool,
+)
 from app.governance.policies import (
     PolicyDocument,
     PolicyRule,
@@ -529,7 +534,11 @@ def _open_gate_code(task: Task, session: Session) -> str:
 
 
 def _matched_rule(
-    policy: PolicyDocument | None, capability: str, config: B2ConnectorConfig
+    policy: PolicyDocument | None,
+    capability: str,
+    config: B2ConnectorConfig,
+    *,
+    tool_name: str,
 ) -> PolicyRule:
     if policy is None:
         raise ConnectorRejected("policy_unavailable")
@@ -538,6 +547,7 @@ def _matched_rule(
         raise ConnectorRejected("capability_not_granted")
     if rule.effect == "deny":
         raise ConnectorRejected(rule.reason_code or "policy_denied")
+    _check_tool_identity(policy, rule, capability, tool_name)
     if B2_EXECUTION_MODE not in rule.allowed_execution_modes:
         raise ConnectorRejected("policy_denied")
     # The scope is constructed server-side; it must still stay inside what the
@@ -556,6 +566,26 @@ def _matched_rule(
     return rule
 
 
+def _check_tool_identity(
+    policy: PolicyDocument, rule: PolicyRule, capability: str, tool_name: str
+) -> None:
+    """Bind per-tool ids to their tool and stop shared ids from skipping limits."""
+    if is_per_tool_capability(capability):
+        spec = per_tool_spec(capability)
+        if spec is None or spec.upstream_tool_name != tool_name:
+            raise ConnectorRejected("tool_contract_mismatch")
+        return
+    preview = capability.rsplit("@", 1)[0].endswith(".preview")
+    spec = per_tool_spec_for_tool(tool_name, preview=preview)
+    if spec is None or spec.base_capability != capability:
+        return
+    narrowed = policy.rule_for(spec.capability)
+    # The shared id cannot carry a tool's extra limits into the decision, so
+    # it is refused whenever such limits exist.
+    if narrowed != rule or policy.hard_deny_for(spec.capability) is not None:
+        raise ConnectorRejected("policy_denied")
+
+
 def _create_read_task(
     session: Session,
     *,
@@ -570,7 +600,7 @@ def _create_read_task(
 ) -> Task:
     """Create and PDP-gate one governed read/preview task (must be queued)."""
     policy = _active_policy(session, company_id=actor.company_id)
-    rule = _matched_rule(policy, capability, config)
+    rule = _matched_rule(policy, capability, config, tool_name=tool_name)
     max_calls = int(rule.max_calls)
     max_runtime_seconds = int(rule.max_runtime_seconds or 60)
     scope = {
@@ -1569,7 +1599,9 @@ def _open_write_task_impl(
             )
         )
         policy = _active_policy(session, company_id=actor.company_id)
-        rule = _matched_rule(policy, effective.capability, config)
+        rule = _matched_rule(
+            policy, effective.capability, config, tool_name=effective.tool_name
+        )
         approver: GovernancePrincipal | None = None
         if rule.required_approval:
             approver = resolve_approver(

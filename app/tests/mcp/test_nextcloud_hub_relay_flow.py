@@ -13,19 +13,31 @@ import html
 import json
 import re
 import secrets
+import uuid
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.api.admin_governance import get_governance_service
+from app.dispatch.catalog import (
+    publish_capability,
+    publish_service,
+    register_capability,
+    register_service,
+    verify_capability,
+    verify_service,
+)
 from app.governance.nextcloud_policy import publish_initial_policy
+from app.governance.nextcloud_tool_ids import per_tool_specs
 from app.governance.principal import resolve_employee_principal
 from app.identity.models import EmployeeChannelBinding
 from app.integrations.nextcloud_b2.factory import AWEB_CALLBACK_PATH, create_relay_app
@@ -49,6 +61,12 @@ from app.tests.api.test_nextcloud_requests import (
     _world,
     session,  # noqa: F401 - pytest fixture
 )
+from app.tests.dispatch.helpers import (
+    FakeResolver,
+    capability_declaration,
+    service_declaration,
+)
+from app.tests.governance.helpers import Org, make_org
 from app.tests.integrations.nextcloud.fake_upstream import SYNTHETIC_UID
 from app.tests.integrations.nextcloud.helpers import make_adapter
 from app.tests.mcp.test_nextcloud_write_gates import (
@@ -112,15 +130,123 @@ def _task(engine: Engine, task_id: str) -> Task:
         return db.scalars(select(Task).where(Task.task_id == task_id)).one()
 
 
+def _publish_per_tool_service(session: Session, org: Org) -> None:
+    """发布 files_mkdir 的逐工具预览与写入契约，不登记任何共享能力契约。"""
+    resolver = FakeResolver()
+    admin_id = org.admin.id
+    service = register_service(
+        session,
+        service_declaration(
+            service_key="nc_hub_" + uuid.uuid4().hex[:8],
+            transport_protocol="mcp_streamable_http",
+            driver_kind="mcp_streamable_http",
+        ),
+        actor_id=admin_id,
+    )
+    service = verify_service(session, service.id, actor_id=admin_id, resolver=resolver)
+    service = publish_service(
+        session,
+        service.id,
+        approver_employee_id=admin_id,
+        company_ids=[org.company.id],
+        expected_contract_hash=service.contract_hash,
+    )
+    specs = [
+        spec for spec in per_tool_specs() if spec.upstream_tool_name == "files_mkdir"
+    ]
+    assert len(specs) == 2
+    for spec in specs:
+        writes = not spec.is_preview
+        capability = register_capability(
+            session,
+            service_id=service.id,
+            tool_contract_id=spec.contract_id,
+            tool_contract_version=spec.version,
+            declaration=capability_declaration(
+                input_schema={
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                    "additionalProperties": False,
+                },
+                request_template={"method": "POST", "path": "/files"},
+                risk={
+                    "level": "medium" if writes else "low",
+                    "side_effects": ["write" if writes else "read_only"],
+                },
+                confirmation_policy="confirm" if writes else "none",
+                required_permissions=[],
+                hooks={
+                    "idempotency": {"strategy": "key_fields", "fields": ["path"]},
+                    "reconciliation": {"strategy": "record_lookup"},
+                    "verification": {"strategy": "response_schema"},
+                },
+                tool_mapping={
+                    "hub_tool_name": spec.hub_tool_name,
+                    "upstream_tool_name": spec.upstream_tool_name,
+                    "mapping_version": spec.mapping_version,
+                },
+            ),
+            actor_id=admin_id,
+        )
+        capability = verify_capability(
+            session, capability.id, actor_id=admin_id, resolver=resolver
+        )
+        publish_capability(
+            session,
+            capability.id,
+            approver_employee_id=admin_id,
+            company_ids=[org.company.id],
+            expected_contract_hash=capability.tool_contract_hash,
+        )
+
+
+def _per_tool_world(session: Session) -> Org:
+    org = make_org(session)
+    _publish_per_tool_service(session, org)
+    session.commit()
+    return org
+
+
+def _task_capabilities(engine: Engine) -> list[list[str]]:
+    with Session(engine, expire_on_commit=False) as db:
+        return sorted(
+            list(task.requested_capabilities) for task in db.scalars(select(Task))
+        )
+
+
+@pytest.mark.parametrize(
+    ("build_world", "expected_capabilities"),
+    [
+        pytest.param(
+            _world,
+            [
+                ["nextcloud.files.create.preview@1.4.0"],
+                ["nextcloud.files.create@1.4.0"],
+            ],
+            id="shared",
+        ),
+        pytest.param(
+            _per_tool_world,
+            [
+                ["nextcloud.tool.files_mkdir.preview@1.4.0"],
+                ["nextcloud.tool.files_mkdir@1.4.0"],
+            ],
+            id="per_tool",
+        ),
+    ],
+)
 def test_hub_submit_to_relay_execution_and_query(
     engine: Engine,
     session: Session,  # noqa: F811
     monkeypatch,
+    build_world: Callable[[Session], Org],
+    expected_capabilities: list[list[str]],
 ) -> None:
     _base_env(monkeypatch)
     monkeypatch.setenv("AJAIMGR_B2_ALLOWED_HOSTS", "agentmgr.example")
 
-    org = _world(session)
+    org = build_world(session)
     publish_initial_policy(
         session,
         resolve_employee_principal(session, employee_id=org.admin.id),
@@ -231,6 +357,7 @@ def test_hub_submit_to_relay_execution_and_query(
     assert "url" not in finished
     assert _handoff(engine).status == "COMPLETED"
     assert _task(engine, handoff.task_id).state == "succeeded"
+    assert _task_capabilities(engine) == expected_capabilities
     calls = [
         json.loads(item["body"])["params"] for item in _forwarded_calls(upstream)
     ]
