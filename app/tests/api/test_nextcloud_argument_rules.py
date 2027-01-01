@@ -189,6 +189,15 @@ def test_scoped_name_is_advertised_and_accepted_for_its_tool(
     assert scoped_value_names(spec.capability, {name: value}) == {name}
 
 
+def test_scoped_name_stays_refused_below_the_approval_gate() -> None:
+    spec = per_tool_spec_for_tool("tables_share_node")
+    _service, cap, is_read = _row_with(spec, _object(permissions=PERMISSIONS))
+    cap.confirmation_policy = "confirm"
+    assert (
+        hub_service._nextcloud_input_schema(SERVICE, cap, is_read=is_read) is None
+    )
+
+
 @pytest.mark.parametrize(("tool", "name", "child", "value"), SCOPED)
 def test_scoped_name_stays_refused_for_another_tool(
     tool: str, name: str, child: dict[str, Any], value: Any

@@ -68,15 +68,24 @@ def _declaration(schema: dict[str, Any], *, read: bool) -> dict[str, Any]:
 
 def _row_with(spec: Any, schema: dict[str, Any]) -> tuple[Any, Any, bool]:
     read = spec.is_preview or spec.gate_class == "read"
+    # Same gates as batch onboarding: approval tools are stored dual-gated.
+    policy, risk = "confirm", "medium"
+    if read:
+        policy, risk = "none", "low"
+    elif spec.gate_class == "approval":
+        policy, risk = "confirm_and_approve", "high"
     cap = SimpleNamespace(
         tool_contract_id=spec.contract_id,
         tool_contract_version=spec.version,
         hub_tool_name=spec.hub_tool_name,
         upstream_tool_name=spec.upstream_tool_name,
         mapping_version=spec.mapping_version,
-        risk_level="low" if read else "medium",
-        confirmation_policy="none" if read else "confirm",
-        declaration=_declaration(schema, read=read),
+        risk_level=risk,
+        confirmation_policy=policy,
+        declaration={
+            **_declaration(schema, read=read),
+            "confirmation_policy": policy,
+        },
     )
     return SERVICE, cap, read
 

@@ -112,8 +112,8 @@ def poll_world(write_world, engine):  # noqa: F811
     """Add the two per-tool poll creation contracts to the write world."""
     resolver = FakeResolver()
     admin_id = write_world.admin_id
-    company_ids = [write_world.org.company.id]
     with Session(engine) as session:
+        company_ids = [flow._company_id(session, write_world)]
         service = register_service(
             session,
             service_declaration(
@@ -264,7 +264,7 @@ async def test_direct_entry_stays_closed_with_the_shared_grant(
     with Session(engine) as session:
         publish_catalog_capabilities(
             session,
-            company_id=write_world.org.company.id,
+            company_id=flow._company_id(session, write_world),
             approver_employee_id=write_world.admin_id,
             capabilities=(
                 "nextcloud.polls.create@1.4.0",
@@ -317,7 +317,7 @@ async def test_direct_unproven_receipt_keeps_the_reply_and_records_unknown(
     with Session(engine) as session:
         publish_catalog_capabilities(
             session,
-            company_id=write_world.org.company.id,
+            company_id=flow._company_id(session, write_world),
             approver_employee_id=write_world.admin_id,
             capabilities=("nextcloud.polls.options@1.4.0",),
         )

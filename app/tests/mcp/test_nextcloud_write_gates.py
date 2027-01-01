@@ -2587,7 +2587,7 @@ async def test_previous_attempt_ignores_same_named_b1_terminal_task(
 ):
     """#142(1)：同名 B1 终态任务不出现在 previous_attempt；B2 终态前驱仍提示。"""
     _base_env(monkeypatch)
-    fake = FakeUpstream(force_status_by_method={"tools/call": [500]})
+    fake = FakeUpstream(tool_behaviors={"files_mkdir": "jsonrpc_error"})
     adapter = make_adapter(fake)
     app = _app(monkeypatch, adapter)
     args = {"path": "/synthetic-142-prev-attempt-target", "confirm": True}
@@ -2635,6 +2635,7 @@ async def test_previous_attempt_ignores_same_named_b1_terminal_task(
         )
         failed = await session.call_tool("files_mkdir", args)
         assert failed.is_error is True
+        assert _tool_error_code(failed) == "upstream_jsonrpc_error"
         assert _task(engine, first_gate["task_id"]).state == "failed"
 
         # The B2 terminal predecessor is still reported; the B1 task is not.
