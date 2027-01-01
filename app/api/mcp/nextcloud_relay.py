@@ -343,8 +343,8 @@ class NextcloudRelayService:
             lost = handoff_id not in self._plan_states
             if expired or lost:
                 # Release only; this request never previews or writes after it.
-                # The user returns to the Hub for a new link.  "Lost" relies on
-                # the single-worker deployment.
+                # A Hub query is read-only; only resubmitting the original request
+                # yields a new link.  "Lost" relies on the single-worker deployment.
                 self._release_stale(
                     handoff_id, actor=actor, preview_state_lost=not expired
                 )

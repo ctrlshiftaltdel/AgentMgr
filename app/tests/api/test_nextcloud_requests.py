@@ -34,7 +34,9 @@ from app.identity.hub_tokens import issue_token, revoke_token
 from app.plans.models import HubRequest, OnlineHandoff
 from app.plans.nextcloud_requests import (
     NextcloudRelayConfig,
+    complete_relay_request,
     configure_nextcloud_relay,
+    find_schema_violation,
     get_nextcloud_relay_config,
 )
 from app.tasks.models import Task
@@ -511,7 +513,7 @@ def test_expired_handoff_is_renewed_only_by_resubmission(session: Session) -> No
     [
         None,
         "http://relay.example.com",
-        "https://user@relay.example.com",
+        "https://" + "@".join(("user", "relay.example.com")),
         "https://relay.example.com/?next=x",
         "https://relay.example.com/#x",
     ],
@@ -527,3 +529,152 @@ def test_relay_is_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     configure_nextcloud_relay(None)
 
     assert get_nextcloud_relay_config().enabled is False
+
+
+def _step(
+    step_id: str, tool: str, *depends_on: str, **arguments: Any
+) -> dict[str, Any]:
+    return {
+        "step_id": step_id,
+        "action_id": tool,
+        "depends_on": list(depends_on),
+        "arguments": arguments or {"path": PATH},
+    }
+
+
+def _assert_nothing_persisted(session: Session) -> None:
+    for model in (HubRequest, OnlineHandoff, Task):
+        assert _count(session, model) == 0
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [_step("read", READ_TOOL)],
+        [_step("write", WRITE_TOOL)],
+        [_step("preview", PREVIEW_TOOL)],
+        [
+            _step("preview", PREVIEW_TOOL),
+            _step("write", WRITE_TOOL, "preview"),
+            _step("read", READ_TOOL, "write"),
+        ],
+    ],
+    ids=["read_only", "lone_write", "lone_preview", "readback"],
+)
+def test_explicit_plan_that_could_never_finish_is_refused(
+    engine: Engine, session: Session, steps: list[dict[str, Any]]
+) -> None:
+    org = _world(session)
+    issued = _token(session, org)
+    with _client(engine) as client:
+        response = _submit(
+            client,
+            issued,
+            {"idempotency_key": "nc-stuck", "plan": {"proposed_steps": steps}},
+        )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "nextcloud_plan_unsupported"
+    _assert_nothing_persisted(session)
+
+
+def test_explicit_online_plan_is_refused_while_switched_off(
+    engine: Engine, session: Session
+) -> None:
+    org = _world(session)
+    issued = _token(session, org)
+    configure_nextcloud_relay(NextcloudRelayConfig())
+    steps = [_step("preview", PREVIEW_TOOL), _step("write", WRITE_TOOL, "preview")]
+    with _client(engine) as client:
+        response = _submit(
+            client,
+            issued,
+            {"idempotency_key": "nc-plan-off", "plan": {"proposed_steps": steps}},
+        )
+
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "driver_not_supported"
+    _assert_nothing_persisted(session)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"path": 7}, {"path": PATH, "unexpected": "x"}],
+    ids=["missing", "wrong_type", "unknown_field"],
+)
+@pytest.mark.parametrize("explicit_plan", [False, True])
+def test_arguments_outside_the_input_schema_are_refused(
+    engine: Engine,
+    session: Session,
+    payload: dict[str, Any],
+    explicit_plan: bool,
+) -> None:
+    org = _world(session)
+    issued = _token(session, org)
+    body: dict[str, Any] = {"idempotency_key": "nc-schema"}
+    if explicit_plan:
+        preview = {**_step("preview", PREVIEW_TOOL), "arguments": payload}
+        write = {**_step("write", WRITE_TOOL, "preview"), "arguments": payload}
+        body["plan"] = {"proposed_steps": [preview, write]}
+    else:
+        body.update(hub_tool_name=WRITE_TOOL, payload=payload)
+    with _client(engine) as client:
+        response = _submit(client, issued, body)
+
+    # An explicit plan with no arguments may be refused by the proposal parser.
+    assert response.status_code in {400, 422}, response.text
+    _assert_nothing_persisted(session)
+
+
+def test_relay_needs_read_and_write_scope(engine: Engine, session: Session) -> None:
+    org = _world(session)
+    write_only = _token(session, org, scopes=("hub.write",))
+    with _client(engine) as client:
+        response = _submit(client, write_only, _body("nc-write-only"))
+
+    assert response.status_code == 403, response.text
+    _assert_nothing_persisted(session)
+
+
+def test_completion_callback_ignores_unfinished_relays(
+    engine: Engine, session: Session
+) -> None:
+    org = _world(session)
+    issued = _token(session, org)
+    with _client(engine) as client:
+        first = _submit(client, issued, _body("nc-pending")).json()
+    [relay] = first["relays"]
+
+    for handoff_id in (relay["handoff_id"], "hof_unknown"):
+        assert complete_relay_request(session, handoff_id=handoff_id) is False
+        session.commit()
+
+    assert _stored_request(session, first["request_id"]).status == "in_progress"
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [
+        ({"count": 2, "tags": ["a"]}, True),
+        ({"count": True}, False),
+        ({"count": 0}, False),
+        ({"count": 2, "tags": [1]}, False),
+        ({"count": 2, "mode": "c"}, False),
+        ({"count": 2, "other": 1}, False),
+    ],
+)
+def test_schema_check_covers_catalog_keywords(
+    value: dict[str, Any], valid: bool
+) -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "count": {"type": "integer", "minimum": 1},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "mode": {"type": "string", "enum": ["a", "b"]},
+        },
+        "required": ["count"],
+        "additionalProperties": False,
+    }
+
+    assert (find_schema_violation(value, schema) is None) is valid

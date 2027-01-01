@@ -97,6 +97,13 @@ _REVOKE_REMINDER = (
 )
 
 
+# Handoffs that the Hub can only move forward through the original request.
+_RESUBMIT_CODES = frozenset(
+    {"preview_state_lost", "grant_expired", "handoff_closed"}
+)
+_RESUBMIT_MESSAGE = "请回到客户端，用原幂等键和原内容重新提交原请求。"
+
+
 class AWebRejected(Exception):
     """A stable refusal raised by the injected service.
 
@@ -287,13 +294,18 @@ def _disabled() -> HTMLResponse:
     return _page(404, "aweb_disabled", "在线授权未启用。")
 
 
+def _rejection_message(code: str, default: str) -> str:
+    return _RESUBMIT_MESSAGE if code in _RESUBMIT_CODES else default
+
+
 async def _preflight(
     service: AWebHandoffService, handoff_id: str
 ) -> HTMLResponse | None:
     try:
         await service.preflight(handoff_id=handoff_id)
     except AWebRejected as exc:
-        return _page(exc.status_code, exc.code, "当前无法进行在线授权。")
+        message = _rejection_message(exc.code, "当前无法进行在线授权。")
+        return _page(exc.status_code, exc.code, message)
     except Exception as exc:  # noqa: BLE001 - never expose service details
         logger.error("nextcloud A-Web preflight failed: %s", type(exc).__name__)
         return _page(503, "preflight_unavailable", "服务暂时不可用，请稍后重试。")
@@ -429,7 +441,7 @@ def create_aweb_router(
             return _page(
                 exc.status_code,
                 exc.code,
-                "请求未被接受，请回到客户端查看状态。",
+                _rejection_message(exc.code, "请求未被接受，请回到客户端查看状态。"),
                 remind_revoke=True,
             )
         except Exception as exc:  # noqa: BLE001 - never expose token or details
