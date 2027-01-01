@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="actions-bar" style="margin-bottom:12px">
+  <a class="btn secondary sm" href="/admin/services">← 返回服务治理</a>
+</div>
+<h1>首次启用 Nextcloud 规则</h1>
+<div class="warn">仅用于隔离测试环境。</div>
+
+<div class="card">
+  <h2>将发布的内容</h2>
+  <p>为本公司发布 <span class="mono">{{ document.policy_set_id }}</span> 的固定版本 <span class="mono">{{ document.version }}</span>。同时需要审批和确认的操作，先由独立审批人审批，再由本人确认。</p>
+  <div class="table-wrap">
+    <table>
+      <tr><th>规则</th><th>能力范围</th><th>人工环节</th><th>决定有效期（秒）</th><th>调用次数</th><th>运行时限（秒）</th></tr>
+      {% for rule in document.rules %}
+      <tr>
+        <td class="mono">{{ rule.rule_id }}</td>
+        <td class="mono">{{ rule.capability }}</td>
+        <td>{% if rule.required_approval and rule.required_confirmation %}先审批，后确认{% elif rule.required_approval %}审批{% elif rule.required_confirmation %}本人确认{% else %}无{% endif %}</td>
+        <td>{{ rule.ttl_seconds }}</td>
+        <td>{{ rule.max_calls }}</td>
+        <td>{{ rule.max_runtime_seconds }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </div>
+  <p class="muted">规则按表中顺序匹配，未匹配的能力一律拒绝。</p>
+</div>
+
+<div class="card">
+  <h2>影响</h2>
+  <ul class="steps">
+    <li>发布后立即生效，本公司的 Nextcloud 调用按这些规则判定。</li>
+    <li>读取和预览不需要人工环节。删除、分享、链接和发送须先审批后确认。其他写入须本人确认。</li>
+    <li>本操作不发布工具，不授予上游权限，不修改员工身份和角色。</li>
+    <li>本页只能启用一次，也没有撤销按钮。</li>
+  </ul>
+</div>
+
+<div class="card">
+  <h2>完整策略内容</h2>
+  <p class="mono wrap-anywhere">内容哈希：{{ content_hash }}</p>
+  <pre class="mono" style="overflow-x:auto">{{ document_json }}</pre>
+</div>
+
+<div class="card">
+  {% if exists %}
+  <p>本公司已有 Nextcloud 策略版本，无法再次首次启用。</p>
+  <a class="btn secondary" href="/admin/governance-console?tab=policies">查看策略版本</a>
+  {% else %}
+  <form method="post" action="/admin/governance/nextcloud/initial-policy">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="content_hash" value="{{ content_hash }}">
+    <div class="checkbox-row">
+      <label><input type="checkbox" name="confirmed" value="yes" required> 我已核对规则、影响和完整内容，确认在本公司发布。</label>
+    </div>
+    <button class="btn" type="submit">确认发布 {{ document.version }}</button>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}
