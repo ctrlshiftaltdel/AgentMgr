@@ -17,7 +17,7 @@ instead of failing with a conflict.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -1262,8 +1262,59 @@ def _close_relays(
         )
         .order_by(OnlineHandoff.id.asc())
     ).all()
+    return _close_handoffs(session, actor=actor, handoff_ids=rows, now=now)
+
+
+def _reclaim_rejected_relays(
+    session: Session, *, actor: HubActor, req: HubRequest, now: datetime | None
+) -> list[str] | None:
+    """Close the unsent sibling relays of a request terminated by a rejection.
+
+    Runs under the requester's own cancel authority.  close_handoff refuses
+    anything sent, in flight or unknown, which keeps its writer slot.  The
+    rejected handoffs stay as the record of the decision.  Returns None when
+    there is nothing this caller may reclaim.
+    """
+    if (
+        req.requester_principal_id != actor.governance.principal_id
+        or req.requester_employee_id != actor.employee_id
+    ):
+        return None
+    # HubRequest comes first in the lock order.  NO KEY UPDATE serializes with
+    # decisions and other cancels without blocking foreign-key checks made while
+    # a sibling call settles.
+    session.execute(
+        select(HubRequest.id)
+        .where(HubRequest.id == req.id, HubRequest.company_id == req.company_id)
+        .with_for_update(key_share=True)
+    )
+    rejected = handoffs.rejected_relay_handoff_ids(
+        session, request_id=req.id, company_id=req.company_id
+    )
+    if not rejected:
+        return None
+    rows = session.scalars(
+        select(OnlineHandoff.handoff_id)
+        .where(
+            OnlineHandoff.company_id == req.company_id,
+            OnlineHandoff.request_id == req.id,
+            OnlineHandoff.status.in_(("PENDING", "BOUND")),
+            OnlineHandoff.handoff_id.not_in(rejected),
+        )
+        .order_by(OnlineHandoff.id.asc())
+    ).all()
+    return _close_handoffs(session, actor=actor, handoff_ids=rows, now=now)
+
+
+def _close_handoffs(
+    session: Session,
+    *,
+    actor: HubActor,
+    handoff_ids: Sequence[str],
+    now: datetime | None,
+) -> list[str]:
     pending: list[str] = []
-    for handoff_id in rows:
+    for handoff_id in handoff_ids:
         try:
             handoffs.close_handoff(
                 session, actor=actor.governance, handoff_id=handoff_id, now=now
@@ -2203,8 +2254,11 @@ def cancel_request(
     if _is_read_request(req):
         return _cancel_read_request(session, actor=actor, req=req, now=now)
     if req.status in _TERMINAL_REQUEST_STATUSES:
+        reclaimed = _reclaim_rejected_relays(session, actor=actor, req=req, now=now)
         view = _plan_request_view(session, req=req)
         view["cancelled"] = req.status == "cancelled"
+        if reclaimed is not None:
+            view["pending_reconciliation"] = reclaimed
         return view
 
     plans = session.scalars(
