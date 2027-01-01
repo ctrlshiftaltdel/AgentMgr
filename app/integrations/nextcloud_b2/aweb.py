@@ -37,6 +37,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from app.integrations.nextcloud.credentials import NextcloudCredentials
+from app.integrations.nextcloud_b2.read_view import ReadView
 from app.security.approval.config import TrustedPageSettings
 from app.security.approval.oauth import (
     OAuthTokenClient,
@@ -55,6 +56,7 @@ __all__ = [
     "AWebOutcome",
     "AWebRejected",
     "aweb_handoff_path",
+    "aweb_read_path",
     "create_aweb_router",
 ]
 
@@ -62,12 +64,14 @@ logger = logging.getLogger(__name__)
 
 _PATH_PREFIX = "/aweb/nextcloud"
 _HANDOFF_ROUTE = f"{_PATH_PREFIX}/handoffs/{{handoff_id}}"
+_READ_ROUTE = f"{_PATH_PREFIX}/reads/{{handoff_id}}"
 AWEB_CALLBACK_PATH = f"{_PATH_PREFIX}/oauth/callback"
 AWEB_FLOW_COOKIE_NAME = "ajaimgr_aweb_flow"
 _FLOW_COOKIE_PATH = f"{_PATH_PREFIX}/"
 AWEB_RESULT_HEADER = "X-AgentMgr-AWeb-Result"
 
 _HANDOFF_ID_RE = re.compile(r"hof_[A-Za-z0-9][A-Za-z0-9_-]{3,63}")
+_READ_ID_RE = re.compile(r"rdh_[A-Za-z0-9][A-Za-z0-9_-]{3,63}")
 _RESULT_CODE_RE = re.compile(r"[a-z0-9_]{1,64}")
 _REJECTION_STATUSES = frozenset({403, 404, 409, 410, 503})
 _SUCCESS_PARAMS = frozenset({"code", "state", "iss"})
@@ -102,6 +106,11 @@ _RESUBMIT_CODES = frozenset(
     {"preview_state_lost", "grant_expired", "handoff_closed"}
 )
 _RESUBMIT_MESSAGE = "请回到客户端，用原幂等键和原内容重新提交原请求。"
+# A read handoff is single use, so another read needs a new request.
+_READ_RESUBMIT_CODES = frozenset(
+    {"handoff_expired", "grant_expired", "handoff_closed", "read_not_completed"}
+)
+_READ_RESUBMIT_MESSAGE = "请回到客户端，用新的幂等键重新提交读取请求。"
 
 
 class AWebRejected(Exception):
@@ -130,6 +139,8 @@ class AWebOutcome:
 
     code: str = "completed"
     next_url: str | None = None
+    #: Sensitive read content, rendered once on the callback page.
+    view: ReadView | None = None
 
 
 class AWebHandoffService(Protocol):
@@ -172,6 +183,13 @@ def aweb_handoff_path(handoff_id: str) -> str:
     if not isinstance(handoff_id, str) or not _HANDOFF_ID_RE.fullmatch(handoff_id):
         raise ValueError("invalid handoff_id")
     return _HANDOFF_ROUTE.format(handoff_id=handoff_id)
+
+
+def aweb_read_path(handoff_id: str) -> str:
+    """Return the credential-free browser path for a one-time read."""
+    if not isinstance(handoff_id, str) or not _READ_ID_RE.fullmatch(handoff_id):
+        raise ValueError("invalid handoff_id")
+    return _READ_ROUTE.format(handoff_id=handoff_id)
 
 
 def _trusted_issuer(authorize_url: str) -> str | None:
@@ -273,6 +291,7 @@ def _page(
     *,
     next_url: str | None = None,
     remind_revoke: bool = False,
+    view: ReadView | None = None,
 ) -> HTMLResponse:
     body = [f"<p>{escape(message)}</p>", f"<p><code>{escape(code)}</code></p>"]
     if next_url is not None:
@@ -281,6 +300,8 @@ def _page(
         )
     if remind_revoke:
         body.append(f"<p>{escape(_REVOKE_REMINDER)}</p>")
+    if view is not None:
+        body.extend(_view_body(view))
     content = (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         "<title>Nextcloud 在线授权</title></head><body>"
@@ -290,11 +311,27 @@ def _page(
     return HTMLResponse(content=content, status_code=status_code, headers=headers)
 
 
+def _view_body(view: ReadView) -> list[str]:
+    body = ["<p>以下内容只显示这一次。</p>"]
+    if view.incomplete:
+        body.append("<p>部分内容过大或类型不支持，未全部显示。</p>")
+    body.extend(f"<pre>{escape(text)}</pre>" for text in view.texts)
+    body.extend(
+        f'<p><a download="{escape(name)}" '
+        f'href="data:application/octet-stream;base64,{escape(data)}">'
+        f"{escape(name)}</a></p>"
+        for name, data in view.downloads
+    )
+    return body
+
+
 def _disabled() -> HTMLResponse:
     return _page(404, "aweb_disabled", "在线授权未启用。")
 
 
-def _rejection_message(code: str, default: str) -> str:
+def _rejection_message(code: str, default: str, *, read: bool = False) -> str:
+    if read:
+        return _READ_RESUBMIT_MESSAGE if code in _READ_RESUBMIT_CODES else default
     return _RESUBMIT_MESSAGE if code in _RESUBMIT_CODES else default
 
 
@@ -304,7 +341,11 @@ async def _preflight(
     try:
         await service.preflight(handoff_id=handoff_id)
     except AWebRejected as exc:
-        message = _rejection_message(exc.code, "当前无法进行在线授权。")
+        message = _rejection_message(
+            exc.code,
+            "当前无法进行在线授权。",
+            read=handoff_id.startswith("rdh_"),
+        )
         return _page(exc.status_code, exc.code, message)
     except Exception as exc:  # noqa: BLE001 - never expose service details
         logger.error("nextcloud A-Web preflight failed: %s", type(exc).__name__)
@@ -316,6 +357,7 @@ def create_aweb_router(
     *,
     settings: TrustedPageSettings | None = None,
     service: AWebHandoffService | None = None,
+    read_service: AWebHandoffService | None = None,
     state_store: OneTimeStore | None = None,
     token_transport: httpx2.AsyncBaseTransport | None = None,
     max_pending_per_handoff: int = _DEFAULT_MAX_PENDING_PER_HANDOFF,
@@ -341,13 +383,13 @@ def create_aweb_router(
         and _is_valid_redirect_uri(settings.redirect_uri)
     )
 
-    @router.get(_HANDOFF_ROUTE, include_in_schema=False)
-    async def start_authorization(handoff_id: str) -> Response:
-        if not enabled:
-            return _disabled()
-        if not _HANDOFF_ID_RE.fullmatch(handoff_id):
+    def service_for(handoff_id: str) -> AWebHandoffService:
+        return read_service if handoff_id.startswith("rdh_") else service
+
+    async def start(handoff_id: str, pattern: re.Pattern[str]) -> Response:
+        if not pattern.fullmatch(handoff_id):
             return _page(400, "invalid_handoff_id", "链接无效。")
-        refused = await _preflight(service, handoff_id)
+        refused = await _preflight(service_for(handoff_id), handoff_id)
         if refused is not None:
             return refused
 
@@ -387,6 +429,18 @@ def create_aweb_router(
         )
         return response
 
+    @router.get(_HANDOFF_ROUTE, include_in_schema=False)
+    async def start_authorization(handoff_id: str) -> Response:
+        if not enabled:
+            return _disabled()
+        return await start(handoff_id, _HANDOFF_ID_RE)
+
+    @router.get(_READ_ROUTE, include_in_schema=False)
+    async def start_read_authorization(handoff_id: str) -> Response:
+        if not enabled or read_service is None:
+            return _disabled()
+        return await start(handoff_id, _READ_ID_RE)
+
     async def complete_flow(request: Request, flow: _PendingFlow) -> HTMLResponse:
         params = request.query_params
         # iss is optional, but a present value must equal the trusted issuer.
@@ -395,7 +449,7 @@ def create_aweb_router(
         code = params.get("code")
         if "error" in params or not code:
             return _page(400, "authorization_incomplete", "授权未完成。")
-        refused = await _preflight(service, flow.handoff_id)
+        refused = await _preflight(service_for(flow.handoff_id), flow.handoff_id)
         if refused is not None:
             return refused
 
@@ -420,7 +474,7 @@ def create_aweb_router(
 
             credentials = NextcloudCredentials(f"Bearer {access_token}")
             client = request.client
-            outcome = await service.run_online(
+            outcome = await service_for(flow.handoff_id).run_online(
                 handoff_id=flow.handoff_id,
                 credentials=credentials,
                 client_addr=client.host if client is not None else None,
@@ -436,12 +490,17 @@ def create_aweb_router(
                 "在线步骤已处理，请回到客户端查看状态。",
                 next_url=_safe_next_url(outcome.next_url),
                 remind_revoke=True,
+                view=outcome.view,
             )
         except AWebRejected as exc:
             return _page(
                 exc.status_code,
                 exc.code,
-                _rejection_message(exc.code, "请求未被接受，请回到客户端查看状态。"),
+                _rejection_message(
+                    exc.code,
+                    "请求未被接受，请回到客户端查看状态。",
+                    read=flow.handoff_id.startswith("rdh_"),
+                ),
                 remind_revoke=True,
             )
         except Exception as exc:  # noqa: BLE001 - never expose token or details

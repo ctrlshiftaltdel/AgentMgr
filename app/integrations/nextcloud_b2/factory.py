@@ -27,6 +27,7 @@ from app.api.entry_security import EntrySecurityConfig
 from app.api.mcp.nextcloud_gateway import create_b2_app, is_b2_enabled
 from app.integrations.nextcloud import NextcloudMcpAdapter
 from app.integrations.nextcloud_b2.aweb import create_aweb_router
+from app.integrations.nextcloud_b2.read_relay import NextcloudReadRelayService
 from app.integrations.nextcloud_b2.relay import NextcloudRelayService
 from app.security.approval.config import (
     TrustedPageConfigError,
@@ -111,9 +112,15 @@ def create_relay_app(
     service = NextcloudRelayService(
         app.state.nextcloud_gateway, session_factory=session_factory
     )
+    read_service = NextcloudReadRelayService(
+        app.state.nextcloud_gateway, session_factory=session_factory
+    )
     app.include_router(
         create_aweb_router(
-            settings=resolved, service=service, token_transport=token_transport
+            settings=resolved,
+            service=service,
+            read_service=read_service,
+            token_transport=token_transport,
         )
     )
     return app
