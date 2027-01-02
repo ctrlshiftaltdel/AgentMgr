@@ -2,7 +2,11 @@
 
 - 设计基线：[HUB_EVOLUTION_DESIGN.md](HUB_EVOLUTION_DESIGN.md)（版本 3.0 · 2026-12-23）
 - 适用范围：从工程基线清理到可选自然语言入口的全周期拆解与依赖排期
-- 状态：Phase 0 已完成（2026-12-22）——P0-2 由 PR #137 合并；P0-3 Ruleset 已移除 `kit-validate` 必需检查，`app-tests` 与 `privacy-scan` 保留；P0-4 由 PR #139（Issue #138）合并；收口报告见 Issue #138。截至 main `28a8136`，Phase 1A（#152、#153、#155）、P1B-1/2（#158、#162）、P1C-1（#161）已合并。下文保留已交付项的原验收条件，完成 Q3 和 Q2 静态检查后从 P1C-2 #164 与 P1B-3 #165 并行推进（执行前须以最新 `origin/main` 与实际开放 PR/Issue 复核）
+- 历史快照：Phase 0 已完成（2026-12-22）——P0-2 由 PR #137 合并；P0-3 Ruleset 已移除 `kit-validate` 必需检查，`app-tests` 与 `privacy-scan` 保留；P0-4 由 PR #139（Issue #138）合并；收口报告见 Issue #138。截至 main `28a8136`，Phase 1A（#152、#153、#155）、P1B-1/2（#158、#162）、P1C-1（#161）已合并。下文保留已交付项的原验收条件。执行顺序以最新计划和开放事项为准。
+
+## 当前优先项 · Nextcloud 单文档只读 MVP
+
+先交付 #245，用户通过 Hub MCP 找到一份测试文档，读取并得到可核对的摘要。详见 [交付顺序、授权边界与 agy 交接](operations/nextcloud-read-first.md)。只读验证属于 #171 的阶段成果。#240 和 Draft #242 暂停，POST-1 仍冻结。下方阶段依赖和完整验收条件保留，未授权正文外发或生产切换。
 
 ## 通用执行纪律（适用于全部阶段）
 
