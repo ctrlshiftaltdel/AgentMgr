@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -98,6 +99,15 @@ def forwardable_headers(headers: httpx2.Headers) -> list[tuple[str, str]]:
     return out
 
 
+def _remaining_timeout(config_timeout: float, deadline: float | None) -> float:
+    if deadline is None:
+        return config_timeout
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise NextcloudUpstreamError("upstream_timeout", detail="deadline_exceeded")
+    return min(config_timeout, rem)
+
+
 class UpstreamTransport:
     """对上游 MCP 端点的 POST 传输（JSON-RPC over Streamable HTTP）。
 
@@ -159,6 +169,7 @@ class UpstreamTransport:
         client_addr: str | None = None,
         forwarded_for: str | None = None,
         retries: int = 0,
+        deadline: float | None = None,
     ) -> UpstreamResponse:
         """POST 一个 JSON-RPC 载荷并完整读取响应（受体量上限保护）。
 
@@ -177,9 +188,16 @@ class UpstreamTransport:
 
         attempt = 0
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise NextcloudUpstreamError(
+                    "upstream_timeout", detail="deadline_exceeded"
+                )
             try:
                 return await self._post_once(
-                    headers=headers, content=content, max_bytes=max_bytes
+                    headers=headers,
+                    content=content,
+                    max_bytes=max_bytes,
+                    deadline=deadline,
                 )
             except httpx2.TransportError as exc:
                 if attempt >= retries:
@@ -196,24 +214,31 @@ class UpstreamTransport:
                 attempt += 1
 
     async def _post_once(
-        self, *, headers: dict[str, str], content: bytes, max_bytes: int
+        self,
+        *,
+        headers: dict[str, str],
+        content: bytes,
+        max_bytes: int,
+        deadline: float | None = None,
     ) -> UpstreamResponse:
         url = self._config.upstream_url
+        stream_kwargs: dict[str, Any] = {"headers": headers, "content": content}
+        if deadline is not None:
+            rem = _remaining_timeout(self._config.timeout_seconds, deadline)
+            stream_kwargs["timeout"] = httpx2.Timeout(rem)
         try:
-            async with self._client.stream(
-                "POST", url, headers=headers, content=content
-            ) as response:
+            async with self._client.stream("POST", url, **stream_kwargs) as response:
                 status = response.status_code
                 if status == 503:
                     # 503（上游策略不可用，源码语义 PolicyUnavailable，W3-38 §4）
                     # 交给重试循环判定；body 同样受体量上限保护。
-                    await self._read_body(response, max_bytes)
+                    await self._read_body(response, max_bytes, deadline=deadline)
                     raise NextcloudUpstreamError(
                         "upstream_unavailable",
                         status=503,
                         detail="upstream_503",
                     )
-                body = await self._read_body(response, max_bytes)
+                body = await self._read_body(response, max_bytes, deadline=deadline)
                 return UpstreamResponse(
                     status=status, headers=response.headers, body=body
                 )
@@ -222,10 +247,20 @@ class UpstreamTransport:
                 "upstream_timeout", detail=type(exc).__name__
             ) from exc
 
-    async def _read_body(self, response: httpx2.Response, max_bytes: int) -> bytes:
+    async def _read_body(
+        self,
+        response: httpx2.Response,
+        max_bytes: int,
+        *,
+        deadline: float | None = None,
+    ) -> bytes:
         chunks: list[bytes] = []
         received = 0
         async for chunk in response.aiter_bytes():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise NextcloudUpstreamError(
+                    "upstream_timeout", detail="deadline_exceeded"
+                )
             received += len(chunk)
             if received > max_bytes:
                 raise NextcloudUpstreamError(

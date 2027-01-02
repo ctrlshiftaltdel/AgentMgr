@@ -62,6 +62,7 @@ __all__ = [
     "AWebHandoffService",
     "AWebOutcome",
     "AWebRejected",
+    "aweb_connect_path",
     "aweb_handoff_path",
     "aweb_read_consent_path",
     "aweb_read_path",
@@ -73,6 +74,7 @@ logger = logging.getLogger(__name__)
 _PATH_PREFIX = "/aweb/nextcloud"
 _HANDOFF_ROUTE = f"{_PATH_PREFIX}/handoffs/{{handoff_id}}"
 _READ_ROUTE = f"{_PATH_PREFIX}/reads/{{handoff_id}}"
+_CONNECT_ROUTE = f"{_PATH_PREFIX}/connect/{{handoff_id}}"
 _READ_CONSENT_ROUTE = f"{_PATH_PREFIX}/reads/{{handoff_id}}/consent"
 AWEB_CALLBACK_PATH = f"{_PATH_PREFIX}/oauth/callback"
 AWEB_FLOW_COOKIE_NAME = "ajaimgr_aweb_flow"
@@ -83,8 +85,9 @@ _MAX_CONSENT_BODY_BYTES = 16 * 1024
 
 _HANDOFF_ID_RE = re.compile(r"hof_[A-Za-z0-9][A-Za-z0-9_-]{3,63}")
 _READ_ID_RE = re.compile(r"rdh_[A-Za-z0-9][A-Za-z0-9_-]{3,63}")
+_CONNECT_ID_RE = re.compile(r"ncc_[0-9a-f]{32}")
 _RESULT_CODE_RE = re.compile(r"[a-z0-9_]{1,64}")
-_REJECTION_STATUSES = frozenset({403, 404, 409, 410, 503})
+_REJECTION_STATUSES = frozenset({400, 403, 404, 409, 410, 503})
 _SUCCESS_PARAMS = frozenset({"code", "state", "iss"})
 _ERROR_PARAMS = frozenset(
     {"error", "state", "iss", "error_description", "error_uri"}
@@ -251,6 +254,13 @@ def aweb_read_path(handoff_id: str) -> str:
     if not isinstance(handoff_id, str) or not _READ_ID_RE.fullmatch(handoff_id):
         raise ValueError("invalid handoff_id")
     return _READ_ROUTE.format(handoff_id=handoff_id)
+
+
+def aweb_connect_path(handoff_id: str) -> str:
+    """Return the credential-free browser path for a one-time OAuth connect."""
+    if not isinstance(handoff_id, str) or not _CONNECT_ID_RE.fullmatch(handoff_id):
+        raise ValueError("invalid handoff_id")
+    return _CONNECT_ROUTE.format(handoff_id=handoff_id)
 
 
 def aweb_read_consent_path(handoff_id: str) -> str:
@@ -482,6 +492,7 @@ def create_aweb_router(
     settings: TrustedPageSettings | None = None,
     service: AWebHandoffService | None = None,
     read_service: AWebHandoffService | None = None,
+    connect_service: object | None = None,
     state_store: OneTimeStore | None = None,
     consent_store: PendingConsentStore | None = None,
     token_transport: httpx2.AsyncBaseTransport | None = None,
@@ -510,7 +521,11 @@ def create_aweb_router(
     )
 
     def service_for(handoff_id: str) -> AWebHandoffService:
-        return read_service if handoff_id.startswith("rdh_") else service
+        if handoff_id.startswith("ncc_"):
+            return connect_service  # type: ignore[return-value]
+        if handoff_id.startswith("rdh_"):
+            return read_service
+        return service
 
     async def start(handoff_id: str, pattern: re.Pattern[str]) -> Response:
         if not pattern.fullmatch(handoff_id):
@@ -567,6 +582,12 @@ def create_aweb_router(
             return _disabled()
         return await start(handoff_id, _READ_ID_RE)
 
+    @router.get(_CONNECT_ROUTE, include_in_schema=False)
+    async def start_connect_authorization(handoff_id: str) -> Response:
+        if not enabled or connect_service is None:
+            return _disabled()
+        return await start(handoff_id, _CONNECT_ID_RE)
+
     async def complete_flow(request: Request, flow: _PendingFlow) -> Response:
         params = request.query_params
         # iss is optional, but a present value must equal the trusted issuer.
@@ -575,6 +596,68 @@ def create_aweb_router(
         code = params.get("code")
         if "error" in params or not code:
             return _page(400, "authorization_incomplete", "授权未完成。")
+        if flow.handoff_id.startswith("ncc_"):
+            if connect_service is None:
+                return _disabled()
+            refused = await _preflight(connect_service, flow.handoff_id)  # type: ignore[arg-type]
+            if refused is not None:
+                return refused
+            from app.integrations.nextcloud_b2.oauth_connection import (
+                OAuthConnectionTokenClient,
+            )
+
+            pair = None
+            try:
+                try:
+                    pair = await OAuthConnectionTokenClient(
+                        settings, transport=token_transport
+                    ).exchange_code_with_refresh(
+                        code=code, code_verifier=flow.code_verifier
+                    )
+                except TokenExchangeError as exc:
+                    if exc.code == "token_endpoint_unreachable":
+                        return _page(
+                            503,
+                            "token_endpoint_unreachable",
+                            "授权服务暂时不可用，请重新打开连接链接。",
+                        )
+                    return _page(
+                        403,
+                        "token_exchange_failed",
+                        "授权未通过。",
+                        remind_revoke=True,
+                    )
+                client = request.client
+                outcome = await connect_service.complete_connect(  # type: ignore[attr-defined]
+                    handoff_id=flow.handoff_id,
+                    pair=pair,
+                    client_addr=client.host if client is not None else None,
+                    forwarded_for=request.headers.get("x-forwarded-for"),
+                )
+                return _page(
+                    200,
+                    outcome.code,
+                    "Nextcloud 连接已建立（有效期最长 90 天），请回到 AI 客户端继续操作。",
+                )
+            except AWebRejected as exc:
+                return _page(
+                    exc.status_code,
+                    exc.code,
+                    "连接建立未通过，请回到客户端重新发起连接。",
+                    remind_revoke=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - never expose token or details
+                logger.error(
+                    "nextcloud A-Web connect failed: %s", type(exc).__name__
+                )
+                return _page(
+                    500,
+                    "connect_execution_failed",
+                    "连接结果暂不确定，请回到客户端重试查询。",
+                    remind_revoke=True,
+                )
+            finally:
+                pair = None
         refused = await _preflight(service_for(flow.handoff_id), flow.handoff_id)
         if refused is not None:
             return refused

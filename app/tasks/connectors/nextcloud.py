@@ -69,7 +69,10 @@ it to a stable MCP error code.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -77,7 +80,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import event, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
@@ -105,7 +108,10 @@ from app.governance.policies import (
     canonical_json,
     payload_hash,
 )
-from app.governance.principal import GovernancePrincipal
+from app.governance.principal import (
+    GovernancePrincipal,
+    system_recovery_principal,
+)
 from app.governance.read_release import (
     active_policy,
     rule_refusal,
@@ -118,7 +124,12 @@ from app.integrations.nextcloud import (
     NextcloudUpstreamError,
     ToolCallOutcome,
 )
-from app.plans.models import OnlineHandoff, PlanStepTask
+from app.plans.models import (
+    HubRequest,
+    NextcloudReadHandoff,
+    OnlineHandoff,
+    PlanStepTask,
+)
 from app.security.approval.links import trusted_decision_path
 from app.tasks import worker
 from app.tasks._service.execution_ops import _start_attempt_impl
@@ -126,7 +137,13 @@ from app.tasks._service.verification_ops import _recheck_execution_impl
 from app.tasks.connectors.nextcloud_poll_receipts import POLL_DONE_STATUS, Verdict
 from app.tasks.connectors.nextcloud_receipts import judge_write_receipt
 from app.tasks.errors import TaskError
-from app.tasks.models import TASK_TERMINAL_STATES, Task, TaskConfirmation, TaskEvent
+from app.tasks.models import (
+    TASK_TERMINAL_STATES,
+    Task,
+    TaskConfirmation,
+    TaskEvent,
+    TaskLease,
+)
 from app.tasks.sealed_payload import STORED_PAYLOAD_HASH_KEY, seal_payload
 from app.tasks.service import (
     APPROVAL_TTL_SECONDS,
@@ -152,7 +169,9 @@ __all__ = [
     "B2_VERIFIER_VERSION",
     "B2_WRITE_CRITERION_ID",
     "B2ConnectorConfig",
+    "ConnectorLocalAbort",
     "ConnectorOutcome",
+    "ConnectorPreparationUncertain",
     "ConnectorRejected",
     "EVENT_APPROVAL_REQUIRED",
     "EVENT_CONFIRMATION_REQUIRED",
@@ -170,7 +189,14 @@ __all__ = [
     "execute_write_call",
     "new_call_id",
     "open_write_task",
+    "recover_b2_expired_read_leases",
 ]
+
+logger = logging.getLogger(__name__)
+_CONNECTOR_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
+_DIRECT_READ_LEASE_TOOLS: tuple[str, ...] = ("files_list", "files_search", "files_read")
+if not all(tool_map.is_read_tool(t) for t in _DIRECT_READ_LEASE_TOOLS):
+    raise RuntimeError("direct-read lease tool whitelist contains non-read tool")
 
 #: Event producer marker stamped on every B2 execution fact (ADR-011 §3.4).
 B2_BOUNDARY = "b2_pep"
@@ -249,6 +275,34 @@ class ConnectorRejected(Exception):
     def __init__(self, code: str, *, message: str = "request rejected") -> None:
         self.code = code
         self.message = message
+        super().__init__(code)
+
+
+class ConnectorLocalAbort(Exception):
+    """Local pre-send abort raised by a caller hook inside ``forward()``."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        *,
+        upstream_status: int | None = None,
+    ) -> None:
+        if not isinstance(code, str) or not _CONNECTOR_ERROR_CODE_RE.fullmatch(code):
+            raise ValueError(f"invalid connector abort code: {code!r}")
+        self.code = code
+        self.message = message or code
+        self.upstream_status = upstream_status
+        super().__init__(self.code)
+
+
+class ConnectorPreparationUncertain(Exception):
+    """Raised when ``prepare_read_call()`` commit outcome is unknown."""
+
+    def __init__(self, code: str = "prepare_commit_uncertain") -> None:
+        if not isinstance(code, str) or not _CONNECTOR_ERROR_CODE_RE.fullmatch(code):
+            raise ValueError(f"invalid preparation uncertainty code: {code!r}")
+        self.code = code
         super().__init__(code)
 
     def __str__(self) -> str:
@@ -587,6 +641,7 @@ def _create_read_task(
     upstream_version: str | None = None,
     now: datetime | None = None,
     seal_arguments: bool = False,
+    direct_read_handoff_id: str | None = None,
 ) -> Task:
     """Create and PDP-gate one governed read/preview task (must be queued)."""
     policy = _active_policy(session, company_id=actor.company_id)
@@ -683,7 +738,7 @@ def _create_read_task(
     # Remaining-risk marker on the task row itself (ADR-011 §3.11 item 1):
     # persisted while the bypass is unproven; ``record_attempt_result`` and
     # ``complete_task`` merge into ``task.result`` without dropping it.
-    task.result = {
+    result_meta: dict[str, Any] = {
         **dict(task.result or {}),
         "governed_bypass_possible": bool(config.governed_bypass_possible),
         "boundary": B2_BOUNDARY,
@@ -691,6 +746,10 @@ def _create_read_task(
         "tool_name": tool_name,
         "capability": capability,
     }
+    if direct_read_handoff_id is not None:
+        result_meta["read_kind"] = "nextcloud_direct_read"
+        result_meta["direct_read_handoff_id"] = direct_read_handoff_id
+    task.result = result_meta
     session.flush()
     return task
 
@@ -811,6 +870,7 @@ def prepare_read_call(
     upstream_version: str | None = None,
     now: datetime | None = None,
     seal_arguments: bool = False,
+    direct_read_handoff_id: str | None = None,
 ) -> PreparedReadCall:
     """Create, gate, claim, dispatch and recheck one governed read task.
 
@@ -829,6 +889,7 @@ def prepare_read_call(
         upstream_version=upstream_version,
         now=now,
         seal_arguments=seal_arguments,
+        direct_read_handoff_id=direct_read_handoff_id,
     )
     return _dispatch_read_task(
         session,
@@ -852,8 +913,10 @@ async def execute_read_call(
     forward: Callable[[], Awaitable[ToolCallOutcome]],
     upstream_version: str | None = None,
     session_factory: Callable[[], Session] | None = None,
+    settlement_session_factory: Callable[[], Session] | None = None,
     now: datetime | None = None,
     seal_arguments: bool = False,
+    direct_read_handoff_id: str | None = None,
 ) -> ConnectorOutcome:
     """Run one governed read call through the full B2 PEP pipeline.
 
@@ -861,11 +924,13 @@ async def execute_read_call(
     arguments.  Only callers that never rebuild the call from the task may set it.
     """
     factory = session_factory or SessionLocal
+    settle_factory = settlement_session_factory or factory
     prepared: PreparedReadCall | None = None
     rejection: ConnectorRejected | None = None
     if tool_name in HUB_RELAY_ONLY_TOOLS:
         raise ConnectorRejected("policy_denied")
     protocol_error: Exception | None = None
+    entering_commit = False
     with factory() as session:
         try:
             prepared = prepare_read_call(
@@ -879,7 +944,9 @@ async def execute_read_call(
                 upstream_version=upstream_version,
                 now=now,
                 seal_arguments=seal_arguments,
+                direct_read_handoff_id=direct_read_handoff_id,
             )
+            entering_commit = True
             session.commit()
         except ConnectorRejected as exc:
             session.rollback()
@@ -887,6 +954,13 @@ async def execute_read_call(
         except (TaskError, GovernanceError) as exc:
             session.rollback()
             protocol_error = exc
+        except (OperationalError, TimeoutError, DBAPIError):
+            if entering_commit:
+                raise ConnectorPreparationUncertain(
+                    "prepare_commit_uncertain"
+                ) from None
+            session.rollback()
+            raise
     if rejection is not None or protocol_error is not None:
         code = (
             rejection.code
@@ -910,11 +984,46 @@ async def execute_read_call(
         raise protocol_error
     assert prepared is not None
 
+    settlement_started = False
     try:
         outcome = await forward()
+        settlement_started = True
+        return _record_tool_outcome(
+            settle_factory,
+            prepared,
+            actor=actor,
+            config=config,
+            arguments=arguments,
+            outcome=outcome,
+            upstream_version=upstream_version,
+            now=now,
+        )
+    except asyncio.CancelledError:
+        if not settlement_started:
+            settlement_started = True
+            await asyncio.shield(
+                asyncio.to_thread(
+                    _record_upstream_error,
+                    settle_factory,
+                    prepared,
+                    actor=actor,
+                    config=config,
+                    arguments=arguments,
+                    error_code="read_cancelled_in_flight",
+                    upstream_status=None,
+                    www_authenticate=None,
+                    timed_out=False,
+                    upstream_version=upstream_version,
+                    now=now,
+                )
+            )
+        raise
     except NextcloudUpstreamError as exc:
+        if settlement_started:
+            raise
+        settlement_started = True
         return _record_upstream_error(
-            factory,
+            settle_factory,
             prepared,
             actor=actor,
             config=config,
@@ -926,9 +1035,29 @@ async def execute_read_call(
             upstream_version=upstream_version,
             now=now,
         )
-    except NextcloudConfigError as exc:
+    except ConnectorLocalAbort as exc:
+        if settlement_started:
+            raise
+        settlement_started = True
         return _record_upstream_error(
-            factory,
+            settle_factory,
+            prepared,
+            actor=actor,
+            config=config,
+            arguments=arguments,
+            error_code=exc.code,
+            upstream_status=exc.upstream_status,
+            www_authenticate=None,
+            timed_out=exc.code == "direct_read_deadline_exceeded",
+            upstream_version=upstream_version,
+            now=now,
+        )
+    except NextcloudConfigError:
+        if settlement_started:
+            raise
+        settlement_started = True
+        return _record_upstream_error(
+            settle_factory,
             prepared,
             actor=actor,
             config=config,
@@ -940,16 +1069,40 @@ async def execute_read_call(
             upstream_version=upstream_version,
             now=now,
         )
-    return _record_tool_outcome(
-        factory,
-        prepared,
-        actor=actor,
-        config=config,
-        arguments=arguments,
-        outcome=outcome,
-        upstream_version=upstream_version,
-        now=now,
-    )
+    except TimeoutError:
+        if settlement_started:
+            raise
+        settlement_started = True
+        return _record_upstream_error(
+            settle_factory,
+            prepared,
+            actor=actor,
+            config=config,
+            arguments=arguments,
+            error_code="direct_read_deadline_exceeded",
+            upstream_status=None,
+            www_authenticate=None,
+            timed_out=True,
+            upstream_version=upstream_version,
+            now=now,
+        )
+    except Exception:
+        if settlement_started:
+            raise
+        settlement_started = True
+        return _record_upstream_error(
+            settle_factory,
+            prepared,
+            actor=actor,
+            config=config,
+            arguments=arguments,
+            error_code="connector_internal_error",
+            upstream_status=None,
+            www_authenticate=None,
+            timed_out=False,
+            upstream_version=upstream_version,
+            now=now,
+        )
 
 
 async def _record_denial(
@@ -1055,10 +1208,9 @@ def _record_upstream_error(
                 upstream_version=upstream_version,
             ),
         )
+        session.flush()
+        task_state = str(updated.state or "")
         session.commit()
-        task_state = session.scalar(
-            select(Task.state).where(Task.task_id == prepared.task_id)
-        )
     return ConnectorOutcome(
         kind=kind,
         error_code=error_code,
@@ -3110,4 +3262,126 @@ def connector_outcome_to_execution_result(
         business_state=outcome.task_state or outcome.kind,
         governed_bypass_possible=bool(effective_config.governed_bypass_possible),
     )
+
+
+def recover_b2_expired_read_leases(
+    session_factory: Callable[[], Session],
+    *,
+    limit: int = 50,
+    after_lease_id: int = 0,
+    now: datetime | None = None,
+) -> tuple[int, int]:
+    """Recover ONLY expired leases belonging to Track 3 direct-read tasks.
+
+    Never touches B2 write tasks or Track 1/2 browser read tasks: both the
+    candidate scan and the post-lock recheck enforce ``retry_safe=True``,
+    ``read_kind='nextcloud_direct_read'``, ``tool_map.is_read_tool()`` and a
+    matching persisted ``NextcloudReadHandoff`` + ``HubRequest(direct_read=True)``.
+    """
+    current = _as_utc(now) if now is not None else datetime.now(UTC)
+    with session_factory() as scan_session:
+        candidates = scan_session.execute(
+            select(TaskLease.id, Task.task_id, Task.company_id)
+            .join(Task, Task.task_id == TaskLease.task_id)
+            .where(
+                TaskLease.released_at.is_(None),
+                TaskLease.lease_expires_at <= current,
+                TaskLease.id > after_lease_id,
+                Task.execution_mode == B2_EXECUTION_MODE,
+                Task.policy_set_id == NEXTCLOUD_POLICY_SET_ID,
+                Task.retry_safe.is_(True),
+                Task.result["boundary"].astext == B2_BOUNDARY,
+                Task.result["read_kind"].astext == "nextcloud_direct_read",
+                Task.result["tool_name"].astext.in_(_DIRECT_READ_LEASE_TOOLS),
+                text(
+                    "EXISTS ("
+                    "  SELECT 1 FROM public.nextcloud_read_handoffs h "
+                    "  JOIN public.requests r ON r.id = h.request_id "
+                    "  WHERE h.handoff_id = (tasks.result ->> 'direct_read_handoff_id') "
+                    "    AND h.company_id = tasks.company_id "
+                    "    AND h.employee_id = tasks.requester_employee_id "
+                    "    AND h.upstream_tool_name = (tasks.result ->> 'tool_name') "
+                    "    AND r.source = 'hub_mcp' "
+                    "    AND COALESCE("
+                    "      jsonb_typeof(r.normalized_input -> 'direct_read') = 'boolean' "
+                    "      AND (r.normalized_input -> 'direct_read') = 'true'::jsonb, "
+                    "      false"
+                    "    ) IS TRUE"
+                    ")"
+                ),
+            )
+            .order_by(TaskLease.id.asc())
+            .limit(limit)
+        ).all()
+        scan_session.rollback()
+
+    if not candidates:
+        return 0, 0
+    next_cursor = max(row[0] for row in candidates) if len(candidates) == limit else 0
+    recovered = 0
+    for lease_id, task_id, _company_id in candidates:
+        with session_factory() as session:
+            try:
+                task = session.scalar(
+                    select(Task)
+                    .where(Task.task_id == task_id)
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+                if task is None or task.company_id is None:
+                    session.rollback()
+                    continue
+                res = task.result if isinstance(task.result, Mapping) else {}
+                tool_name = res.get("tool_name")
+                handoff_id = res.get("direct_read_handoff_id")
+                if (
+                    task.execution_mode != B2_EXECUTION_MODE
+                    or task.policy_set_id != NEXTCLOUD_POLICY_SET_ID
+                    or task.retry_safe is not True
+                    or res.get("boundary") != B2_BOUNDARY
+                    or res.get("read_kind") != "nextcloud_direct_read"
+                    or not isinstance(tool_name, str)
+                    or tool_map.is_read_tool(tool_name) is not True
+                    or not isinstance(handoff_id, str)
+                    or not handoff_id
+                ):
+                    session.rollback()
+                    continue
+                # Lock-free provenance check keeps worker's Task -> TaskLease lock order.
+                row = session.execute(
+                    select(NextcloudReadHandoff, HubRequest)
+                    .join(HubRequest, HubRequest.id == NextcloudReadHandoff.request_id)
+                    .where(NextcloudReadHandoff.handoff_id == handoff_id)
+                    .execution_options(populate_existing=True)
+                ).one_or_none()
+                if row is None:
+                    session.rollback()
+                    continue
+                h_row, r_row = row
+                raw_input = r_row.normalized_input
+                if (
+                    h_row.company_id != task.company_id
+                    or h_row.employee_id != task.requester_employee_id
+                    or h_row.upstream_tool_name != tool_name
+                    or r_row.source != "hub_mcp"
+                    or not (isinstance(raw_input, Mapping) and raw_input.get("direct_read") is True)
+                ):
+                    session.rollback()
+                    continue
+                recovered_rows = worker.recover_expired_leases(
+                    session,
+                    actor=system_recovery_principal(task.company_id),
+                    execution_mode=B2_EXECUTION_MODE,
+                    candidates=((lease_id, task.task_id),),
+                    now=current,
+                )
+                session.commit()
+                recovered += len(recovered_rows)
+            except Exception as exc:  # noqa: BLE001 - isolate bad rows, never stall cursor
+                session.rollback()
+                logger.warning(
+                    "recover_b2_expired_read_leases skipped row: %s",
+                    type(exc).__name__,
+                )
+    return recovered, next_cursor
 

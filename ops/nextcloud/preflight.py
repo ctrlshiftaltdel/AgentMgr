@@ -104,6 +104,11 @@ def main() -> int:
         "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_EMPLOYEE_ID",
         "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_TEST_UID",
         "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_TOKEN_ID",
+        "AJAIMGR_NEXTCLOUD_DIRECT_READ_ENABLED",
+        "AJAIMGR_NEXTCLOUD_DIRECT_READ_MAX_DAYS",
+        "AJAIMGR_UPSTREAM_TOKEN_KEK",
+        "AJAIMGR_INTERNAL_DIRECT_READ_SECRET",
+        "AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL",
     ):
         if _has_placeholder(os.environ.get(name)):
             return _fail(name, "placeholder_not_replaced")
@@ -200,6 +205,59 @@ def main() -> int:
                 "AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL",
                 "sandbox_origin_mismatch",
             )
+
+    from urllib.parse import urlsplit
+
+    from app.api.entry_security import load_entry_security_config
+    from app.governance.nextcloud_text_release_gate import validate_direct_read_env
+    from app.integrations.nextcloud_b2.factory import (
+        INTERNAL_DIRECT_READ_PATH,
+        internal_direct_read_secret_from_env,
+    )
+    from app.integrations.nextcloud_b2.oauth_connection import (
+        TokenKekConfigError,
+        parse_token_kek,
+    )
+
+    direct_enabled, _max_days, direct_error = validate_direct_read_env()
+    if direct_error is not None:
+        return _fail("AJAIMGR_NEXTCLOUD_DIRECT_READ_*", direct_error)
+    if direct_enabled:
+        if gate is None:
+            return _fail("AJAIMGR_NEXTCLOUD_TEXT_RELEASE_ENABLED", "disabled")
+        if not is_aweb_enabled():
+            return _fail("AJAIMGR_ENABLE_NEXTCLOUD_AWEB", "disabled")
+        if not is_aweb_read_enabled():
+            return _fail("AJAIMGR_ENABLE_NEXTCLOUD_AWEB_READ", "disabled")
+        try:
+            parse_token_kek(os.environ.get("AJAIMGR_UPSTREAM_TOKEN_KEK"))
+        except TokenKekConfigError as exc:
+            return _fail("AJAIMGR_UPSTREAM_TOKEN_KEK", str(exc))
+        if internal_direct_read_secret_from_env() is None:
+            return _fail("AJAIMGR_INTERNAL_DIRECT_READ_SECRET", "invalid_secret")
+        loopback_url = _raw("AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL")
+        if loopback_url is None:
+            return _fail("AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL", "missing")
+        try:
+            parts = urlsplit(loopback_url)
+            port = parts.port
+        except ValueError:
+            return _fail("AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL", "invalid_url")
+        if (
+            parts.scheme != "http"
+            or parts.hostname not in ("127.0.0.1", "::1")
+            or parts.path != INTERNAL_DIRECT_READ_PATH
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+        ):
+            return _fail("AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL", "invalid_loopback_url")
+        host_fmt = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        derived_host = f"{host_fmt}:{port}" if port is not None else host_fmt
+        b2_sec = load_entry_security_config("b2")
+        if not b2_sec.host_allowed(derived_host):
+            return _fail("AJAIMGR_B2_ALLOWED_HOSTS", "direct_read_host_not_allowed")
 
     return 0
 
