@@ -16,12 +16,15 @@ boundaries.  Evaluators are strictly pure read-only (zero UPDATE side effects).
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.models.organization import Company, Employee
@@ -36,8 +39,11 @@ from app.plans.models import (
     UPSTREAM_OAUTH_REVOKED_REASONS,
     NextcloudDirectReadOutcome,
     NextcloudReadHandoff,
+    UpstreamOAuthConnectHandoff,
     UpstreamOAuthConnection,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "NEXTCLOUD_SERVICE_KEY",
@@ -48,6 +54,7 @@ __all__ = [
     "evaluate_connection_pinned",
     "evaluate_connection_validity",
     "evaluate_final_delivery_authorization",
+    "expire_stale_connect_handoffs",
     "external_user_digest",
     "load_live_connection",
     "new_connect_handoff_id",
@@ -607,3 +614,61 @@ def record_direct_read_outcome(
     session.add(row)
     session.flush()
     return row
+
+
+def expire_stale_connect_handoffs(
+    session_factory: Callable[[], Session],
+    *,
+    limit: int = 50,
+    after_id: int = 0,
+    now: datetime | None = None,
+) -> tuple[int, int]:
+    """Expire overdue PENDING ``ncc_...`` connect handoffs via SKIP LOCKED.
+
+    Returns ``(expired_count, next_cursor)``.  The cursor advances strictly from
+    the scanned batch (wrapping to ``0`` on EOF) so a locked or failing row
+    never stalls later rows.
+    """
+    current = _aware(now) if now is not None else datetime.now(UTC)
+    with session_factory() as scan_session:
+        ids = list(
+            scan_session.scalars(
+                select(UpstreamOAuthConnectHandoff.id)
+                .where(
+                    UpstreamOAuthConnectHandoff.status == "PENDING",
+                    UpstreamOAuthConnectHandoff.expires_at <= current,
+                    UpstreamOAuthConnectHandoff.id > after_id,
+                )
+                .order_by(UpstreamOAuthConnectHandoff.id.asc())
+                .limit(limit)
+            ).all()
+        )
+    next_cursor = max(ids) if len(ids) == limit else 0
+    expired = 0
+    for row_id in ids:
+        try:
+            with session_factory() as session:
+                session.execute(text("SET LOCAL lock_timeout = '500ms'"))
+                row = session.scalar(
+                    select(UpstreamOAuthConnectHandoff)
+                    .where(UpstreamOAuthConnectHandoff.id == row_id)
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+                if (
+                    row is None
+                    or row.status != "PENDING"
+                    or _aware(row.expires_at) > current
+                ):
+                    session.rollback()
+                    continue
+                row.status = "EXPIRED"
+                row.reason_code = "connect_handoff_expired"
+                row.settled_at = max(current, _aware(row.created_at))
+                session.commit()
+                expired += 1
+        except SQLAlchemyError as exc:
+            logger.warning(
+                "connect handoff expiry skipped: %s", type(exc).__name__
+            )
+    return expired, next_cursor

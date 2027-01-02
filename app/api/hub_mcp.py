@@ -479,7 +479,14 @@ def build_hub_mcp_server(
         instructions=(
             "Independent AgentMgr Hub entry. Authenticates strictly with Hub "
             "Opaque Tokens; B1/B2 credentials are rejected. Human confirmation "
-            "and approval occur exclusively on /decisions/."
+            "and approval occur exclusively on /decisions/. For authorized "
+            "Nextcloud read tools, users connect once in the browser (up to 90 "
+            "days) when hub.requests.submit returns connection_required with a "
+            "connect_url; after connecting, resubmit to receive DELIVERED_ONCE "
+            "results directly without per-request consent clicks. If "
+            "duplicate_names is non-empty, ask the user to clarify which path "
+            "to read before calling files_read. Follow the [retry_mode=...] "
+            "suffix on any ToolError."
         ),
     )
 

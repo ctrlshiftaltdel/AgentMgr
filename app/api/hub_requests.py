@@ -16,11 +16,21 @@ instead of failing with a conflict.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit
 from uuid import uuid4
 
+import httpx2
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
@@ -36,15 +46,19 @@ from app.api.hub_request_input import (
     provide_task_input,
     translate_clarification_error,
 )
+from app.db.models.organization import Company, Employee
 from app.governance.nextcloud_arguments import scoped_argument_names
 from app.governance.nextcloud_link_gate import link_delivery_refusal
 from app.governance.nextcloud_text_release_gate import (
     DELIVERY_UPSTREAM_TOOLS,
+    direct_read_enabled_from_env,
     is_dedicated_readonly_token,
     is_sole_verified_nextcloud_binding,
+    normalize_https_origin,
     text_release_gate_from_env,
 )
 from app.governance.tool_contract import per_tool_row_matches
+from app.identity.models import EmployeeChannelBinding, HubToken
 from app.plans.clarifications import (
     ClarificationError,
     answer_clarification_question,
@@ -61,17 +75,22 @@ from app.plans.coordinator import (
 )
 from app.plans.dag import extract_step_input_refs
 from app.plans import handoffs, nextcloud_requests, read_deliveries, read_handoffs
+from app.plans import upstream_connections as uc
 from app.plans.keys import canonical_request_input_hash
 from app.plans.models import (
     ClarificationQuestion,
     HubRequest,
+    NextcloudDirectReadOutcome,
+    NextcloudReadHandoff,
     OnlineHandoff,
     Plan,
     PlanStep,
     PlanStepTask,
     StepOutput,
+    UpstreamOAuthConnectHandoff,
+    UpstreamOAuthConnection,
 )
-from app.plans.errors import PlanError
+from app.plans.errors import PlanError, ReadHandoffPersistenceError
 from app.plans.service import SIDE_EFFECT_CALL_ROLES, register_or_get_request
 from app.plans.proposals import (
     _CLARIFY_FIELD_RE,
@@ -91,11 +110,44 @@ from app.tasks.errors import TaskError
 from app.tasks.models import Task
 
 __all__ = [
+    "NextcloudDirectReadConfig",
     "cancel_request",
+    "configure_nextcloud_direct_read",
     "get_request",
     "provide_input",
     "submit_request",
 ]
+
+logger = logging.getLogger(__name__)
+
+_CONNECT_PATH = "/aweb/nextcloud/connect/"
+_INTERNAL_DIRECT_READ_PATH = "/internal/nextcloud/direct-read"
+_INTERNAL_AUTH_HEADER = "X-AgentMgr-Internal-Auth"
+_MAX_INTERNAL_RESPONSE_BYTES = 131_072
+_MAX_CANONICAL_PAYLOAD_BYTES = 65_536
+_CONNECT_HANDOFF_TTL_SECONDS = 600
+_CONNECT_REUSE_MIN_REMAINING_SECONDS = 60
+_ENV_DIRECT_READ_URL = "AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL"
+_ENV_INTERNAL_SECRET = "AJAIMGR_INTERNAL_DIRECT_READ_SECRET"
+_ENV_OAUTH_CLIENT_ID = "AJAIMGR_TRUSTED_PAGE_OAUTH_CLIENT_ID"
+_RETRY_MODES = frozenset(
+    {
+        "same_key_or_new_key",
+        "new_idempotency_key_required",
+        "check_request_status",
+        "none",
+    }
+)
+_D9_REASON_CODES = frozenset(
+    {
+        "connection_required",
+        "connection_revoked",
+        "connection_expired",
+        "upstream_unauthorized",
+    }
+)
+_READ_HANDOFF_ID_RE = re.compile(r"^rdh_[0-9a-f]{32}$")
+_REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
 
 _ALLOWED_BODY_KEYS = frozenset(
     {
@@ -1408,6 +1460,1086 @@ def _is_read_request(req: HubRequest) -> bool:
     return (req.normalized_input or {}).get("mode") == read_handoffs.REQUEST_MODE
 
 
+def _aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _is_direct_read_request(req: HubRequest | None) -> bool:
+    raw = req.normalized_input if req is not None else None
+    return isinstance(raw, dict) and raw.get("direct_read") is True
+
+
+def _with_retry_mode(message: str, retry_mode: str) -> str:
+    safe_mode = retry_mode if retry_mode in _RETRY_MODES else "check_request_status"
+    return f"{message} [retry_mode={safe_mode}]"
+
+
+def _canonical_delivery_json(payload: Any) -> bytes:
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class NextcloudDirectReadConfig:
+    """Loopback relay configuration for Hub Track 3 synchronous direct read."""
+
+    url: str
+    secret: str
+    client_id: str
+    transport: httpx2.AsyncBaseTransport | None = None
+    total_budget_seconds: float = 40.0
+    read_timeout_seconds: float = 35.0
+
+
+_injected_direct_read: NextcloudDirectReadConfig | None = None
+
+
+def configure_nextcloud_direct_read(
+    config: NextcloudDirectReadConfig | None,
+) -> None:
+    """Inject direct-read relay settings (tests); ``None`` uses env."""
+    global _injected_direct_read
+    _injected_direct_read = config
+
+
+def _is_valid_loopback_direct_read_url(raw: str) -> bool:
+    if not raw or "<" in raw or ">" in raw:
+        return False
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "http"
+        and parts.hostname in ("127.0.0.1", "::1")
+        and port is not None
+        and 1 <= port <= 65535
+        and parts.username is None
+        and parts.password is None
+        and parts.path == _INTERNAL_DIRECT_READ_PATH
+        and not parts.query
+        and not parts.fragment
+    )
+
+
+def _is_valid_internal_secret(raw: str) -> bool:
+    return (
+        len(raw) >= 32
+        and "<" not in raw
+        and ">" not in raw
+        and all(33 <= ord(ch) <= 126 for ch in raw)
+    )
+
+
+def _is_valid_client_id(raw: str) -> bool:
+    return bool(raw) and "<" not in raw and ">" not in raw
+
+
+def _get_direct_read_config() -> NextcloudDirectReadConfig | None:
+    if _injected_direct_read is not None:
+        cfg = _injected_direct_read
+        if (
+            _is_valid_loopback_direct_read_url(cfg.url)
+            and _is_valid_internal_secret(cfg.secret)
+            and _is_valid_client_id(cfg.client_id)
+        ):
+            return cfg
+        return None
+    url = os.environ.get(_ENV_DIRECT_READ_URL, "").strip()
+    secret = os.environ.get(_ENV_INTERNAL_SECRET, "").strip()
+    client_id = os.environ.get(_ENV_OAUTH_CLIENT_ID, "").strip()
+    if (
+        _is_valid_loopback_direct_read_url(url)
+        and _is_valid_internal_secret(secret)
+        and _is_valid_client_id(client_id)
+    ):
+        return NextcloudDirectReadConfig(url=url, secret=secret, client_id=client_id)
+    return None
+
+
+def _is_direct_read_eligible(
+    session: Session,
+    *,
+    actor: HubActor,
+    cap_row: Any,
+    source: str,
+    now: datetime,
+) -> bool:
+    if source != "hub_mcp" or not direct_read_enabled_from_env():
+        return False
+    gate = text_release_gate_from_env()
+    if gate is None or _get_direct_read_config() is None:
+        return False
+    if (
+        cap_row.upstream_tool_name not in DELIVERY_UPSTREAM_TOOLS
+        or actor.company_id != gate.company_id
+        or actor.employee_id != gate.employee_id
+        or actor.auth_source.source_kind != "hub_token"
+        or actor.auth_source.token_id != gate.token_id
+        or actor.auth_source.channel_binding_id is not None
+    ):
+        return False
+    if not is_dedicated_readonly_token(
+        session,
+        gate=gate,
+        token_id=actor.auth_source.token_id,
+        source_channel_binding_id=None,
+        now=now,
+    ):
+        return False
+    return (
+        is_sole_verified_nextcloud_binding(
+            session,
+            employee_id=actor.employee_id,
+            test_uid=gate.test_uid,
+        )
+        is not None
+    )
+
+
+def _invoke_b2_direct_read(
+    handoff_id: str,
+    *,
+    cfg: NextcloudDirectReadConfig,
+    req_public_id: str,
+) -> tuple[int, dict[str, Any]]:
+    """Call B2 loopback direct-read endpoint with streaming cap & total deadline."""
+    deadline = time.monotonic() + cfg.total_budget_seconds
+
+    async def _run() -> tuple[int, bytes]:
+        timeout = httpx2.Timeout(
+            connect=3.0,
+            write=5.0,
+            pool=3.0,
+            read=cfg.read_timeout_seconds,
+        )
+        async with httpx2.AsyncClient(
+            trust_env=False,
+            follow_redirects=False,
+            timeout=timeout,
+            transport=cfg.transport,
+        ) as client:
+            async with client.stream(
+                "POST",
+                cfg.url,
+                json={"handoff_id": handoff_id},
+                headers={_INTERNAL_AUTH_HEADER: cfg.secret},
+            ) as resp:
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("direct_read_timeout")
+                    total += len(chunk)
+                    if total > _MAX_INTERNAL_RESPONSE_BYTES:
+                        raise ValueError("response_too_large")
+                    chunks.append(chunk)
+                return resp.status_code, b"".join(chunks)
+
+    remaining = max(0.1, deadline - time.monotonic())
+    try:
+        status_code, raw_bytes = asyncio.run(asyncio.wait_for(_run(), timeout=remaining))
+    except (httpx2.ConnectError, httpx2.ConnectTimeout):
+        raise ApiError(
+            503,
+            "service_unavailable",
+            _with_retry_mode("direct read relay unreachable", "same_key_or_new_key"),
+        ) from None
+    except (TimeoutError, httpx2.TimeoutException):
+        raise ApiError(
+            504,
+            "direct_read_timeout",
+            _with_retry_mode(
+                f"direct read timed out for request_id={req_public_id}",
+                "check_request_status",
+            ),
+        ) from None
+    except ValueError as exc:
+        if str(exc) == "response_too_large":
+            raise ApiError(
+                502,
+                "direct_read_response_too_large",
+                _with_retry_mode(
+                    "direct read response exceeded limit", "check_request_status"
+                ),
+            ) from None
+        raise ApiError(
+            502,
+            "direct_read_outcome_uncertain",
+            _with_retry_mode(
+                "invalid direct read relay response", "check_request_status"
+            ),
+        ) from None
+    except httpx2.HTTPError:
+        raise ApiError(
+            502,
+            "direct_read_outcome_uncertain",
+            _with_retry_mode(
+                "direct read relay transport error", "check_request_status"
+            ),
+        ) from None
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise ApiError(
+            502,
+            "direct_read_outcome_uncertain",
+            _with_retry_mode(
+                "invalid direct read relay response", "check_request_status"
+            ),
+        ) from None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("kind"), str):
+        raise ApiError(
+            502,
+            "direct_read_outcome_uncertain",
+            _with_retry_mode(
+                "invalid direct read relay response", "check_request_status"
+            ),
+        ) from None
+    return status_code, parsed
+
+
+def _transition_connection_detached_hub(
+    session: Session,
+    *,
+    company_id: int,
+    employee_id: int,
+    connection_id: str,
+    target_status: str,
+    reason: str,
+    now: datetime,
+) -> None:
+    """Cleanup EXPIRED/REVOKED connection in a separate FOR UPDATE txn after rollback."""
+    try:
+        session.scalar(
+            select(Company)
+            .where(Company.id == company_id)
+            .with_for_update(read=True, key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        session.scalar(
+            select(Employee)
+            .where(Employee.id == employee_id, Employee.company_id == company_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        session.scalars(
+            select(EmployeeChannelBinding.id)
+            .where(
+                EmployeeChannelBinding.employee_id == employee_id,
+                EmployeeChannelBinding.channel_type == uc.NEXTCLOUD_SERVICE_KEY,
+            )
+            .order_by(EmployeeChannelBinding.id)
+            .with_for_update()
+        ).all()
+        conn = session.scalar(
+            select(UpstreamOAuthConnection)
+            .where(
+                UpstreamOAuthConnection.connection_id == connection_id,
+                UpstreamOAuthConnection.company_id == company_id,
+                UpstreamOAuthConnection.employee_id == employee_id,
+                UpstreamOAuthConnection.status.in_(("ACTIVE", "REFRESH_UNCERTAIN")),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if conn is not None:
+            eff_now = max(_aware(now), _aware(conn.updated_at), _aware(conn.authorized_at))
+            uc.transition_to_terminal(
+                session,
+                connection_id=connection_id,
+                expected_status=conn.status,  # type: ignore[arg-type]
+                expected_rotation_version=conn.rotation_version,
+                target_status=target_status,  # type: ignore[arg-type]
+                reason=reason,
+                now=eff_now,
+            )
+        session.commit()
+    except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+        session.rollback()
+        logger.warning(
+            "hub detached connection cleanup skipped: %s", type(exc).__name__
+        )
+
+
+def _handle_direct_read_b2_response(
+    session: Session,
+    *,
+    actor: HubActor,
+    req_row_id: int,
+    req_public_id: str,
+    company_id: int,
+    employee_id: int,
+    sent_handoff_id: str,
+    replayed: bool,
+    b2_status: int,
+    b2_body: dict[str, Any],
+    dr_cfg: NextcloudDirectReadConfig,
+    registry: Any | None,
+    now: datetime | None,
+) -> dict[str, Any]:
+    """Execute Hub Txn 2 with split per-``kind`` lock sets (Plan v19 §6.5)."""
+    kind = b2_body["kind"]
+    txn2_now = _aware(now) if now is not None else datetime.now(UTC)
+
+    if kind == "refresh_in_progress":
+        retry_mode = b2_body.get("retry_mode")
+        if retry_mode not in _RETRY_MODES:
+            retry_mode = "same_key_or_new_key"
+        raise ApiError(
+            503,
+            "refresh_in_progress",
+            _with_retry_mode("upstream authorization refresh in progress", retry_mode),
+        )
+
+    if kind == "error":
+        raw_status = b2_body.get("status_code")
+        raw_reason = b2_body.get("reason_code")
+        raw_retry = b2_body.get("retry_mode")
+        if (
+            type(raw_status) is int
+            and 400 <= raw_status <= 599
+            and isinstance(raw_reason, str)
+            and _REASON_CODE_RE.fullmatch(raw_reason)
+            and raw_retry in _RETRY_MODES
+        ):
+            raise ApiError(
+                raw_status,
+                raw_reason,
+                _with_retry_mode("direct read failed", raw_retry),
+            )
+        raise ApiError(
+            502,
+            "direct_read_outcome_uncertain",
+            _with_retry_mode(
+                "invalid direct read relay response", "check_request_status"
+            ),
+        )
+
+    if kind == "cancelled":
+        req_row = session.scalar(
+            select(HubRequest)
+            .where(HubRequest.id == req_row_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        if (
+            req_row is None
+            or req_row.requester_principal_id != actor.governance.principal_id
+            or req_row.requester_employee_id != actor.employee_id
+        ):
+            session.rollback()
+            raise ApiError(403, "forbidden", "actor cannot access this request")
+        session.rollback()
+        return {
+            "request_id": req_public_id,
+            "status": "cancelled",
+            "replayed": replayed,
+        }
+
+    if kind == "connection_required":
+        handoff_failed = b2_body.get("handoff_failed")
+        retry_mode = b2_body.get("retry_mode")
+        if type(handoff_failed) is not bool or retry_mode not in _RETRY_MODES:
+            raise ApiError(
+                502,
+                "direct_read_outcome_uncertain",
+                _with_retry_mode(
+                    "invalid direct read relay response", "check_request_status"
+                ),
+            )
+        # 8-level global order: Company -> Employee (FOR UPDATE serializes
+        # empty-table ncc_ creation across concurrent callers) -> HubRequest
+        # -> ReadHandoff -> ConnectHandoff (FOR UPDATE) -> HubToken -> Binding.
+        session.scalar(
+            select(Company)
+            .where(Company.id == company_id)
+            .with_for_update(read=True, key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        session.scalar(
+            select(Employee)
+            .where(Employee.id == employee_id, Employee.company_id == company_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        req_row = session.scalar(
+            select(HubRequest)
+            .where(HubRequest.id == req_row_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        handoff_row = session.scalar(
+            select(NextcloudReadHandoff)
+            .where(NextcloudReadHandoff.handoff_id == sent_handoff_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        if (
+            req_row is None
+            or handoff_row is None
+            or req_row.requester_principal_id != actor.governance.principal_id
+            or req_row.requester_employee_id != actor.employee_id
+            or handoff_row.employee_id != actor.employee_id
+            or handoff_row.request_id != req_row.id
+        ):
+            session.rollback()
+            raise ApiError(403, "forbidden", "actor cannot access this request")
+
+        # Lock existing pending connect handoffs BEFORE HubToken / Binding.
+        candidate_connects = list(
+            session.scalars(
+                select(UpstreamOAuthConnectHandoff)
+                .where(
+                    UpstreamOAuthConnectHandoff.company_id == company_id,
+                    UpstreamOAuthConnectHandoff.employee_id == employee_id,
+                    UpstreamOAuthConnectHandoff.service_key == uc.NEXTCLOUD_SERVICE_KEY,
+                    UpstreamOAuthConnectHandoff.status == "PENDING",
+                )
+                .order_by(UpstreamOAuthConnectHandoff.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).all()
+        )
+        if req_row.source_token_id is not None:
+            session.scalar(
+                select(HubToken)
+                .where(HubToken.token_id == req_row.source_token_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+        session.scalars(
+            select(EmployeeChannelBinding)
+            .where(
+                EmployeeChannelBinding.employee_id == employee_id,
+                EmployeeChannelBinding.channel_type == uc.NEXTCLOUD_SERVICE_KEY,
+            )
+            .order_by(EmployeeChannelBinding.id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        ).all()
+
+        # 1. Cancel priority FIRST (D13): zero ncc_, zero connect_url.
+        if req_row.status == "cancelled" or handoff_row.status == "CANCELLED":
+            session.rollback()
+            return {
+                "request_id": req_public_id,
+                "status": "cancelled",
+                "replayed": replayed,
+            }
+
+        # 2. D1 vs D9 exact state consistency.
+        if not handoff_failed and retry_mode == "same_key_or_new_key":
+            state_ok = (
+                req_row.status == "in_progress"
+                and handoff_row.status == "PENDING"
+                and not read_handoffs.is_expired(handoff_row, txn2_now)
+            )
+        elif handoff_failed and retry_mode == "new_idempotency_key_required":
+            state_ok = (
+                req_row.status == "failed"
+                and handoff_row.status == "FAILED"
+                and handoff_row.reason_code in _D9_REASON_CODES
+            )
+        else:
+            state_ok = False
+        if not state_ok:
+            session.rollback()
+            raise ApiError(
+                409,
+                "direct_read_state_changed",
+                _with_retry_mode("direct read state changed", "check_request_status"),
+            )
+
+        # 3. Re-verify actor, origin, 6-var gate, dedicated token, sole binding.
+        try:
+            _reverify_hub_actor(session, actor, now=txn2_now)
+            read_handoffs.require_live_origin(
+                session,
+                handoff_id=handoff_row.handoff_id,
+                actor=actor.governance,
+                now=txn2_now,
+            )
+            gate = text_release_gate_from_env()
+            relay_cfg = nextcloud_requests.get_nextcloud_relay_config()
+            if (
+                gate is None
+                or not direct_read_enabled_from_env()
+                or not relay_cfg.base_url
+                or actor.auth_source.source_kind != "hub_token"
+                or actor.auth_source.token_id != req_row.source_token_id
+                or actor.auth_source.token_id != gate.token_id
+                or req_row.source_channel_binding_id is not None
+                or handoff_row.company_id != gate.company_id
+                or handoff_row.employee_id != gate.employee_id
+                or not is_dedicated_readonly_token(
+                    session,
+                    gate=gate,
+                    token_id=req_row.source_token_id,
+                    source_channel_binding_id=None,
+                    now=txn2_now,
+                )
+            ):
+                session.rollback()
+                raise ApiError(
+                    403,
+                    "direct_read_not_eligible",
+                    _with_retry_mode("direct read is not eligible", "none"),
+                )
+            binding = is_sole_verified_nextcloud_binding(
+                session, employee_id=employee_id, test_uid=gate.test_uid
+            )
+            if binding is None or binding.verified_at is None:
+                session.rollback()
+                raise ApiError(
+                    403,
+                    "direct_read_not_eligible",
+                    _with_retry_mode("direct read binding unavailable", "none"),
+                )
+        except (ReadHandoffPersistenceError, SQLAlchemyError):
+            session.rollback()
+            raise ApiError(
+                503,
+                "service_unavailable",
+                _with_retry_mode(
+                    "authorization state temporarily unavailable",
+                    "check_request_status",
+                ),
+            ) from None
+        except (ApiError, TaskError, PlanError):
+            session.rollback()
+            raise ApiError(
+                403,
+                "direct_read_not_eligible",
+                _with_retry_mode("direct read is not eligible", "none"),
+            ) from None
+
+        # 4. Exact 7-field reuse of unexpired ncc_, else mint new (10 min TTL).
+        reuse_cutoff = txn2_now + timedelta(seconds=_CONNECT_REUSE_MIN_REMAINING_SECONDS)
+        b_verified = _aware(binding.verified_at)
+        chosen: UpstreamOAuthConnectHandoff | None = None
+        for row in candidate_connects:
+            if (
+                row.status == "PENDING"
+                and _aware(row.expires_at) > reuse_cutoff
+                and row.company_id == company_id
+                and row.employee_id == employee_id
+                and row.service_key == uc.NEXTCLOUD_SERVICE_KEY
+                and row.source_token_id == req_row.source_token_id
+                and row.source_channel_binding_id == req_row.source_channel_binding_id
+                and row.binding_id == binding.id
+                and _aware(row.binding_verified_at) == b_verified
+            ):
+                chosen = row
+                break
+        if chosen is None:
+            chosen = UpstreamOAuthConnectHandoff(
+                handoff_id=uc.new_connect_handoff_id(),
+                company_id=company_id,
+                employee_id=employee_id,
+                requester_principal_id=actor.governance.principal_id,
+                service_key=uc.NEXTCLOUD_SERVICE_KEY,
+                source_token_id=req_row.source_token_id,
+                source_channel_binding_id=req_row.source_channel_binding_id,
+                binding_id=binding.id,
+                binding_verified_at=b_verified,
+                status="PENDING",
+                expires_at=txn2_now + timedelta(seconds=_CONNECT_HANDOFF_TTL_SECONDS),
+                created_at=txn2_now,
+            )
+            session.add(chosen)
+            session.flush()
+        connect_id = chosen.handoff_id
+        connect_expires = _aware(chosen.expires_at).isoformat()
+        connect_url = relay_cfg.base_url.rstrip("/") + _CONNECT_PATH + connect_id
+        session.commit()
+        return {
+            "request_id": req_public_id,
+            "status": "connection_required",
+            "connection_required": True,
+            "handoff_failed": handoff_failed,
+            "retry_mode": retry_mode,
+            "connect_url": connect_url,
+            "connect_handoff_id": connect_id,
+            "connect_expires_at": connect_expires,
+            "replayed": replayed,
+        }
+
+    if kind == "refused":
+        b2_hid = b2_body.get("handoff_id")
+        b2_kind = b2_body.get("payload_kind")
+        b2_reason = b2_body.get("reason_code")
+        if (
+            not isinstance(b2_hid, str)
+            or not _READ_HANDOFF_ID_RE.fullmatch(b2_hid)
+            or not isinstance(b2_kind, str)
+            or not isinstance(b2_reason, str)
+        ):
+            raise ApiError(
+                502,
+                "direct_read_ledger_mismatch",
+                _with_retry_mode(
+                    "direct read refusal ledger mismatch", "check_request_status"
+                ),
+            )
+        # 8-level read-only order: Company -> Employee -> HubRequest -> ReadHandoff
+        # -> HubToken -> EmployeeChannelBinding.
+        session.scalar(
+            select(Company)
+            .where(Company.id == company_id)
+            .with_for_update(read=True, key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        session.scalar(
+            select(Employee)
+            .where(Employee.id == employee_id, Employee.company_id == company_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        req_row = session.scalar(
+            select(HubRequest)
+            .where(HubRequest.id == req_row_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        handoff_row = session.scalar(
+            select(NextcloudReadHandoff)
+            .where(NextcloudReadHandoff.handoff_id == sent_handoff_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        if req_row is not None and req_row.source_token_id is not None:
+            session.scalar(
+                select(HubToken)
+                .where(HubToken.token_id == req_row.source_token_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+        if handoff_row is not None and handoff_row.read_binding_id is not None:
+            session.scalar(
+                select(EmployeeChannelBinding)
+                .where(EmployeeChannelBinding.id == handoff_row.read_binding_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+        if (
+            req_row is None
+            or handoff_row is None
+            or req_row.requester_principal_id != actor.governance.principal_id
+            or req_row.requester_employee_id != actor.employee_id
+            or handoff_row.employee_id != actor.employee_id
+            or handoff_row.request_id != req_row.id
+        ):
+            session.rollback()
+            raise ApiError(403, "forbidden", "actor cannot access this request")
+        try:
+            _reverify_hub_actor(session, actor, now=txn2_now)
+            read_handoffs.require_live_origin(
+                session,
+                handoff_id=handoff_row.handoff_id,
+                actor=actor.governance,
+                now=txn2_now,
+            )
+            resolve_callable_hub_capability(
+                session,
+                actor=actor,
+                tool_contract_id=handoff_row.tool_contract_id,
+                tool_contract_version=handoff_row.tool_contract_version,
+                registry=registry,
+                now=txn2_now,
+            )
+            outcome = session.scalar(
+                select(NextcloudDirectReadOutcome)
+                .where(NextcloudDirectReadOutcome.handoff_id == sent_handoff_id)
+                .execution_options(populate_existing=True)
+            )
+        except (ReadHandoffPersistenceError, SQLAlchemyError):
+            session.rollback()
+            raise ApiError(
+                503,
+                "direct_read_outcome_uncertain",
+                _with_retry_mode(
+                    "authorization state temporarily unavailable",
+                    "check_request_status",
+                ),
+            ) from None
+        except (ApiError, TaskError, PlanError):
+            session.rollback()
+            raise ApiError(
+                403,
+                "authorization_revoked_before_delivery",
+                _with_retry_mode("authorization revoked before delivery", "none"),
+            ) from None
+        if (
+            req_row.status != "completed"
+            or handoff_row.status != "COMPLETED"
+            or outcome is None
+            or b2_hid != sent_handoff_id
+            or sent_handoff_id != handoff_row.handoff_id
+            or handoff_row.handoff_id != outcome.handoff_id
+            or outcome.outcome_status != "REFUSED"
+            or b2_kind != outcome.payload_kind
+            or outcome.payload_kind != handoff_row.upstream_tool_name
+            or b2_reason != outcome.reason_code
+        ):
+            session.rollback()
+            raise ApiError(
+                502,
+                "direct_read_ledger_mismatch",
+                _with_retry_mode(
+                    "direct read refusal ledger mismatch", "check_request_status"
+                ),
+            )
+        result_view = {
+            "request_id": req_row.request_id,
+            "status": req_row.status,
+            "source": req_row.source,
+            "idempotency_key": req_row.idempotency_key,
+            "created_at": _aware(req_row.created_at).isoformat(),
+            "updated_at": _aware(req_row.updated_at).isoformat(),
+            "direct_access_bypass_possible": True,
+            "read": {
+                "status": handoff_row.status,
+                "handoff_id": handoff_row.handoff_id,
+                "expires_at": _aware(handoff_row.expires_at).isoformat(),
+            },
+            "authorized_delivery": {
+                "status": "REFUSED",
+                "payload_kind": outcome.payload_kind,
+                "reason_code": outcome.reason_code,
+            },
+            "replayed": replayed,
+        }
+        session.rollback()
+        return result_view
+
+    if kind != "release_candidate":
+        raise ApiError(
+            502,
+            "direct_read_outcome_uncertain",
+            _with_retry_mode(
+                "invalid direct read relay response", "check_request_status"
+            ),
+        )
+
+    # ---------------- release_candidate: strict 7-check read-only txn --------
+    b2_hid = b2_body.get("handoff_id")
+    b2_cid = b2_body.get("connection_id")
+    b2_kind = b2_body.get("payload_kind")
+    b2_bytes = b2_body.get("content_bytes")
+    b2_payload = b2_body.get("payload")
+    if (
+        b2_status != 200
+        or not isinstance(b2_hid, str)
+        or not isinstance(b2_cid, str)
+        or not isinstance(b2_kind, str)
+        or type(b2_bytes) is not int
+        or not isinstance(b2_payload, dict)
+    ):
+        raise ApiError(
+            403,
+            "authorization_revoked_before_delivery",
+            _with_retry_mode("authorization revoked before delivery", "none"),
+        )
+
+    cleanup: tuple[str, str] | None = None
+    try:
+        # 8-level read-only order: Company -> Employee -> HubRequest -> ReadHandoff
+        # -> HubToken -> EmployeeChannelBinding -> UpstreamOAuthConnection.
+        session.scalar(
+            select(Company)
+            .where(Company.id == company_id)
+            .with_for_update(read=True, key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        session.scalar(
+            select(Employee)
+            .where(Employee.id == employee_id, Employee.company_id == company_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        req_row = session.scalar(
+            select(HubRequest)
+            .where(HubRequest.id == req_row_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        handoff_row = session.scalar(
+            select(NextcloudReadHandoff)
+            .where(NextcloudReadHandoff.handoff_id == sent_handoff_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        if req_row is not None and req_row.source_token_id is not None:
+            session.scalar(
+                select(HubToken)
+                .where(HubToken.token_id == req_row.source_token_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+        if handoff_row is not None and handoff_row.read_binding_id is not None:
+            session.scalar(
+                select(EmployeeChannelBinding)
+                .where(EmployeeChannelBinding.id == handoff_row.read_binding_id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+        conn_row = session.scalar(
+            select(UpstreamOAuthConnection)
+            .where(
+                UpstreamOAuthConnection.connection_id == b2_cid,
+                UpstreamOAuthConnection.company_id == company_id,
+                UpstreamOAuthConnection.employee_id == employee_id,
+            )
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+
+        # Check 1: live actor & token origin match.
+        _reverify_hub_actor(session, actor, now=txn2_now)
+        if (
+            req_row is None
+            or handoff_row is None
+            or req_row.requester_principal_id != actor.governance.principal_id
+            or req_row.requester_employee_id != actor.employee_id
+            or handoff_row.employee_id != actor.employee_id
+            or handoff_row.request_id != req_row.id
+            or actor.auth_source.source_kind != "hub_token"
+            or actor.auth_source.token_id != req_row.source_token_id
+            or req_row.source_channel_binding_id is not None
+        ):
+            session.rollback()
+            raise ApiError(
+                403,
+                "authorization_revoked_before_delivery",
+                _with_retry_mode("authorization revoked before delivery", "none"),
+            )
+
+        # Check 2: live origin.
+        read_handoffs.require_live_origin(
+            session,
+            handoff_id=handoff_row.handoff_id,
+            actor=actor.governance,
+            now=txn2_now,
+        )
+
+        # Check 3: binding snapshot, policy & task classifications (DB fault -> 503).
+        if (
+            read_handoffs.result_access_refusal(
+                session,
+                handoff_id=handoff_row.handoff_id,
+                actor=actor.governance,
+                task_id=handoff_row.task_id,
+            )
+            is not None
+        ):
+            session.rollback()
+            raise ApiError(
+                403,
+                "authorization_revoked_before_delivery",
+                _with_retry_mode("authorization revoked before delivery", "none"),
+            )
+
+        # Check 4: 6-var gate, direct-read switch, dedicated token, sole binding, capability.
+        gate = text_release_gate_from_env()
+        if (
+            gate is None
+            or not direct_read_enabled_from_env()
+            or actor.auth_source.token_id != gate.token_id
+            or handoff_row.company_id != gate.company_id
+            or handoff_row.employee_id != gate.employee_id
+            or handoff_row.upstream_tool_name not in DELIVERY_UPSTREAM_TOOLS
+            or not is_dedicated_readonly_token(
+                session,
+                gate=gate,
+                token_id=actor.auth_source.token_id,
+                source_channel_binding_id=req_row.source_channel_binding_id,
+                now=txn2_now,
+            )
+        ):
+            session.rollback()
+            raise ApiError(
+                403,
+                "authorization_revoked_before_delivery",
+                _with_retry_mode("authorization revoked before delivery", "none"),
+            )
+        sole_binding = is_sole_verified_nextcloud_binding(
+            session, employee_id=handoff_row.employee_id, test_uid=gate.test_uid
+        )
+        if sole_binding is None or not read_handoffs.binding_matches_row(
+            sole_binding, row=handoff_row
+        ):
+            session.rollback()
+            raise ApiError(
+                403,
+                "authorization_revoked_before_delivery",
+                _with_retry_mode("authorization revoked before delivery", "none"),
+            )
+        resolve_callable_hub_capability(
+            session,
+            actor=actor,
+            tool_contract_id=handoff_row.tool_contract_id,
+            tool_contract_version=handoff_row.tool_contract_version,
+            registry=registry,
+            now=txn2_now,
+        )
+
+        # Check 5 (M18-01): direct ORM Task query (NEVER read_deliveries.is_task_succeeded).
+        if (
+            req_row.status != "completed"
+            or handoff_row.status != "COMPLETED"
+            or handoff_row.task_id is None
+        ):
+            session.rollback()
+            raise ApiError(
+                403,
+                "authorization_revoked_before_delivery",
+                _with_retry_mode("authorization revoked before delivery", "none"),
+            )
+        task_row = session.scalar(
+            select(Task)
+            .where(Task.task_id == handoff_row.task_id)
+            .execution_options(populate_existing=True)
+        )
+        if (
+            task_row is None
+            or task_row.company_id != handoff_row.company_id
+            or task_row.requester_employee_id != handoff_row.employee_id
+            or task_row.state != "succeeded"
+        ):
+            session.rollback()
+            raise ApiError(
+                403,
+                "authorization_revoked_before_delivery",
+                _with_retry_mode("authorization revoked before delivery", "none"),
+            )
+
+        # Check 6: RELEASE_COMMITTED ledger + canonical byte cross-check.
+        outcome = session.scalar(
+            select(NextcloudDirectReadOutcome)
+            .where(NextcloudDirectReadOutcome.handoff_id == sent_handoff_id)
+            .execution_options(populate_existing=True)
+        )
+        try:
+            canonical_bytes = _canonical_delivery_json(b2_payload)
+        except (TypeError, ValueError):
+            session.rollback()
+            raise ApiError(
+                403,
+                "authorization_revoked_before_delivery",
+                _with_retry_mode("authorization revoked before delivery", "none"),
+            ) from None
+        actual_bytes = len(canonical_bytes)
+        if (
+            outcome is None
+            or b2_hid != sent_handoff_id
+            or sent_handoff_id != handoff_row.handoff_id
+            or handoff_row.handoff_id != outcome.handoff_id
+            or outcome.outcome_status != "RELEASE_COMMITTED"
+            or outcome.connection_id != b2_cid
+            or b2_kind != outcome.payload_kind
+            or outcome.payload_kind != handoff_row.upstream_tool_name
+            or actual_bytes > _MAX_CANONICAL_PAYLOAD_BYTES
+            or b2_bytes != outcome.content_bytes
+            or outcome.content_bytes != actual_bytes
+        ):
+            session.rollback()
+            raise ApiError(
+                403,
+                "authorization_revoked_before_delivery",
+                _with_retry_mode("authorization revoked before delivery", "none"),
+            )
+
+        # Check 7: final delivery connection authorization (same cid, ACTIVE).
+        expected_origin = normalize_https_origin(gate.sandbox_url)
+        conn_ev = uc.evaluate_final_delivery_authorization(
+            session,
+            conn_row,
+            expected_connection_id=b2_cid,
+            handoff_row=handoff_row,
+            expected_origin=expected_origin or "",
+            expected_client_id_hash=uc.client_id_hash(dr_cfg.client_id),
+            gate=gate,
+            now=txn2_now,
+        )
+        if not conn_ev.ok:
+            if (
+                conn_ev.should_transition_to in ("EXPIRED", "REVOKED")
+                and conn_ev.transition_reason
+            ):
+                cleanup = (conn_ev.should_transition_to, conn_ev.transition_reason)
+            session.rollback()
+        else:
+            delivered_view = {
+                "request_id": req_row.request_id,
+                "status": req_row.status,
+                "source": req_row.source,
+                "idempotency_key": req_row.idempotency_key,
+                "created_at": _aware(req_row.created_at).isoformat(),
+                "updated_at": _aware(req_row.updated_at).isoformat(),
+                "direct_access_bypass_possible": True,
+                "read": {
+                    "status": handoff_row.status,
+                    "handoff_id": handoff_row.handoff_id,
+                    "expires_at": _aware(handoff_row.expires_at).isoformat(),
+                },
+                "authorized_delivery": {
+                    "status": "DELIVERED_ONCE",
+                    "payload_kind": b2_kind,
+                    "content_bytes": actual_bytes,
+                    "replayable": False,
+                    "payload": b2_payload,
+                },
+                "replayed": replayed,
+            }
+            session.rollback()
+            return delivered_view
+    except ApiError:
+        raise
+    except (ReadHandoffPersistenceError, SQLAlchemyError):
+        session.rollback()
+        raise ApiError(
+            503,
+            "direct_read_outcome_uncertain",
+            _with_retry_mode(
+                "authorization state temporarily unavailable",
+                "check_request_status",
+            ),
+        ) from None
+    except (TaskError, PlanError):
+        session.rollback()
+        raise ApiError(
+            403,
+            "authorization_revoked_before_delivery",
+            _with_retry_mode("authorization revoked before delivery", "none"),
+        ) from None
+
+    if cleanup is not None:
+        _transition_connection_detached_hub(
+            session,
+            company_id=company_id,
+            employee_id=employee_id,
+            connection_id=b2_cid,
+            target_status=cleanup[0],
+            reason=cleanup[1],
+            now=txn2_now,
+        )
+    raise ApiError(
+        403,
+        "authorization_revoked_before_delivery",
+        _with_retry_mode("authorization revoked before delivery", "none"),
+    )
+
+
 def _submit_read_request(
     session: Session,
     *,
@@ -1440,14 +2572,23 @@ def _submit_read_request(
         raise ApiError(403, "tool_mapping_invalid", "tool name mapping is incomplete")
     _check_relay_arguments(payload, cap_row.declaration, capability=capability_id)
     # Arguments live on the handoff only; the request keeps their digest.
-    normalized_input: dict[str, Any] = {
+    base_normalized_input: dict[str, Any] = {
         "mode": read_handoffs.REQUEST_MODE,
         "tool_contract_id": cap_row.tool_contract_id,
         "tool_contract_version": cap_row.tool_contract_version,
         "arguments_hash": canonical_request_input_hash(dict(payload)),
     }
     if normalized_extra:
-        normalized_input.update(dict(normalized_extra))
+        base_normalized_input.update(dict(normalized_extra))
+    current = now or datetime.now(UTC)
+    direct_read_eligible = _is_direct_read_eligible(
+        session, actor=actor, cap_row=cap_row, source=source, now=current
+    )
+    persisted_input = (
+        {**base_normalized_input, "direct_read": True}
+        if direct_read_eligible
+        else None
+    )
     try:
         registration = register_or_get_request(
             session,
@@ -1455,7 +2596,8 @@ def _submit_read_request(
             requester_principal_id=actor.governance.principal_id,
             source=source,
             idempotency_key=idempotency_key,
-            normalized_input=normalized_input,
+            normalized_input=base_normalized_input,
+            persisted_normalized_input=persisted_input,
             requester_employee_id=actor.employee_id,
             source_channel_binding_id=actor.auth_source.channel_binding_id,
             source_token_id=actor.auth_source.token_id,
@@ -1467,7 +2609,6 @@ def _submit_read_request(
             409 if code == "request_idempotency_conflict" else 400, code, str(exc)
         ) from exc
     req = registration.request
-    current = now or datetime.now(UTC)
     create = registration.created
     if not create:
         latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
@@ -1502,11 +2643,65 @@ def _submit_read_request(
             )
         except TaskError as exc:
             raise ApiError(409, exc.reason_code, str(exc)) from None
-    view = _read_request_view(
-        session, actor=actor, req=req, registry=registry, now=now
+    if not _is_direct_read_request(req):
+        view = _read_request_view(
+            session, actor=actor, req=req, registry=registry, now=now
+        )
+        view["replayed"] = not registration.created
+        return view
+
+    latest = read_handoffs.latest_for_request(session, request_row_id=req.id)
+    if (
+        latest is None
+        or latest.requester_principal_id != actor.governance.principal_id
+        or latest.employee_id != actor.employee_id
+    ):
+        raise ApiError(403, "forbidden", "actor cannot access this request")
+    if (
+        req.status != "in_progress"
+        or latest.status != "PENDING"
+        or read_handoffs.is_expired(latest, current)
+        or source != "hub_mcp"
+    ):
+        view = _read_request_view(
+            session, actor=actor, req=req, registry=registry, now=now
+        )
+        view["replayed"] = not registration.created
+        return view
+    dr_cfg = _get_direct_read_config()
+    if dr_cfg is None or not direct_read_enabled_from_env():
+        raise ApiError(
+            403,
+            "direct_read_not_eligible",
+            _with_retry_mode("direct read is not enabled", "none"),
+        )
+    sent_handoff_id = latest.handoff_id
+    req_row_id = req.id
+    req_public_id = req.request_id
+    company_id = req.company_id
+    employee_id = actor.employee_id
+    replayed = not registration.created
+    # End DB Txn 1 before loopback HTTP call (zero DB locks held in flight).
+    session.commit()
+    session.expire_all()
+    b2_status, b2_body = _invoke_b2_direct_read(
+        sent_handoff_id, cfg=dr_cfg, req_public_id=req_public_id
     )
-    view["replayed"] = not registration.created
-    return view
+    return _handle_direct_read_b2_response(
+        session,
+        actor=actor,
+        req_row_id=req_row_id,
+        req_public_id=req_public_id,
+        company_id=company_id,
+        employee_id=employee_id,
+        sent_handoff_id=sent_handoff_id,
+        replayed=replayed,
+        b2_status=b2_status,
+        b2_body=b2_body,
+        dr_cfg=dr_cfg,
+        registry=registry,
+        now=now,
+    )
 
 
 def _resolve_authorized_delivery(
@@ -1625,6 +2820,10 @@ def _read_request_view(
         read_handoffs.require_live_origin(
             session, handoff_id=handoff.handoff_id, now=current
         )
+    except ReadHandoffPersistenceError:
+        raise ApiError(
+            503, "service_unavailable", "authorization state temporarily unavailable"
+        ) from None
     except TaskError as exc:
         raise ApiError(403, exc.reason_code, "authorization is no longer valid") from exc
     expired = read_handoffs.is_expired(handoff, current)
@@ -1636,6 +2835,90 @@ def _read_request_view(
     view["read"] = entry
     if handoff.reason_code is not None:
         entry["reason_code"] = handoff.reason_code
+    if _is_direct_read_request(req):
+        outcome = session.scalar(
+            select(NextcloudDirectReadOutcome)
+            .where(NextcloudDirectReadOutcome.handoff_id == handoff.handoff_id)
+            .execution_options(populate_existing=True)
+        )
+        # 4-level cancel-first history priority (Plan v19 §6.2.3).
+        # Never emits read.url or raw document body.
+        if req.status == "cancelled":
+            if (
+                outcome is not None
+                and outcome.outcome_status == "OUTCOME_UNKNOWN"
+                and outcome.reason_code == "read_interrupted_after_cancel"
+            ):
+                view["authorized_delivery"] = {
+                    "status": "OUTCOME_UNKNOWN",
+                    "reason_code": "read_interrupted_after_cancel",
+                }
+            return view
+        if outcome is not None:
+            if handoff.status == "COMPLETED" and (
+                handoff.result is not None or include_authorized_delivery
+            ):
+                try:
+                    refusal = read_handoffs.result_access_refusal(
+                        session,
+                        handoff_id=handoff.handoff_id,
+                        actor=actor.governance,
+                        task_id=handoff.task_id,
+                    )
+                except ReadHandoffPersistenceError:
+                    raise ApiError(
+                        503,
+                        "service_unavailable",
+                        "authorization state temporarily unavailable",
+                    ) from None
+                if refusal is not None:
+                    raise ApiError(403, refusal, "authorization is no longer valid")
+                if handoff.result is not None:
+                    entry["result"] = handoff.result
+            if outcome.outcome_status == "RELEASE_COMMITTED":
+                view["authorized_delivery"] = {
+                    "status": "RELEASE_COMMITTED",
+                    "payload_kind": outcome.payload_kind,
+                    "content_bytes": outcome.content_bytes,
+                    "replayable": False,
+                    "client_receipt_confirmed": False,
+                }
+            elif outcome.outcome_status == "REFUSED":
+                view["authorized_delivery"] = {
+                    "status": "REFUSED",
+                    "payload_kind": outcome.payload_kind,
+                    "reason_code": outcome.reason_code,
+                }
+            else:
+                view["authorized_delivery"] = {
+                    "status": "OUTCOME_UNKNOWN",
+                    "reason_code": outcome.reason_code,
+                }
+            return view
+        # Level 4: req.status != 'cancelled' and no outcome row.
+        if handoff.status == "COMPLETED":
+            try:
+                refusal = read_handoffs.result_access_refusal(
+                    session,
+                    handoff_id=handoff.handoff_id,
+                    actor=actor.governance,
+                    task_id=handoff.task_id,
+                )
+            except ReadHandoffPersistenceError:
+                raise ApiError(
+                    503,
+                    "service_unavailable",
+                    "authorization state temporarily unavailable",
+                ) from None
+            if refusal is not None:
+                raise ApiError(403, refusal, "authorization is no longer valid")
+            if handoff.result is not None:
+                entry["result"] = handoff.result
+            view["authorized_delivery"] = {
+                "status": "OUTCOME_UNKNOWN",
+                "reason_code": "direct_delivery_not_recorded",
+            }
+        return view
     if req.status == "cancelled":
         return view
     config = nextcloud_requests.get_nextcloud_relay_config()
@@ -1649,12 +2932,19 @@ def _read_request_view(
     if handoff.status == "COMPLETED" and (
         handoff.result is not None or include_authorized_delivery
     ):
-        refusal = read_handoffs.result_access_refusal(
-            session,
-            handoff_id=handoff.handoff_id,
-            actor=actor.governance,
-            task_id=handoff.task_id,
-        )
+        try:
+            refusal = read_handoffs.result_access_refusal(
+                session,
+                handoff_id=handoff.handoff_id,
+                actor=actor.governance,
+                task_id=handoff.task_id,
+            )
+        except ReadHandoffPersistenceError:
+            raise ApiError(
+                503,
+                "service_unavailable",
+                "authorization state temporarily unavailable",
+            ) from None
         if refusal is not None:
             raise ApiError(403, refusal, "authorization is no longer valid")
         if handoff.result is not None:

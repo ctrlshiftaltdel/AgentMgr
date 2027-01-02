@@ -24,14 +24,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from datetime import UTC, datetime
 from fastapi import APIRouter, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 if TYPE_CHECKING:
     from app.analyzer import Analyzer
 
-from app.api.errors import AuthError, ForbiddenError
+from app.api.errors import ApiError, AuthError, ForbiddenError
 from app.api.hub_auth import (
     HubActor,
     _record_hub_auth_rejection,
@@ -41,6 +44,7 @@ from app.api.hub_auth import (
     has_duplicate_authorization_headers,
     has_required_scopes,
 )
+from app.api.hub_mcp import _reverify_hub_actor
 from app.api.hub_service import (
     cancel_hub_task,
     execute_hub_task,
@@ -54,9 +58,13 @@ from app.api.hub_service import (
     list_hub_tasks,
     search_hub_capabilities,
 )
+from app.audit.service import record_event
+from app.db.models.organization import Company, Employee
 from app.db.session import SessionLocal
 from app.dispatch.registry import ConnectorRegistry
 from app.identity.hub_tokens import AUDIENCE_HUB
+from app.identity.models import EmployeeChannelBinding
+from app.plans import upstream_connections as uc
 
 __all__ = ["build_hub_v1_router"]
 
@@ -370,6 +378,98 @@ def build_hub_v1_router(
             )
             session.commit()
             return result
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    @router.post("/connections/{service_key}/revoke")
+    def post_revoke_connection(
+        request: Request,
+        service_key: str,
+    ) -> JSONResponse:
+        session = session_factory()
+        try:
+            actor = _auth(session, request, required_scopes=())
+            if actor.auth_source.source_kind != "hub_token":
+                raise AuthError()
+            if not bool(actor.scopes & {"hub.read", "hub.write"}):
+                raise ForbiddenError()
+            if service_key != uc.NEXTCLOUD_SERVICE_KEY:
+                raise ApiError(404, "not_found", "unsupported service")
+            _perms, live_scopes = _reverify_hub_actor(session, actor)
+            if not bool(live_scopes & {"hub.read", "hub.write"}):
+                raise ForbiddenError()
+            company_id = actor.company_id
+            assert company_id is not None
+            # 8-level global lock order: Company -> Employee -> Binding -> Connection.
+            company = session.scalar(
+                select(Company)
+                .where(Company.id == company_id)
+                .with_for_update(read=True, key_share=True)
+                .execution_options(populate_existing=True)
+            )
+            employee = session.scalar(
+                select(Employee)
+                .where(
+                    Employee.id == actor.employee_id,
+                    Employee.company_id == company_id,
+                )
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
+            if (
+                company is None
+                or company.status != "active"
+                or employee is None
+                or employee.status != "active"
+            ):
+                raise ForbiddenError()
+            session.scalars(
+                select(EmployeeChannelBinding.id)
+                .where(
+                    EmployeeChannelBinding.employee_id == actor.employee_id,
+                    EmployeeChannelBinding.channel_type == uc.NEXTCLOUD_SERVICE_KEY,
+                )
+                .order_by(EmployeeChannelBinding.id)
+                .with_for_update()
+            ).all()
+            revoked_count = uc.revoke_live_connections_for_subject(
+                session,
+                company_id=company_id,
+                employee_id=actor.employee_id,
+                service_key=uc.NEXTCLOUD_SERVICE_KEY,
+                reason="user_revoked",
+                now=datetime.now(UTC),
+            )
+            if revoked_count > 0:
+                record_event(
+                    session,
+                    actor_id=actor.employee_id,
+                    action="upstream_oauth_revoked",
+                    resource_type="upstream_oauth_connection",
+                    resource_id=f"{company_id}:{actor.employee_id}:{uc.NEXTCLOUD_SERVICE_KEY}",
+                    request_id=_server_request_id(request.scope),
+                    details={
+                        "service_key": uc.NEXTCLOUD_SERVICE_KEY,
+                        "reason": "user_revoked",
+                        "revoked_count": revoked_count,
+                    },
+                )
+            session.commit()
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "service_key": uc.NEXTCLOUD_SERVICE_KEY,
+                    "status": "revoked",
+                    "revoked_count": revoked_count,
+                },
+                headers={
+                    "Cache-Control": "no-store",
+                    "Pragma": "no-cache",
+                },
+            )
         except Exception:
             session.rollback()
             raise
