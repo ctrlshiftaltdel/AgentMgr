@@ -44,7 +44,7 @@ from app.api.hub_mcp import build_hub_mcp_server
 from app.api.hub_v1 import build_hub_v1_router
 from app.db.session import SessionLocal
 from app.dispatch.registry import ConnectorRegistry
-from app.plans import read_handoffs
+from app.plans import read_deliveries, read_handoffs
 from app.security.decisions.service import HubDecisionService
 
 if TYPE_CHECKING:
@@ -61,17 +61,34 @@ logger = logging.getLogger(__name__)
 def _expire_overdue_reads(session_factory: Callable[[], Session]) -> None:
     with session_factory() as session:
         read_handoffs.expire_stale(session, company_id=None)
+        read_deliveries.purge_expired(session)
         session.commit()
 
 
-async def _sweep_overdue_reads(
-    session_factory: Callable[[], Session], stop: asyncio.Event
-) -> None:
-    """Clear unclaimed read arguments even when no request arrives.
+def _startup_sweep(session_factory: Callable[[], Session]) -> bool:
+    """Run startup delivery/handoff purge before accepting traffic."""
+    try:
+        _expire_overdue_reads(session_factory)
+        return True
+    except Exception as exc:  # noqa: BLE001 - pure no-DB apps still boot
+        logger.warning("hub startup read/delivery purge failed: %s", type(exc).__name__)
+        return False
 
-    Runs whether or not the read relay is switched on, so switching it off
-    does not strand arguments.
+
+async def _sweep_overdue_reads(
+    session_factory: Callable[[], Session],
+    stop: asyncio.Event,
+    *,
+    initial_delay: bool = False,
+) -> None:
+    """Clear unclaimed read arguments and expired deliveries periodically.
+
+    Runs whether or not the read relay or text release is switched on, so
+    switching them off does not strand arguments or delivery payloads.
     """
+    if initial_delay:
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), _READ_SWEEP_SECONDS)
     while not stop.is_set():
         try:
             await asyncio.to_thread(_expire_overdue_reads, session_factory)
@@ -147,7 +164,21 @@ class _HubMCPDispatchMiddleware:
             rewritten["path"] = "/"
             rewritten["raw_path"] = b"/"
             rewritten["root_path"] = ""
-            await self._mcp_app(rewritten, receive, send)
+
+            async def send_no_store(message: dict) -> None:  # type: ignore[type-arg]
+                if message.get("type") == "http.response.start":
+                    raw_headers = [
+                        (k, v)
+                        for k, v in (message.get("headers") or ())
+                        if k.lower() != b"cache-control"
+                    ]
+                    raw_headers.append((b"cache-control", b"no-store"))
+                    if not any(k.lower() == b"pragma" for k, _v in raw_headers):
+                        raw_headers.append((b"pragma", b"no-cache"))
+                    message = {**message, "headers": raw_headers}
+                await send(message)
+
+            await self._mcp_app(rewritten, receive, send_no_store)
             return
         await self.app(scope, receive, send)
 
@@ -178,9 +209,15 @@ def create_hub_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        startup_ok = await asyncio.to_thread(_startup_sweep, session_factory)
+        _app.state.delivery_startup_purge_completed = startup_ok
         async with mcp_server.session_manager.run():
             stop = asyncio.Event()
-            sweeper = asyncio.create_task(_sweep_overdue_reads(session_factory, stop))
+            sweeper = asyncio.create_task(
+                _sweep_overdue_reads(
+                    session_factory, stop, initial_delay=startup_ok
+                )
+            )
             try:
                 yield
             finally:

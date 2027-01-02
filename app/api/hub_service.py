@@ -2458,12 +2458,17 @@ def get_request(
     actor: HubActor,
     request_id: str,
     now: datetime | None = None,
+    include_authorized_delivery: bool = False,
 ) -> dict[str, Any]:
     """Unified plan-aware Hub request view (single-step shape preserved)."""
     from app.api.hub_requests import get_request as _core_get_request
 
     return _core_get_request(
-        session, actor=actor, request_id=request_id, now=now
+        session,
+        actor=actor,
+        request_id=request_id,
+        now=now,
+        include_authorized_delivery=include_authorized_delivery,
     )
 
 

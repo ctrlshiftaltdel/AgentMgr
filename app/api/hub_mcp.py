@@ -626,7 +626,12 @@ def build_hub_mcp_server(
             actor = get_hub_actor_from_mcp_context(
                 ctx, session, required_scopes=("hub.read",)
             )
-            return core_get_request(session, actor=actor, request_id=request_id)
+            return core_get_request(
+                session,
+                actor=actor,
+                request_id=request_id,
+                include_authorized_delivery=True,
+            )
         except ApiError as exc:
             raise ToolError(f"{exc.code}: {exc.message}") from exc
         finally:

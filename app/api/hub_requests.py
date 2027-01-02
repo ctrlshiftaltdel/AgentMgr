@@ -38,6 +38,12 @@ from app.api.hub_request_input import (
 )
 from app.governance.nextcloud_arguments import scoped_argument_names
 from app.governance.nextcloud_link_gate import link_delivery_refusal
+from app.governance.nextcloud_text_release_gate import (
+    DELIVERY_UPSTREAM_TOOLS,
+    is_dedicated_readonly_token,
+    is_sole_verified_nextcloud_binding,
+    text_release_gate_from_env,
+)
 from app.governance.tool_contract import per_tool_row_matches
 from app.plans.clarifications import (
     ClarificationError,
@@ -54,7 +60,7 @@ from app.plans.coordinator import (
     submit_plan_revision,
 )
 from app.plans.dag import extract_step_input_refs
-from app.plans import handoffs, nextcloud_requests, read_handoffs
+from app.plans import handoffs, nextcloud_requests, read_deliveries, read_handoffs
 from app.plans.keys import canonical_request_input_hash
 from app.plans.models import (
     ClarificationQuestion,
@@ -1032,11 +1038,18 @@ def get_request(
     actor: HubActor,
     request_id: str,
     now: datetime | None = None,
+    include_authorized_delivery: bool = False,
 ) -> dict[str, Any]:
     _reverify_hub_actor(session, actor, now=now)
     req = _load_request(session, actor=actor, request_id=request_id)
     if _is_read_request(req):
-        return _read_request_view(session, actor=actor, req=req, now=now)
+        return _read_request_view(
+            session,
+            actor=actor,
+            req=req,
+            now=now,
+            include_authorized_delivery=include_authorized_delivery,
+        )
     plan_rows = session.scalars(
         select(Plan.id).where(
             Plan.company_id == req.company_id,
@@ -1477,6 +1490,7 @@ def _submit_read_request(
     # After any blocking handoff lock: the sweep keeps other requests' handoffs
     # locked, so waiting on one while holding them could deadlock.
     read_handoffs.expire_stale(session, company_id=actor.company_id, now=current)
+    read_deliveries.purge_expired(session, now=current)
     if create:
         try:
             read_handoffs.create(
@@ -1495,6 +1509,81 @@ def _submit_read_request(
     return view
 
 
+def _resolve_authorized_delivery(
+    session: Session,
+    *,
+    actor: HubActor,
+    req: HubRequest,
+    handoff: read_handoffs.ReadHandoff,
+    current: datetime,
+) -> dict[str, Any] | None:
+    """Resolve Stage 3-5 mutually exclusive ``authorized_delivery`` projection."""
+    delivery = read_deliveries.load_by_handoff(session, handoff.handoff_id)
+    gate = text_release_gate_from_env()
+    gate_allowed = (
+        gate is not None
+        and handoff.company_id == gate.company_id
+        and handoff.employee_id == gate.employee_id
+        and handoff.upstream_tool_name in DELIVERY_UPSTREAM_TOOLS
+        and actor.auth_source.source_kind == "hub_token"
+        and actor.auth_source.token_id == req.source_token_id
+        and actor.auth_source.token_id == gate.token_id
+        and req.source_channel_binding_id is None
+        and is_dedicated_readonly_token(
+            session,
+            gate=gate,
+            token_id=actor.auth_source.token_id,
+            source_channel_binding_id=req.source_channel_binding_id,
+            now=current,
+        )
+        and is_sole_verified_nextcloud_binding(
+            session,
+            employee_id=handoff.employee_id,
+            test_uid=gate.test_uid,
+        )
+        is not None
+    )
+    if delivery is not None:
+        # A1: delivery row exists, current gate/token denies release.
+        if not gate_allowed:
+            return {"status": "WITHHELD", "reason_code": "text_release_disabled"}
+        # A2 / A3: persisted AVAILABLE row checked strictly against expires_at.
+        if delivery.status == "AVAILABLE":
+            if delivery.expires_at is not None and current < delivery.expires_at:
+                return {
+                    "status": "AVAILABLE",
+                    "payload_kind": delivery.payload_kind,
+                    "expires_at": delivery.expires_at.astimezone(UTC).isoformat(),
+                    "payload": delivery.payload,
+                }
+            return {"status": "EXPIRED"}
+        # A4: swept terminal states.
+        if delivery.status in ("EXPIRED", "PURGED"):
+            return {"status": delivery.status}
+        # A5: user declined.
+        if delivery.status == "DECLINED":
+            return {
+                "status": "DECLINED",
+                "reason_code": delivery.reason_code or "user_declined",
+            }
+        # A6: validation refused.
+        return {"status": "REFUSED", "reason_code": delivery.reason_code}
+
+    # B1: no delivery row and gate off / non-dedicated token -> omit field.
+    if not gate_allowed:
+        return None
+    # B2 / B3: derived from settled_at + 120s.
+    if handoff.settled_at is not None:
+        deadline = read_deliveries.consent_expires_at(handoff.settled_at)
+        if current < deadline:
+            return {
+                "status": "AWAITING_CONSENT",
+                "derived": True,
+                "consent_expires_at": deadline.astimezone(UTC).isoformat(),
+            }
+    return {"status": "CONSENT_EXPIRED", "derived": True}
+
+
 def _read_request_view(
     session: Session,
     *,
@@ -1502,6 +1591,7 @@ def _read_request_view(
     req: HubRequest,
     registry: Any | None = None,
     now: datetime | None,
+    include_authorized_delivery: bool = False,
 ) -> dict[str, Any]:
     """Refuse the query unless the requester is still authorized for the tool."""
 
@@ -1556,7 +1646,9 @@ def _read_request_view(
         and config.read_enabled
     ):
         entry["url"] = config.base_url.rstrip("/") + _READ_PATH + handoff.handoff_id
-    if handoff.status == "COMPLETED" and handoff.result is not None:
+    if handoff.status == "COMPLETED" and (
+        handoff.result is not None or include_authorized_delivery
+    ):
         refusal = read_handoffs.result_access_refusal(
             session,
             handoff_id=handoff.handoff_id,
@@ -1565,7 +1657,27 @@ def _read_request_view(
         )
         if refusal is not None:
             raise ApiError(403, refusal, "authorization is no longer valid")
-        entry["result"] = handoff.result
+        if handoff.result is not None:
+            entry["result"] = handoff.result
+        if include_authorized_delivery:
+            if not read_deliveries.is_task_succeeded(
+                session,
+                task_id=handoff.task_id,
+                company_id=handoff.company_id,
+                employee_id=handoff.employee_id,
+            ):
+                raise ApiError(
+                    403, "resource_scope_denied", "authorization is no longer valid"
+                )
+            authorized = _resolve_authorized_delivery(
+                session,
+                actor=actor,
+                req=req,
+                handoff=handoff,
+                current=current,
+            )
+            if authorized is not None:
+                view["authorized_delivery"] = authorized
     return view
 
 
