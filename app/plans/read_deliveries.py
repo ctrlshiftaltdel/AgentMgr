@@ -6,11 +6,13 @@ Core module: never imports ``app.integrations.*``, ``app.tasks.connectors.*``,
 callers own transaction boundaries.  All ``SQLAlchemyError`` exceptions are
 scrubbed so raw payloads or SQL parameters never escape into logs or callers.
 
-Lock order (aligned with ``read_handoffs``):
-    HubRequest (FOR UPDATE)
+Lock order (8-level global partial order):
+    Company (FOR KEY SHARE)
+      -> Employee (FOR SHARE)
+      -> HubRequest (FOR UPDATE)
       -> NextcloudReadHandoff (FOR UPDATE)
-      -> EmployeeChannelBinding (FOR SHARE)
       -> HubToken (FOR SHARE)
+      -> EmployeeChannelBinding (FOR SHARE)
 
 ``purge_expired`` locks ``nextcloud_read_deliveries`` rows only with
 ``FOR UPDATE SKIP LOCKED`` and never reverse-locks requests or handoffs.
@@ -215,13 +217,30 @@ def _lock_request_and_handoff(
     if not isinstance(handoff_id, str) or not handoff_id:
         raise DeliveryConsentError(403, "consent_denied")
     try:
-        request_row_id = session.scalar(
-            select(NextcloudReadHandoff.request_id)
+        meta = session.execute(
+            select(
+                NextcloudReadHandoff.request_id,
+                NextcloudReadHandoff.company_id,
+                NextcloudReadHandoff.employee_id,
+            )
             .where(NextcloudReadHandoff.handoff_id == handoff_id)
             .execution_options(populate_existing=True)
-        )
-        if request_row_id is None:
+        ).one_or_none()
+        if meta is None:
             raise DeliveryConsentError(403, "consent_denied")
+        request_row_id, company_id, employee_id = meta
+        session.scalar(
+            select(Company)
+            .where(Company.id == company_id)
+            .with_for_update(read=True, key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        session.scalar(
+            select(Employee)
+            .where(Employee.id == employee_id, Employee.company_id == company_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
         request = session.scalar(
             select(HubRequest)
             .where(HubRequest.id == request_row_id)
@@ -249,16 +268,17 @@ def _lock_binding_and_token_share(
     binding_id: int,
     token_id: int,
 ) -> tuple[EmployeeChannelBinding | None, HubToken | None]:
+    # 8-level global order: HubToken (FOR SHARE) before EmployeeChannelBinding (FOR SHARE).
     try:
-        binding = session.scalar(
-            select(EmployeeChannelBinding)
-            .where(EmployeeChannelBinding.id == binding_id)
-            .with_for_update(read=True)
-            .execution_options(populate_existing=True)
-        )
         token = session.scalar(
             select(HubToken)
             .where(HubToken.token_id == token_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        binding = session.scalar(
+            select(EmployeeChannelBinding)
+            .where(EmployeeChannelBinding.id == binding_id)
             .with_for_update(read=True)
             .execution_options(populate_existing=True)
         )

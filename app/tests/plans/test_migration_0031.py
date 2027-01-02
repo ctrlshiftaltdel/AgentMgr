@@ -50,7 +50,8 @@ from app.tests.mcp.test_nextcloud_hub_relay_flow import (
 
 TABLE = "nextcloud_read_deliveries"
 PREV_REV = "0030_nextcloud_read_handoffs"
-HEAD_REV = "0031_nextcloud_read_deliveries"
+TARGET_REV = "0031_nextcloud_read_deliveries"
+HEAD_REV = "0032_upstream_oauth_connections"
 RUNTIME_ROLE = "nc_delivery_runtime_probe"
 _TRIGGER_FNS = (
     "nextcloud_read_deliveries_insert_guard",
@@ -191,7 +192,7 @@ def test_0031_single_head_and_frozen() -> None:
     config = alembic_config()
     scripts = ScriptDirectory.from_config(config)
     assert scripts.get_heads() == [HEAD_REV]
-    rev = scripts.get_revision(HEAD_REV)
+    rev = scripts.get_revision(TARGET_REV)
     assert rev is not None and rev.down_revision == PREV_REV
 
     path = REPO_ROOT / "migrations" / "versions" / "0031_nextcloud_read_deliveries.py"

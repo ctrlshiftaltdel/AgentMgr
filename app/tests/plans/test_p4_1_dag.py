@@ -596,7 +596,7 @@ def test_dag_strict_typing_and_forbidden_fields() -> None:
 def test_migration_0026_single_head_and_no_app_imports() -> None:
     cfg = alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0031_nextcloud_read_deliveries"]
+    assert scripts.get_heads() == ["0032_upstream_oauth_connections"]
     rev_0029 = scripts.get_revision("0029_step_outputs_invoice")
     assert rev_0029 is not None
     assert rev_0029.down_revision == "0028_online_handoffs"

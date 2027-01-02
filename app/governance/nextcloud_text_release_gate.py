@@ -22,19 +22,27 @@ from app.db.models.organization import Company, Employee
 from app.identity.models import EmployeeChannelBinding, HubToken
 
 __all__ = [
+    "DEFAULT_DIRECT_READ_MAX_DAYS",
     "DELIVERY_UPSTREAM_TOOLS",
+    "ENV_DIRECT_READ_ENABLED",
+    "ENV_DIRECT_READ_MAX_DAYS",
     "ENV_TEXT_RELEASE_COMPANY_ID",
     "ENV_TEXT_RELEASE_EMPLOYEE_ID",
     "ENV_TEXT_RELEASE_ENABLED",
     "ENV_TEXT_RELEASE_SANDBOX_URL",
     "ENV_TEXT_RELEASE_TEST_UID",
     "ENV_TEXT_RELEASE_TOKEN_ID",
+    "MAX_DIRECT_READ_MAX_DAYS",
     "REQUIRED_READONLY_SCOPES",
     "TextReleaseGate",
+    "direct_read_enabled_from_env",
+    "direct_read_max_days_from_env",
     "is_dedicated_readonly_token",
     "is_sole_verified_nextcloud_binding",
+    "normalize_https_origin",
     "text_release_gate_from_env",
     "url_matches_sandbox_origin",
+    "validate_direct_read_env",
     "validate_text_release_env",
 ]
 
@@ -44,6 +52,10 @@ ENV_TEXT_RELEASE_COMPANY_ID = "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_COMPANY_ID"
 ENV_TEXT_RELEASE_EMPLOYEE_ID = "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_EMPLOYEE_ID"
 ENV_TEXT_RELEASE_TEST_UID = "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_TEST_UID"
 ENV_TEXT_RELEASE_TOKEN_ID = "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_TOKEN_ID"
+ENV_DIRECT_READ_ENABLED = "AJAIMGR_NEXTCLOUD_DIRECT_READ_ENABLED"
+ENV_DIRECT_READ_MAX_DAYS = "AJAIMGR_NEXTCLOUD_DIRECT_READ_MAX_DAYS"
+DEFAULT_DIRECT_READ_MAX_DAYS = 90
+MAX_DIRECT_READ_MAX_DAYS = 90
 
 _ALL_ENV_VARS = (
     ENV_TEXT_RELEASE_ENABLED,
@@ -112,6 +124,85 @@ def _parse_sandbox_origin(raw: str) -> tuple[str, str, int] | None:
     ):
         return None
     return (parts.scheme.lower(), parts.hostname.lower(), 443 if port is None else port)
+
+
+def normalize_https_origin(url: str) -> str | None:
+    """Return canonical ``https://host[:port]`` (omitting default ``:443``)."""
+    if not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw or _has_placeholder(raw) or _has_forbidden_unicode(raw):
+        return None
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme.lower() != "https"
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.fragment
+    ):
+        return None
+    host = parts.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if port is None or port == 443:
+        return f"https://{host}"
+    return f"https://{host}:{port}"
+
+
+def validate_direct_read_env(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[bool, int | None, str | None]:
+    """Validate Track 3 direct-read enable flag and max lifetime (1..90 days).
+
+    Returns ``(enabled, max_days, error_code)`` without echoing raw values.
+    """
+    env = os.environ if environ is None else environ
+    raw_enabled = env.get(ENV_DIRECT_READ_ENABLED, "")
+    if _has_placeholder(raw_enabled):
+        return False, None, "direct_read_env_invalid"
+    enabled = raw_enabled.strip().lower()
+    if enabled in ("", "false"):
+        return False, None, None
+    if enabled != "true":
+        return False, None, "direct_read_env_invalid"
+
+    raw_max_days = env.get(ENV_DIRECT_READ_MAX_DAYS)
+    if raw_max_days is None or raw_max_days.strip() == "":
+        max_days = DEFAULT_DIRECT_READ_MAX_DAYS
+    else:
+        stripped = raw_max_days.strip()
+        if _has_placeholder(stripped):
+            return False, None, "direct_read_max_days_invalid"
+        parsed = _parse_positive_int(stripped)
+        if parsed is None or parsed > MAX_DIRECT_READ_MAX_DAYS:
+            return False, None, "direct_read_max_days_invalid"
+        max_days = parsed
+
+    gate, gate_err = validate_text_release_env(env)
+    if gate_err is not None or gate is None:
+        return False, None, gate_err or "text_release_env_invalid"
+    return True, max_days, None
+
+
+def direct_read_enabled_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True only when direct-read and the 6-variable gate are all valid."""
+    enabled, _max_days, err = validate_direct_read_env(environ)
+    return enabled and err is None
+
+
+def direct_read_max_days_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> int | None:
+    """Return validated max connection lifetime in days (1..90), or None."""
+    enabled, max_days, err = validate_direct_read_env(environ)
+    return max_days if enabled and err is None else None
 
 
 def url_matches_sandbox_origin(url: str, sandbox_url: str) -> bool:

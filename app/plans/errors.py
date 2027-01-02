@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-__all__ = ["PLAN_REASON_CODES", "PlanError"]
+__all__ = ["PLAN_REASON_CODES", "PlanError", "ReadHandoffPersistenceError"]
 
 PLAN_REASON_CODES: frozenset[str] = frozenset(
     {
@@ -23,6 +23,8 @@ PLAN_REASON_CODES: frozenset[str] = frozenset(
         "handoff_closed",
         "handoff_expired",
         "identity_mismatch",
+        "binding_lookup_failed",
+        "claim_persistence_failed",
     }
 )
 
@@ -45,3 +47,12 @@ class PlanError(Exception):
 
     def to_dict(self) -> dict[str, Any]:
         return {"reason_code": self.reason_code, **self.context}
+
+
+class ReadHandoffPersistenceError(PlanError):
+    """Scrubbed database failure raised while reading/claiming a read handoff.
+
+    Subclasses :class:`PlanError` for Track 1/2 compatibility while allowing
+    Track 3 direct-read callers to distinguish database errors from real
+    identity or governance denials (must be caught BEFORE ``PlanError``).
+    """

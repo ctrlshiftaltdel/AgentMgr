@@ -14,24 +14,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import secrets
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.db.models.organization import Company, Employee
 from app.dispatch.catalog.models import DispatchCapability
 from app.governance.errors import GovernanceError
 from app.governance.principal import GovernancePrincipal
 from app.governance.read_release import released_read_refusal
 from app.identity.models import EmployeeChannelBinding, HubToken
-from app.plans.errors import PlanError
-from app.plans.models import HubRequest, NextcloudReadHandoff
+from app.plans.errors import PlanError, ReadHandoffPersistenceError
+from app.plans.models import (
+    HubRequest,
+    NextcloudDirectReadOutcome,
+    NextcloudReadHandoff,
+)
 from app.tasks.auth_source import verify_locked_auth_source
 from app.tasks.errors import TaskError
 from app.tasks.models import Task
@@ -40,9 +46,12 @@ if TYPE_CHECKING:
     # Annotation only: channel_routing pulls in the API layer.
     from app.identity.channel_routing import VerifiedBinding
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "REQUEST_MODE",
     "ReadHandoff",
+    "ReadHandoffPersistenceError",
     "binding_matches_row",
     "cancel",
     "claim",
@@ -51,6 +60,7 @@ __all__ = [
     "is_expired",
     "latest_for_request",
     "load",
+    "recover_stale_claimed",
     "request_cancelled",
     "require_live_origin",
     "result_access_refusal",
@@ -118,9 +128,11 @@ def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
-def is_expired(handoff: ReadHandoff, now: datetime) -> bool:
+def is_expired(handoff: ReadHandoff | NextcloudReadHandoff, now: datetime) -> bool:
     """An unsettled handoff past its deadline can no longer be used."""
-    return handoff.status in {"PENDING", "CLAIMED"} and now >= handoff.expires_at
+    return handoff.status in {"PENDING", "CLAIMED"} and _aware(now) >= _aware(
+        handoff.expires_at
+    )
 
 
 def _row(
@@ -171,8 +183,10 @@ def _binding(
     try:
         return session.scalar(query.with_for_update(read=True) if lock else query)
     except SQLAlchemyError:
-        # The driver error text carries the binding id; drop it.
-        raise TaskError("identity_unverified", "channel binding check failed") from None
+        # The driver error text carries the binding id; drop it, preserving DB class.
+        raise ReadHandoffPersistenceError(
+            "binding_lookup_failed", "channel binding check failed"
+        ) from None
 
 
 def _identity_digest(handoff_id: str, external_user_id: str) -> str:
@@ -418,8 +432,10 @@ def claim(
     try:
         session.flush()
     except SQLAlchemyError:
-        # As above: never let the parameters reach a log.
-        raise TaskError("identity_unverified", "claim could not be recorded") from None
+        # As above: never let the parameters reach a log; keep DB class distinct.
+        raise ReadHandoffPersistenceError(
+            "claim_persistence_failed", "claim could not be recorded"
+        ) from None
     return claimed
 
 
@@ -541,3 +557,163 @@ def expire_stale(
         row.settled_at = current
     session.flush()
     return len(rows)
+
+
+def _is_direct_read_request(request: HubRequest) -> bool:
+    raw = request.normalized_input
+    return isinstance(raw, Mapping) and raw.get("direct_read") is True
+
+
+def recover_stale_claimed(
+    session_factory: Callable[[], Session],
+    *,
+    company_id: int | None = None,
+    claimed_timeout_seconds: int = 180,
+    after_request_id: int = 0,
+    limit: int = 50,
+    now: datetime | None = None,
+) -> tuple[int, int]:
+    """Converge stale CLAIMED direct-read handoffs via non-blocking SKIP LOCKED.
+
+    Returns ``(recovered_count, next_cursor)``.  The cursor advances strictly
+    from the scanned batch (wrapping to ``0`` on EOF) so a locked or failing
+    row never stalls later rows.
+    """
+    current = _aware(now) if now is not None else datetime.now(UTC)
+    cutoff = current - timedelta(seconds=claimed_timeout_seconds)
+    with session_factory() as scan_session:
+        scan_query = (
+            select(
+                HubRequest.id,
+                NextcloudReadHandoff.handoff_id,
+                NextcloudReadHandoff.company_id,
+                NextcloudReadHandoff.employee_id,
+            )
+            .join(
+                NextcloudReadHandoff,
+                NextcloudReadHandoff.request_id == HubRequest.id,
+            )
+            .where(
+                HubRequest.source == "hub_mcp",
+                text(
+                    "COALESCE("
+                    "jsonb_typeof(requests.normalized_input -> 'direct_read') = 'boolean' "
+                    "AND (requests.normalized_input -> 'direct_read') = 'true'::jsonb, "
+                    "false) IS TRUE"
+                ),
+                NextcloudReadHandoff.status == "CLAIMED",
+                NextcloudReadHandoff.claimed_at <= cutoff,
+                HubRequest.id > after_request_id,
+            )
+            .order_by(HubRequest.id.asc())
+            .limit(limit)
+        )
+        if company_id is not None:
+            scan_query = scan_query.where(NextcloudReadHandoff.company_id == company_id)
+        candidates = scan_session.execute(scan_query).all()
+        scan_session.rollback()
+
+    if not candidates:
+        return 0, 0
+    next_cursor = max(row[0] for row in candidates) if len(candidates) == limit else 0
+    recovered = 0
+    for req_row_id, handoff_id, cand_company_id, cand_employee_id in candidates:
+        with session_factory() as session:
+            try:
+                session.execute(text("SET LOCAL lock_timeout = '500ms'"))
+                company = session.scalar(
+                    select(Company)
+                    .where(Company.id == cand_company_id)
+                    .with_for_update(read=True, key_share=True, skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+                if company is None:
+                    session.rollback()
+                    continue
+                employee = session.scalar(
+                    select(Employee)
+                    .where(
+                        Employee.id == cand_employee_id,
+                        Employee.company_id == cand_company_id,
+                    )
+                    .with_for_update(read=True, skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+                if employee is None:
+                    session.rollback()
+                    continue
+                request = session.scalar(
+                    select(HubRequest)
+                    .where(
+                        HubRequest.id == req_row_id,
+                        HubRequest.company_id == cand_company_id,
+                    )
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+                if request is None:
+                    session.rollback()
+                    continue
+                handoff = session.scalar(
+                    select(NextcloudReadHandoff)
+                    .where(
+                        NextcloudReadHandoff.handoff_id == handoff_id,
+                        NextcloudReadHandoff.request_id == req_row_id,
+                    )
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+                if (
+                    handoff is None
+                    or handoff.status != "CLAIMED"
+                    or handoff.claimed_at is None
+                    or _aware(handoff.claimed_at) > cutoff
+                    or request.source != "hub_mcp"
+                    or not _is_direct_read_request(request)
+                    or handoff.upstream_tool_name
+                    not in {"files_list", "files_search", "files_read"}
+                ):
+                    session.rollback()
+                    continue
+                if request.status == "in_progress":
+                    reason = "read_interrupted_timeout"
+                    request.status = "failed"
+                    request.updated_at = current
+                elif request.status == "cancelled":
+                    reason = "read_interrupted_after_cancel"
+                else:
+                    session.rollback()
+                    continue
+                handoff.status = "FAILED"
+                handoff.reason_code = reason
+                handoff.settled_at = current
+                session.flush()
+                existing_outcome = session.scalar(
+                    select(NextcloudDirectReadOutcome.id)
+                    .where(NextcloudDirectReadOutcome.handoff_id == handoff.handoff_id)
+                    .execution_options(populate_existing=True)
+                )
+                if existing_outcome is None:
+                    session.add(
+                        NextcloudDirectReadOutcome(
+                            handoff_id=handoff.handoff_id,
+                            company_id=handoff.company_id,
+                            employee_id=handoff.employee_id,
+                            service_key="nextcloud",
+                            connection_id=None,
+                            outcome_status="OUTCOME_UNKNOWN",
+                            payload_kind=handoff.upstream_tool_name,
+                            reason_code=reason,
+                            content_bytes=None,
+                            created_at=current,
+                        )
+                    )
+                    session.flush()
+                session.commit()
+                recovered += 1
+            except SQLAlchemyError as exc:
+                session.rollback()
+                logger.warning(
+                    "recover_stale_claimed skipped row: %s", type(exc).__name__
+                )
+    return recovered, next_cursor

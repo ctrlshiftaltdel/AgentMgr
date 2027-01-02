@@ -51,7 +51,7 @@ from app.tests.plans.test_p4_2_storage import (
 
 PREV_REV = "0028_online_handoffs"
 TARGET_REV = "0029_step_outputs_invoice"
-HEAD_REV = "0031_nextcloud_read_deliveries"
+HEAD_REV = "0032_upstream_oauth_connections"
 MIGRATION_PATH = REPO_ROOT / "migrations" / "versions" / "0029_step_outputs_invoice.py"
 RUNTIME_ROLE = "p44_migration_runtime_probe"
 

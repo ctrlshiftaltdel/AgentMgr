@@ -305,7 +305,7 @@ def _assert_rejected(
 
 def test_0028_migration_metadata_and_self_contained() -> None:
     script = ScriptDirectory.from_config(alembic_config())
-    assert script.get_heads() == ["0031_nextcloud_read_deliveries"]
+    assert script.get_heads() == ["0032_upstream_oauth_connections"]
     rev_0029 = script.get_revision("0029_step_outputs_invoice")
     assert rev_0029 is not None and rev_0029.down_revision == "0028_online_handoffs"
     rev = script.get_revision("0028_online_handoffs")

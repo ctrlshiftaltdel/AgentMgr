@@ -38,7 +38,7 @@ TABLE = "nextcloud_read_handoffs"
 def test_0030_roundtrip(engine: Engine, session: Session) -> None:  # noqa: F811
     config = alembic_config()
     assert ScriptDirectory.from_config(config).get_heads() == [
-        "0031_nextcloud_read_deliveries"
+        "0032_upstream_oauth_connections"
     ]
     session.commit()
     try:
