@@ -98,6 +98,12 @@ def main() -> int:
         "AJAIMGR_TRUSTED_PAGE_SESSION_SECRET",
         "AJAIMGR_IDENTITY_HASH_SALT",
         "AJAIMGR_NEXTCLOUD_AWEB_OAUTH_REDIRECT_URI",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_ENABLED",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_SANDBOX_URL",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_COMPANY_ID",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_EMPLOYEE_ID",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_TEST_UID",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_TOKEN_ID",
     ):
         if _has_placeholder(os.environ.get(name)):
             return _fail(name, "placeholder_not_replaced")
@@ -130,7 +136,7 @@ def main() -> int:
         return _fail("AJAIMGR_NEXTCLOUD_RECHECK_CACHE_TTL_SECONDS", exc.code)
 
     try:
-        trusted_page_settings_from_env()
+        trusted_settings = trusted_page_settings_from_env()
     except TrustedPageConfigError as exc:
         return _fail("AJAIMGR_TRUSTED_PAGE_*", exc.code)
 
@@ -142,13 +148,18 @@ def main() -> int:
         return _fail("preflight_import", type(exc).__name__)
 
     try:
-        gateway_config_from_env()
+        gateway_cfg = gateway_config_from_env()
     except NextcloudConfigError as exc:
         return _fail("AJAIMGR_NEXTCLOUD_B2_*", exc.code)
 
+    from app.governance.nextcloud_text_release_gate import (
+        url_matches_sandbox_origin,
+        validate_text_release_env,
+    )
     from app.integrations.nextcloud_b2.factory import (
         aweb_settings_from_env,
         is_aweb_enabled,
+        is_aweb_read_enabled,
         is_b2_enabled,
     )
 
@@ -160,6 +171,35 @@ def main() -> int:
             aweb_settings_from_env()
         except TrustedPageConfigError as exc:
             return _fail("AJAIMGR_NEXTCLOUD_AWEB_OAUTH_REDIRECT_URI", exc.code)
+
+    gate, gate_error = validate_text_release_env()
+    if gate_error is not None:
+        return _fail("AJAIMGR_NEXTCLOUD_TEXT_RELEASE_*", gate_error)
+    if gate is not None:
+        if not is_aweb_enabled():
+            return _fail("AJAIMGR_ENABLE_NEXTCLOUD_AWEB", "disabled")
+        if not is_aweb_read_enabled():
+            return _fail("AJAIMGR_ENABLE_NEXTCLOUD_AWEB_READ", "disabled")
+        if not url_matches_sandbox_origin(
+            trusted_settings.authorize_url, gate.sandbox_url
+        ):
+            return _fail(
+                "AJAIMGR_TRUSTED_PAGE_OAUTH_AUTHORIZE_URL", "sandbox_origin_mismatch"
+            )
+        if not url_matches_sandbox_origin(
+            trusted_settings.token_url, gate.sandbox_url
+        ):
+            return _fail(
+                "AJAIMGR_TRUSTED_PAGE_OAUTH_TOKEN_URL", "sandbox_origin_mismatch"
+            )
+        resource_metadata_url = getattr(gateway_cfg, "resource_metadata_url", None) or (
+            os.environ.get("AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL", "").strip()
+        )
+        if not url_matches_sandbox_origin(resource_metadata_url, gate.sandbox_url):
+            return _fail(
+                "AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL",
+                "sandbox_origin_mismatch",
+            )
 
     return 0
 

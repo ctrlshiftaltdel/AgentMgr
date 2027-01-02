@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError, AuthError, ServiceUnavailableError
@@ -26,6 +27,13 @@ from app.dispatch.catalog.models import DispatchCapability
 from app.governance.errors import GovernanceError
 from app.governance.nextcloud_arguments import scoped_value_names
 from app.governance.nextcloud_catalog import NextcloudCatalogError
+from app.governance.nextcloud_text_release_gate import (
+    DELIVERY_UPSTREAM_TOOLS,
+    TextReleaseGate,
+    is_dedicated_readonly_token,
+    is_sole_verified_nextcloud_binding,
+    text_release_gate_from_env,
+)
 from app.governance.nextcloud_tool_map import (
     UPSTREAM_VERSION,
     NextcloudToolMapError,
@@ -38,18 +46,29 @@ from app.integrations.nextcloud import (
     NextcloudUpstreamError,
     ToolCallOutcome,
 )
-from app.integrations.nextcloud_b2.aweb import AWebOutcome, AWebRejected
+from app.integrations.nextcloud_b2.aweb import (
+    AWebOutcome,
+    AWebRejected,
+    aweb_read_consent_path,
+)
 from app.integrations.nextcloud_b2.read_projection import (
     READ_PROJECTIONS,
     project_read_result,
 )
 from app.integrations.nextcloud_b2.read_view import build_read_view
-from app.plans import read_handoffs
+from app.integrations.nextcloud_b2.text_delivery import (
+    PendingConsentEntry,
+    PendingConsentStore,
+    PendingConsentStoreFull,
+    build_delivery_payload,
+)
+from app.plans import read_deliveries, read_handoffs
 from app.plans.errors import PlanError
+from app.plans.models import HubRequest, NextcloudReadHandoff
 from app.tasks.connectors import nextcloud as connector
 from app.tasks.errors import TaskError
 
-__all__ = ["NextcloudReadRelayService"]
+__all__ = ["ConsentPersistOutcome", "NextcloudReadRelayService"]
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +96,18 @@ def _rejected(exc: Exception) -> AWebRejected:
     return AWebRejected(code, status_code=409)
 
 
+@dataclass(frozen=True)
+class _SettleOutcome:
+    kind: Literal["committed", "pre_commit_failed", "commit_uncertain"]
+    handoff: read_handoffs.ReadHandoff | None = None
+
+
+@dataclass(frozen=True)
+class ConsentPersistOutcome:
+    status_code: int
+    code: str
+
+
 class NextcloudReadRelayService:
     """Consume one Hub-created read handoff with the requester's live identity."""
 
@@ -85,9 +116,13 @@ class NextcloudReadRelayService:
         gateway: b2.NextcloudGateway,
         *,
         session_factory: Callable[[], Session] | None = None,
+        consent_store: PendingConsentStore | None = None,
+        gate_loader: Callable[[], TextReleaseGate | None] = text_release_gate_from_env,
     ) -> None:
         self._gateway = gateway
         self._session_factory = session_factory
+        self._consent_store = consent_store
+        self._gate_loader = gate_loader
 
     def _factory(self) -> Session:
         return (self._session_factory or SessionLocal)()
@@ -267,6 +302,73 @@ class NextcloudReadRelayService:
             )
             session.commit()
 
+    def _is_delivery_eligible(
+        self,
+        handoff: Any,
+        *,
+        gate: TextReleaseGate | None,
+        now: datetime,
+    ) -> bool:
+        """True only when this read matches all 6-var gate & dedicated-token rules."""
+        if (
+            self._consent_store is None
+            or gate is None
+            or handoff.upstream_tool_name not in DELIVERY_UPSTREAM_TOOLS
+            or handoff.company_id != gate.company_id
+            or handoff.employee_id != gate.employee_id
+        ):
+            return False
+        with self._factory() as session:
+            try:
+                row = session.scalar(
+                    select(NextcloudReadHandoff)
+                    .where(NextcloudReadHandoff.handoff_id == handoff.handoff_id)
+                    .execution_options(populate_existing=True)
+                )
+                if row is None or row.read_binding_id is None:
+                    return False
+                request = session.scalar(
+                    select(HubRequest)
+                    .where(HubRequest.id == row.request_id)
+                    .execution_options(populate_existing=True)
+                )
+                if request is None:
+                    return False
+                if not is_dedicated_readonly_token(
+                    session,
+                    gate=gate,
+                    token_id=request.source_token_id,
+                    source_channel_binding_id=request.source_channel_binding_id,
+                    now=now,
+                ):
+                    return False
+                binding = is_sole_verified_nextcloud_binding(
+                    session,
+                    employee_id=row.employee_id,
+                    test_uid=gate.test_uid,
+                )
+                if binding is None or not read_handoffs.binding_matches_row(
+                    binding, row=row
+                ):
+                    return False
+                return True
+            finally:
+                session.rollback()
+
+    def _diagnostic_read_status(self, handoff_id: str) -> str:
+        """Best-effort redacted diagnostic read after an uncertain commit."""
+        try:
+            with self._factory() as diag:
+                row = read_handoffs.load(diag, handoff_id)
+                delivery = read_deliveries.load_by_handoff(diag, handoff_id)
+                diag.rollback()
+                return (
+                    f"handoff={row.status if row else 'missing'},"
+                    f"delivery={delivery.status if delivery else 'none'}"
+                )
+        except Exception:  # noqa: BLE001 - diagnostic only
+            return "diagnostic_unavailable"
+
     def _settle(
         self,
         handoff_id: str,
@@ -275,10 +377,13 @@ class NextcloudReadRelayService:
         task_id: str | None,
         result: dict[str, Any] | None,
         reason_code: str | None,
-    ) -> read_handoffs.ReadHandoff | None:
-        """Record the end state; a failure here never causes a second read."""
+        refused_reason_code: str | None = None,
+        refused_payload_kind: str | None = None,
+    ) -> _SettleOutcome:
+        """Record the end state; separates pre-commit failure from uncertain commit."""
+        session = self._factory()
         try:
-            with self._factory() as session:
+            try:
                 settled = read_handoffs.settle(
                     session,
                     handoff_id=handoff_id,
@@ -287,11 +392,92 @@ class NextcloudReadRelayService:
                     result=result,
                     reason_code=reason_code,
                 )
+                if (
+                    refused_reason_code is not None
+                    and refused_payload_kind is not None
+                    and not settled.request_cancelled
+                ):
+                    read_deliveries.record_refused(
+                        session,
+                        handoff_id=handoff_id,
+                        payload_kind=refused_payload_kind,
+                        reason_code=refused_reason_code,
+                        now=settled.settled_at,
+                    )
+            except Exception as exc:  # noqa: BLE001 - pre-commit failure rolls back
+                session.rollback()
+                logger.warning(
+                    "nextcloud read settle pre-commit failed: %s", type(exc).__name__
+                )
+                return _SettleOutcome("pre_commit_failed", None)
+            try:
                 session.commit()
-        except Exception as exc:  # noqa: BLE001 - the claim stays consumed
-            logger.warning("nextcloud read settle failed: %s", type(exc).__name__)
-            return None
-        return settled
+            except Exception as exc:  # noqa: BLE001 - commit outcome is uncertain
+                diag = self._diagnostic_read_status(handoff_id)
+                logger.warning(
+                    "nextcloud read settle commit uncertain: %s (%s)",
+                    type(exc).__name__,
+                    diag,
+                )
+                return _SettleOutcome("commit_uncertain", None)
+            return _SettleOutcome("committed", settled)
+        finally:
+            session.close()
+
+    def submit_consent_decision(
+        self,
+        *,
+        entry: PendingConsentEntry,
+        action: Literal["approve", "decline"],
+    ) -> ConsentPersistOutcome:
+        """Persist an explicit user consent decision (Matrix rows 5-9c)."""
+        gate = self._gate_loader()
+        now = datetime.now(UTC)
+        session = self._factory()
+        try:
+            try:
+                if action == "approve":
+                    read_deliveries.record_approved(
+                        session,
+                        handoff_id=entry.handoff_id,
+                        payload_kind=entry.payload_kind,
+                        payload=entry.payload,
+                        content_bytes=entry.content_bytes,
+                        gate=gate,
+                        now=now,
+                    )
+                    success_code = "consent_approved"
+                else:
+                    read_deliveries.record_declined(
+                        session,
+                        handoff_id=entry.handoff_id,
+                        payload_kind=entry.payload_kind,
+                        gate=gate,
+                        now=now,
+                    )
+                    success_code = "consent_declined"
+            except read_deliveries.DeliveryConsentError as exc:
+                session.rollback()
+                return ConsentPersistOutcome(exc.status_code, exc.code)
+            except Exception as exc:  # noqa: BLE001 - Row 9b pre-commit failure
+                session.rollback()
+                logger.warning(
+                    "nextcloud consent pre-commit failed: %s", type(exc).__name__
+                )
+                return ConsentPersistOutcome(503, "consent_unavailable")
+            try:
+                session.commit()
+            except Exception as exc:  # noqa: BLE001 - Row 9c uncertain commit
+                diag = self._diagnostic_read_status(entry.handoff_id)
+                logger.warning(
+                    "nextcloud consent commit uncertain: %s (%s)",
+                    type(exc).__name__,
+                    diag,
+                )
+                return ConsentPersistOutcome(503, "consent_outcome_unknown")
+            return ConsentPersistOutcome(200, success_code)
+        finally:
+            session.close()
 
     def _request_cancelled(self, handoff_id: str) -> bool:
         with self._factory() as session:
@@ -475,14 +661,37 @@ class NextcloudReadRelayService:
                 executed.outcome.structured_content,
             )
             page = build_read_view(executed.outcome)
-            recorded = self._settle(
+            now = datetime.now(UTC)
+            gate = self._gate_loader()
+            delivery_eligible = self._is_delivery_eligible(
+                handoff, gate=gate, now=now
+            )
+            built = (
+                build_delivery_payload(
+                    handoff.upstream_tool_name,
+                    executed.outcome,
+                    requested_arguments=arguments,
+                    retrieved_at=now,
+                )
+                if delivery_eligible
+                else None
+            )
+            refused_reason = (
+                built.reason_code if built is not None and not built.ok else None
+            )
+            settle_outcome = self._settle(
                 handoff_id,
                 status="COMPLETED",
                 task_id=task_id,
                 result=projection,
                 reason_code=None,
+                refused_reason_code=refused_reason,
+                refused_payload_kind=(
+                    handoff.upstream_tool_name if refused_reason is not None else None
+                ),
             )
-            settled = True
+            if settle_outcome.kind in ("committed", "commit_uncertain"):
+                settled = True
         except AWebRejected as exc:
             if reason == "read_not_completed":
                 reason = exc.code
@@ -500,15 +709,56 @@ class NextcloudReadRelayService:
                     result=None,
                     reason_code=reason,
                 )
-        # A cancel that landed during the read withholds the page.  If the
-        # settlement failed, ask again; an error here returns no content.
-        cancelled = (
-            self._request_cancelled(handoff_id)
-            if recorded is None
-            else recorded.request_cancelled
-        )
-        if cancelled:
+
+        # Branch 5: commit outcome uncertain (never re-settle, never enqueue).
+        if settle_outcome.kind == "commit_uncertain":
+            return AWebOutcome(code="result_not_recorded", view=page)
+
+        # Branch 4: pre-commit failure (finally ran single FAILED settle).
+        if settle_outcome.kind == "pre_commit_failed" or settle_outcome.handoff is None:
+            if self._request_cancelled(handoff_id):
+                raise AWebRejected("request_cancelled", status_code=409)
+            return AWebOutcome(code="result_not_recorded", view=page)
+
+        recorded = settle_outcome.handoff
+        # Branch 3: concurrent cancel won (no result, no REFUSED, no enqueue).
+        if recorded.request_cancelled:
             raise AWebRejected("request_cancelled", status_code=409)
-        return AWebOutcome(
-            code="completed" if recorded else "result_not_recorded", view=page
-        )
+
+        # Branch 1: eligible and valid payload -> stage in memory & PRG 303.
+        if (
+            delivery_eligible
+            and built is not None
+            and built.ok
+            and built.payload is not None
+            and built.canonical_bytes is not None
+            and built.canonical_sha256 is not None
+            and recorded.settled_at is not None
+            and self._consent_store is not None
+        ):
+            deadline = read_deliveries.consent_expires_at(recorded.settled_at)
+            entry = PendingConsentEntry(
+                handoff_id=handoff_id,
+                payload_kind=built.payload_kind,
+                payload=built.payload,
+                content_bytes=len(built.canonical_bytes),
+                canonical_sha256=built.canonical_sha256,
+                settled_at=recorded.settled_at,
+                consent_expires_at=deadline,
+            )
+            try:
+                staged = self._consent_store.put(entry, expires_at_utc=deadline)
+            except PendingConsentStoreFull:
+                raise AWebRejected("consent_busy", status_code=503) from None
+            if staged is None:
+                raise AWebRejected("consent_expired", status_code=410)
+            session_id, _csrf_token = staged
+            return AWebOutcome(
+                code="consent_pending",
+                consent_redirect_path=aweb_read_consent_path(handoff_id),
+                consent_session_id=session_id,
+                consent_expires_at=deadline,
+            )
+
+        # Branch 2 (REFUSED committed with COMPLETED) or Track 1 non-eligible read.
+        return AWebOutcome(code="completed", view=page)
