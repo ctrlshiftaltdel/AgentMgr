@@ -1,4 +1,4 @@
-# Nextcloud 单文档只读 MVP 执行手册与方案 v7（Issue #245）
+# Nextcloud 单文档只读 MVP 执行手册与方案 v8（Issue #245）
 
 - 关联议题：[#245](https://github.com/ctrlshiftaltdel/AgentMgr/issues/245)（归属 Epic [#106](https://github.com/ctrlshiftaltdel/AgentMgr/issues/106)、[#171](https://github.com/ctrlshiftaltdel/AgentMgr/issues/171)）
 - 主干基线：`main` `a68210f7673a7be58403abc4b925da8fac9a6222`（`a68210f`）
@@ -13,7 +13,7 @@
 - 本文档严格采用占位符（`<sandbox-nextcloud-host>`、`<sandbox-hub-host>`、`<trusted-decision-host>`、`<test-account>`、`<dedicated-test-nc-uid>`、`<test-employee>`、`<dedicated-token-id>`），禁止填入真实地址、账号、`client_id`、本地路径或凭据。
 - 本任务分**两轨**推进，当前状态如下：
   - **轨道 1（人工初始化与运行期只读接力通联已完成；浏览器 OAuth 端到端待实测）**：零新增数据外发。已完成最小 3 工具清单、沙箱人工初始化、B2/Hub/nginx 只读接力启用、`HEAD`/`POST` 显式 `405` 拦截与非敏感实时探针核验（见第 2 节）。待完成真实浏览器 OAuth 端到端验收；**轨道 1 完成不关闭 #245**。
-  - **轨道 2（授权已签认并入档；待本提交独立七审 `PASS` 后进入编码）**：受控路径与 `.txt` 正文向 AI 客户端交付。项目所有者已完成书面数据授权签认（见第 3.1 节）。五审（`10ebb88`）与六审（`fde227f`）均已达成 `0 Blocker / 0 High`，在对**本提交唯一新 HEAD** 完成全新独立 Codex Astra（medium）会话审核并取得 `VERDICT: PASS`（0 Blocker / 0 High / 0 Medium）前，**不得编写或合入轨道 2 放行代码及 `0031` 迁移，不得启用任何正文放行开关**。
+  - **轨道 2（授权已签认并入档；待本提交独立八审 `PASS` 后进入编码）**：受控路径与 `.txt` 正文向 AI 客户端交付。项目所有者已完成书面数据授权签认（见第 3.1 节）。五审（`10ebb88`）、六审（`fde227f`）与七审（`76bac63`）均已达成 `0 Blocker / 0 High`，在对**本提交唯一新 HEAD** 完成全新独立 Codex Astra（medium）会话审核并取得 `VERDICT: PASS`（0 Blocker / 0 High / 0 Medium）前，**不得编写或合入轨道 2 放行代码及 `0031` 迁移，不得启用任何正文放行开关**。
 
 ---
 
@@ -181,11 +181,11 @@
 
 ---
 
-## 3. 轨道 2 · 方案 v7 与已签署数据授权条款
+## 3. 轨道 2 · 方案 v8 与已签署数据授权条款
 
-> **放行门禁**：第 3.1 节数据授权已完成书面签认并在此持久留档；五审与六审均已达成 `0 Blocker / 0 High`。**仍须等待**全新独立 Codex Astra（medium）会话对本提交新 HEAD 的方案 v7 出具 `VERDICT: PASS`（0 Blocker / 0 High / 0 Medium）后，方可开始编写或合入轨道 2 放行代码及 `0031` 迁移。
+> **放行门禁**：第 3.1 节数据授权已完成书面签认并在此持久留档；五审、六审与七审均已达成 `0 Blocker / 0 High`。**仍须等待**全新独立 Codex Astra（medium）会话对本提交新 HEAD 的方案 v8 出具 `VERDICT: PASS`（0 Blocker / 0 High / 0 Medium）后，方可开始编写或合入轨道 2 放行代码及 `0031` 迁移。
 
-### 3.1 项目所有者已签署的数据授权条款（v7 · 持久留档）
+### 3.1 项目所有者已签署的数据授权条款（v8 · 持久留档）
 
 - **签署状态**：**已签署**。项目所有者在完成沙箱初始化后明确回复确认两跳接收者（`workbuddy`、`zcode`；模型 `deepseek` 或 `glm`），并确认“其他按照你的建议来”（原始确认对应本 PR 所属迭代会话记录；敏感 `client_id` 仅写入沙箱环境，不入库）。
 
@@ -205,15 +205,15 @@
    - 沙箱 Nextcloud → B2 只读接力进程（内存校验 + 进程内受限 `PendingConsentStore` 暂存待确认载荷，**绝对截止时间 `handoff.settled_at + 120s`** + B2 `lifespan` 后台主动清理 `30s` 周期，**零写库**；用户拒绝或关闭页面时正文永不入库）→ `/oauth/callback` 返回 `303 See Other`（`Referrer-Policy: no-referrer`，无 `code`/`state` 泄露）→ `GET /aweb/nextcloud/reads/{handoff_id}/consent`（`Referrer-Policy: same-origin`、`Cache-Control: no-store`）预览待交付载荷 → `POST /aweb/nextcloud/reads/{handoff_id}/consent`（同源 `Origin` 校验 + `Sec-Fetch-Site` + 一次性 CSRF + 按 `handoff_id` 路径隔离的 `ajaimgr_aweb_consent` Cookie + **全量实时授权复核**）→ 写入沙箱 PostgreSQL `nextcloud_read_deliveries` → Hub `/mcp` `hub.requests.get`（`Cache-Control: no-store`）→ WorkBuddy / ZCode → DeepSeek / GLM。
    - 硬性使用约定：不得将取回的正文重新提交至 `hub.requests.submit(text=...)` 自然语言路由。
 5. **三层留存与时间契约（对应 `H2`、`M-R5`、`M-R3-4`）**：
-   - **第 1 层（在线可取回窗口）**：已签认为自用户确认放行时刻（即 `AVAILABLE` 行的 `delivery.created_at`）起严格 `< 300s`。`now >= delivery.expires_at` 立即逻辑拒绝，**不依赖清扫器**。
+   - **第 1 层（在线可取回窗口）**：已签认为自 B2 读取完成时刻（`handoff.settled_at`）起**两阶段合计严格 `< 300s`**（Phase 1 待确认窗口上限 `handoff.settled_at + 120s`，Phase 2 在线交付截止时间固定为 `delivery.expires_at = handoff.settled_at + 300s`，确认后剩余可取回窗口为 `180s–300s`）。`AVAILABLE` 行写入 `delivery.created_at = max(now_utc, handoff.settled_at)`（且确认时刻须满足 `now_utc < handoff.settled_at + 120s`），严格保证 `created_at < expires_at <= created_at + 300s` 且自 `handoff.settled_at` 起总窗口 `<= 300s`。`now >= delivery.expires_at` 立即逻辑拒绝，**不依赖清扫器**。
    - **第 2 层（活跃数据库逻辑清除）**：Hub 约 `60s` 周期清扫（外加 Hub 启动首次 `purge_expired` 成功提交后才宣称启动恢复完成，以及提交时顺带清扫）将过期行及关联请求/Token/绑定已失效行的 `payload` 置为 SQL `NULL`（`status` 改为 `EXPIRED`/`PURGED`，写入 `purged_at`）。周期清扫为**尽最大努力的定期清理**，不承诺瞬时硬实时擦除。既有 `nextcloud_read_handoffs.arguments` 遵循相同逻辑过期 + 周期清扫规则。
    - **第 3 层（底层存储与外部留存边界）**：PostgreSQL 将字段置 `NULL` 不即时擦除 MVCC 旧行版本、WAL 或备份中的历史字节，须随常规 vacuum/checkpoint/备份轮换自然清理；正文交付至客户端与下游大模型后的留存由客户端及模型服务商政策决定。
    - **重复取回策略（已签认）**：有效窗口内只读幂等取回（每次取回均独立实时复核全部本地门禁与专用只读 Token）。
-6. **撤销语义与上游剩余风险（对应 `H3`）**：
+6. **撤销语义与上游剩余风险（对应 `H3`、`M-R7-2`）**：
    - B2 准备暂存、`POST /consent` 确认入库、以及每次 MCP `hub.requests.get` 均实时复核本地授权（含专用只读 Token 精确匹配与 `scopes == ["hub.read"]`）。
-   - **上游撤销剩余风险（已获书面接受）**：因不保存长期外部 OAuth 凭据，在 B2 完成读取且用户确认后的短窗口（`< 300s`）内，若 Nextcloud 侧撤销文件 ACL 或断开 OAuth 连接，Hub 本地查询无法实时感知。所有者已确认接受该短时快照剩余风险。
+   - **上游撤销剩余风险（已获书面接受）**：因不保存长期外部 OAuth 凭据，在 B2 完成读取后的两阶段合计短窗口内（Phase 1 待确认 `<= 120s` + Phase 2 确认后可取回 `180s–300s`，自 `handoff.settled_at` 起合计严格 `< 300s`），若 Nextcloud 侧撤销文件 ACL 或断开 OAuth 连接，Hub 本地查询无法实时感知；而确认前发生的本地撤销（Hub Token、绑定、策略或门禁）仍将在 `POST /consent` 实时复核中被阻断。所有者已确认接受该短时快照剩余风险。实施验收须分别测试「确认前上游撤销」与「确认前本地撤销」两条路径。
 
-### 3.2 方案 v7 技术契约（闭环全部审核项）
+### 3.2 方案 v8 技术契约（闭环全部审核项）
 
 #### 3.2.1 唯一交付出口（`B2` + `H-R1`）
 
@@ -329,7 +329,7 @@
 | 2 | 缺失或非法 `action`（非 `approve`/`decline`） | 否 | 无写入 | `400 invalid_action` | 否 |
 | 3 | Cookie 缺失/不匹配，或暂存不存在/已过期（`ConsumeResult(None, "consent_expired")`） | 否（不驱逐他人） | 无写入 | `410 consent_expired` | 是（精确路径） |
 | 4 | Cookie 匹配但 `csrf_token` 错误（`ConsumeResult(None, "csrf_invalid")`） | 是（销毁该条目） | 无写入 | `403 csrf_invalid` | 是（精确路径） |
-| 5 | `action=approve` 通过全部锁内 10 项检查且明确提交成功 | 是 | 单事务插入 `AVAILABLE`（`created_at=now_utc`, `expires_at=now_utc+300s`, `content_bytes=len(canonical_delivery_json)`） | `200 consent_approved` | 是（精确路径） |
+| 5 | `action=approve` 通过全部锁内 10 项检查且明确提交成功 | 是 | 单事务插入 `AVAILABLE`（`created_at=max(now_utc, handoff.settled_at)`, `expires_at=handoff.settled_at+300s`, `content_bytes=len(canonical_delivery_json)`） | `200 consent_approved` | 是（精确路径） |
 | 6 | `action=approve` 任一锁内检查失败（防御性 `cancelled`/过期/撤权/解绑/策略/门禁/非 `succeeded`/已有行） | 是 | 回滚，**零正文落库** | `409 request_cancelled` / `410 consent_expired` / `403 consent_denied` | 是（精确路径） |
 | 7 | `action=decline` 通过锁内子集检查 `(a)(b)(c)(d)(e)(f)(g)(j)` + `task.state == "succeeded"` 且明确提交成功 | 是 | 单事务插入 `DECLINED`（`payload=NULL`, `content_bytes=0`, `reason_code='user_declined'`） | `200 consent_declined` | 是（精确路径） |
 | 8 | `action=decline` 任一锁内子集检查失败（授权变更/防御性 `cancelled`/过期/已有行） | 是 | 回滚，不写 `DECLINED` | `409 request_cancelled` / `410 consent_expired` / `403 consent_denied` | 是（精确路径） |
@@ -419,20 +419,20 @@
 | `handoff_id` | `TEXT` | `NOT NULL` | `UNIQUE`、`FK → nextcloud_read_handoffs(handoff_id) ON DELETE RESTRICT` | 每张读单至多一条交付记录 |
 | `payload_kind` | `TEXT` | `NOT NULL` | `CHECK IN ('files_list', 'files_search', 'files_read')` | 须与读单 `upstream_tool_name` 一致 |
 | `status` | `TEXT` | `NOT NULL` | `CHECK IN ('AVAILABLE', 'EXPIRED', 'PURGED', 'DECLINED', 'REFUSED')` | 交付状态 |
-| `payload` | `JSONB`（ORM `JSONB(none_as_null=True)`） | `NULL` | 见三分支 CHECK | 仅 `AVAILABLE` 非空，清扫后置 SQL `NULL` |
+| `payload` | `JSONB`（ORM `JSONB(none_as_null=True)`） | `NULL` | 见四分支 `ck_nextcloud_read_deliveries_state_shape` | 仅 `AVAILABLE` 非空，清扫后置 SQL `NULL` |
 | `reason_code` | `TEXT` | `NULL` | `CHECK (reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{0,63}$')` | 仅 `DECLINED`/`REFUSED` 非空 |
 | `content_bytes` | `INTEGER` | `NOT NULL` | `CHECK (content_bytes >= 0 AND content_bytes <= 65536)` | **精确定义**：`len(canonical_delivery_json(payload))`；确认行（`AVAILABLE` 及后续 `EXPIRED`/`PURGED`）为 `1..65536` 且不可变；`DECLINED`/`REFUSED` 恒 `0` |
 | `created_at` | `TIMESTAMPTZ` | `NOT NULL` | `server_default=now()` | 行创建时间（见四时间戳表） |
-| `expires_at` | `TIMESTAMPTZ` | `NULL` | 见三分支 CHECK | 仅确认交付行非空 |
-| `purged_at` | `TIMESTAMPTZ` | `NULL` | 见三分支 CHECK | 仅 `EXPIRED`/`PURGED` 非空 |
+| `expires_at` | `TIMESTAMPTZ` | `NULL` | 见四分支 `ck_nextcloud_read_deliveries_state_shape` | 仅确认交付行非空 |
+| `purged_at` | `TIMESTAMPTZ` | `NULL` | 见四分支 `ck_nextcloud_read_deliveries_state_shape` | 仅 `EXPIRED`/`PURGED` 非空 |
 
 - **四时间戳精确定义**：
 
 | 时间概念 | 对应字段 / 表达式 | 适用范围 |
 | --- | --- | --- |
 | 1. 待确认绝对截止时间 | `handoff.settled_at + INTERVAL '120 seconds'` | Hub 推导与 B2 `PendingConsentStore` 唯一共用截止时间 |
-| 2. 行创建时间（含确认时刻） | `delivery.created_at`（`NOT NULL`） | 所有行创建时间：`AVAILABLE`/`EXPIRED`/`PURGED` = 用户确认时刻 `confirmed_at`；`DECLINED` = 用户拒绝时刻；`REFUSED` = 结算拒收时刻 |
-| 3. 在线交付截止时间 | `delivery.expires_at` | 确认交付行（`AVAILABLE`/`EXPIRED`/`PURGED`）必 `NOT NULL`、`> created_at` 且 `<= created_at + 300s`；`DECLINED`/`REFUSED` 必 `NULL` |
+| 2. 行创建时间（含确认时刻） | `delivery.created_at`（`NOT NULL`） | 所有行创建时间：`AVAILABLE`/`EXPIRED`/`PURGED` = `max(now_utc, handoff.settled_at)`（与确认时刻一致，极短时钟偏斜时夹取至 `handoff.settled_at`）；`DECLINED` = 用户拒绝时刻；`REFUSED` = 结算拒收时刻 |
+| 3. 在线交付截止时间 | `delivery.expires_at` | 确认交付行（`AVAILABLE`/`EXPIRED`/`PURGED`）必 `NOT NULL`，写入值固定为 `handoff.settled_at + INTERVAL '300 seconds'`，并由 `BEFORE INSERT` 触发器强制满足 `created_at >= handoff.settled_at`、`created_at < handoff.settled_at + INTERVAL '120 seconds'` 与 `expires_at <= handoff.settled_at + INTERVAL '300 seconds'`（且 CHECK 约束 `expires_at > created_at`、`expires_at <= created_at + 300s`），确保两阶段合计自 `handoff.settled_at` 起严格 `<= 300s`；`DECLINED`/`REFUSED` 必 `NULL` |
 | 4. 活跃库逻辑清扫时间 | `delivery.purged_at` | 仅 `EXPIRED`/`PURGED` 必 `NOT NULL` 且 `>= created_at`；其余状态必 `NULL` |
 
 - **CHECK 参考 SQL 片段（完整可执行 DDL 将在放行后落入 `migrations/versions/0031_nextcloud_read_deliveries.py`）**：
@@ -440,7 +440,7 @@
   - `status IN ('AVAILABLE', 'EXPIRED', 'PURGED', 'DECLINED', 'REFUSED')`
   - `reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{0,63}$'`
   - `content_bytes >= 0 AND content_bytes <= 65536`
-  - 四分支 `ck_nextcloud_read_deliveries_state_shape`（数据库层直接锁定 `DECLINED` 与 `REFUSED` 原因码闭集，对应 `L-R6-2`）：
+  - 四分支 `ck_nextcloud_read_deliveries_state_shape`（数据库层显式非空并直接锁定 `DECLINED` 与 `REFUSED` 原因码闭集，对应 `L-R6-2`、`M-R7-1`）：
     ```sql
     (
         status = 'AVAILABLE'
@@ -471,6 +471,7 @@
         AND content_bytes = 0
         AND expires_at IS NULL
         AND purged_at IS NULL
+        AND reason_code IS NOT NULL
         AND reason_code = 'user_declined'
     ) OR (
         status = 'REFUSED'
@@ -478,6 +479,7 @@
         AND content_bytes = 0
         AND expires_at IS NULL
         AND purged_at IS NULL
+        AND reason_code IS NOT NULL
         AND reason_code IN (
             'unsupported_content_shape',
             'invalid_metadata_json',
@@ -499,7 +501,7 @@
   - `BEFORE INSERT`（行为契约）：
     - 禁止直接插入 `EXPIRED` 或 `PURGED`；
     - 校验 `nextcloud_read_handoffs`（`status='COMPLETED'`、`task_id IS NOT NULL`、`read_binding_id IS NOT NULL`、`upstream_tool_name = NEW.payload_kind`）、`tasks`（`state='succeeded'` 且归属一致）、`requests` 归属一致；
-    - 对 `NEW.status = 'AVAILABLE'` 额外强制：`r.status <> 'cancelled'`、`r.source_channel_binding_id IS NULL`、`r.source_token_id IS NOT NULL`、关联 `hub_tokens` 未撤销且 **`t.scopes = '["hub.read"]'::jsonb`**（对应 `L-R5-1`，与 `normalize_scopes()` 及 Python 精确检查等价）、关联 `employee_channel_bindings` 仍 `active` 且 `verified_at = h.read_binding_verified_at`。
+    - 对 `NEW.status = 'AVAILABLE'` 额外强制：`r.status <> 'cancelled'`、`r.source_channel_binding_id IS NULL`、`r.source_token_id IS NOT NULL`、关联 `hub_tokens` 未撤销且 **`t.scopes = '["hub.read"]'::jsonb`**（对应 `L-R5-1`，与 `normalize_scopes()` 及 Python 精确检查等价）、关联 `employee_channel_bindings` 仍 `active` 且 `verified_at = h.read_binding_verified_at`、以及两阶段总窗口硬边界 **`NEW.created_at >= h.settled_at`**、**`NEW.created_at < h.settled_at + INTERVAL '120 seconds'`** 与 **`NEW.expires_at <= h.settled_at + INTERVAL '300 seconds'`**（对应 `M-R7-2`）。
   - `BEFORE UPDATE`（参考 SQL 片段）：
     - 不可变列锁死：
       ```sql
@@ -525,7 +527,7 @@
 | 新增轨道 2 `/consent` 响应码 | `origin_invalid`、`invalid_action`、`consent_busy`、`consent_expired`、`csrf_invalid`、`consent_approved`、`consent_declined`、`consent_denied`、`consent_unavailable`、`consent_outcome_unknown` | 运行期响应头/页面（不落库） |
 
 - **迁移测试与回退**：
-  - `test_migration_0031.py` 必测：必要列 `NOT NULL`（`handoff_id`、`payload_kind`、`status`、`content_bytes`、`created_at`）、`content_bytes = 0` on `AVAILABLE` 与 `content_bytes > 0` on `DECLINED`/`REFUSED`、`expires_at IS NULL`、`expires_at <= created_at`、`expires_at > created_at + 300s`、直插 `EXPIRED`/`PURGED`、篡改不可变列、重复 scope 数组 `["hub.read","hub.read"]` 被拒、非法状态转移、`DELETE` 拒绝、运行期角色权限、非空表拒绝 `downgrade`、`0030 <-> 0031` 往返；
+  - `test_migration_0031.py` 必测：必要列 `NOT NULL`（`handoff_id`、`payload_kind`、`status`、`content_bytes`、`created_at`）、`content_bytes = 0` on `AVAILABLE` 与 `content_bytes > 0` on `DECLINED`/`REFUSED`、`DECLINED` + `reason_code IS NULL` 被拒、`REFUSED` + `reason_code IS NULL` 被拒、`DECLINED`/`REFUSED` 交叉原因码被拒、未登记原因码被拒、全部合法闭集原因码通过、`expires_at IS NULL`、`expires_at <= created_at`、`expires_at > created_at + 300s`、触发器拒绝 `created_at < h.settled_at`、`created_at >= h.settled_at + 120s` 与 `expires_at > h.settled_at + 300s`（含 `settled_at + 420s`）、直插 `EXPIRED`/`PURGED`、篡改不可变列、重复 scope 数组 `["hub.read","hub.read"]` 被拒、非法状态转移、`DELETE` 拒绝、运行期角色权限、非空表拒绝 `downgrade`、`0030 <-> 0031` 往返；
   - 同步更新 5 处固定迁移头测试断言（`test_migration_0030.py:41`、`test_p4_1_dag.py:599`、`test_p4_2_storage.py:249`、`test_p4_3_storage.py:308`、`test_p4_4_migration.py:54`），保留 `test_migration_0030.py:38-51,92-103` 的非空降级拒绝与 `finally: upgrade head` 保护，并分别记录 `0030` 独立迁移证据与 `0031` 往返证据；**零改动** `test_nextcloud_read_projection.py`。
   - 区分**应用回退**（关闭放行环境变量重启，立刻停止新交付）与**空库降级**（非空表拒绝 `downgrade`）。
 
@@ -549,13 +551,14 @@
 | 第 1 次四审（方案 v4） | `OpenAI Codex v0.180.0` · `gpt-6.3-astra` / `medium` · `read-only` `--ephemeral` | `01a2d48f-0458-7cf2-a36b-834ed5d3e61d` | `e8a9180` | `VERDICT: FAIL`（0B / 3H / 5M / 2L） |
 | 第 1 次五审（方案 v5） | `OpenAI Codex v0.180.0` · `gpt-6.3-astra` / `medium` · `read-only` `--ephemeral` | `01a2d4b9-5b9e-7bb0-92c5-e6df8c80ef46` | `10ebb88` | `VERDICT: FAIL`（0B / 0H / 5M / 3L） |
 | 第 1 次六审（方案 v6） | `OpenAI Codex v0.180.0` · `gpt-6.3-astra` / `medium` · `read-only` `--ephemeral` | `01a2d4c4-a803-75c0-b9cf-6a63bc148aa7` | `fde227f` | `VERDICT: FAIL`（0B / 0H / 3M / 3L） |
-| 第 1 次七审（方案 v7） | `OpenAI Codex v0.180.0` · `gpt-6.3-astra` / `medium` · `read-only` `--ephemeral` | 待执行 | 本提交新 HEAD | 待执行 |
+| 第 1 次七审（方案 v7） | `OpenAI Codex v0.180.0` · `gpt-6.3-astra` / `medium` · `read-only` `--ephemeral` | `01a2d4cc-4dc7-7963-9d59-3fe7fd6007ce` | `76bac63` | `VERDICT: FAIL`（0B / 0H / 2M / 1L） |
+| 第 1 次八审（方案 v8） | `OpenAI Codex v0.180.0` · `gpt-6.3-astra` / `medium` · `read-only` `--ephemeral` | 待执行 | 本提交新 HEAD | 待执行 |
 | 第 2 次审核（功能审核） | 首条端到端链路跑通后调用全新只读会话 | 待执行 | 待执行 | 待执行 |
 | 第 3 次审核（合并前） | 最终 HEAD 与主干对齐、`app-tests` + `privacy-scan` 全绿后调用全新只读会话 | 待执行 | 待执行 | 待执行 |
 
 > 审核参数证据说明（对应 `L2`）：每次审核均由本机 Codex CLI 显式传入 `-m gpt-6.3-astra --effort medium -s read-only --ephemeral --no-read-memories`，启动横幅输出 `model: gpt-6.3-astra`、`reasoning effort: medium`、`sandbox: read-only`；同时如实注明被调会话内部无法自省外部 CLI 运行参数。
 
-### 4.2 完整问题追溯台账（v1 → v2 → v3 → v4 → v5 → v6 → v7 · 65 项）
+### 4.2 完整问题追溯台账（v1 → v2 → v3 → v4 → v5 → v6 → v7 → v8 · 68 项）
 
 状态取值说明（严格区分证据层级）：
 - `已补录`：历史条目已完整登记，原始外部会话全文未附仓库内供逐字核验；
@@ -599,7 +602,7 @@
 | v3 | `B-R3-1` | 授权与两项补充细化未进入审核 HEAD | `独立审核通过` | 四审明确确认已闭环（0 Blocker） |
 | v3 | `H-R3-1` | 引用不存在的 `completed_at` | `独立审核通过` | §3.2.7（四审确认改用 `settled_at` 已闭环） |
 | v3 | `H-R3-2` | 无交付记录状态仍缺乏完整定义 | `方案已定义` | §3.2.7（五阶段前置与唯一归属表） |
-| v3 | `H-R3-3` | `JSONB` 与字节级一致契约未统一 | `独立审核通过` | §3.2.3（五审确认方案层闭环；本版补齐完整 Unicode `Cf` 校验） |
+| v3 | `H-R3-3` | `JSONB` 与字节级一致契约未统一 | `独立审核通过` | §3.2.3（五审/七审确认含完整 Unicode `Cf` 闭环） |
 | v3 | `M-R3-1` | `REFUSED` 与读单结算事务边界不一致 | `独立审核通过` | §3.2.6（六审确认五分支表与 `_SettleOutcome` 闭环） |
 | v3 | `M-R3-2` | 303 重定向代理部署契约未同步 | `方案已定义` | §2.2、§3.2.8（显式 `405`、路径隔离 Cookie 与清理边界） |
 | v3 | `M-R3-3` | `OneTimeStore` 与 `PendingConsentStore` 接口未对齐 | `独立审核通过` | §3.2.4（五审确认绝对 `expires_at_utc` 闭环） |
@@ -607,29 +610,32 @@
 | v3 | `L-R3-1` | 台账缺 `M4`/`M5`/`M7`/`L2` | `独立审核通过` | §4.2（四审确认条目齐全） |
 | v3 | `L-R3-2` | 文档仍写等待 `client_id` | `独立审核通过` | §0、§2.1、§2.2（四审确认已闭环） |
 | v4 | `H-R4-1` | 专用只读 Token 授权条件与门禁不等价 | `独立审核通过` | §3.2.2（六审确认 `normalize_scopes` 与精确数组等价闭环） |
-| v4 | `H-R4-2` | 确认阶段缺全量实时复核与锁顺序 | `方案已定义` | §3.2.5（三阶段责任表 + 10 项必检 + 三阶段取消边界） |
+| v4 | `H-R4-2` | 确认阶段缺全量实时复核与锁顺序 | `独立审核通过` | §3.2.5（七审随 `M-R6-1`/`M-R6-3` 闭环；总窗口锚点调整见 `M-R7-2`） |
 | v4 | `H-R4-3` | `0031` CHECK 与时间契约未完全一致 | `独立审核通过` | §3.2.9（六审确认参考 SQL 的 `NOT NULL`、`<= 300s`、直插禁令与不可变列锁定） |
-| v4 | `M-R4-1` | A1–A6/B1–B4 尚未完全确定 | `方案已定义` | §3.2.7（五阶段前置顺序 + 既有 `404`/`409` 错误表） |
+| v4 | `M-R4-1` | A1–A6/B1–B4 尚未完全确定 | `独立审核通过` | §3.2.7（七审确认五阶段前置顺序与既有 `404`/`409` 错误表闭环） |
 | v4 | `M-R4-2` | 120s 确认窗口存在两个时间起点 | `独立审核通过` | §3.2.4（五审确认闭环：唯一绝对 `settled_at + 120s`） |
 | v4 | `M-R4-3` | HTML `<pre>` 换行、JSONB 值域与 80 KiB 证明不足 | `独立审核通过` | §3.2.3（五审确认方案层闭环：DOM `textContent` 与 642 分隔符证明） |
 | v4 | `M-R4-4` | 取消提交顺序与不确定提交语义歧义 | `独立审核通过` | §3.2.6（六审确认五分支结算表与 `_SettleOutcome` 闭环） |
-| v4 | `M-R4-5` | `limit_except` 放行 `HEAD` 及多标签 Cookie 覆盖 | `方案已定义` | §2.2、§3.2.8（轨道 1 已实测 `HEAD`→`405`；已对齐 Cookie 清理例外） |
+| v4 | `M-R4-5` | `limit_except` 放行 `HEAD` 及多标签 Cookie 覆盖 | `独立审核通过` | §2.2、§3.2.8（轨道 1 已实测 `HEAD`→`405`；七审确认 Cookie 清理边界闭环） |
 | v4 | `L-R4-1` | `ReadHandoff` 快照与 ORM 行边界不清 | `独立审核通过` | §3.2.2（五审确认闭环） |
-| v4 | `L-R4-2` | 台账闭环措辞超前且缺固定拒绝码闭集 | `方案已定义` | §3.2.9、§4.2（DB CHECK 闭集 + 区分既有 A-Web 码与新增码） |
+| v4 | `L-R4-2` | 台账闭环措辞超前且缺固定拒绝码闭集 | `方案已定义` | §3.2.9、§4.2（DB CHECK 显式非空闭集见 `M-R7-1`） |
 | v5 | `M-R5-1` | `0031` 缺逐列非空契约与 `content_bytes` 定义 | `独立审核通过` | §3.2.9（六审确认 10 列 DDL 表与 `content_bytes` 精确定义闭环） |
 | v5 | `M-R5-2` | `tasks.state == 'succeeded'` 职责与 `result_access_refusal` 不符 | `独立审核通过` | §3.2.5、§3.2.7（六审确认三阶段职责分工闭环） |
 | v5 | `M-R5-3` | 结算路径缺正常成功分支与取消参数说明 | `独立审核通过` | §3.2.6（六审确认五分支表与 `_SettleOutcome` 闭环） |
-| v5 | `M-R5-4` | `action=decline` 契约与 `consume()` 分类缺失 | `方案已定义` | §3.2.4、§3.2.5（`ConsumeResult` + 11 行决策矩阵含 `9a/9b/9c`） |
-| v5 | `M-R5-5` | 查询错误契约遗漏既有 `404 request_not_found` | `方案已定义` | §3.2.7（补全 `404 not_found` 与 `409 tool_name_conflict`） |
+| v5 | `M-R5-4` | `action=decline` 契约与 `consume()` 分类缺失 | `独立审核通过` | §3.2.4、§3.2.5（七审确认 `ConsumeResult` 与 11 行决策矩阵闭环） |
+| v5 | `M-R5-5` | 查询错误契约遗漏既有 `404 request_not_found` | `独立审核通过` | §3.2.7（七审确认补全 `404 not_found` 与 `409 tool_name_conflict` 闭环） |
 | v5 | `L-R5-1` | `HubToken.scopes` 集合与数组相等表述需统一 | `独立审核通过` | §3.2.2、§3.2.9（六审确认闭环） |
-| v5 | `L-R5-2` | 代理与 B2 清理 Cookie 责任及多标签边界 | `方案已定义` | §3.2.8（对齐场景 1–2 与无效回调例外） |
+| v5 | `L-R5-2` | 代理与 B2 清理 Cookie 责任及多标签边界 | `独立审核通过` | §3.2.8（七审确认对齐场景 1–2 与无效回调例外闭环） |
 | v5 | `L-R5-3` | `hub_requests.py` 行号与触发器描述措辞 | `独立审核通过` | §3.2.7、§3.2.9（六审确认 `1549-1550` 与参考 SQL 区分闭环） |
-| v6 | `M-R6-1` | `POST /consent` 提交结果不确定时误承诺回滚 | `方案已定义` | §3.2.5、§3.2.9（拆出 `9a`/`9b`/`9c` + `consent_outcome_unknown`） |
-| v6 | `M-R6-2` | 能力复核 `404 not_found` / `409 tool_name_conflict` 遗漏 | `方案已定义` | §3.2.7（补全阶段 1 与三层协议表） |
-| v6 | `M-R6-3` | 确认期间取消验收与既有 `completed` 终态冲突 | `方案已定义` | §3.2.5（明确三阶段取消边界与防御性检查定位） |
-| v6 | `L-R6-1` | Cookie 清理与浏览器验收措辞不一致 | `方案已定义` | §3.2.8（严格对齐矩阵场景 1–2/3–9c 与无效回调） |
-| v6 | `L-R6-2` | 原因码闭集与 DB CHECK 强度及 `completed` 边界 | `方案已定义` | §3.2.9（四分支 CHECK 锁定原因码闭集 + 注明复用既有 A-Web 码） |
-| v6 | `L-R6-3` | 历史台账残留五审前过时措辞 | `方案已定义` | §4.1、§4.2（全部更新至七审时点，65 项唯一对齐） |
+| v6 | `M-R6-1` | `POST /consent` 提交结果不确定时误承诺回滚 | `独立审核通过` | §3.2.5、§3.2.9（七审确认 `9a`/`9b`/`9c` + `consent_outcome_unknown` 闭环） |
+| v6 | `M-R6-2` | 能力复核 `404 not_found` / `409 tool_name_conflict` 遗漏 | `独立审核通过` | §3.2.7（七审确认阶段 1 与三层协议表闭环） |
+| v6 | `M-R6-3` | 确认期间取消验收与既有 `completed` 终态冲突 | `独立审核通过` | §3.2.5（七审确认三阶段取消边界与防御性检查定位闭环） |
+| v6 | `L-R6-1` | Cookie 清理与浏览器验收措辞不一致 | `独立审核通过` | §3.2.8（七审确认严格对齐矩阵场景 1–2/3–9c 与无效回调闭环） |
+| v6 | `L-R6-2` | 原因码闭集与 DB CHECK 强度及 `completed` 边界 | `方案已定义` | §3.2.9（四分支 CHECK 补齐显式 `reason_code IS NOT NULL`，见 `M-R7-1`） |
+| v6 | `L-R6-3` | 历史台账残留五审前过时措辞 | `独立审核通过` | §4.1、§4.2（七审确认 65 项历史台账清理闭环；本版增至 68 项） |
+| v7 | `M-R7-1` | 四分支 CHECK 的 `DECLINED`/`REFUSED` 缺显式 `reason_code IS NOT NULL` | `方案已定义` | §3.2.9（补齐显式非空约束及 NULL/交叉/未登记测试清单） |
+| v7 | `M-R7-2` | `120s` 确认 + `300s` 交付合计 `420s` 与 §3.1(6) `< 300s` 披露不符 | `方案已定义` | §3.1(5)(6)、§3.2.5、§3.2.9（统一以 `handoff.settled_at + 300s` 封顶并加触发器边界） |
+| v7 | `L-R7-1` | 10 列 DDL 表残留三处「见三分支 CHECK」且需更新审核批次与台账 | `方案已定义` | §3.2.9、§4.1、§4.2（改为四分支约束名，登记七审并增至 68 项） |
 
 ---
 
