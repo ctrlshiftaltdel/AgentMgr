@@ -98,6 +98,17 @@ def main() -> int:
         "AJAIMGR_TRUSTED_PAGE_SESSION_SECRET",
         "AJAIMGR_IDENTITY_HASH_SALT",
         "AJAIMGR_NEXTCLOUD_AWEB_OAUTH_REDIRECT_URI",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_ENABLED",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_SANDBOX_URL",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_COMPANY_ID",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_EMPLOYEE_ID",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_TEST_UID",
+        "AJAIMGR_NEXTCLOUD_TEXT_RELEASE_TOKEN_ID",
+        "AJAIMGR_NEXTCLOUD_DIRECT_READ_ENABLED",
+        "AJAIMGR_NEXTCLOUD_DIRECT_READ_MAX_DAYS",
+        "AJAIMGR_UPSTREAM_TOKEN_KEK",
+        "AJAIMGR_INTERNAL_DIRECT_READ_SECRET",
+        "AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL",
     ):
         if _has_placeholder(os.environ.get(name)):
             return _fail(name, "placeholder_not_replaced")
@@ -130,7 +141,7 @@ def main() -> int:
         return _fail("AJAIMGR_NEXTCLOUD_RECHECK_CACHE_TTL_SECONDS", exc.code)
 
     try:
-        trusted_page_settings_from_env()
+        trusted_settings = trusted_page_settings_from_env()
     except TrustedPageConfigError as exc:
         return _fail("AJAIMGR_TRUSTED_PAGE_*", exc.code)
 
@@ -142,13 +153,18 @@ def main() -> int:
         return _fail("preflight_import", type(exc).__name__)
 
     try:
-        gateway_config_from_env()
+        gateway_cfg = gateway_config_from_env()
     except NextcloudConfigError as exc:
         return _fail("AJAIMGR_NEXTCLOUD_B2_*", exc.code)
 
+    from app.governance.nextcloud_text_release_gate import (
+        url_matches_sandbox_origin,
+        validate_text_release_env,
+    )
     from app.integrations.nextcloud_b2.factory import (
         aweb_settings_from_env,
         is_aweb_enabled,
+        is_aweb_read_enabled,
         is_b2_enabled,
     )
 
@@ -160,6 +176,88 @@ def main() -> int:
             aweb_settings_from_env()
         except TrustedPageConfigError as exc:
             return _fail("AJAIMGR_NEXTCLOUD_AWEB_OAUTH_REDIRECT_URI", exc.code)
+
+    gate, gate_error = validate_text_release_env()
+    if gate_error is not None:
+        return _fail("AJAIMGR_NEXTCLOUD_TEXT_RELEASE_*", gate_error)
+    if gate is not None:
+        if not is_aweb_enabled():
+            return _fail("AJAIMGR_ENABLE_NEXTCLOUD_AWEB", "disabled")
+        if not is_aweb_read_enabled():
+            return _fail("AJAIMGR_ENABLE_NEXTCLOUD_AWEB_READ", "disabled")
+        if not url_matches_sandbox_origin(
+            trusted_settings.authorize_url, gate.sandbox_url
+        ):
+            return _fail(
+                "AJAIMGR_TRUSTED_PAGE_OAUTH_AUTHORIZE_URL", "sandbox_origin_mismatch"
+            )
+        if not url_matches_sandbox_origin(
+            trusted_settings.token_url, gate.sandbox_url
+        ):
+            return _fail(
+                "AJAIMGR_TRUSTED_PAGE_OAUTH_TOKEN_URL", "sandbox_origin_mismatch"
+            )
+        resource_metadata_url = getattr(gateway_cfg, "resource_metadata_url", None) or (
+            os.environ.get("AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL", "").strip()
+        )
+        if not url_matches_sandbox_origin(resource_metadata_url, gate.sandbox_url):
+            return _fail(
+                "AJAIMGR_NEXTCLOUD_B2_RESOURCE_METADATA_URL",
+                "sandbox_origin_mismatch",
+            )
+
+    from urllib.parse import urlsplit
+
+    from app.api.entry_security import load_entry_security_config
+    from app.governance.nextcloud_text_release_gate import validate_direct_read_env
+    from app.integrations.nextcloud_b2.factory import (
+        INTERNAL_DIRECT_READ_PATH,
+        internal_direct_read_secret_from_env,
+    )
+    from app.integrations.nextcloud_b2.oauth_connection import (
+        TokenKekConfigError,
+        parse_token_kek,
+    )
+
+    direct_enabled, _max_days, direct_error = validate_direct_read_env()
+    if direct_error is not None:
+        return _fail("AJAIMGR_NEXTCLOUD_DIRECT_READ_*", direct_error)
+    if direct_enabled:
+        if gate is None:
+            return _fail("AJAIMGR_NEXTCLOUD_TEXT_RELEASE_ENABLED", "disabled")
+        if not is_aweb_enabled():
+            return _fail("AJAIMGR_ENABLE_NEXTCLOUD_AWEB", "disabled")
+        if not is_aweb_read_enabled():
+            return _fail("AJAIMGR_ENABLE_NEXTCLOUD_AWEB_READ", "disabled")
+        try:
+            parse_token_kek(os.environ.get("AJAIMGR_UPSTREAM_TOKEN_KEK"))
+        except TokenKekConfigError as exc:
+            return _fail("AJAIMGR_UPSTREAM_TOKEN_KEK", str(exc))
+        if internal_direct_read_secret_from_env() is None:
+            return _fail("AJAIMGR_INTERNAL_DIRECT_READ_SECRET", "invalid_secret")
+        loopback_url = _raw("AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL")
+        if loopback_url is None:
+            return _fail("AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL", "missing")
+        try:
+            parts = urlsplit(loopback_url)
+            port = parts.port
+        except ValueError:
+            return _fail("AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL", "invalid_url")
+        if (
+            parts.scheme != "http"
+            or parts.hostname not in ("127.0.0.1", "::1")
+            or parts.path != INTERNAL_DIRECT_READ_PATH
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+        ):
+            return _fail("AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL", "invalid_loopback_url")
+        host_fmt = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        derived_host = f"{host_fmt}:{port}" if port is not None else host_fmt
+        b2_sec = load_entry_security_config("b2")
+        if not b2_sec.host_allowed(derived_host):
+            return _fail("AJAIMGR_B2_ALLOWED_HOSTS", "direct_read_host_not_allowed")
 
     return 0
 

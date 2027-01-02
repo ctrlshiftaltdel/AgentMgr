@@ -18,6 +18,8 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
+    SmallInteger,
     Text,
     UniqueConstraint,
     func,
@@ -2046,3 +2048,648 @@ class NextcloudReadHandoff(Base):
 
 
 __all__ = [*__all__, "NextcloudReadHandoff"]
+
+
+# ---------------------------------------------------------------------------
+# Authorized read deliveries (#245)
+# ---------------------------------------------------------------------------
+
+DELIVERY_PAYLOAD_KINDS: frozenset[str] = frozenset(
+    {"files_list", "files_search", "files_read"}
+)
+DELIVERY_STATUSES: frozenset[str] = frozenset(
+    {"AVAILABLE", "EXPIRED", "PURGED", "DECLINED", "REFUSED"}
+)
+DECLINED_REASON_CODE = "user_declined"
+REFUSED_REASON_CODES: tuple[str, ...] = (
+    "unsupported_content_shape",
+    "invalid_metadata_json",
+    "unsupported_mime",
+    "unsupported_extension",
+    "path_mismatch",
+    "invalid_path",
+    "text_layer_missing",
+    "text_invalid_control",
+    "invalid_string_value",
+    "invalid_item_shape",
+    "file_too_large",
+    "text_too_large",
+    "payload_too_large",
+)
+
+_DELIVERY_REFUSED_REASONS_SQL = ", ".join(
+    f"'{code}'" for code in REFUSED_REASON_CODES
+)
+
+
+class NextcloudReadDelivery(Base):
+    """User-confirmed or refused delivery record for one read handoff (#245).
+
+    Matches migration ``0031_nextcloud_read_deliveries`` column-for-column,
+    constraint-for-constraint and index-for-index.
+    """
+
+    __tablename__ = "nextcloud_read_deliveries"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    handoff_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey(
+            "nextcloud_read_handoffs.handoff_id",
+            ondelete="RESTRICT",
+            name="fk_nextcloud_read_deliveries_handoff_id",
+        ),
+        nullable=False,
+    )
+    payload_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    reason_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    purged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "handoff_id", name="uq_nextcloud_read_deliveries_handoff_id"
+        ),
+        CheckConstraint(
+            "payload_kind IN ('files_list', 'files_search', 'files_read')",
+            name="payload_kind_allowed",
+        ),
+        CheckConstraint(
+            "status IN ('AVAILABLE', 'EXPIRED', 'PURGED', 'DECLINED', 'REFUSED')",
+            name="status_allowed",
+        ),
+        CheckConstraint(
+            "reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{0,63}$'",
+            name="reason_code_format",
+        ),
+        CheckConstraint(
+            "content_bytes >= 0 AND content_bytes <= 65536",
+            name="content_bytes_bounds",
+        ),
+        CheckConstraint(
+            "(status = 'AVAILABLE' "
+            "AND payload IS NOT NULL "
+            "AND jsonb_typeof(payload) = 'object' "
+            "AND octet_length(payload::text) <= 81920 "
+            "AND content_bytes >= 1 "
+            "AND content_bytes <= 65536 "
+            "AND expires_at IS NOT NULL "
+            "AND expires_at > created_at "
+            "AND expires_at <= created_at + INTERVAL '300 seconds' "
+            "AND purged_at IS NULL "
+            "AND reason_code IS NULL) "
+            "OR (status IN ('EXPIRED', 'PURGED') "
+            "AND payload IS NULL "
+            "AND content_bytes >= 1 "
+            "AND content_bytes <= 65536 "
+            "AND expires_at IS NOT NULL "
+            "AND expires_at > created_at "
+            "AND expires_at <= created_at + INTERVAL '300 seconds' "
+            "AND purged_at IS NOT NULL "
+            "AND purged_at >= created_at "
+            "AND reason_code IS NULL) "
+            "OR (status = 'DECLINED' "
+            "AND payload IS NULL "
+            "AND content_bytes = 0 "
+            "AND expires_at IS NULL "
+            "AND purged_at IS NULL "
+            "AND reason_code IS NOT NULL "
+            "AND reason_code = 'user_declined') "
+            "OR (status = 'REFUSED' "
+            "AND payload IS NULL "
+            "AND content_bytes = 0 "
+            "AND expires_at IS NULL "
+            "AND purged_at IS NULL "
+            "AND reason_code IS NOT NULL "
+            f"AND reason_code IN ({_DELIVERY_REFUSED_REASONS_SQL}))",
+            name="state_shape",
+        ),
+        Index(
+            "ix_nextcloud_read_deliveries_available_expires_at",
+            "expires_at",
+            postgresql_where=text("status = 'AVAILABLE'"),
+        ),
+    )
+
+
+__all__ = [
+    *__all__,
+    "DECLINED_REASON_CODE",
+    "DELIVERY_PAYLOAD_KINDS",
+    "DELIVERY_STATUSES",
+    "REFUSED_REASON_CODES",
+    "NextcloudReadDelivery",
+]
+
+
+# ---------------------------------------------------------------------------
+# Upstream OAuth connections & direct-read outcome ledger (#245 / 0032)
+# ---------------------------------------------------------------------------
+
+UPSTREAM_OAUTH_SERVICE_KEYS: frozenset[str] = frozenset({"nextcloud"})
+UPSTREAM_OAUTH_CONNECTION_STATUSES: frozenset[str] = frozenset(
+    {"ACTIVE", "REFRESH_UNCERTAIN", "REVOKED", "EXPIRED"}
+)
+UPSTREAM_OAUTH_REVOKED_REASONS: tuple[str, ...] = (
+    "user_revoked",
+    "member_deactivated",
+    "member_removed",
+    "channel_binding_revoked",
+    "channel_binding_changed",
+    "replaced_by_new_connection",
+    "upstream_refresh_rejected",
+    "upstream_token_rejected_after_refresh",
+    "refresh_outcome_uncertain",
+    "refresh_abandoned",
+    "config_or_identity_drift",
+    "connection_expired",
+    "refresh_token_expired",
+)
+UPSTREAM_OAUTH_CONNECT_HANDOFF_STATUSES: frozenset[str] = frozenset(
+    {"PENDING", "COMPLETED", "EXPIRED", "FAILED"}
+)
+DIRECT_READ_OUTCOME_STATUSES: frozenset[str] = frozenset(
+    {"RELEASE_COMMITTED", "REFUSED", "OUTCOME_UNKNOWN"}
+)
+DIRECT_READ_POST_EXEC_REFUSED_REASONS: tuple[str, ...] = (
+    "connection_revoked",
+    "connection_expired",
+    "direct_read_not_eligible",
+    "capability_not_granted",
+    "identity_unverified",
+    "authorization_revoked_before_delivery",
+)
+DIRECT_READ_REFUSED_REASON_CODES: tuple[str, ...] = (
+    *REFUSED_REASON_CODES,
+    *DIRECT_READ_POST_EXEC_REFUSED_REASONS,
+)
+DIRECT_READ_OUTCOME_UNKNOWN_REASONS: frozenset[str] = frozenset(
+    {"read_interrupted_timeout", "read_interrupted_after_cancel"}
+)
+
+_UPSTREAM_OAUTH_REVOKED_REASONS_SQL = ", ".join(
+    f"'{code}'" for code in UPSTREAM_OAUTH_REVOKED_REASONS
+)
+_DIRECT_READ_REFUSED_REASONS_SQL = ", ".join(
+    f"'{code}'" for code in DIRECT_READ_REFUSED_REASON_CODES
+)
+
+
+class UpstreamOAuthConnection(Base):
+    """Encrypted per-user upstream OAuth connection (matches migration 0032)."""
+
+    __tablename__ = "upstream_oauth_connections"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    connection_id: Mapped[str] = mapped_column(Text, nullable=False)
+    company_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "companies.id",
+            ondelete="RESTRICT",
+            name="fk_upstream_oauth_connections_company_id",
+        ),
+        nullable=False,
+    )
+    employee_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employees.id",
+            ondelete="RESTRICT",
+            name="fk_upstream_oauth_connections_employee_id",
+        ),
+        nullable=False,
+    )
+    service_key: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    binding_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employee_channel_bindings.id",
+            ondelete="RESTRICT",
+            name="fk_upstream_oauth_connections_binding_id",
+        ),
+        nullable=False,
+    )
+    binding_verified_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    external_user_digest: Mapped[str] = mapped_column(Text, nullable=False)
+    upstream_origin: Mapped[str] = mapped_column(Text, nullable=False)
+    client_id_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    granted_scope: Mapped[str] = mapped_column(Text, nullable=False)
+    key_version: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, server_default=text("1")
+    )
+    rotation_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("1")
+    )
+    refresh_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    access_token_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    refresh_token_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    access_expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    refresh_expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    refresh_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    authorized_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    authorized_until: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    last_refreshed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "connection_id",
+            name="uq_upstream_oauth_connections_connection_id",
+        ),
+        UniqueConstraint(
+            "connection_id",
+            "company_id",
+            "employee_id",
+            "service_key",
+            name="uq_upstream_oauth_connections_subject",
+        ),
+        CheckConstraint(
+            "connection_id ~ '^uoc_[0-9a-f]{32}$'",
+            name="connection_id_format",
+        ),
+        CheckConstraint(
+            "service_key = 'nextcloud'",
+            name="service_key_allowed",
+        ),
+        CheckConstraint(
+            "status IN ('ACTIVE', 'REFRESH_UNCERTAIN', 'REVOKED', 'EXPIRED')",
+            name="status_allowed",
+        ),
+        CheckConstraint(
+            "external_user_digest ~ '^[0-9a-f]{64}$'",
+            name="external_user_digest_format",
+        ),
+        CheckConstraint(
+            "upstream_origin ~ '^https://'",
+            name="upstream_origin_https",
+        ),
+        CheckConstraint(
+            "client_id_hash ~ '^[0-9a-f]{64}$'",
+            name="client_id_hash_format",
+        ),
+        CheckConstraint(
+            "btrim(granted_scope) <> ''",
+            name="granted_scope_nonempty",
+        ),
+        CheckConstraint("key_version >= 1", name="key_version_positive"),
+        CheckConstraint("rotation_version >= 1", name="rotation_version_positive"),
+        CheckConstraint("refresh_seq >= 0", name="refresh_seq_nonnegative"),
+        CheckConstraint(
+            "access_expires_at > authorized_at",
+            name="access_expiry_after_auth",
+        ),
+        CheckConstraint(
+            "refresh_expires_at > authorized_at",
+            name="refresh_expiry_after_auth",
+        ),
+        CheckConstraint(
+            "authorized_until > authorized_at "
+            "AND authorized_until <= authorized_at + INTERVAL '90 days'",
+            name="authorized_until_bounds",
+        ),
+        CheckConstraint(
+            f"revoked_reason IS NULL OR revoked_reason IN ({_UPSTREAM_OAUTH_REVOKED_REASONS_SQL})",
+            name="revoked_reason_allowed",
+        ),
+        CheckConstraint(
+            "(status = 'ACTIVE' "
+            "AND access_token_enc IS NOT NULL AND octet_length(access_token_enc) >= 29 "
+            "AND refresh_token_enc IS NOT NULL AND octet_length(refresh_token_enc) >= 29 "
+            "AND refresh_started_at IS NULL "
+            "AND revoked_at IS NULL "
+            "AND revoked_reason IS NULL) "
+            "OR (status = 'REFRESH_UNCERTAIN' "
+            "AND access_token_enc IS NULL "
+            "AND refresh_token_enc IS NULL "
+            "AND refresh_started_at IS NOT NULL "
+            "AND revoked_at IS NULL "
+            "AND revoked_reason IS NULL) "
+            "OR (status IN ('REVOKED', 'EXPIRED') "
+            "AND access_token_enc IS NULL "
+            "AND refresh_token_enc IS NULL "
+            "AND refresh_started_at IS NULL "
+            "AND revoked_at IS NOT NULL "
+            "AND revoked_at >= authorized_at "
+            "AND revoked_reason IS NOT NULL)",
+            name="state_shape",
+        ),
+        Index(
+            "uq_upstream_oauth_connections_live_one",
+            "company_id",
+            "employee_id",
+            "service_key",
+            unique=True,
+            postgresql_where=text("status IN ('ACTIVE', 'REFRESH_UNCERTAIN')"),
+        ),
+        Index(
+            "ix_upstream_oauth_connections_maintenance",
+            "status",
+            "authorized_until",
+            "refresh_expires_at",
+            "refresh_started_at",
+        ),
+    )
+
+
+class UpstreamOAuthConnectHandoff(Base):
+    """One-time browser OAuth connection handoff (matches migration 0032)."""
+
+    __tablename__ = "upstream_oauth_connect_handoffs"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    handoff_id: Mapped[str] = mapped_column(Text, nullable=False)
+    company_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "companies.id",
+            ondelete="RESTRICT",
+            name="fk_upstream_oauth_connect_handoffs_company_id",
+        ),
+        nullable=False,
+    )
+    employee_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employees.id",
+            ondelete="RESTRICT",
+            name="fk_upstream_oauth_connect_handoffs_employee_id",
+        ),
+        nullable=False,
+    )
+    requester_principal_id: Mapped[str] = mapped_column(Text, nullable=False)
+    service_key: Mapped[str] = mapped_column(Text, nullable=False)
+    source_token_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "hub_tokens.token_id",
+            ondelete="RESTRICT",
+            name="fk_upstream_oauth_connect_handoffs_source_token_id",
+        ),
+        nullable=True,
+    )
+    source_channel_binding_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employee_channel_bindings.id",
+            ondelete="RESTRICT",
+            name="fk_upstream_oauth_connect_handoffs_source_channel_binding_id",
+        ),
+        nullable=True,
+    )
+    binding_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employee_channel_bindings.id",
+            ondelete="RESTRICT",
+            name="fk_upstream_oauth_connect_handoffs_binding_id",
+        ),
+        nullable=False,
+    )
+    binding_verified_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    connection_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    settled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["connection_id", "company_id", "employee_id", "service_key"],
+            [
+                "upstream_oauth_connections.connection_id",
+                "upstream_oauth_connections.company_id",
+                "upstream_oauth_connections.employee_id",
+                "upstream_oauth_connections.service_key",
+            ],
+            ondelete="RESTRICT",
+            name="fk_upstream_oauth_connect_handoffs_connection_subject",
+        ),
+        UniqueConstraint(
+            "handoff_id",
+            name="uq_upstream_oauth_connect_handoffs_handoff_id",
+        ),
+        CheckConstraint(
+            "handoff_id ~ '^ncc_[0-9a-f]{32}$'",
+            name="handoff_id_format",
+        ),
+        CheckConstraint(
+            "btrim(requester_principal_id) <> ''",
+            name="requester_nonempty",
+        ),
+        CheckConstraint("service_key = 'nextcloud'", name="service_key_allowed"),
+        CheckConstraint(
+            "num_nonnulls(source_token_id, source_channel_binding_id) = 1",
+            name="source_xor",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'COMPLETED', 'EXPIRED', 'FAILED')",
+            name="status_allowed",
+        ),
+        CheckConstraint(
+            "reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{2,63}$'",
+            name="reason_code_format",
+        ),
+        CheckConstraint(
+            "expires_at > created_at "
+            "AND expires_at <= created_at + INTERVAL '15 minutes'",
+            name="expires_bounds",
+        ),
+        CheckConstraint(
+            "(status = 'PENDING' "
+            "AND connection_id IS NULL "
+            "AND reason_code IS NULL "
+            "AND settled_at IS NULL) "
+            "OR (status = 'COMPLETED' "
+            "AND connection_id IS NOT NULL "
+            "AND reason_code IS NULL "
+            "AND settled_at IS NOT NULL) "
+            "OR (status IN ('EXPIRED', 'FAILED') "
+            "AND connection_id IS NULL "
+            "AND reason_code IS NOT NULL "
+            "AND settled_at IS NOT NULL)",
+            name="state_shape",
+        ),
+        Index(
+            "ix_upstream_oauth_connect_handoffs_reuse",
+            "company_id",
+            "employee_id",
+            "service_key",
+            "status",
+            "expires_at",
+        ),
+        Index(
+            "ix_upstream_oauth_connect_handoffs_pending_expiry",
+            "status",
+            "expires_at",
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+    )
+
+
+class NextcloudDirectReadOutcome(Base):
+    """Append-only zero-body direct-read outcome ledger (matches migration 0032)."""
+
+    __tablename__ = "nextcloud_direct_read_outcomes"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    handoff_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey(
+            "nextcloud_read_handoffs.handoff_id",
+            ondelete="RESTRICT",
+            name="fk_nextcloud_direct_read_outcomes_handoff_id",
+        ),
+        nullable=False,
+    )
+    company_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "companies.id",
+            ondelete="RESTRICT",
+            name="fk_nextcloud_direct_read_outcomes_company_id",
+        ),
+        nullable=False,
+    )
+    employee_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "employees.id",
+            ondelete="RESTRICT",
+            name="fk_nextcloud_direct_read_outcomes_employee_id",
+        ),
+        nullable=False,
+    )
+    service_key: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'nextcloud'")
+    )
+    connection_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    outcome_status: Mapped[str] = mapped_column(Text, nullable=False)
+    payload_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    reason_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["connection_id", "company_id", "employee_id", "service_key"],
+            [
+                "upstream_oauth_connections.connection_id",
+                "upstream_oauth_connections.company_id",
+                "upstream_oauth_connections.employee_id",
+                "upstream_oauth_connections.service_key",
+            ],
+            ondelete="RESTRICT",
+            name="fk_nextcloud_direct_read_outcomes_connection_subject",
+        ),
+        UniqueConstraint(
+            "handoff_id",
+            name="uq_nextcloud_direct_read_outcomes_handoff_id",
+        ),
+        CheckConstraint("service_key = 'nextcloud'", name="service_key_allowed"),
+        CheckConstraint(
+            "outcome_status IN ('RELEASE_COMMITTED', 'REFUSED', 'OUTCOME_UNKNOWN')",
+            name="outcome_status_allowed",
+        ),
+        CheckConstraint(
+            "payload_kind IN ('files_list', 'files_search', 'files_read')",
+            name="payload_kind_allowed",
+        ),
+        CheckConstraint(
+            "reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{2,63}$'",
+            name="reason_code_format",
+        ),
+        CheckConstraint(
+            "content_bytes IS NULL OR (content_bytes >= 0 AND content_bytes <= 65536)",
+            name="content_bytes_bounds",
+        ),
+        CheckConstraint(
+            "(outcome_status = 'RELEASE_COMMITTED' "
+            "AND connection_id IS NOT NULL "
+            "AND payload_kind IS NOT NULL "
+            "AND content_bytes IS NOT NULL "
+            "AND content_bytes >= 0 "
+            "AND content_bytes <= 65536 "
+            "AND reason_code IS NULL) "
+            "OR (outcome_status = 'REFUSED' "
+            "AND connection_id IS NOT NULL "
+            "AND payload_kind IS NOT NULL "
+            "AND content_bytes IS NULL "
+            "AND reason_code IS NOT NULL "
+            f"AND reason_code IN ({_DIRECT_READ_REFUSED_REASONS_SQL})) "
+            "OR (outcome_status = 'OUTCOME_UNKNOWN' "
+            "AND connection_id IS NULL "
+            "AND payload_kind IS NOT NULL "
+            "AND content_bytes IS NULL "
+            "AND reason_code IS NOT NULL)",
+            name="state_shape",
+        ),
+    )
+
+
+__all__ = [
+    *__all__,
+    "DIRECT_READ_OUTCOME_STATUSES",
+    "DIRECT_READ_OUTCOME_UNKNOWN_REASONS",
+    "DIRECT_READ_POST_EXEC_REFUSED_REASONS",
+    "DIRECT_READ_REFUSED_REASON_CODES",
+    "UPSTREAM_OAUTH_CONNECT_HANDOFF_STATUSES",
+    "UPSTREAM_OAUTH_CONNECTION_STATUSES",
+    "UPSTREAM_OAUTH_REVOKED_REASONS",
+    "UPSTREAM_OAUTH_SERVICE_KEYS",
+    "NextcloudDirectReadOutcome",
+    "UpstreamOAuthConnectHandoff",
+    "UpstreamOAuthConnection",
+]

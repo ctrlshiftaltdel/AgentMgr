@@ -21,6 +21,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 
 from typing import TYPE_CHECKING, cast
 
@@ -44,7 +45,8 @@ from app.api.hub_mcp import build_hub_mcp_server
 from app.api.hub_v1 import build_hub_v1_router
 from app.db.session import SessionLocal
 from app.dispatch.registry import ConnectorRegistry
-from app.plans import read_handoffs
+from app.plans import read_deliveries, read_handoffs
+from app.plans import upstream_connections as uc
 from app.security.decisions.service import HubDecisionService
 
 if TYPE_CHECKING:
@@ -54,30 +56,121 @@ __all__ = ["create_hub_app"]
 
 _HUB_MCP_PATHS: frozenset[str] = frozenset({"/mcp", "/mcp/"})
 _READ_SWEEP_SECONDS = 60.0
+_MAX_STARTUP_DRAIN_BATCHES = 1000
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _MaintenanceState:
+    claimed_cursor: int = 0
+    connect_cursor: int = 0
+    lease_cursor: int = 0
 
 
 def _expire_overdue_reads(session_factory: Callable[[], Session]) -> None:
     with session_factory() as session:
         read_handoffs.expire_stale(session, company_id=None)
+        read_deliveries.purge_expired(session)
         session.commit()
 
 
-async def _sweep_overdue_reads(
-    session_factory: Callable[[], Session], stop: asyncio.Event
+def _run_direct_read_maintenance(
+    session_factory: Callable[[], Session],
+    state: _MaintenanceState,
+    *,
+    drain_to_eof: bool = False,
 ) -> None:
-    """Clear unclaimed read arguments even when no request arrives.
+    """Run Track 3 maintenance outside ``_expire_overdue_reads``'s session.
 
-    Runs whether or not the read relay is switched on, so switching it off
-    does not strand arguments.
+    Always runs regardless of whether direct read is enabled so in-flight
+    claims, expired ``ncc_`` handoffs, and abandoned read leases converge.
     """
+    from app.tasks.connectors.nextcloud import recover_b2_expired_read_leases
+
+    max_iters = _MAX_STARTUP_DRAIN_BATCHES if drain_to_eof else 1
+    try:
+        for _ in range(max_iters):
+            _n, next_c = read_handoffs.recover_stale_claimed(
+                session_factory, after_request_id=state.claimed_cursor, limit=50
+            )
+            state.claimed_cursor = next_c
+            if next_c == 0:
+                break
+    except Exception as exc:  # noqa: BLE001 - retry next cycle
+        logger.warning("hub claimed read recovery failed: %s", type(exc).__name__)
+
+    try:
+        for _ in range(max_iters):
+            _n, next_c = uc.expire_stale_connect_handoffs(
+                session_factory, after_id=state.connect_cursor, limit=50
+            )
+            state.connect_cursor = next_c
+            if next_c == 0:
+                break
+    except Exception as exc:  # noqa: BLE001 - retry next cycle
+        logger.warning("hub connect handoff sweep failed: %s", type(exc).__name__)
+
+    try:
+        for _ in range(max_iters):
+            _n, next_c = recover_b2_expired_read_leases(
+                session_factory, after_lease_id=state.lease_cursor, limit=50
+            )
+            state.lease_cursor = next_c
+            if next_c == 0:
+                break
+    except Exception as exc:  # noqa: BLE001 - retry next cycle
+        logger.warning("hub expired read lease recovery failed: %s", type(exc).__name__)
+
+
+def _startup_sweep(
+    session_factory: Callable[[], Session],
+    state: _MaintenanceState | None = None,
+) -> bool:
+    """Run startup delivery/handoff purge and direct-read recovery before traffic."""
+    ok = True
+    try:
+        _expire_overdue_reads(session_factory)
+    except Exception as exc:  # noqa: BLE001 - pure no-DB apps still boot
+        logger.warning("hub startup read/delivery purge failed: %s", type(exc).__name__)
+        ok = False
+    _run_direct_read_maintenance(
+        session_factory, state or _MaintenanceState(), drain_to_eof=True
+    )
+    return ok
+
+
+async def _sweep_overdue_reads(
+    session_factory: Callable[[], Session],
+    stop: asyncio.Event,
+    *,
+    state: _MaintenanceState | None = None,
+    initial_delay: bool = False,
+) -> None:
+    """Clear unclaimed read arguments, expired deliveries & direct-read state.
+
+    Runs whether or not the read relay or text release is switched on, so
+    switching them off does not strand arguments, deliveries, or claims.
+    """
+    maint_state = state if state is not None else _MaintenanceState()
+    if initial_delay:
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), _READ_SWEEP_SECONDS)
     while not stop.is_set():
         try:
             await asyncio.to_thread(_expire_overdue_reads, session_factory)
         except Exception as exc:  # noqa: BLE001 - retry on the next pass
             # Exception text can carry connection details.
             logger.warning("hub read handoff sweep failed: %s", type(exc).__name__)
+        try:
+            await asyncio.to_thread(
+                _run_direct_read_maintenance,
+                session_factory,
+                maint_state,
+                drain_to_eof=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - retry on the next pass
+            logger.warning("hub direct read maintenance failed: %s", type(exc).__name__)
         with suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), _READ_SWEEP_SECONDS)
 
@@ -147,7 +240,21 @@ class _HubMCPDispatchMiddleware:
             rewritten["path"] = "/"
             rewritten["raw_path"] = b"/"
             rewritten["root_path"] = ""
-            await self._mcp_app(rewritten, receive, send)
+
+            async def send_no_store(message: dict) -> None:  # type: ignore[type-arg]
+                if message.get("type") == "http.response.start":
+                    raw_headers = [
+                        (k, v)
+                        for k, v in (message.get("headers") or ())
+                        if k.lower() != b"cache-control"
+                    ]
+                    raw_headers.append((b"cache-control", b"no-store"))
+                    if not any(k.lower() == b"pragma" for k, _v in raw_headers):
+                        raw_headers.append((b"pragma", b"no-cache"))
+                    message = {**message, "headers": raw_headers}
+                await send(message)
+
+            await self._mcp_app(rewritten, receive, send_no_store)
             return
         await self.app(scope, receive, send)
 
@@ -178,9 +285,21 @@ def create_hub_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        maint_state = _MaintenanceState()
+        startup_ok = await asyncio.to_thread(
+            _startup_sweep, session_factory, maint_state
+        )
+        _app.state.delivery_startup_purge_completed = startup_ok
         async with mcp_server.session_manager.run():
             stop = asyncio.Event()
-            sweeper = asyncio.create_task(_sweep_overdue_reads(session_factory, stop))
+            sweeper = asyncio.create_task(
+                _sweep_overdue_reads(
+                    session_factory,
+                    stop,
+                    state=maint_state,
+                    initial_delay=startup_ok,
+                )
+            )
             try:
                 yield
             finally:

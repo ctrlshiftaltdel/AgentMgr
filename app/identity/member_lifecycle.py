@@ -47,6 +47,7 @@ from app.identity.authorization import Principal, has_permission
 from app.identity.channel_routing import hash_channel_identity
 from app.identity.hub_tokens import HubTokenRejectedError, revoke_token
 from app.identity.models import EmployeeChannelBinding, EmployeeRole, HubToken, Role
+from app.plans import upstream_connections
 from app.tasks.auth_source import (
     halt_tasks_for_revoked_token,
     halt_tasks_for_unbound_channel,
@@ -598,6 +599,18 @@ def _revoke_member_credentials_and_work(
         revoked_binding_ids.append(binding.id)
 
     session.flush()
+    # 2b. Revoke live encrypted upstream OAuth connections in the same txn
+    #     (8-level order: Company -> Employee -> HubToken -> Binding -> Connection).
+    connection_reason = (
+        "member_removed" if token_reason == "member_removed" else "member_deactivated"
+    )
+    upstream_connections.revoke_live_connections_for_subject(
+        session,
+        company_id=target.company_id,
+        employee_id=target.id,
+        reason=connection_reason,
+        now=now,
+    )
     for bid in revoked_binding_ids:
         halt_tasks_for_unbound_channel(
             session, channel_binding_id=bid, actor=gov_principal, now=now

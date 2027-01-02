@@ -28,9 +28,10 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from html import escape
 from typing import Protocol
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 from fastapi import APIRouter, Request
@@ -39,6 +40,10 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from app.integrations.nextcloud.credentials import NextcloudCredentials
 from app.integrations.nextcloud_b2.link_delivery import TransferLinks
 from app.integrations.nextcloud_b2.read_view import ReadView
+from app.integrations.nextcloud_b2.text_delivery import (
+    PendingConsentStore,
+    render_consent_preview_html,
+)
 from app.security.approval.config import TrustedPageSettings
 from app.security.approval.oauth import (
     OAuthTokenClient,
@@ -51,12 +56,15 @@ from app.security.approval.store import OneTimeStore, OneTimeStoreFull
 
 __all__ = [
     "AWEB_CALLBACK_PATH",
+    "AWEB_CONSENT_COOKIE_NAME",
     "AWEB_FLOW_COOKIE_NAME",
     "AWEB_RESULT_HEADER",
     "AWebHandoffService",
     "AWebOutcome",
     "AWebRejected",
+    "aweb_connect_path",
     "aweb_handoff_path",
+    "aweb_read_consent_path",
     "aweb_read_path",
     "create_aweb_router",
 ]
@@ -66,15 +74,20 @@ logger = logging.getLogger(__name__)
 _PATH_PREFIX = "/aweb/nextcloud"
 _HANDOFF_ROUTE = f"{_PATH_PREFIX}/handoffs/{{handoff_id}}"
 _READ_ROUTE = f"{_PATH_PREFIX}/reads/{{handoff_id}}"
+_CONNECT_ROUTE = f"{_PATH_PREFIX}/connect/{{handoff_id}}"
+_READ_CONSENT_ROUTE = f"{_PATH_PREFIX}/reads/{{handoff_id}}/consent"
 AWEB_CALLBACK_PATH = f"{_PATH_PREFIX}/oauth/callback"
 AWEB_FLOW_COOKIE_NAME = "ajaimgr_aweb_flow"
+AWEB_CONSENT_COOKIE_NAME = "ajaimgr_aweb_consent"
 _FLOW_COOKIE_PATH = f"{_PATH_PREFIX}/"
 AWEB_RESULT_HEADER = "X-AgentMgr-AWeb-Result"
+_MAX_CONSENT_BODY_BYTES = 16 * 1024
 
 _HANDOFF_ID_RE = re.compile(r"hof_[A-Za-z0-9][A-Za-z0-9_-]{3,63}")
 _READ_ID_RE = re.compile(r"rdh_[A-Za-z0-9][A-Za-z0-9_-]{3,63}")
+_CONNECT_ID_RE = re.compile(r"ncc_[0-9a-f]{32}")
 _RESULT_CODE_RE = re.compile(r"[a-z0-9_]{1,64}")
-_REJECTION_STATUSES = frozenset({403, 404, 409, 410, 503})
+_REJECTION_STATUSES = frozenset({400, 403, 404, 409, 410, 503})
 _SUCCESS_PARAMS = frozenset({"code", "state", "iss"})
 _ERROR_PARAMS = frozenset(
     {"error", "state", "iss", "error_description", "error_uri"}
@@ -95,6 +108,28 @@ _SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
     ),
+}
+_CONSENT_SECURITY_HEADERS = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "Referrer-Policy": "same-origin",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": (
+        "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
+_CONSENT_MESSAGES = {
+    "origin_invalid": "请求来源校验未通过，未执行任何变更。",
+    "invalid_action": "请求操作参数无效，未执行任何变更。",
+    "consent_expired": "确认会话已过期或已被使用。如需交付，请回到客户端用新幂等键重新读取。",
+    "csrf_invalid": "安全令牌无效，已作废本次待确认内容。如需交付，请重新读取。",
+    "consent_approved": "已确认交付。请回到 AI 客户端取回内容。",
+    "consent_declined": "已拒绝交付，正文未入库。",
+    "consent_denied": "当前授权条件不再满足，未持久化正文。",
+    "request_cancelled": "该读单已取消，未持久化正文。",
+    "consent_unavailable": "确认保存失败（未提交）。如需交付，请回到客户端用新幂等键重新读取。",
+    "consent_outcome_unknown": "确认提交结果暂不确定。请先通过 MCP 查询原读单状态，再决定是否重新读取。",
 }
 
 _REVOKE_REMINDER = (
@@ -166,6 +201,10 @@ class AWebOutcome:
     view: ReadView | None = None
     #: Bearer transfer links, rendered once on the callback page.
     links: TransferLinks | None = field(default=None, repr=False)
+    #: Track 2 PRG consent redirect target and path-scoped session cookie.
+    consent_redirect_path: str | None = None
+    consent_session_id: str | None = field(default=None, repr=False)
+    consent_expires_at: datetime | None = None
 
 
 class AWebHandoffService(Protocol):
@@ -215,6 +254,20 @@ def aweb_read_path(handoff_id: str) -> str:
     if not isinstance(handoff_id, str) or not _READ_ID_RE.fullmatch(handoff_id):
         raise ValueError("invalid handoff_id")
     return _READ_ROUTE.format(handoff_id=handoff_id)
+
+
+def aweb_connect_path(handoff_id: str) -> str:
+    """Return the credential-free browser path for a one-time OAuth connect."""
+    if not isinstance(handoff_id, str) or not _CONNECT_ID_RE.fullmatch(handoff_id):
+        raise ValueError("invalid handoff_id")
+    return _CONNECT_ROUTE.format(handoff_id=handoff_id)
+
+
+def aweb_read_consent_path(handoff_id: str) -> str:
+    """Return the per-handoff consent preview/submit path."""
+    if not isinstance(handoff_id, str) or not _READ_ID_RE.fullmatch(handoff_id):
+        raise ValueError("invalid handoff_id")
+    return _READ_CONSENT_ROUTE.format(handoff_id=handoff_id)
 
 
 def _trusted_issuer(authorize_url: str) -> str | None:
@@ -405,12 +458,43 @@ async def _preflight(
     return None
 
 
+def _consent_page(status_code: int, code: str, message: str | None = None) -> HTMLResponse:
+    text = message or _CONSENT_MESSAGES.get(code, "请求未被接受。")
+    content = (
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        "<title>Nextcloud 交付确认</title></head><body>"
+        f"<p>{escape(text)}</p><p><code>{escape(code)}</code></p>"
+        f"<p>{escape(_REVOKE_REMINDER)}</p></body></html>"
+    )
+    headers = {**_CONSENT_SECURITY_HEADERS, AWEB_RESULT_HEADER: code}
+    return HTMLResponse(content=content, status_code=status_code, headers=headers)
+
+
+def _delete_consent_cookie(response: Response, handoff_id: str) -> None:
+    response.delete_cookie(
+        AWEB_CONSENT_COOKIE_NAME,
+        path=aweb_read_consent_path(handoff_id),
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def _expected_origin(redirect_uri: str) -> str | None:
+    parts = urlsplit(redirect_uri)
+    if parts.scheme != "https" or not parts.netloc:
+        return None
+    return f"{parts.scheme}://{parts.netloc}"
+
+
 def create_aweb_router(
     *,
     settings: TrustedPageSettings | None = None,
     service: AWebHandoffService | None = None,
     read_service: AWebHandoffService | None = None,
+    connect_service: object | None = None,
     state_store: OneTimeStore | None = None,
+    consent_store: PendingConsentStore | None = None,
     token_transport: httpx2.AsyncBaseTransport | None = None,
     max_pending_per_handoff: int = _DEFAULT_MAX_PENDING_PER_HANDOFF,
     clock: Callable[[], float] = time.monotonic,
@@ -428,6 +512,7 @@ def create_aweb_router(
     store = state_store if state_store is not None else OneTimeStore(clock=clock)
     limiter = _PendingLimiter(max_pending_per_handoff, clock)
     issuer = None if settings is None else _trusted_issuer(settings.authorize_url)
+    expected_origin = None if settings is None else _expected_origin(settings.redirect_uri)
     enabled = (
         settings is not None
         and service is not None
@@ -436,7 +521,11 @@ def create_aweb_router(
     )
 
     def service_for(handoff_id: str) -> AWebHandoffService:
-        return read_service if handoff_id.startswith("rdh_") else service
+        if handoff_id.startswith("ncc_"):
+            return connect_service  # type: ignore[return-value]
+        if handoff_id.startswith("rdh_"):
+            return read_service
+        return service
 
     async def start(handoff_id: str, pattern: re.Pattern[str]) -> Response:
         if not pattern.fullmatch(handoff_id):
@@ -493,7 +582,13 @@ def create_aweb_router(
             return _disabled()
         return await start(handoff_id, _READ_ID_RE)
 
-    async def complete_flow(request: Request, flow: _PendingFlow) -> HTMLResponse:
+    @router.get(_CONNECT_ROUTE, include_in_schema=False)
+    async def start_connect_authorization(handoff_id: str) -> Response:
+        if not enabled or connect_service is None:
+            return _disabled()
+        return await start(handoff_id, _CONNECT_ID_RE)
+
+    async def complete_flow(request: Request, flow: _PendingFlow) -> Response:
         params = request.query_params
         # iss is optional, but a present value must equal the trusted issuer.
         if "iss" in params and params["iss"] != issuer:
@@ -501,6 +596,68 @@ def create_aweb_router(
         code = params.get("code")
         if "error" in params or not code:
             return _page(400, "authorization_incomplete", "授权未完成。")
+        if flow.handoff_id.startswith("ncc_"):
+            if connect_service is None:
+                return _disabled()
+            refused = await _preflight(connect_service, flow.handoff_id)  # type: ignore[arg-type]
+            if refused is not None:
+                return refused
+            from app.integrations.nextcloud_b2.oauth_connection import (
+                OAuthConnectionTokenClient,
+            )
+
+            pair = None
+            try:
+                try:
+                    pair = await OAuthConnectionTokenClient(
+                        settings, transport=token_transport
+                    ).exchange_code_with_refresh(
+                        code=code, code_verifier=flow.code_verifier
+                    )
+                except TokenExchangeError as exc:
+                    if exc.code == "token_endpoint_unreachable":
+                        return _page(
+                            503,
+                            "token_endpoint_unreachable",
+                            "授权服务暂时不可用，请重新打开连接链接。",
+                        )
+                    return _page(
+                        403,
+                        "token_exchange_failed",
+                        "授权未通过。",
+                        remind_revoke=True,
+                    )
+                client = request.client
+                outcome = await connect_service.complete_connect(  # type: ignore[attr-defined]
+                    handoff_id=flow.handoff_id,
+                    pair=pair,
+                    client_addr=client.host if client is not None else None,
+                    forwarded_for=request.headers.get("x-forwarded-for"),
+                )
+                return _page(
+                    200,
+                    outcome.code,
+                    "Nextcloud 连接已建立（有效期最长 90 天），请回到 AI 客户端继续操作。",
+                )
+            except AWebRejected as exc:
+                return _page(
+                    exc.status_code,
+                    exc.code,
+                    "连接建立未通过，请回到客户端重新发起连接。",
+                    remind_revoke=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - never expose token or details
+                logger.error(
+                    "nextcloud A-Web connect failed: %s", type(exc).__name__
+                )
+                return _page(
+                    500,
+                    "connect_execution_failed",
+                    "连接结果暂不确定，请回到客户端重试查询。",
+                    remind_revoke=True,
+                )
+            finally:
+                pair = None
         refused = await _preflight(service_for(flow.handoff_id), flow.handoff_id)
         if refused is not None:
             return refused
@@ -536,6 +693,38 @@ def create_aweb_router(
                 outcome = AWebOutcome()
             if not _RESULT_CODE_RE.fullmatch(outcome.code):
                 raise ValueError("invalid outcome code")
+            if (
+                outcome.consent_redirect_path is not None
+                and outcome.consent_session_id is not None
+                and outcome.consent_expires_at is not None
+            ):
+                safe_consent_path = _safe_next_url(outcome.consent_redirect_path)
+                if safe_consent_path is None or not safe_consent_path.startswith(
+                    f"{_PATH_PREFIX}/reads/"
+                ):
+                    raise ValueError("invalid consent redirect path")
+                expires = (
+                    outcome.consent_expires_at.replace(tzinfo=UTC)
+                    if outcome.consent_expires_at.tzinfo is None
+                    else outcome.consent_expires_at.astimezone(UTC)
+                )
+                remaining = int((expires - datetime.now(UTC)).total_seconds())
+                max_age = max(1, min(120, remaining))
+                redirect = RedirectResponse(
+                    url=safe_consent_path,
+                    status_code=303,
+                    headers={**_SECURITY_HEADERS, AWEB_RESULT_HEADER: outcome.code},
+                )
+                redirect.set_cookie(
+                    AWEB_CONSENT_COOKIE_NAME,
+                    outcome.consent_session_id,
+                    max_age=max_age,
+                    path=safe_consent_path,
+                    secure=True,
+                    httponly=True,
+                    samesite="lax",
+                )
+                return redirect
             return _page(
                 200,
                 outcome.code,
@@ -602,6 +791,92 @@ def create_aweb_router(
             httponly=True,
             samesite="lax",
         )
+        return response
+
+    @router.get(_READ_CONSENT_ROUTE, include_in_schema=False)
+    async def get_read_consent(handoff_id: str, request: Request) -> Response:
+        if not enabled or read_service is None or consent_store is None:
+            return _disabled()
+        if not _READ_ID_RE.fullmatch(handoff_id):
+            return _consent_page(400, "invalid_handoff_id", "链接无效。")
+        cookie = request.cookies.get(AWEB_CONSENT_COOKIE_NAME)
+        peeked = consent_store.peek(handoff_id=handoff_id, session_id=cookie)
+        if peeked is None:
+            return _consent_page(410, "consent_expired")
+        entry, csrf_token = peeked
+        body = render_consent_preview_html(
+            entry,
+            csrf_token=csrf_token,
+            action_url=aweb_read_consent_path(handoff_id),
+        )
+        headers = {**_CONSENT_SECURITY_HEADERS, AWEB_RESULT_HEADER: "consent_preview"}
+        return HTMLResponse(content=body, status_code=200, headers=headers)
+
+    @router.post(_READ_CONSENT_ROUTE, include_in_schema=False)
+    async def post_read_consent(handoff_id: str, request: Request) -> Response:
+        if not enabled or read_service is None or consent_store is None:
+            return _disabled()
+        if not _READ_ID_RE.fullmatch(handoff_id):
+            return _consent_page(400, "invalid_handoff_id", "链接无效。")
+
+        # Row 1: exact Origin & optional Sec-Fetch-Site (no consume, no cookie clear).
+        origin = request.headers.get("origin")
+        sec_fetch_site = request.headers.get("sec-fetch-site")
+        if (
+            expected_origin is None
+            or not origin
+            or origin != expected_origin
+            or (sec_fetch_site is not None and sec_fetch_site != "same-origin")
+        ):
+            return _consent_page(403, "origin_invalid")
+
+        # Row 2: bounded form body & closed action set (no consume, no cookie clear).
+        raw_body = await request.body()
+        if len(raw_body) > _MAX_CONSENT_BODY_BYTES:
+            return _consent_page(413, "payload_too_large", "请求体过大。")
+        content_type = request.headers.get("content-type", "")
+        if content_type.split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            return _consent_page(400, "invalid_action")
+        try:
+            form = parse_qs(
+                raw_body.decode("utf-8"),
+                keep_blank_values=True,
+                strict_parsing=False,
+            )
+        except UnicodeDecodeError:
+            return _consent_page(400, "invalid_action")
+        actions = form.get("action", [])
+        if len(actions) != 1 or actions[0] not in ("approve", "decline"):
+            return _consent_page(400, "invalid_action")
+        action = actions[0]
+        csrf_values = form.get("csrf_token", [])
+        csrf_token = csrf_values[0] if len(csrf_values) == 1 else ""
+
+        # Rows 3, 4 and 9a loser: atomic consume; always clear exact-path cookie.
+        cookie = request.cookies.get(AWEB_CONSENT_COOKIE_NAME)
+        consumed = consent_store.consume(
+            handoff_id=handoff_id,
+            session_id=cookie,
+            csrf_token=csrf_token,
+        )
+        if consumed.entry is None:
+            if consumed.error_code == "csrf_invalid":
+                response = _consent_page(403, "csrf_invalid")
+            else:
+                response = _consent_page(410, "consent_expired")
+            _delete_consent_cookie(response, handoff_id)
+            return response
+
+        # Rows 5, 6, 7, 8, 9b, 9c: persist decision & always clear exact-path cookie.
+        try:
+            persist = read_service.submit_consent_decision(
+                entry=consumed.entry, action=action
+            )
+            response = _consent_page(persist.status_code, persist.code)
+        except Exception as exc:  # noqa: BLE001 - never leak internal details
+            logger.error("nextcloud consent handler failed: %s", type(exc).__name__)
+            response = _consent_page(503, "consent_outcome_unknown")
+        _delete_consent_cookie(response, handoff_id)
         return response
 
     return router

@@ -856,12 +856,16 @@ def _active_policy(
 
 
 def _allowed_capabilities(
-    catalog: NextcloudCatalog, *, company_id: int | None
+    catalog: NextcloudCatalog,
+    *,
+    company_id: int | None,
+    session_factory: Callable[[], Session] | None = None,
 ) -> frozenset[str]:
     """Capabilities of the catalog that the company's active policy allows."""
     if company_id is None:
         return frozenset()
-    with SessionLocal() as session:
+    factory = session_factory or SessionLocal
+    with factory() as session:
         policy = _active_policy(session, company_id=company_id)
     if policy is None:
         return frozenset()
@@ -1563,6 +1567,8 @@ class NextcloudGateway:
         authorization: str,
         client_addr: str | None,
         forwarded_for: str | None,
+        session_factory: Callable[[], Session] | None = None,
+        deadline: float | None = None,
     ) -> _PendingSession:
         adapter = self._require_adapter()
         try:
@@ -1570,10 +1576,16 @@ class NextcloudGateway:
         except ValueError:
             raise ApiError(401, CODE_UNAUTHORIZED, "authentication required") from None
         handshake = await adapter.handshake_info(
-            credentials, client_addr=client_addr, forwarded_for=forwarded_for
+            credentials,
+            client_addr=client_addr,
+            forwarded_for=forwarded_for,
+            deadline=deadline,
         )
         tools = await adapter.list_tools(
-            credentials, client_addr=client_addr, forwarded_for=forwarded_for
+            credentials,
+            client_addr=client_addr,
+            forwarded_for=forwarded_for,
+            deadline=deadline,
         )
         raw_version = (
             handshake.server_info.get("version")
@@ -1592,7 +1604,9 @@ class NextcloudGateway:
             observed_at=observed_at,
         )
         allowed = _allowed_capabilities(
-            catalog, company_id=actor.governance.company_id
+            catalog,
+            company_id=actor.governance.company_id,
+            session_factory=session_factory,
         )
         return _PendingSession(
             actor=actor,

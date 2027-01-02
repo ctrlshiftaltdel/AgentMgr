@@ -33,6 +33,7 @@ from __future__ import annotations
 import itertools
 import json
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from app.integrations.nextcloud.config import NextcloudAdapterConfig
@@ -101,6 +102,7 @@ class NextcloudMcpAdapter:
         *,
         client_addr: str | None = None,
         forwarded_for: str | None = None,
+        deadline: float | None = None,
     ) -> IdentityVerification:
         """用调用方带来的凭据向上游回验身份，返回 uid。
 
@@ -114,7 +116,10 @@ class NextcloudMcpAdapter:
                 return cached
         try:
             session = await self._open_session(
-                credentials, client_addr=client_addr, forwarded_for=forwarded_for
+                credentials,
+                client_addr=client_addr,
+                forwarded_for=forwarded_for,
+                deadline=deadline,
             )
             self._check_protocol_version(session["protocol_version"])
             uid = (session["response"].headers.get("x-user-id") or "").strip()
@@ -139,6 +144,7 @@ class NextcloudMcpAdapter:
         *,
         client_addr: str | None = None,
         forwarded_for: str | None = None,
+        deadline: float | None = None,
     ) -> HandshakeInfo:
         """``initialize`` 握手信息 + ``server/discover`` 的版本交叉核对。
 
@@ -148,7 +154,10 @@ class NextcloudMcpAdapter:
         不猜测权威方。
         """
         session = await self._open_session(
-            credentials, client_addr=client_addr, forwarded_for=forwarded_for
+            credentials,
+            client_addr=client_addr,
+            forwarded_for=forwarded_for,
+            deadline=deadline,
         )
         self._check_protocol_version(session["protocol_version"])
         discover_result = await self._rpc(
@@ -158,6 +167,7 @@ class NextcloudMcpAdapter:
             client_addr=client_addr,
             forwarded_for=forwarded_for,
             retries=self._config.read_retries,
+            deadline=deadline,
         )
         meta = discover_result.get("_meta")
         discover_server_info: dict[str, Any] | None = None
@@ -182,6 +192,7 @@ class NextcloudMcpAdapter:
         *,
         client_addr: str | None = None,
         forwarded_for: str | None = None,
+        deadline: float | None = None,
     ) -> list[NormalizedTool]:
         """上游 ``tools/list`` 的确定性归一化（同名重复调用结果确定）。
 
@@ -191,7 +202,10 @@ class NextcloudMcpAdapter:
         实测无分页（102 工具、无 ``nextCursor``），静默丢页会伪造目录。
         """
         await self._open_session(
-            credentials, client_addr=client_addr, forwarded_for=forwarded_for
+            credentials,
+            client_addr=client_addr,
+            forwarded_for=forwarded_for,
+            deadline=deadline,
         )
         result = await self._rpc(
             "tools/list",
@@ -200,6 +214,7 @@ class NextcloudMcpAdapter:
             client_addr=client_addr,
             forwarded_for=forwarded_for,
             retries=self._config.read_retries,
+            deadline=deadline,
         )
         entries = result.get("tools")
         if not isinstance(entries, list):
@@ -228,6 +243,7 @@ class NextcloudMcpAdapter:
         *,
         client_addr: str | None = None,
         forwarded_for: str | None = None,
+        deadline: float | None = None,
     ) -> ToolCallOutcome:
         """上游 ``mcp_guide`` 的单工具结果（供 #111 抽查 ``Grant operation``）。
 
@@ -243,6 +259,7 @@ class NextcloudMcpAdapter:
             readonly=True,
             client_addr=client_addr,
             forwarded_for=forwarded_for,
+            deadline=deadline,
         )
 
     async def call_tool(
@@ -254,6 +271,8 @@ class NextcloudMcpAdapter:
         readonly: bool = False,
         client_addr: str | None = None,
         forwarded_for: str | None = None,
+        pre_send_check: Callable[[], Awaitable[None]] | None = None,
+        deadline: float | None = None,
     ) -> ToolCallOutcome:
         """按原名转发工具调用，返回归一化结果（不做任何治理判断）。
 
@@ -267,8 +286,13 @@ class NextcloudMcpAdapter:
         if not isinstance(arguments, dict):
             raise ValueError("tool_arguments_not_a_mapping")
         await self._open_session(
-            credentials, client_addr=client_addr, forwarded_for=forwarded_for
+            credentials,
+            client_addr=client_addr,
+            forwarded_for=forwarded_for,
+            deadline=deadline,
         )
+        if pre_send_check is not None:
+            await pre_send_check()
         request_id, response = await self._send(
             "tools/call",
             {"name": name, "arguments": arguments},
@@ -276,6 +300,7 @@ class NextcloudMcpAdapter:
             client_addr=client_addr,
             forwarded_for=forwarded_for,
             retries=self._config.read_retries if readonly else 0,
+            deadline=deadline,
         )
         try:
             result = self._parse_result(response, request_id)
@@ -309,6 +334,7 @@ class NextcloudMcpAdapter:
         forwarded_for: str | None,
         retries: int,
         with_protocol_version_header: bool = True,
+        deadline: float | None = None,
     ) -> tuple[int | None, UpstreamResponse]:
         """发一个 JSON-RPC 请求（或通知），返回 (请求 id, 状态已核对的响应)。
 
@@ -329,6 +355,7 @@ class NextcloudMcpAdapter:
             client_addr=client_addr,
             forwarded_for=forwarded_for,
             retries=retries,
+            deadline=deadline,
         )
         self._raise_for_status(response)
         return request_id, response
@@ -342,6 +369,7 @@ class NextcloudMcpAdapter:
         client_addr: str | None,
         forwarded_for: str | None,
         retries: int,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """JSON-RPC 请求 → ``result``；协议层的 ``error`` 视为上游失败。"""
         request_id, response = await self._send(
@@ -352,6 +380,7 @@ class NextcloudMcpAdapter:
             forwarded_for=forwarded_for,
             retries=retries,
             with_protocol_version_header=True,
+            deadline=deadline,
         )
         try:
             return self._parse_result(response, request_id)
@@ -369,6 +398,7 @@ class NextcloudMcpAdapter:
         *,
         client_addr: str | None,
         forwarded_for: str | None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """``initialize`` + ``notifications/initialized``，返回握手事实。
 
@@ -387,6 +417,7 @@ class NextcloudMcpAdapter:
             forwarded_for=forwarded_for,
             retries=0,
             with_protocol_version_header=False,
+            deadline=deadline,
         )
         try:
             result = self._parse_result(response, request_id)
@@ -408,7 +439,10 @@ class NextcloudMcpAdapter:
                 "upstream_bad_response", detail="server_info_missing"
             )
         await self._notify_initialized(
-            credentials, client_addr=client_addr, forwarded_for=forwarded_for
+            credentials,
+            client_addr=client_addr,
+            forwarded_for=forwarded_for,
+            deadline=deadline,
         )
         return {
             "response": response,
@@ -422,6 +456,7 @@ class NextcloudMcpAdapter:
         *,
         client_addr: str | None,
         forwarded_for: str | None,
+        deadline: float | None = None,
     ) -> None:
         """``notifications/initialized``（实测 202 空 body，W3-38 §2）。
 
@@ -435,6 +470,7 @@ class NextcloudMcpAdapter:
             forwarded_for=forwarded_for,
             retries=0,
             with_protocol_version_header=True,
+            deadline=deadline,
         )
         if response.status != 202:
             raise NextcloudUpstreamError(

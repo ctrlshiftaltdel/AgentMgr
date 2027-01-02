@@ -444,6 +444,7 @@ def register_or_get_request(
     source: str,
     idempotency_key: str,
     normalized_input: Mapping[str, Any],
+    persisted_normalized_input: Mapping[str, Any] | None = None,
     requester_employee_id: int | None = None,
     source_channel_binding_id: int | None = None,
     source_token_id: int | None = None,
@@ -525,7 +526,11 @@ def register_or_get_request(
         source_token_id=source_token_id,
         idempotency_key=idem,
         input_hash=input_hash,
-        normalized_input=dict(normalized_input),
+        normalized_input=dict(
+            persisted_normalized_input
+            if persisted_normalized_input is not None
+            else normalized_input
+        ),
         status="accepted",
         created_at=timestamp,
         updated_at=timestamp,

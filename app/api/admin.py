@@ -86,9 +86,10 @@ from app.api.admin_status import router as status_router
 from app.api.deps import get_request_id
 from app.audit.models import AuditEvent
 from app.audit.service import record_event
-from app.db.models.organization import Department, Employee
+from app.db.models.organization import Company, Department, Employee
 from app.db.session import get_session
 from app.dispatch.catalog.models import DispatchService, DispatchServiceCompany
+from app.plans import upstream_connections
 from app.expense.models import ExpenseClaim, ExpenseLine
 from app.expense.service import (
     AuthorizationDeniedError,
@@ -1058,6 +1059,14 @@ def _bind_channel(
 
     try:
         with _unit_of_work(session):
+            # 8-level global lock order: Company (FOR KEY SHARE) -> Employee (FOR UPDATE)
+            # -> EmployeeChannelBinding (FOR UPDATE) -> UpstreamOAuthConnection (FOR UPDATE).
+            session.scalar(
+                select(Company)
+                .where(Company.id == principal.company_id)
+                .with_for_update(read=True, key_share=True)
+                .execution_options(populate_existing=True)
+            )
             target = session.scalar(
                 select(Employee)
                 .where(
@@ -1142,6 +1151,30 @@ def _bind_channel(
                 existing.employee_id = target.id
                 existing.status = "active"
                 existing.verified_at = verified_at
+            session.flush()
+            if cleaned_channel == "nextcloud":
+                active_nc = session.scalars(
+                    select(EmployeeChannelBinding)
+                    .where(
+                        EmployeeChannelBinding.employee_id == target.id,
+                        EmployeeChannelBinding.channel_type == "nextcloud",
+                        EmployeeChannelBinding.status == "active",
+                    )
+                    .execution_options(populate_existing=True)
+                ).all()
+                keep = (
+                    active_nc[0]
+                    if len(active_nc) == 1 and active_nc[0].verified_at is not None
+                    else None
+                )
+                upstream_connections.revoke_live_connections_for_subject(
+                    session,
+                    company_id=principal.company_id,
+                    employee_id=target.id,
+                    reason="channel_binding_changed",
+                    now=verified_at,
+                    keep_binding=keep,
+                )
             record_event(
                 session,
                 actor_id=principal.employee_id,
@@ -1190,6 +1223,41 @@ def _unbind_channel(
         )
     try:
         with _unit_of_work(session):
+            # Lock-free pre-lookup of owner so locks follow the 8-level global order:
+            # Company (FOR KEY SHARE) -> Employee (FOR UPDATE) -> Binding (FOR UPDATE)
+            # -> UpstreamOAuthConnection (FOR UPDATE).
+            pre_owner = session.execute(
+                select(EmployeeChannelBinding.employee_id, Employee.company_id)
+                .join(Employee, Employee.id == EmployeeChannelBinding.employee_id)
+                .where(EmployeeChannelBinding.id == bid)
+                .execution_options(populate_existing=True)
+            ).one_or_none()
+            if pre_owner is None or pre_owner[1] != principal.company_id:
+                return _render(
+                    "message.html",
+                    status_code=404,
+                    **_page_context(session, principal, title="未找到", active_nav="bindings"),
+                    heading="未找到该绑定",
+                    detail="请求的渠道绑定不存在或不属于当前组织。",
+                    back_url="/admin/bindings",
+                    back_label="返回渠道绑定",
+                )
+            owner_employee_id, owner_company_id = pre_owner
+            session.scalar(
+                select(Company)
+                .where(Company.id == owner_company_id)
+                .with_for_update(read=True, key_share=True)
+                .execution_options(populate_existing=True)
+            )
+            owner = session.scalar(
+                select(Employee)
+                .where(
+                    Employee.id == owner_employee_id,
+                    Employee.company_id == principal.company_id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
             binding = session.scalar(
                 select(EmployeeChannelBinding)
                 .where(EmployeeChannelBinding.id == bid)
@@ -1206,8 +1274,11 @@ def _unbind_channel(
                     back_url="/admin/bindings",
                     back_label="返回渠道绑定",
                 )
-            owner = session.get(Employee, binding.employee_id)
-            if owner is None or owner.company_id != principal.company_id:
+            if (
+                owner is None
+                or owner.company_id != principal.company_id
+                or binding.employee_id != owner.id
+            ):
                 return _render(
                     "message.html",
                     status_code=404,
@@ -1219,6 +1290,31 @@ def _unbind_channel(
                 )
 
             binding.status = "revoked"
+            session.flush()
+            if binding.channel_type == "nextcloud":
+                remaining_nc = session.scalars(
+                    select(EmployeeChannelBinding)
+                    .where(
+                        EmployeeChannelBinding.employee_id == owner.id,
+                        EmployeeChannelBinding.channel_type == "nextcloud",
+                        EmployeeChannelBinding.status == "active",
+                    )
+                    .execution_options(populate_existing=True)
+                ).all()
+                keep = (
+                    remaining_nc[0]
+                    if len(remaining_nc) == 1
+                    and remaining_nc[0].verified_at is not None
+                    else None
+                )
+                upstream_connections.revoke_live_connections_for_subject(
+                    session,
+                    company_id=principal.company_id,
+                    employee_id=owner.id,
+                    reason="channel_binding_revoked",
+                    now=datetime.now(timezone.utc),
+                    keep_binding=keep,
+                )
             record_event(
                 session,
                 actor_id=principal.employee_id,

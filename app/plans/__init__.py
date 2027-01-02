@@ -1,6 +1,6 @@
 """Request, business-operation and plan coordination layer (Issue #168 / P1D-1)."""
 
-from app.plans.errors import PLAN_REASON_CODES, PlanError
+from app.plans.errors import PLAN_REASON_CODES, PlanError, ReadHandoffPersistenceError
 from app.plans.keys import (
     CALL_ROLES,
     EXCLUDED_FINGERPRINT_KEYS,
@@ -43,6 +43,7 @@ __all__ = [
     "BusinessOperationTask",
     "HubRequest",
     "PlanError",
+    "ReadHandoffPersistenceError",
     "RequestRegistration",
     "build_layered_task_goal",
     "canonical_operation_fingerprint",
