@@ -38,12 +38,14 @@ TABLE = "nextcloud_read_handoffs"
 def test_0030_roundtrip(engine: Engine, session: Session) -> None:  # noqa: F811
     config = alembic_config()
     assert ScriptDirectory.from_config(config).get_heads() == [
-        "0030_nextcloud_read_handoffs"
+        "0031_nextcloud_read_deliveries"
     ]
     session.commit()
     try:
         command.downgrade(config, "0029_step_outputs_invoice")
         assert TABLE not in inspect(engine).get_table_names()
+        command.upgrade(config, "0030_nextcloud_read_handoffs")
+        assert TABLE in inspect(engine).get_table_names()
         command.upgrade(config, "head")
         assert TABLE in inspect(engine).get_table_names()
         command.check(config)
@@ -98,6 +100,10 @@ def test_0030_downgrade_refuses_rows(
         body = _body("read-migration", tool=READ_TOOL)
         assert _submit(client, issued, body).status_code == 200
     session.commit()
-    with pytest.raises(Exception, match="cannot downgrade 0030"):
-        command.downgrade(alembic_config(), "0029_step_outputs_invoice")
-    assert TABLE in inspect(engine).get_table_names()
+    config = alembic_config()
+    try:
+        with pytest.raises(Exception, match="cannot downgrade 0030"):
+            command.downgrade(config, "0029_step_outputs_invoice")
+        assert TABLE in inspect(engine).get_table_names()
+    finally:
+        command.upgrade(config, "head")

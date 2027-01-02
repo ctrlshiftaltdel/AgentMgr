@@ -2046,3 +2046,147 @@ class NextcloudReadHandoff(Base):
 
 
 __all__ = [*__all__, "NextcloudReadHandoff"]
+
+
+# ---------------------------------------------------------------------------
+# Authorized read deliveries (#245)
+# ---------------------------------------------------------------------------
+
+DELIVERY_PAYLOAD_KINDS: frozenset[str] = frozenset(
+    {"files_list", "files_search", "files_read"}
+)
+DELIVERY_STATUSES: frozenset[str] = frozenset(
+    {"AVAILABLE", "EXPIRED", "PURGED", "DECLINED", "REFUSED"}
+)
+DECLINED_REASON_CODE = "user_declined"
+REFUSED_REASON_CODES: tuple[str, ...] = (
+    "unsupported_content_shape",
+    "invalid_metadata_json",
+    "unsupported_mime",
+    "unsupported_extension",
+    "path_mismatch",
+    "invalid_path",
+    "text_layer_missing",
+    "text_invalid_control",
+    "invalid_string_value",
+    "invalid_item_shape",
+    "file_too_large",
+    "text_too_large",
+    "payload_too_large",
+)
+
+_DELIVERY_REFUSED_REASONS_SQL = ", ".join(
+    f"'{code}'" for code in REFUSED_REASON_CODES
+)
+
+
+class NextcloudReadDelivery(Base):
+    """User-confirmed or refused delivery record for one read handoff (#245).
+
+    Matches migration ``0031_nextcloud_read_deliveries`` column-for-column,
+    constraint-for-constraint and index-for-index.
+    """
+
+    __tablename__ = "nextcloud_read_deliveries"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    handoff_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey(
+            "nextcloud_read_handoffs.handoff_id",
+            ondelete="RESTRICT",
+            name="fk_nextcloud_read_deliveries_handoff_id",
+        ),
+        nullable=False,
+    )
+    payload_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    reason_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    purged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "handoff_id", name="uq_nextcloud_read_deliveries_handoff_id"
+        ),
+        CheckConstraint(
+            "payload_kind IN ('files_list', 'files_search', 'files_read')",
+            name="payload_kind_allowed",
+        ),
+        CheckConstraint(
+            "status IN ('AVAILABLE', 'EXPIRED', 'PURGED', 'DECLINED', 'REFUSED')",
+            name="status_allowed",
+        ),
+        CheckConstraint(
+            "reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{0,63}$'",
+            name="reason_code_format",
+        ),
+        CheckConstraint(
+            "content_bytes >= 0 AND content_bytes <= 65536",
+            name="content_bytes_bounds",
+        ),
+        CheckConstraint(
+            "(status = 'AVAILABLE' "
+            "AND payload IS NOT NULL "
+            "AND jsonb_typeof(payload) = 'object' "
+            "AND octet_length(payload::text) <= 81920 "
+            "AND content_bytes >= 1 "
+            "AND content_bytes <= 65536 "
+            "AND expires_at IS NOT NULL "
+            "AND expires_at > created_at "
+            "AND expires_at <= created_at + INTERVAL '300 seconds' "
+            "AND purged_at IS NULL "
+            "AND reason_code IS NULL) "
+            "OR (status IN ('EXPIRED', 'PURGED') "
+            "AND payload IS NULL "
+            "AND content_bytes >= 1 "
+            "AND content_bytes <= 65536 "
+            "AND expires_at IS NOT NULL "
+            "AND expires_at > created_at "
+            "AND expires_at <= created_at + INTERVAL '300 seconds' "
+            "AND purged_at IS NOT NULL "
+            "AND purged_at >= created_at "
+            "AND reason_code IS NULL) "
+            "OR (status = 'DECLINED' "
+            "AND payload IS NULL "
+            "AND content_bytes = 0 "
+            "AND expires_at IS NULL "
+            "AND purged_at IS NULL "
+            "AND reason_code IS NOT NULL "
+            "AND reason_code = 'user_declined') "
+            "OR (status = 'REFUSED' "
+            "AND payload IS NULL "
+            "AND content_bytes = 0 "
+            "AND expires_at IS NULL "
+            "AND purged_at IS NULL "
+            "AND reason_code IS NOT NULL "
+            f"AND reason_code IN ({_DELIVERY_REFUSED_REASONS_SQL}))",
+            name="state_shape",
+        ),
+        Index(
+            "ix_nextcloud_read_deliveries_available_expires_at",
+            "expires_at",
+            postgresql_where=text("status = 'AVAILABLE'"),
+        ),
+    )
+
+
+__all__ = [
+    *__all__,
+    "DECLINED_REASON_CODE",
+    "DELIVERY_PAYLOAD_KINDS",
+    "DELIVERY_STATUSES",
+    "REFUSED_REASON_CODES",
+    "NextcloudReadDelivery",
+]

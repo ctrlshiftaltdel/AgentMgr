@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 __all__ = [
     "REQUEST_MODE",
     "ReadHandoff",
+    "binding_matches_row",
     "cancel",
     "claim",
     "create",
@@ -85,6 +86,7 @@ class ReadHandoff:
     result: dict[str, Any] | None
     reason_code: str | None
     capability_row_id: int
+    settled_at: datetime | None = None
     #: Set by settle(): the Hub request was already cancelled at that point.
     request_cancelled: bool = False
 
@@ -108,6 +110,7 @@ def _snapshot(row: NextcloudReadHandoff) -> ReadHandoff:
         result=None if row.result is None else dict(row.result),
         reason_code=row.reason_code,
         capability_row_id=row.capability_row_id,
+        settled_at=None if row.settled_at is None else _aware(row.settled_at),
     )
 
 
@@ -195,6 +198,20 @@ def _binding_unchanged(
         and verified_at is not None
         and _aware(binding.verified_at) == _aware(verified_at)
         and _identity_digest(row.handoff_id, binding.external_user_id) == digest
+    )
+
+
+def binding_matches_row(
+    binding: EmployeeChannelBinding | None,
+    *,
+    row: NextcloudReadHandoff,
+) -> bool:
+    """True when ``binding`` still matches the ORM row's recorded claim evidence."""
+    return _binding_unchanged(
+        binding,
+        row=row,
+        verified_at=row.read_binding_verified_at,
+        digest=row.read_binding_digest,
     )
 
 
