@@ -1,4 +1,4 @@
-# Nextcloud 单文档只读 MVP 执行手册与方案 v11（Issue #245）
+# Nextcloud 单文档只读 MVP 执行手册与方案 v12（Issue #245）
 
 - 关联议题：[#245](https://github.com/ctrlshiftaltdel/AgentMgr/issues/245)（归属 Epic [#106](https://github.com/ctrlshiftaltdel/AgentMgr/issues/106)、[#171](https://github.com/ctrlshiftaltdel/AgentMgr/issues/171)）
 - 主干基线：`main` `a68210f7673a7be58403abc4b925da8fac9a6222`（`a68210f`）
@@ -9,12 +9,12 @@
 
 - 仅限**隔离沙箱**、**专用测试账号**和**合成 UTF-8 `.txt` 文档**；严禁触碰生产环境。
 - **严禁**写入、删除、分享操作；不将 Draft [PR #242](https://github.com/ctrlshiftaltdel/AgentMgr/pull/242)（暂停点 `84d4f04`）合入本分支或作为前置条件；`POST-1` 维持冻结。
-- 不代用户登录、授权、审批或自动发布策略；不引入新第三方依赖（复用锁文件 `uv.lock` 既有依赖提供 `AES-256-GCM`）；**轨道 1/2** 保持零长期 OAuth 凭据存储，**轨道 3（方案 v11）** 经项目所有者明确确认后，仅在显式开启 `AJAIMGR_NEXTCLOUD_DIRECT_READ_ENABLED=true` 且满足 6 变量默认关闭沙箱门禁时，引入按用户加密托管、最长 90 天可随时撤销的 Nextcloud 上游 OAuth 连接。
+- 不代用户登录、授权、审批或自动发布策略；不引入新第三方依赖（复用锁文件 `uv.lock` 既有依赖提供 `AES-256-GCM`）；**轨道 1/2** 保持零长期 OAuth 凭据存储，**轨道 3（方案 v12）** 经项目所有者明确确认后，仅在显式开启 `AJAIMGR_NEXTCLOUD_DIRECT_READ_ENABLED=true` 且满足 6 变量默认关闭沙箱门禁时，引入按用户加密托管、最长 90 天可随时撤销的 Nextcloud 上游 OAuth 连接。
 - 本文档严格采用占位符（`<sandbox-nextcloud-host>`、`<sandbox-hub-host>`、`<trusted-decision-host>`、`<test-account>`、`<dedicated-test-nc-uid>`、`<test-employee>`、`<dedicated-token-id>`），禁止填入真实地址、账号、`client_id`、本地路径或凭据。
 - 本任务分**三轨**推进，当前状态如下：
   - **轨道 1（人工初始化与运行期只读接力通联已完成）**：零新增数据外发。已完成最小 3 工具清单、沙箱人工初始化、B2/Hub/nginx 只读接力启用、`HEAD`/`POST` 显式 `405` 拦截与非敏感实时探针核验（见第 2 节）。**轨道 1 完成不关闭 #245**。
   - **轨道 2（已完成编码、PG17 专项验证与沙箱上线探针）**：HEAD `f80e2b8` 已完成 `0031` 迁移、逐次 `/consent` 人工确认页、PG17 专项测试（375 passed）与沙箱实时探针（见第 3 节）。保留为可选的“高敏感逐次人工确认”模式（默认关闭，不作为日常查文档默认路径）。
-  - **轨道 3（方案 v11 · 待独立 Codex 方案复审）**：响应项目所有者 2027-01-02 明确确认的日常工作体验简化要求——**Nextcloud 90 天一次连接确认 + 按策略同步直读**（零逐次浏览器跳转、零 `/consent` 点击、零正文落库，见第 6 节）。方案 v11 已按 Codex v10 独立复审（会话 `01a2d595-c604-77b0-96e5-f6949913dc21`，HEAD `ea1146c`，`0 Blocker / 6 High / 8 Medium / 3 Low`）完成全部修订，待独立复审核验确认 `VERDICT: PASS` 后进入 Stage 3A 编码。在方案复审通过、端到端功能审核（第 2 次审核）与最终合并前审核（第 3 次审核）通过前，不得在生产或非隔离环境启用任何直读或令牌托管开关。
+  - **轨道 3（方案 v12 · 待独立 Codex 方案复审）**：响应项目所有者 2027-01-02 明确确认的日常工作体验简化要求——**Nextcloud 90 天一次连接确认 + 按策略同步直读**（零逐次浏览器跳转、零 `/consent` 点击、零正文落库，见第 6 节）。方案 v12 已按 Codex v11 独立复审（会话 `01a2d59e-0442-7bc3-a589-819141d14027`，HEAD `a364928`，`2 Blocker / 5 High / 8 Medium / 2 Low`）完成修订，待独立复审核验确认 `VERDICT: PASS` 后进入 Stage 3A 编码。在方案复审通过、端到端功能审核（第 2 次审核）与最终合并前审核（第 3 次审核）通过前，不得在生产或非隔离环境启用任何直读或令牌托管开关。
 
 ---
 
@@ -647,7 +647,7 @@
 
 ---
 
-## 6. 轨道 3 · 90 天一次连接与按策略同步直读方案（Plan v11）
+## 6. 轨道 3 · 90 天一次连接与按策略同步直读方案（Plan v12）
 
 ### 6.1 项目所有者安全模型确认记录、验收范围与撤销边界
 
@@ -656,9 +656,9 @@
   1. **按用户加密托管 Nextcloud OAuth 连接（最长 90 天）**：用户只需在浏览器完成一次连接确认；服务端以 `AES-256-GCM`（绑定 AAD，主密钥 KEK 严格隔离在 B2 进程）加密托管本人的 `access_token` 与 `refresh_token`，上限 `90` 天（`authorized_until = authorized_at + max_days`，默认 `90`、允许范围 `1..90`），采用**两阶段写前围栏（Write-Ahead Fence）**防止单次轮换刷新令牌重放，并在 90 天上限内无感自动续期。
   2. **命只读策略规则的请求同步直出**：对白名单只读工具（`files_list`、`files_search`、`files_read`），在满足 6 变量沙箱门禁、用户自身 Nextcloud ACL、文件格式与大小上限的前提下，由 Hub MCP 经本机回环同步调用 B2 并直接返回受控路径清单或合成 UTF-8 `.txt` 正文（`<= 32 KiB`），**不再产生逐次浏览器接力链接与 `/consent` 确认页，且不在 PostgreSQL 中持久化文档正文**（仅落盘无正文的交付放行元数据账本 `nextcloud_direct_read_outcomes`）。
 - **本次验收范围收敛**：
-  - 表结构保留 `service_key` 列以保持模式卫生，但 Issue `#245` 轨道 3 的契约、TTL/轮换规则（`ACCESS_TTL=3600s`、滑动 `REFRESH_TTL=30d`、`max_days<=90`）、身份绑定（`EmployeeChannelBinding(channel_type='nextcloud')`）以及自助撤销路由（`POST /api/v1/connections/nextcloud/revoke`）**仅限定并验收于 `service_key = "nextcloud"`**，不预设为未来所有 MCP 服务的统一强制契约。
+  - 表结构保留 `service_key` 列，但数据库级约束 `CHECK (service_key = 'nextcloud')` 及 Issue `#245` 轨道 3 全部契约、TTL/轮换规则（`ACCESS_TTL=3600s`、滑动 `REFRESH_TTL=30d`、`max_days<=90`）、身份绑定（`EmployeeChannelBinding(channel_type='nextcloud')`）与自助撤销路由（`POST /api/v1/connections/nextcloud/revoke`）均**仅限定并验收于 `nextcloud`**，不预设为未来其他 MCP 服务的统一强制契约。
 - **三层撤销与清理时效边界**：
-  1. **AgentMgr 本地撤销（`POST /api/v1/connections/nextcloud/revoke` 或企业/员工/绑定/origin/`client_id_hash` 失效）**：在同一 DB 事务内**立即同步**将 `access_token_enc` / `refresh_token_enc` 逻辑置空为 `NULL` 并转为终态 `REVOKED`（提交后当前有效记录不再持有可供应用读取的旧密文；不声称覆盖数据库 WAL 或历史备份介质）。在途请求在发包前、B2 最终放行事务与 Hub Txn 2 放行前均实时复核该 `connection_id`，一旦发现已撤销/替换/到期即拒绝放行正文（见 §6.2.2 与 §6.5）。
+  1. **AgentMgr 本地撤销（`POST /api/v1/connections/nextcloud/revoke` 或企业/员工/绑定/origin/`client_id_hash` 失效）**：在同一 DB 事务内**立即同步**将 `access_token_enc` / `refresh_token_enc` 逻辑置空为 `NULL` 并转为终态 `REVOKED`（提交后当前有效记录不再持有可供应用读取的旧密文；不声称覆盖数据库 WAL 或历史备份介质）。在途请求在最后一个目录网络步骤之后的每次实际工具调用前、B2 最终放行事务与 Hub Txn 2 放行前均实时只读复核同一 `connection_id`，一旦发现已撤销/替换/到期即拒绝放行正文（见 §6.2.2 与 §6.5）。
   2. **Nextcloud 上游撤销（用户在 Nextcloud UI 或管理员吊销授权）**：在 Nextcloud 侧**立即**切断访问权（上游 `mcp` 1.4.0 在策略互斥锁下使既有访问令牌与刷新令牌失效，后续任何读取均不会成功）。
   3. **AgentMgr 对上游撤销的感知与本地密文逻辑清理时限**：由于 Nextcloud `mcp` 1.4.0 无主动回调通知，AgentMgr 在**下一次读取触发上游真实 `401`（经单次强制刷新获 `invalid_grant`）**、或**下一次维护/保活/到期清扫任务**时感知并立即将当前有效记录的双密文逻辑置空；用户也可随时主动调用 AgentMgr 自助撤销端点立即逻辑置空。
 - **依赖来源精确记录（零修改 `pyproject.toml` / `uv.lock`）**：
@@ -671,7 +671,7 @@
   - 始终使用调用方本人对应的 Nextcloud 账号权限，绝不使用全局管理员身份绕过文件 ACL；
   - 严禁写入、删除、分享操作；Draft [PR #242](https://github.com/ctrlshiftaltdel/AgentMgr/pull/242)（`84d4f04`）与 `POST-1` 维持冻结；
   - 仅限隔离沙箱、专用测试账号 `<dedicated-test-nc-uid>`、专用只读 Token `<dedicated-token-id>` 与合成 UTF-8 `.txt` 文档；严禁触碰生产环境；
-  - 既有核心基线零破坏性修改：`app/security/approval/oauth.py`、`OneTimeStore`、`migrations/versions/0030_nextcloud_read_handoffs.py`、`migrations/versions/0031_nextcloud_read_deliveries.py`、`app/governance/nextcloud_link_gate.py`、`app/tests/mcp/test_nextcloud_read_projection.py` 保持不变；`HUB_MCP_TOOLS` 工具集合与名称不变（仍为 11 项）。
+  - 既有核心基线零破坏性修改：`app/security/approval/oauth.py`、`OneTimeStore`、`migrations/versions/0024_clarification_questions.py`（`requests_guard()` 触发器）、`migrations/versions/0030_nextcloud_read_handoffs.py`、`migrations/versions/0031_nextcloud_read_deliveries.py`、`app/governance/nextcloud_link_gate.py`、`app/tests/mcp/test_nextcloud_read_projection.py` 保持不变；`HUB_MCP_TOOLS` 工具集合与名称不变（仍为 11 项）。
 
 ### 6.2 端到端时序、双层恢复与一次性交付契约
 
@@ -679,138 +679,136 @@
 
 - 在 `create_aweb_router(...)` 中注入可选依赖 `connect_service: NextcloudConnectionService | None = None`；`service_for(handoff_id)` 显式区分三类前缀：`ncc_` → `connect_service`、`rdh_` → `read_service`、其余 → 既有写接力 `service`。
 - **浏览器流程 Cookie 契约（单浏览器配置至多一个活跃流程）**：
-  - 既有固定名称与路径的 `ajaimgr_aweb_flow` Cookie 仅支持**同一浏览器配置同时进行一个有效连接授权流程**。
-  - 若用户在同一个浏览器内打开第二个 `ncc_2` 覆盖了 Cookie，先前标签页 `ncc_1` 回调时会安全失败为 `400 state_invalid`（零写入、零令牌落库）并提示重新打开最新连接链接。
-  - 跨浏览器配置/多设备的并发合法连接则完全依赖下述数据库统一锁序串行化处理。
+  - 既有固定名称与路径的 `ajaimgr_aweb_flow` Cookie 仅支持**同一浏览器配置同时进行一个有效连接授权流程**。若用户在同一个浏览器内打开第二个 `ncc_2` 覆盖 Cookie，先前标签页 `ncc_1` 回调时会安全失败为 `400 state_invalid`（零写入、零令牌落库）并提示重新打开最新连接链接。跨浏览器配置/多设备的并发合法连接依赖下述数据库统一锁序串行化处理。
+- **精确复用规则**：创建或复用未过期的 `ncc_...` 接力时，仅当 `status = 'PENDING'`、`expires_at > now + INTERVAL '60 seconds'` 且以下 **7 个字段全部精确一致**时才允许复用：`company_id`、`employee_id`、`service_key = 'nextcloud'`、`source_token_id`、`source_channel_binding_id`、`binding_id`、`binding_verified_at`；否则新建一条 `ncc_...`（默认 10 分钟 TTL）。
 - **连接开始 `GET /aweb/nextcloud/connect/{handoff_id}`**：
   - 严格校验 `^ncc_[0-9a-f]{32}$`（不匹配返回 `400 invalid_handoff_id`）；
   - `connect_service.preflight(handoff_id)` 校验存在性、`PENDING` 未过期、6 变量沙箱门禁、企业/员工/唯一已验证 Nextcloud 绑定实时有效、且发起 `HubToken` 未撤销未过期；
-  - 签发 PKCE `S256`、`OneTimeStore` `state`、`_PendingLimiter` 配额与 `HttpOnly; Secure; SameSite=Lax` 的 `ajaimgr_aweb_flow` Cookie，`303` 重定向至 `settings.authorize_url`（**复用既有回调路径 `/aweb/nextcloud/oauth/callback`，无需修改 Nextcloud OAuth 客户端登记**）。
+  - 签发 PKCE `S256`、`OneTimeStore` `state`、`_PendingLimiter` 配额与 `HttpOnly; Secure; SameSite=Lax` 的 `ajaimgr_aweb_flow` Cookie，`303` 重定向至 `settings.authorize_url`（**复用既有回调路径 `/aweb/nextcloud/oauth/callback`**）。
 - **连接回调 `GET /aweb/nextcloud/oauth/callback`（`complete_flow` 分发）**：
   - **在调用令牌兑换之前**按 `flow.handoff_id.startswith("ncc_")` 分支：
     - 非 `ncc_` 分支 100% 保持既有 `OAuthTokenClient` 与读写接力逻辑不变；
-    - `ncc_` 分支：再次执行 `preflight` → 调用独立 `OAuthConnectionTokenClient.exchange_code_with_refresh(code, code_verifier)`（不改动 `app/security/approval/oauth.py`），取得 `(access_token, refresh_token, expires_in, scope)`（校验 `token_type == "Bearer"`、非空令牌、`expires_in` 为 `1..86400` 整数、响应体 `<= 64 KiB`）；
+    - `ncc_` 分支：再次执行 `preflight` → 调用独立 `OAuthConnectionTokenClient.exchange_code_with_refresh(code, code_verifier)`，取得 `(access_token, refresh_token, expires_in, scope)`（校验 `token_type == "Bearer"`、非空令牌、`expires_in` 为 `1..86400` 整数、响应体 `<= 64 KiB`）；
     - 调用 `connect_service.complete_connect(...)`：
-      1. 使用 `Bearer access_token` 调 `_verify_identity_direct`（仅用于证实真实登录 UID）→ 校验 `actor` 对应本地主体；
+      1. 使用 `Bearer access_token` 调 `_verify_identity_direct`（仅证实真实登录 UID）→ 校验 `actor` 对应本地主体；
       2. 在短事务内严格按 **§6.5 统一全局锁序**依次加锁：
          `UpstreamOAuthConnectHandoff (FOR UPDATE)` → `EmployeeChannelBinding (FOR UPDATE，始终存在的唯一已验证绑定行，确保首次无连接记录时也可严格按主体串行化)` → `HubToken (FOR SHARE)` → 同 `(company_id, employee_id, 'nextcloud')` 既有 `ACTIVE`/`REFRESH_UNCERTAIN` `UpstreamOAuthConnection (FOR UPDATE)`；
       3. 若接力已非 `PENDING`：返回 `410 handoff_closed`（重复回调安全、零写入）；若 `now >= expires_at`：结算为 `EXPIRED(connect_handoff_expired)` 并返回 `410 handoff_expired`；
       4. 实时复核企业/员工 `active`、发起 `HubToken` 未撤销未过期且仍匹配专用只读 Token `<dedicated-token-id>`、当前唯一已验证绑定与接力冻结的 `(binding_id, binding_verified_at)` 精确一致；任一不符则将接力结算为 `FAILED(<reason_code>)` 并返回 `403`（零令牌落库）；
       5. 账号混淆校验：证实的 `actor` 必须精确匹配冻结的 `(company_id, employee_id, binding_id, binding_verified_at)`；不匹配则结算接力为 `FAILED(actor_mismatch)` 并返回 `403 actor_mismatch`（零令牌落库）；
-      6. 若存在既有 `ACTIVE` 或 `REFRESH_UNCERTAIN` 连接，按 **§6.3 状态迁移矩阵**将其置为 `REVOKED`（双密文 `NULL`、`refresh_started_at=NULL`、`revoked_at=now`、`revoked_reason='replaced_by_new_connection'`、`rotation_version=OLD+1`），插入新的 `ACTIVE` 连接（`authorized_at = now`，`authorized_until = now + max_days`，双密文经 `AES-256-GCM` 绑定 AAD 加密），将接力结算为 `COMPLETED`（写入 `connection_id` 与 `settled_at`），记录 `upstream_oauth_connected` 审计事件（不含任何秘密）；
-      7. 防御性兜底：若极罕见情况下仍因 `uq_upstream_oauth_connections_live_one` 触发 `IntegrityError`，立即 `rollback` 并重新加锁重试一次（`EmployeeChannelBinding FOR UPDATE` 已从根源保证串行化，此分支仅作纵深防御）；
+      6. 若存在既有 `ACTIVE` 或 `REFRESH_UNCERTAIN` 连接，按 **§6.3 状态迁移矩阵**将其置为 `REVOKED`（双密文 `NULL`、`refresh_started_at=NULL`、`revoked_at=now`、`revoked_reason='replaced_by_new_connection'`、`rotation_version=OLD+1`、`refresh_seq=OLD`），插入新的 `ACTIVE` 连接（`rotation_version=1`、`refresh_seq=0`、`key_version=1`、`authorized_at = now`、`authorized_until = now + max_days`，双密文经 `AES-256-GCM` 绑定 AAD 加密），将接力结算为 `COMPLETED`（写入 `connection_id` 与 `settled_at`），记录 `upstream_oauth_connected` 审计事件（不含任何秘密）；
+      7. 防御性兜底：若极罕见情况下仍因 `uq_upstream_oauth_connections_live_one` 触发 `IntegrityError`，立即 `rollback` 并重新加锁重试一次；
       8. 清理 `ajaimgr_aweb_flow` Cookie，返回 `200 connection_established` HTML，附带 `Referrer-Policy: no-referrer`、`Cache-Control: no-store`、`Pragma: no-cache`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`。
-  - 若 `exchange_code_with_refresh` 失败或回调处理异常：清除 `ajaimgr_aweb_flow` Cookie，绝不在响应或日志中泄漏授权码、verifier 或令牌，返回对应稳定状态页（`503 token_endpoint_unreachable` 或 `403 token_exchange_failed`）。
+  - 兑换或回调失败时清除 `ajaimgr_aweb_flow` Cookie，绝不泄漏授权码、verifier 或令牌，返回对应稳定状态页。
 
-#### 6.2.2 同步直读完整三阶段时序、双向入口隔离、401 分类重试与崩溃恢复
+#### 6.2.2 同步直读完整三阶段时序、双向入口隔离、精确失败分类与崩溃恢复
 
-- **直读启用与模式冻结**：
-  - 仅当 `registration.created is True` 且全部条件满足（`source == "hub_mcp"`、`AJAIMGR_NEXTCLOUD_DIRECT_READ_ENABLED=true`、6 变量沙箱门禁有效、上游工具属于 `DELIVERY_UPSTREAM_TOOLS`、调用方持专用只读 Token `<dedicated-token-id>`）时，才将 `direct_read: True` 写入 `HubRequest.normalized_input`。
-  - **禁止模式升级**：同键重放历史非直读请求绝不升级为 `direct_read=True`。
+- **首次 `INSERT` 前冻结直读模式（严守 `0024` `requests_guard()` 不可变触发器）**：
+  - 保持 `migrations/versions/0024_clarification_questions.py` 的 `requests_guard()` 完全不变（`normalized_input` 在 `INSERT` 后不可修改）。
+  - 扩展 `register_or_get_request(...)`（`app/plans/service.py`）新增可选参数 `persisted_normalized_input: Mapping[str, Any] | None = None`（默认 `None`，保持全部既有调用兼容）：
+    - `input_hash` 始终由不含 `"direct_read"` 的基础 `normalized_input` 计算；
+    - 仅在首次 `INSERT` 时写入 `dict(persisted_normalized_input if persisted_normalized_input is not None else normalized_input)`（当且仅当全部直读门禁满足时带 `"direct_read": True`）；
+    - 若命中既有记录或并发 `IntegrityError` 回读：始终返回数据库中原有记录及其原 `normalized_input`，**绝不执行 `UPDATE`、绝不将历史非直读请求升级为 `direct_read=True`**。
 - **服务端双向入口互斥隔离**：
-  - 浏览器入口 `GET /aweb/nextcloud/reads/{handoff_id}`（及其 `preflight` / `run_online`）：加载父 `HubRequest`，若 `(req.normalized_input or {}).get("direct_read") is True`，立即拒绝 `403 direct_read_only_handoff`；
-  - 内部直读入口 `POST /internal/nextcloud/direct-read`（`execute_direct_read`）：加载父 `HubRequest`，在 **claim 前** 与 **最终放行事务内** 均独立校验：`req.source == "hub_mcp"`、`(req.normalized_input or {}).get("direct_read") is True`、`req.source_channel_binding_id is None`、`req.source_token_id == gate.token_id`、`is_dedicated_readonly_token(...)`、`is_sole_verified_nextcloud_binding(...)`、`handoff.upstream_tool_name in DELIVERY_UPSTREAM_TOOLS` 与 6 变量沙箱门禁匹配；任一失败立即拒绝 `403 direct_read_not_eligible`（不 claim、不发上游请求）。
-- **单调时钟总时限与配额保护**：
-  - B2 `execute_direct_read` 入口即创建单调时钟总截止时间 `deadline = time.monotonic() + 30.0`，所有上游 HTTP 步骤（`verify_identity`、`_build_session`、刷新、`call_tool`）均传入 `min(stage_cap, remaining)`（刷新单次上限 `10.0s`）并由 `asyncio.wait_for(..., timeout=remaining)` 包装；DB 事务设置 `SET LOCAL lock_timeout = '3000ms'` 与 `SET LOCAL statement_timeout = '5000ms'`；剩余预算 `<= 0.5s` 时立即中止返回 `503 direct_read_deadline_exceeded`。
-  - 在进入 Phase A 任何上游网络请求**之前**，预留 **1 单位** `_call_quota.reserve(...)`（同一次请求内至多 1 次 `401` 重试共享该预算），防止目录/认证持续失败或失效连接产生无界上游请求。
-- **上游 `401` 严格内部错误分类**：
-  - **禁止**对统一折叠后的 `AuthError` 触发刷新（`resolve_actor_from_nextcloud` 会把 `403`、`identity_header_missing`、协议版本不匹配与本地绑定拒绝一并折叠为 `AuthError`）。
-  - 直读路径内部使用 `_verify_identity_direct(...)` 直接调用 `adapter.verify_identity`：**仅当**抛出 `NextcloudUpstreamError` 且 `exc.code == "upstream_unauthorized"` 且 `exc.status == 401` 时，才转为内部 `_DirectUpstreamUnauthorized` 并允许触发唯一一次 `force_401` 刷新；`403 upstream_forbidden`、`identity_header_missing`、`upstream_protocol_version_mismatch`、`upstream_bad_response` 与本地绑定拒绝**绝不刷新、绝不撤销连接**。对外响应仍统一脱敏。
-- **单次直读总刷新重试预算**：`refresh_attempts` 初始 `0`，全局上限 **`1`**（Phase A 与 Phase C 共享）。
+  - 浏览器入口 `GET /aweb/nextcloud/reads/{handoff_id}`（及其 `preflight` / `run_online`）：加载父 `HubRequest`，若 `normalized_input` 含布尔值 `"direct_read": True`，立即拒绝 `403 direct_read_only_handoff`；
+  - 内部直读入口 `POST /internal/nextcloud/direct-read`（`execute_direct_read`）：在 **claim 前** 与 **最终放行事务内** 均独立校验：`req.source == "hub_mcp"`、`(req.normalized_input or {}).get("direct_read") is True`、`req.source_channel_binding_id is None`、`req.source_token_id == gate.token_id`、`is_dedicated_readonly_token(...)`、`is_sole_verified_nextcloud_binding(...)`、`handoff.upstream_tool_name in DELIVERY_UPSTREAM_TOOLS` 与 6 变量沙箱门禁匹配；任一失败立即拒绝 `403 direct_read_not_eligible`。
+- **端到端单调时钟总预算与配额保护**：
+  - B2 `execute_direct_read` 入口建立单调时钟总截止时间 `total_deadline = time.monotonic() + 30.0`，业务工作截止时间 `work_deadline = total_deadline - 5.0`（预留 **5.0s** 专用于最终结算/失败收口）。
+  - 通过带截止时间的 `session_factory` 包装器向**全部** B2 DB 会话（含 `connector.execute_read_call(...)` 内部创建的独立事务）统一注入 `SET LOCAL lock_timeout = '2000ms'` 与 `SET LOCAL statement_timeout = '<min(3000, remaining_ms)>ms'`；SQLAlchemy `pool_timeout = 3.0`、psycopg `connect_timeout = 3`；所有上游 HTTP 调用均传入 `min(stage_cap, remaining)`（刷新上限 `10.0s`）并由 `asyncio.wait_for(..., timeout=remaining)` 包装。
+  - 在进入 Phase A 任何上游网络请求**之前**，预留 **1 单位** `_call_quota.reserve(...)`（同一次请求内至多 1 次 `401` 重试共享该预算）。
+  - 全链路最长合法执行时长（`25s` 工作 + `5s` 结算 `= 30s`）严格小于 Hub 同步流式总读取上限（`40s`），更远小于崩溃恢复阈值（`180s`）。
+- **精确失败分类矩阵（禁止合成虚假 HTTP `401`）**：
+
+| 失败来源 | 内部错误 / 处理 | 连接器/Task/接力证据 | 对外返回 |
+| --- | --- | --- | --- |
+| 真实上游 HTTP `401`（`NextcloudUpstreamError(code="upstream_unauthorized", status=401)`） | 仅此项可消耗 `refresh_attempts`（上限 `1`）；刷新后仍 `401` 则条件撤销 `upstream_token_rejected_after_refresh` | Phase C 记真实 `upstream_unauthorized`；Phase A 不建 Task | `connection_required`（Phase A: `handoff_failed=false`；Phase C: `handoff_failed=true`） |
+| 上游 HTTP `403`（`upstream_forbidden`） | 不刷新、不撤销 | 保留 `upstream_forbidden` | `error`（`403 upstream_forbidden`） |
+| `identity_header_missing` / `upstream_protocol_version_mismatch` / `upstream_bad_response` | 不刷新、不撤销 | 保留原上游错误码 | `error`（`502` / 脱敏错误码） |
+| 身份或绑定不匹配（`actor_mismatch` / `identity_unverified`） | 抛出内部 `_DirectAbort`，禁止继续调用或刷新 | 不合成 401；接力结算 `FAILED(actor_mismatch/identity_unverified)` + `OUTCOME_UNKNOWN` | `error`（`403`） |
+| 发布/目录/策略失效（`capability_not_granted` / `tool_contract_mismatch`） | 抛出内部 `_DirectAbort`，不刷新 | 不合成 401；接力结算 `FAILED(<reason>)` | `error`（`403` / `409`） |
+| 发包前检测到本地连接已撤销或过期 | 抛出内部 `_DirectAbort("connection_revoked" \| "connection_expired")`，不发往 Nextcloud | 不合成 401；接力结算 `FAILED` + `OUTCOME_UNKNOWN` | `error` 或 `connection_required` |
+| 刷新被上游拒绝或结果不确定（`invalid_grant` / `refresh_outcome_uncertain`） | Phase 2 已将连接置为 `REVOKED`；抛出 `_DirectAbort("connection_required")` | 不合成 401；Phase A 保持 `PENDING`，Phase C 结算 `FAILED(connection_required)` | `connection_required` |
+| `REFRESH_UNCERTAIN` 未超时（`<60s`）或确定未发送恢复 | 不撤销 | 不合成 401 | `refresh_in_progress`（`503` 可重试） |
+
+- **关键调用契约**：
+  - 始终以关键字参数调用 `_build_session(actor=actor, authorization=credentials.secret, client_addr="127.0.0.1", forwarded_for=None)`（回环直读无转发头）；
+  - `connector.execute_read_call(...)` **强制显式传入 `seal_arguments=True`**（与轨道 1/2 保持一致，Task 仅保存参数摘要，严禁落盘原始文件路径或搜索词）。
 - **B2 `execute_direct_read(handoff_id)` 三阶段时序**：
-  - **Phase A（claim 前：零 Task、零 `NextcloudReadHandoff` 终态写入）**：
-    1. 执行上述双向入口隔离、存在性、`PENDING` 未过期、实时发起授权、读取工具映射、目录 RBAC 与 1 单位 `_call_quota.reserve(...)`；
-    2. 调 `acquire_access_token(mode="business")`（内含 §6.4 统一 `require_usable_connection` 校验）取得 `(connection_id, access_token, rotation_version)`；若无有效连接或连接已 `REVOKED`/`EXPIRED`，直接返回 `connection_required`（`handoff_failed=False`）；若为未超时的 `REFRESH_UNCERTAIN`（`< 60s`），返回可重试 `503 refresh_in_progress`；
-    3. 调 `_verify_identity_direct(Bearer access_token)` 与 `_gateway._build_session(actor, Bearer access_token)` 加载上游目录，并执行 **`_require_published(view, handoff, mapping, company_id=...)`**；
-    4. 若步骤 3 中 `_verify_identity_direct` 或 `_build_session` 抛出真实 `401`（`_DirectUpstreamUnauthorized` / `NextcloudUpstreamError(code="upstream_unauthorized", status=401)`）：
-       - 当 `refresh_attempts == 0`：置 `refresh_attempts = 1`，调 `acquire_access_token(mode="force_401", expected_rotation_version=rotation_version)`，成功后从步骤 3 重试**一次**；
-       - 若刷新失败（`ConnectionRequiredError`），或重试后的步骤 3 仍返回 `401`（按 `WHERE connection_id = :cid AND status = 'ACTIVE' AND rotation_version = :rv` 撤销该连接 `upstream_token_rejected_after_refresh` 并逻辑置空双密文）：保持 `NextcloudReadHandoff` 为 `PENDING`，返回 `connection_required`（`handoff_failed=False`）。
-    - **第一层恢复（claim 前 `connection_required`）**：`HubRequest` 保持 `in_progress`，`NextcloudReadHandoff` 保持 `PENDING`；Hub 创建或复用 `ncc_...`（10 分钟 TTL），返回 `status: "connection_required"`、`handoff_failed: false`、`retry_mode: "same_key_or_new_key"`、`connect_url: ...`。
-  - **Phase B（发包前连接复核与单次 claim）**：
-    1. 在短事务内按统一锁序再次校验 `_require_catalog_access(...)` 与同一 `connection_id` 的 `require_usable_connection`；若连接已撤销/替换/到期则保持 `PENDING` 返回 `connection_required(handoff_failed=False)`；
-    2. 紧接执行 `read_handoffs.claim(...)`（清空接力参数并记录 `claimed_at = now`）。
-  - **Phase C（单次 `connector.execute_read_call`、在途撤销拦截与原子结算）**：
-    1. 传入 `forward()` 闭包给 `connector.execute_read_call(...)`：
-       - **实际发包前**再次复核同一 `connection_id` 经 `require_usable_connection` 仍为 `ACTIVE` 且 `now < authorized_until`；若已被撤销/替换/到期，绝不发往 Nextcloud，标记 `post_claim_revoked = True` 并中止调用（结算 `FAILED(connection_revoked)` + `OUTCOME_UNKNOWN(connection_revoked)`）；
-       - 执行 `adapter.call_tool(..., readonly=False)`；
-       - 若抛出真实 `401`（`NextcloudUpstreamError(code="upstream_unauthorized", status=401)`）：
-         - 若 `refresh_attempts == 0`：置 `refresh_attempts = 1`，调 `acquire_access_token(mode="force_401", expected_rotation_version=rotation_version)`；
-           - 刷新成功后，在重试 `adapter.call_tool(...)` **之前**依次重新核验：`_verify_identity_direct`（确认精确匹配同一 `(company_id, employee_id, binding_id)`）、`require_usable_connection`（同一 `connection_id`）、`_require_catalog_access`、`_build_session` 与 `_require_published`；全部通过后才在**同一 `Task` / `Attempt` 边界内**重试 `adapter.call_tool(...)` **一次**；
-           - 若刷新失败、身份/归属/发布契约不符或重试仍返回 `401`（撤销该连接 `upstream_token_rejected_after_refresh`）：标记 `post_claim_connection_required = True` 并重新抛出 `NextcloudUpstreamError(code="upstream_unauthorized", status=401)`，由连接器完整记录失败 `Task` / `Attempt` 证据；
-         - 若 Phase A **已消耗** `refresh_attempts == 1`：不再刷新，按条件撤销该连接（`upstream_token_rejected_after_refresh`），标记 `post_claim_connection_required = True` 并重新抛出该 `401` 错误交由连接器记录失败证据。
-    2. 若 `post_claim_connection_required` 成立（**第二层恢复：claim 后失败**）：
-       - `finally` 将 `NextcloudReadHandoff` 单次结算为 `FAILED(connection_required)`（遵循既有 `settle()` 将 `HubRequest` 置为 `failed`，**绝不重新开启**）；
-       - Hub 创建/复用 `ncc_...` 并返回 `status: "connection_required"`、`handoff_failed: true`、`retry_mode: "new_idempotency_key_required"`、`connect_url: ...`。
-    3. 若 `executed.kind == "completed"`：
-       - 执行 `_reload_actor`、`_require_live_origin`、`_require_published`、`_require_result_access`、`project_read_result` 与 `build_delivery_payload`；
-       - **同一原子最终放行事务**内按统一锁序加锁：`HubRequest -> NextcloudReadHandoff -> EmployeeChannelBinding(SHARE) -> HubToken(SHARE) -> UpstreamOAuthConnection(SHARE, by connection_id)`：
-         - 再次核验双向入口隔离条件（`direct_read=True`、`source='hub_mcp'`、专用 Token、唯一绑定、沙箱门禁）；
-         - 再次核验同一 `connection_id` 仍为 `ACTIVE` 且 `now < authorized_until`；
-         - 调用 `read_handoffs.settle(..., status="COMPLETED", task_id=task_id, result=projection)`（若并发取消胜出或已被崩溃恢复结算为 `FAILED`，拒绝放行正文！）；
-         - 若 `not settled.request_cancelled`：
-           - 若连接在 Nextcloud 执行期间被本地撤销/替换/到期：仍保留脱敏元数据 `COMPLETED` 审计，但写入 `nextcloud_direct_read_outcomes(outcome_status='REFUSED', reason_code='connection_revoked' | 'connection_expired')` 且**完全扣留正文**；
-           - 若内容校验拒绝：写入 `outcome_status='REFUSED'`、`reason_code=built.reason_code`；
-           - 若全部通过：写入 `outcome_status='RELEASE_COMMITTED'`、`content_bytes=len(canonical_bytes)`（仅证明服务端已提交一次性放行决策，**不声称客户端已收到正文**）；
-       - 同步返回受控响应（强制 `Cache-Control: no-store`、`Pragma: no-cache`，携带 `connection_id` 供 Hub Txn 2 复核）。
-- **无死锁 `recover_stale_claimed` 跨进程崩溃恢复（仅限 `direct_read=True`）**：
-  - 保留既有 `read_handoffs.expire_stale()` 仅清理 `PENDING`；新增 `read_handoffs.recover_stale_claimed(session, *, company_id=None, claimed_timeout_seconds=180, now=None)`（阈值 `180s` 严格大于 Hub `40s` / B2 `30s` 最大合法执行时长）：
-    1. 严格作用域：仅扫描 `(r.normalized_input ->> 'direct_read') = 'true' AND h.status = 'CLAIMED' AND h.claimed_at <= now - INTERVAL '180 seconds'`，**绝不影响轨道 1/2 在途浏览器接力读取**；
-    2. 无锁扫描收集最多 50 个候选 `request_row_id`（按 `id ASC` 排序）；
-    3. 逐条开独立短事务，严格遵循 **`HubRequest -> NextcloudReadHandoff`** 父先锁序：
-       - `SELECT * FROM requests WHERE id = :req_id FOR UPDATE SKIP LOCKED`（若正被取消/正常结算锁定则直接跳过，零死锁）；
-       - `SELECT * FROM nextcloud_read_handoffs WHERE request_id = :req_id AND status = 'CLAIMED' ORDER BY id ASC FOR UPDATE`；
-       - 加锁后二次复核 `direct_read=True`、`status == 'CLAIMED'`、`claimed_at <= now - 180s`、`req.status != 'cancelled'`；
-       - 绝不重开已清空参数的接力；调用 `read_handoffs.settle(..., status='FAILED', task_id=None, result=None, reason_code='read_interrupted_timeout')`；
-       - 若 `not settled.request_cancelled`，同事务写入 `nextcloud_direct_read_outcomes(outcome_status='OUTCOME_UNKNOWN', connection_id=NULL, payload_kind=handoff.upstream_tool_name, reason_code='read_interrupted_timeout')`；
-    4. 迟到 B2 结算遇到已由恢复任务置为 `FAILED` 的接力时，`settle()` 拒绝覆写且 B2 严禁放行正文。
-  - 在 Hub `_expire_overdue_reads` 与 B2 维护任务中均按启动 + 每 60 秒运行。
+  - **Phase A（claim 前：零 Task、零接力终态写入）**：
+    1. 执行双向入口隔离、存在性、`PENDING` 未过期、实时发起授权、工具映射、目录 RBAC 与 1 单位 `_call_quota.reserve(...)`；
+    2. 调 `acquire_access_token(mode="business")`（使用 §6.4 纯只读 `evaluate_connection_context(..., expected_status="ACTIVE")`），取得 `(connection_id, access_token, rotation_version, refresh_seq)`；无有效连接则返回 `kind="connection_required"`（`handoff_failed=False`）；遇未超时 `REFRESH_UNCERTAIN` 则返回 `kind="refresh_in_progress"`；
+    3. 调 `_verify_identity_direct(Bearer access_token)` 与 `_gateway._build_session(actor=actor, authorization=credentials.secret, client_addr="127.0.0.1", forwarded_for=None)`，并执行 `_require_published(view, handoff, mapping, company_id=...)`；
+    4. 若步骤 3 抛出真实上游 `401`：当 `refresh_attempts == 0` 时置 `refresh_attempts = 1`，调 `acquire_access_token(mode="force_401", expected_connection_id=cid, expected_rotation_version=rv, expected_refresh_seq=rseq)` 后重试步骤 3 一次；若刷新失败或重试仍为真实 `401`（按当前 `(connection_id, rotation_version)` 条件撤销 `upstream_token_rejected_after_refresh`），保持 `PENDING` 返回 `kind="connection_required"`（`handoff_failed=False`）。
+    - **第一层恢复（claim 前）**：`HubRequest` 保持 `in_progress`、`NextcloudReadHandoff` 保持 `PENDING`，Hub 创建/复用 `ncc_...` 返回 `retry_mode: "same_key_or_new_key"`。
+  - **Phase B（锁分离的发包前复核与单次 claim）**：
+    1. 在**独立的已关闭只读短事务**中校验 `_require_catalog_access(...)` 与纯只读 `evaluate_connection_context(..., expected_status="ACTIVE", expected_connection_id=cid)`；若失败保持 `PENDING` 返回 `kind="connection_required"`（`handoff_failed=False`）；
+    2. 释放上述读事务后，再调用 `read_handoffs.claim(...)`（避免嵌套持锁与 `claim()` 发生锁序冲突；`claim` 清空参数并记录 `claimed_at = now`）。
+  - **Phase C（单次 `connector.execute_read_call(seal_arguments=True)`、无空窗发包前复核与原子结算）**：
+    1. `forward()` 闭包规则：
+       - **在最后一个目录网络步骤完成之后、每次真实 `adapter.call_tool(..., readonly=False)` 之前**（含首次调用与唯一一次刷新后重试），均执行纯只读 `evaluate_connection_context(..., expected_status="ACTIVE", expected_connection_id=current_cid, expected_rotation_version=current_rv)`；若失败则立即抛 `_DirectAbort("connection_revoked" | "connection_expired")`，绝不发往 Nextcloud；
+       - 若真实 `adapter.call_tool` 抛出上游 `401`：
+         - 当 `refresh_attempts == 0`：置 `refresh_attempts = 1`，调 `acquire_access_token(mode="force_401", expected_connection_id=current_cid, expected_rotation_version=current_rv, expected_refresh_seq=current_rseq)`；成功后依次重验 `_verify_identity_direct`（同一 `(company_id, employee_id, binding_id)`）、`_require_catalog_access`、`_build_session(actor=..., authorization=..., client_addr="127.0.0.1", forwarded_for=None)`、`_require_published`，**随后在重试 `adapter.call_tool` 前再次执行纯只读 `evaluate_connection_context` 复核新 `(current_cid, current_rv)`**；全部通过后在同一 `Task` / `Attempt` 边界内重试 `adapter.call_tool` 一次；
+         - 若刷新失败、身份/归属/发布失效（按分类矩阵抛 `_DirectAbort`，不伪造 401）、或重试仍为真实 `401`（按当前 `(current_cid, current_rv)` 条件撤销 `upstream_token_rejected_after_refresh` 并保留真实 `401`）：标记失败原因并交由 `finally` 单次结算 `FAILED`。
+       - 若 Phase A 已消耗 `refresh_attempts == 1` 且 Phase C 遇真实 `401`：不再刷新，按当前 `(current_cid, current_rv)` 条件撤销 `upstream_token_rejected_after_refresh`，保留真实 `401` 并交由 `finally` 结算 `FAILED(connection_required)`。
+    2. **原子最终放行事务（零锁升级、零异常回滚丢失）**：
+       - 在 `executed.kind == "completed"` 后先完成纯计算 `_reload_actor`、`_require_live_origin`、`_require_published`、`_require_result_access`、`project_read_result`、`build_delivery_payload`；
+       - 开启单一最终放行短事务，严格按统一锁序获取：
+         1. `read_handoffs.settle(..., status="COMPLETED", task_id=task_id, result=projection)`（内部锁 `HubRequest(FOR UPDATE) -> NextcloudReadHandoff(FOR UPDATE)` 并 `flush()`）；
+         2. 若 `settled.request_cancelled`：`COMMIT`（不写账本），返回 `kind="cancelled"`（零正文）；
+         3. 在同一事务继续按序获取 `EmployeeChannelBinding(FOR SHARE) -> HubToken(FOR SHARE) -> UpstreamOAuthConnection(FOR SHARE, by connection_id)`，执行纯只读授权评估（双向隔离条件 + `evaluate_connection_context(..., expected_status="ACTIVE", expected_connection_id=current_cid)`），产出明确三态结果 `ALLOW` / `REFUSE(reason)` / `EXPIRED(reason)`（**绝不在 `FOR SHARE` 下执行 `UPDATE`！**）：
+            - 若为 `REFUSE` / `EXPIRED`：插入 `nextcloud_direct_read_outcomes(outcome_status='REFUSED', reason_code=decision.reason_code)` 并 **`COMMIT`**（保留脱敏元数据审计，绝不抛出异常回滚！），返回 `kind="refused"`（零正文）；若为 `EXPIRED`，在释放 `FOR SHARE` 提交后，另开短事务 `FOR UPDATE` 按条件转 `EXPIRED`；
+            - 若 `not built.ok`：插入 `nextcloud_direct_read_outcomes(outcome_status='REFUSED', reason_code=built.reason_code)` 并 **`COMMIT`**，返回 `kind="refused"`；
+            - 若全部通过：插入 `nextcloud_direct_read_outcomes(outcome_status='RELEASE_COMMITTED', content_bytes=len(canonical_bytes))` 并 **`COMMIT`**，返回 `kind="release_candidate"`（携带 `connection_id` 与一次性 `payload`）。
+       - **注意**：撤销保证严格限定在上述授权检查与事务提交边界内；已经发出的上游 HTTP 请求无法撤回，但只要在最终放行事务提交前完成撤销，正文即被扣留。
+- **无死锁且可收敛已取消接力的 `recover_stale_claimed`（仅限 `direct_read=True`）**：
+  - 保留既有 `read_handoffs.expire_stale()` 仅清理 `PENDING`；新增 `read_handoffs.recover_stale_claimed(session, *, company_id=None, claimed_timeout_seconds=180, now=None)`：
+    1. 无锁扫描最多 50 个候选 `r.id`（按 `r.id ASC`）：`jsonb_typeof(r.normalized_input -> 'direct_read') = 'boolean' AND (r.normalized_input -> 'direct_read') = 'true'::jsonb AND h.status = 'CLAIMED' AND h.claimed_at <= now - INTERVAL '180 seconds'`（不波及轨道 1/2 浏览器接力）；
+    2. 逐条独立短事务严格按 **`HubRequest (FOR UPDATE SKIP LOCKED) -> NextcloudReadHandoff (FOR UPDATE)`** 加锁并复核；
+    3. **同时允许收敛 `req.status == 'in_progress'` 与 `req.status == 'cancelled'`**（防止已取消后崩溃的 `CLAIMED` 接力永久滞留并饿死 50 条批次）：
+       - `in_progress`：结算 `FAILED(read_interrupted_timeout)`（`HubRequest -> 'failed'`），同事务写 `nextcloud_direct_read_outcomes(outcome_status='OUTCOME_UNKNOWN', connection_id=NULL, payload_kind=h.upstream_tool_name, reason_code='read_interrupted_timeout')`；
+       - `cancelled`：结算 `FAILED(read_interrupted_after_cancel)`（保留 `HubRequest = 'cancelled'`，不存投影），同事务写 `nextcloud_direct_read_outcomes(outcome_status='OUTCOME_UNKNOWN', connection_id=NULL, payload_kind=h.upstream_tool_name, reason_code='read_interrupted_after_cancel')`；
+    4. 迟到 B2 结算遇到已 `FAILED` 接力时，`settle()` 拒绝覆写且 B2 严禁放行正文。
 
-#### 6.2.3 诚实的交付证据命名、无正文历史查询与 ORM 持久化
+#### 6.2.3 诚实的交付证据命名与无正文历史查询
 
-- **区分三层事实**：
+- **三层事实严格区分**：
   1. **服务端持久化放行事实（`nextcloud_direct_read_outcomes.outcome_status`）**：闭集 **`('RELEASE_COMMITTED', 'REFUSED', 'OUTCOME_UNKNOWN')`**。`RELEASE_COMMITTED` 仅证明 B2 校验通过并提交放行决定，**不声称 Hub 或 AI 客户端已实际收到正文**。
-  2. **Hub 当次 `hub.requests.submit` 同步返回（通过 Hub Txn 2 复核后）**：`authorized_delivery: {"status": "DELIVERED_ONCE", "payload_kind": ..., "content_bytes": ..., "replayable": false, "payload": ...}`（与轨道 2 持久 300s 的 `AVAILABLE` 区分）。
-  3. **后续 `hub.requests.get` / 同键重放（无正文查询）**：
-     - `RELEASE_COMMITTED` → `{"status": "RELEASE_COMMITTED", "payload_kind": ..., "content_bytes": ..., "replayable": false, "client_receipt_confirmed": false, "message": "服务端已完成一次性直读放行；正文不落库不可重放，如客户端未收到请使用新的 idempotency_key 重新读取。"}`；
-     - `REFUSED` → `{"status": "REFUSED", "payload_kind": ..., "reason_code": ...}`；
-     - `OUTCOME_UNKNOWN` → `{"status": "OUTCOME_UNKNOWN", "reason_code": ...}`。
-     - 若无直读账本行且 `req.normalized_input.get("direct_read") is True` → `{"status": "OUTCOME_UNKNOWN", "reason_code": "direct_delivery_not_recorded"}`（绝不误报 `AWAITING_CONSENT`）。
-     - 非直读请求继续走原有轨道 2 `nextcloud_read_deliveries` 逻辑。
-- **`direct_read` 标记的 ORM 可靠持久化**：先按不含 `"direct_read"` 的基础 `normalized_input` 计算 `input_hash` 并调用 `register_or_get_request(...)`；仅在 `registration.created is True` 时整体重赋值 `req.normalized_input = {**(req.normalized_input or {}), "direct_read": True}`（禁原地修改），并在独立新 Session 中验证持久化与 `input_hash` 不变。
+  2. **Hub 当次 `hub.requests.submit` 同步返回（仅 `kind == "release_candidate"` 且通过 Hub Txn 2 七项复核后）**：`authorized_delivery: {"status": "DELIVERED_ONCE", "payload_kind": ..., "content_bytes": ..., "replayable": false, "payload": ...}`（与轨道 2 持久 300s 的 `AVAILABLE` 区分）。
+  3. **后续 `hub.requests.get` / 同键重放（无正文查询）**：`RELEASE_COMMITTED`（附 `replayable: false`、`client_receipt_confirmed: false` 与提示文案）、`REFUSED`（附 `reason_code`）或 `OUTCOME_UNKNOWN`（附 `reason_code`）；缺失账本行且 `direct_read=True` 时返回 `OUTCOME_UNKNOWN(direct_delivery_not_recorded)`。
 - **直读视图分支与连接耗时 >300s 续建**：`_read_request_view(...)` 对 `direct_read=True` 一律禁止输出旧 `read.url`；若用户完成 `ncc_...`（600s TTL）耗时超过原 `rdh_1`（300s TTL）而 `HubRequest` 仍为 `in_progress`，原键重试自动走既有 `EXPIRED` 续建（`rdh_1 -> EXPIRED`，新建 `rdh_2`）并同步直读。
 
-### 6.3 数据模型、跨表触发器与状态迁移矩阵（`migrations/versions/0032_upstream_oauth_connections.py`）
+### 6.3 数据模型、逐列迁移矩阵与跨表触发器（`migrations/versions/0032_upstream_oauth_connections.py`）
 
-- 严格零 `app.*` 导入、`down_revision = "0031_nextcloud_read_deliveries"`、验证 `upgrade / downgrade / upgrade` 可回滚。
-- 降级守卫：`LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` 锁定全部 3 张新表，任一表行数 `> 0` 立即抛出异常拒绝降级。
+- 严格零 `app.*` 导入、`down_revision = "0031_nextcloud_read_deliveries"`、验证 `upgrade / downgrade / upgrade` 可回滚；降级以 `ACCESS EXCLUSIVE` 锁定 3 张新表，任一非空立即拒绝。
 - **表 1：`upstream_oauth_connections`**
 
 | 列名 | 类型 / 约束 | 说明 |
 | --- | --- | --- |
 | `id` | `BIGSERIAL PRIMARY KEY` | 内部主键 |
 | `connection_id` | `TEXT NOT NULL UNIQUE` | CHECK `^uoc_[0-9a-f]{32}$` |
-| `company_id` | `BIGINT NOT NULL FK -> companies.id ON DELETE RESTRICT` | 所属企业 |
-| `employee_id` | `BIGINT NOT NULL FK -> employees.id ON DELETE RESTRICT` | 所属员工 |
-| `service_key` | `TEXT NOT NULL` | CHECK `^[a-z][a-z0-9_-]{1,63}$`（MVP 仅允许 `nextcloud`） |
+| `company_id` | `BIGINT NOT NULL FK -> companies.id ON DELETE RESTRICT` | 所属企业（不可变） |
+| `employee_id` | `BIGINT NOT NULL FK -> employees.id ON DELETE RESTRICT` | 所属员工（不可变） |
+| `service_key` | `TEXT NOT NULL` | CHECK `service_key = 'nextcloud'`（MVP 库级锁定） |
 | `status` | `TEXT NOT NULL` | 闭集 `('ACTIVE','REFRESH_UNCERTAIN','REVOKED','EXPIRED')` |
-| `binding_id` | `BIGINT NOT NULL FK -> employee_channel_bindings.id ON DELETE RESTRICT` | 冻结的外部账号绑定 |
-| `binding_verified_at` | `TIMESTAMPTZ NOT NULL` | 绑定核验时间快照 |
-| `external_user_digest` | `TEXT NOT NULL` | CHECK `^[0-9a-f]{64}$`（`sha256(f"{connection_id}:{uid}")`） |
-| `upstream_origin` | `TEXT NOT NULL` | CHECK `^https://` |
-| `client_id_hash` | `TEXT NOT NULL` | CHECK `^[0-9a-f]{64}$`（`sha256(client_id)`） |
-| `granted_scope` | `TEXT NOT NULL` | 非空（`btrim(granted_scope) <> ''`） |
+| `binding_id` | `BIGINT NOT NULL FK -> employee_channel_bindings.id ON DELETE RESTRICT` | 冻结的外部账号绑定（不可变） |
+| `binding_verified_at` | `TIMESTAMPTZ NOT NULL` | 绑定核验时间快照（不可变） |
+| `external_user_digest` | `TEXT NOT NULL` | CHECK `^[0-9a-f]{64}$`（不可变） |
+| `upstream_origin` | `TEXT NOT NULL` | CHECK `^https://`（不可变） |
+| `client_id_hash` | `TEXT NOT NULL` | CHECK `^[0-9a-f]{64}$`（不可变） |
+| `granted_scope` | `TEXT NOT NULL` | CHECK `btrim(granted_scope) <> ''` |
 | `key_version` | `SMALLINT NOT NULL DEFAULT 1` | CHECK `>= 1` |
 | `rotation_version` | `INTEGER NOT NULL DEFAULT 1` | CHECK `>= 1` |
+| `refresh_seq` | `INTEGER NOT NULL DEFAULT 0` | CHECK `>= 0`（仅真实 `200 OK` 刷新 `+1`） |
 | `access_token_enc` | `BYTEA NULL` | `ACTIVE` 必填；其余三态必空 |
 | `refresh_token_enc` | `BYTEA NULL` | `ACTIVE` 必填；其余三态必空 |
-| `access_expires_at` | `TIMESTAMPTZ NULL` | `ACTIVE` 必填 |
-| `refresh_expires_at` | `TIMESTAMPTZ NULL` | `ACTIVE` 必填 |
+| `access_expires_at` | `TIMESTAMPTZ NOT NULL` | 全状态保留历史审计值；CHECK `> authorized_at` |
+| `refresh_expires_at` | `TIMESTAMPTZ NOT NULL` | 全状态保留历史审计值；CHECK `> authorized_at` |
 | `refresh_started_at` | `TIMESTAMPTZ NULL` | 仅 `REFRESH_UNCERTAIN` 必填 |
 | `authorized_at` | `TIMESTAMPTZ NOT NULL` | 不可变 |
 | `authorized_until` | `TIMESTAMPTZ NOT NULL` | 不可变；`> authorized_at AND <= authorized_at + INTERVAL '90 days'` |
-| `last_refreshed_at` | `TIMESTAMPTZ NULL` | 最近刷新成功时间 |
+| `last_refreshed_at` | `TIMESTAMPTZ NULL` | 最近真实刷新成功时间 |
 | `last_used_at` | `TIMESTAMPTZ NULL` | 最近使用时间 |
-| `revoked_at` | `TIMESTAMPTZ NULL` | `REVOKED`/`EXPIRED` 必填；`ACTIVE`/`REFRESH_UNCERTAIN` 必空 |
+| `revoked_at` | `TIMESTAMPTZ NULL` | `REVOKED`/`EXPIRED` 必填；其余必空 |
 | `revoked_reason` | `TEXT NULL` | CHECK `^[a-z][a-z0-9_]{2,63}$`；`REVOKED`/`EXPIRED` 必填，其余必空 |
 | `created_at` | `TIMESTAMPTZ NOT NULL` | 不可变 |
 | `updated_at` | `TIMESTAMPTZ NOT NULL` | 更新时间 |
@@ -818,31 +816,48 @@
   - 复合唯一键：`uq_upstream_oauth_connections_subject (connection_id, company_id, employee_id, service_key)`。
   - 部分唯一索引：`uq_upstream_oauth_connections_live_one ON (company_id, employee_id, service_key) WHERE status IN ('ACTIVE', 'REFRESH_UNCERTAIN')`。
   - 维护索引：`ix_upstream_oauth_connections_maintenance (status, authorized_until, refresh_expires_at, refresh_started_at)`。
-  - 状态形状 CHECK：`ACTIVE`（双密文与双到期时间 NOT NULL、`refresh_started_at`/`revoked_at`/`revoked_reason` IS NULL）；`REFRESH_UNCERTAIN`（双密文 IS NULL、`refresh_started_at` NOT NULL、`revoked_at`/`revoked_reason` IS NULL）；`REVOKED`/`EXPIRED`（双密文与 `refresh_started_at` IS NULL、`revoked_at`/`revoked_reason` NOT NULL）。
-  - **完整状态迁移与逐列变更矩阵（触发器与运行期更新共用契约）**：
+  - **`BEFORE INSERT` 触发器**：强制 `status = 'ACTIVE'`、`key_version = 1`、`rotation_version = 1`、`refresh_seq = 0`、`access_token_enc IS NOT NULL`、`refresh_token_enc IS NOT NULL`、`refresh_started_at IS NULL`、`last_refreshed_at IS NULL`、`last_used_at IS NULL`、`revoked_at IS NULL`、`revoked_reason IS NULL`、`created_at = authorized_at`、`updated_at = authorized_at`。
+  - **完整 `BEFORE UPDATE` 逐列迁移矩阵（全部更新必带 `WHERE connection_id = :cid AND status = :expected AND rotation_version = :expected_rv`）**：
 
-| 迁移 | 双密文 | `rotation_version` | `refresh_started_at` | `revoked_at` / `revoked_reason` | 期限列 |
-| --- | --- | --- | --- | --- | --- |
-| `ACTIVE -> ACTIVE`（仅 `last_used_at`） | 不变 | 不变（`OLD`） | `NULL` | `NULL` / `NULL` | 不变 |
-| `ACTIVE -> REFRESH_UNCERTAIN` | 置 `NULL` | `OLD + 1` | `now` | `NULL` / `NULL` | 保留历史值 |
-| `REFRESH_UNCERTAIN -> ACTIVE`（`200 OK`） | 新密文 | `OLD + 1` | `NULL` | `NULL` / `NULL` | 更新为新到期值；`last_refreshed_at=now` |
-| `REFRESH_UNCERTAIN -> ACTIVE`（确定未发送恢复） | 重加密旧令牌 | `OLD + 1` | `NULL` | `NULL` / `NULL` | 保留原到期值 |
-| `ACTIVE -> REVOKED \| EXPIRED`（撤销/替换/过期/失效） | 置 `NULL` | `OLD + 1` | `NULL` | `now` / 固定原因码 | 保留历史值 |
-| `REFRESH_UNCERTAIN -> REVOKED \| EXPIRED`（拒绝/不确定/崩溃/撤销/过期） | 保持 `NULL` | `OLD + 1` | `NULL` | `now` / 固定原因码 | 保留历史值 |
-| `REVOKED \| EXPIRED -> *` | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 |
+| 迁移 | 双密文 | `rotation_version` | `refresh_seq` | `refresh_started_at` | `revoked_at` / `revoked_reason` | `access/refresh_expires_at` | `last_refreshed_at` / `last_used_at` | `key_version` / `granted_scope` | `updated_at` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ACTIVE -> ACTIVE`（使用时间更新） | 不变 | `OLD` | `OLD` | `NULL` | `NULL` / `NULL` | 不变 | `last_refreshed_at` 不变；`last_used_at >= OLD` | 不变 | `>= OLD` |
+| `ACTIVE -> REFRESH_UNCERTAIN`（Phase 1） | 置 `NULL` | `OLD + 1` | `OLD` | `now` | `NULL` / `NULL` | 不变 | 不变 | 不变 | `>= OLD` |
+| `REFRESH_UNCERTAIN -> ACTIVE`（`200 OK` 刷新） | 新密文 | `OLD + 1` | `OLD + 1` | `NULL` | `NULL` / `NULL` | 更新为新到期值 | `last_refreshed_at` 更新 `>= OLD`；`last_used_at` 不变 | `key_version >= OLD`；`granted_scope` 非空 | `>= OLD` |
+| `REFRESH_UNCERTAIN -> ACTIVE`（确定未发送恢复） | 重加密旧令牌 | `OLD + 1` | `OLD`（不变） | `NULL` | `NULL` / `NULL` | 严格不变 | 严格不变 | `key_version >= OLD`；`granted_scope` 不变 | `>= OLD` |
+| `ACTIVE \| REFRESH_UNCERTAIN -> REVOKED \| EXPIRED` | 置 `NULL` | `OLD + 1` | `OLD` | `NULL` | `now` / 固定原因码 | 严格不变 | 严格不变 | 严格不变 | `>= OLD` |
+| `REVOKED \| EXPIRED -> *` | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 | 禁止 |
 
-  - 所有 Phase 2、撤销与清扫 `UPDATE` 均须带条件 `WHERE connection_id = :cid AND status = :expected_status AND rotation_version = :expected_version`；若受影响行数为 `0`，丢弃新令牌，绝不影响任何替换连接。
-  - `BEFORE DELETE` 一律拒绝；`BEFORE UPDATE` 锁定身份/绑定/上限/来源/创建时间不可变，严格校验上表状态迁移矩阵。
+  - `BEFORE DELETE` 一律拒绝。
 
 - **表 2：`upstream_oauth_connect_handoffs`**
 
-  - 列定义：`id`、`handoff_id`（`^ncc_[0-9a-f]{32}$`）、`company_id`、`employee_id`、`requester_principal_id`、`service_key`（`^[a-z][a-z0-9_-]{1,63}$`）、`source_token_id`（FK `hub_tokens`）、`source_channel_binding_id`（FK `employee_channel_bindings`）、`binding_id`（FK `employee_channel_bindings`）、`binding_verified_at`、`status IN ('PENDING','COMPLETED','EXPIRED','FAILED')`、`connection_id`、`reason_code`（`^[a-z][a-z0-9_]{2,63}$`）、`expires_at`（`> created_at AND <= created_at + INTERVAL '15 minutes'`）、`created_at`、`settled_at`。
+| 列名 | 类型 / 约束 | 说明 |
+| --- | --- | --- |
+| `id` | `BIGSERIAL PRIMARY KEY` | 内部主键 |
+| `handoff_id` | `TEXT NOT NULL UNIQUE` | CHECK `^ncc_[0-9a-f]{32}$` |
+| `company_id` | `BIGINT NOT NULL FK -> companies.id ON DELETE RESTRICT` | 所属企业（不可变） |
+| `employee_id` | `BIGINT NOT NULL FK -> employees.id ON DELETE RESTRICT` | 所属员工（不可变） |
+| `requester_principal_id` | `TEXT NOT NULL` | CHECK `btrim(requester_principal_id) <> ''`（不可变） |
+| `service_key` | `TEXT NOT NULL` | CHECK `service_key = 'nextcloud'`（不可变） |
+| `source_token_id` | `BIGINT NULL FK -> hub_tokens.token_id ON DELETE RESTRICT` | 发起 Hub Token（不可变） |
+| `source_channel_binding_id` | `BIGINT NULL FK -> employee_channel_bindings.id ON DELETE RESTRICT` | 发起渠道绑定（不可变） |
+| `binding_id` | `BIGINT NOT NULL FK -> employee_channel_bindings.id ON DELETE RESTRICT` | 冻结目标绑定（不可变） |
+| `binding_verified_at` | `TIMESTAMPTZ NOT NULL` | 冻结核验时间（不可变） |
+| `status` | `TEXT NOT NULL` | 闭集 `('PENDING','COMPLETED','EXPIRED','FAILED')` |
+| `connection_id` | `TEXT NULL` | `COMPLETED` 必填；其余必空 |
+| `reason_code` | `TEXT NULL` | CHECK `^[a-z][a-z0-9_]{2,63}$`；`EXPIRED`/`FAILED` 必填；其余必空 |
+| `expires_at` | `TIMESTAMPTZ NOT NULL` | CHECK `> created_at AND <= created_at + INTERVAL '15 minutes'`（不可变） |
+| `created_at` | `TIMESTAMPTZ NOT NULL` | 不可变 |
+| `settled_at` | `TIMESTAMPTZ NULL` | 终态必填；`PENDING` 必空 |
+
   - 发起源 XOR CHECK：`num_nonnulls(source_token_id, source_channel_binding_id) = 1`。
   - 复合 FK：`(connection_id, company_id, employee_id, service_key) REFERENCES upstream_oauth_connections (connection_id, company_id, employee_id, service_key) ON DELETE RESTRICT`。
   - 索引：`ix_upstream_oauth_connect_handoffs_reuse (company_id, employee_id, service_key, status, expires_at)` 与 `ix_upstream_oauth_connect_handoffs_pending_expiry (status, expires_at) WHERE status = 'PENDING'`。
-  - 状态形状 CHECK 与触发器：`PENDING`（`settled_at`/`connection_id`/`reason_code` IS NULL）；`COMPLETED`（`settled_at`/`connection_id` NOT NULL、`reason_code` IS NULL）；`EXPIRED`/`FAILED`（`settled_at`/`reason_code` NOT NULL、`connection_id` IS NULL）；`BEFORE DELETE` 拒绝、`BEFORE UPDATE` 锁定不可变列及终态。
+  - **`BEFORE INSERT` 触发器**：强制 `status = 'PENDING'`、`settled_at IS NULL`、`connection_id IS NULL`、`reason_code IS NULL`。
+  - **`BEFORE UPDATE` 触发器**：仅允许 `PENDING -> COMPLETED | EXPIRED | FAILED`（终态不可变）；锁定全部不可变列。`BEFORE DELETE` 拒绝。
 
-- **表 3：`nextcloud_direct_read_outcomes`**（无正文只增账本，含冻结跨表插入触发器）
+- **表 3：`nextcloud_direct_read_outcomes`**（无正文只增账本）
 
 | 列名 | 类型 / 约束 | 说明 |
 | --- | --- | --- |
@@ -858,100 +873,109 @@
 | `content_bytes` | `INTEGER NULL` | `RELEASE_COMMITTED` 必填且 `0 <= content_bytes <= 65536` |
 | `created_at` | `TIMESTAMPTZ NOT NULL` | 不可变 |
 
-  - 复合 FK（保证关联连接与账本主体严格一致，`MATCH SIMPLE`）：`FOREIGN KEY (connection_id, company_id, employee_id, service_key) REFERENCES upstream_oauth_connections (connection_id, company_id, employee_id, service_key) ON DELETE RESTRICT`。
-  - 状态形状 CHECK：
-    - `RELEASE_COMMITTED`：`connection_id IS NOT NULL AND payload_kind IS NOT NULL AND content_bytes IS NOT NULL AND reason_code IS NULL`；
-    - `REFUSED`：`connection_id IS NOT NULL AND payload_kind IS NOT NULL AND content_bytes IS NULL AND reason_code IS NOT NULL`；
-    - `OUTCOME_UNKNOWN`：`content_bytes IS NULL AND reason_code IS NOT NULL`。
-  - **冻结 PL/pgSQL `BEFORE INSERT` 跨表证据校验触发器 `trg_nextcloud_direct_read_outcomes_validate_insert`**（零依赖活动代码）：
-    - 公共核验：从 `nextcloud_read_handoffs` 与 `requests` 读取对应行，强制 `h.company_id = NEW.company_id`、`h.employee_id = NEW.employee_id`、`r.id = h.request_id`、`(r.normalized_input ->> 'direct_read') = 'true'`、`r.source = 'hub_mcp'`、`h.upstream_tool_name IN ('files_list','files_search','files_read')`、`NEW.payload_kind IS NULL OR NEW.payload_kind = h.upstream_tool_name`；
-    - `RELEASE_COMMITTED`：强制 `h.status = 'COMPLETED'`、`r.status <> 'cancelled'`、`h.task_id IS NOT NULL`、关联 `tasks` 行存在且 `t.state = 'succeeded' AND t.company_id = NEW.company_id`；
-    - `REFUSED`：强制 `h.status = 'COMPLETED'`、`r.status <> 'cancelled'`、`h.task_id IS NOT NULL`、关联 `tasks` 行存在且 `t.state = 'succeeded' AND t.company_id = NEW.company_id`；
-    - `OUTCOME_UNKNOWN`：强制 `h.status = 'FAILED'`。
-  - `BEFORE UPDATE OR DELETE` 一律拒绝（纯只增账本）。
+  - 复合 FK：`FOREIGN KEY (connection_id, company_id, employee_id, service_key) REFERENCES upstream_oauth_connections (connection_id, company_id, employee_id, service_key) ON DELETE RESTRICT`。
+  - 状态形状 CHECK：`RELEASE_COMMITTED`（`connection_id`/`payload_kind`/`content_bytes` NOT NULL、`reason_code` IS NULL）；`REFUSED`（`connection_id`/`payload_kind`/`reason_code` NOT NULL、`content_bytes` IS NULL）；`OUTCOME_UNKNOWN`（`content_bytes` IS NULL、`reason_code` NOT NULL）。
+  - **冻结 PL/pgSQL `BEFORE INSERT` 跨表证据校验触发器 `trg_nextcloud_direct_read_outcomes_validate_insert`**：
+    - 公共严格核验：`h.company_id = NEW.company_id`、`h.employee_id = NEW.employee_id`、`r.id = h.request_id`、**严格 JSON 布尔值** `jsonb_typeof(r.normalized_input -> 'direct_read') = 'boolean' AND (r.normalized_input -> 'direct_read') = 'true'::jsonb`（防缺键/`NULL`/字符串 `"true"` 绕过）、`r.source = 'hub_mcp'`、`h.upstream_tool_name IN ('files_list','files_search','files_read')`、`NEW.payload_kind IS NULL OR NEW.payload_kind = h.upstream_tool_name`；
+    - `RELEASE_COMMITTED` & `REFUSED`：严格要求 **`r.status = 'completed'`**、`h.status = 'COMPLETED'`、`h.task_id IS NOT NULL`、关联 `tasks` 行 `t.state = 'succeeded' AND t.company_id = NEW.company_id AND t.requester_employee_id = NEW.employee_id`、`h.read_binding_id IS NOT NULL`、关联连接 `c.binding_id = h.read_binding_id AND c.binding_verified_at = h.read_binding_verified_at`、`NEW.payload_kind = h.upstream_tool_name`；
+    - `OUTCOME_UNKNOWN`：要求 `h.status = 'FAILED'`、**`r.status IN ('failed', 'cancelled')`**，且原因精确对齐（`r.status = 'cancelled' => NEW.reason_code = 'read_interrupted_after_cancel'`；`r.status = 'failed' => NEW.reason_code IN ('read_interrupted_timeout', 'connection_revoked', 'connection_expired', 'direct_read_deadline_exceeded')`）。
+  - `BEFORE UPDATE OR DELETE` 一律拒绝。
 
-- **最小权限角色分离**：
-  - 3 张新表归 `agentmgr_sbx_migrator` 所有；
-  - `agentmgr_sbx_app`：`upstream_oauth_connections` 与 `upstream_oauth_connect_handoffs` 授予 `SELECT, INSERT, UPDATE`（显式 `REVOKE DELETE`）；`nextcloud_direct_read_outcomes` 仅授予 `SELECT, INSERT`（显式 `REVOKE UPDATE, DELETE`）；3 个序列授予 `USAGE, SELECT`。
+- **最小权限角色分离**：3 张新表归 `agentmgr_sbx_migrator` 所有；`agentmgr_sbx_app` 对前两表仅 `SELECT, INSERT, UPDATE`（`REVOKE DELETE`），对 `nextcloud_direct_read_outcomes` 仅 `SELECT, INSERT`（`REVOKE UPDATE, DELETE`），3 个序列授予 `USAGE, SELECT`。
 
-### 6.4 凭据加密、统一有效性守卫、两阶段写前围栏刷新与单 worker 约束
+### 6.4 凭据加密、纯只读上下文评估器、两阶段写前围栏与单 worker 约束
 
 - **加密信封**：`AES-256-GCM`，`AJAIMGR_UPSTREAM_TOKEN_KEK`（32 字节 base64/base64url 随机密钥，拒绝占位符/错误长度/全零）**仅存于 B2 `b2.env`**（权限 `0600`）。信封格式 `b"\x01" || nonce(12 CSPRNG bytes) || ciphertext_and_tag`（`len >= 29`）；AAD 绑定 `f"agentmgr:upstream_oauth:v1|company={company_id}|employee={employee_id}|service={service_key}|conn={connection_id}|binding={binding_id}|kind={kind}"`。
-- **单 worker B2 部署不变量**：
-  - B2 必须以**单进程单 worker**运行（与现有 systemd `flock -n /run/agentmgr-sbx-b2/gateway.lock ... --workers 1` 强制一致）。该排他文件锁证明启动瞬间绝无存活的旧 B2 worker 持有在途刷新，因此**启动清扫**可安全将残留 `REFRESH_UNCERTAIN` 置为 `REVOKED(refresh_abandoned)`。
-  - 运行期若遇到 `status == 'REFRESH_UNCERTAIN'` 且 `now - refresh_started_at < 60s`：**绝不撤销**，返回可重试 `503 refresh_in_progress`；仅当 `now - refresh_started_at >= 60s` 时，按条件 `WHERE connection_id = :cid AND status = 'REFRESH_UNCERTAIN' AND rotation_version = :v1` 转为 `REVOKED(refresh_abandoned)`。
-- **统一连接有效性守卫 `require_usable_connection(...)`**：
-  - 所有取令牌、复用、恢复、发包前与放行前路径**共用同一校验函数**，强制检查（严格不等号，**绝不依赖后台清扫**）：
-    1. `row.status == 'ACTIVE'`；
-    2. `now < row.authorized_until`（若 `>=` 则立即按 §6.3 矩阵转 `EXPIRED(connection_expired)` 并拒绝）；
-    3. `now < row.refresh_expires_at`（若 `>=` 则立即按 §6.3 矩阵转 `EXPIRED(refresh_token_expired)` 并拒绝）；
-    4. `row.upstream_origin == expected_origin` 与 `row.client_id_hash == expected_client_id_hash`；
-    5. 企业 `active`、员工 `active` 且属于该企业；
-    6. 唯一已验证 Nextcloud 绑定匹配 `(binding_id, binding_verified_at, external_user_digest)`；
-    7. 6 变量沙箱门禁匹配 `(company_id, employee_id, test_uid)`。
+- **单 worker 排他锁与启动清扫顺序（对齐真实部署模板）**：
+  - 对齐仓库真实模板 `ops/nextcloud/ajaimgr-nextcloud-gateway.service`（`flock -n /run/ajaimgr-nextcloud-gateway/gateway.lock ... --workers 1`；隔离部署使用各自 `RuntimeDirectory` 下的唯一 `<gateway-lock>`，严禁多个进程或不同锁文件同时启动 B2 或另起保活进程）。
+  - 启动清扫在进程**持有 `<gateway-lock>` 之后、`lifespan yield`（uvicorn 开始接收流量）之前**执行，将残留 `REFRESH_UNCERTAIN` 按条件转 `REVOKED(refresh_abandoned)` 并置 `app.state.connection_startup_sweep_completed = True`。
+  - 运行期遇 `REFRESH_UNCERTAIN` 且 `now - refresh_started_at < 60s` 返回可重试 `503 refresh_in_progress`；`>= 60s` 时才按 `WHERE connection_id = :cid AND status = 'REFRESH_UNCERTAIN' AND rotation_version = :v1` 转 `REVOKED(refresh_abandoned)`。
+- **纯只读上下文评估器 `evaluate_connection_context(...)`（零 `UPDATE` 副作用）**：
+  - 参数：`expected_status: Literal["ACTIVE", "REFRESH_UNCERTAIN"]`、`expected_connection_id: str | None = None`、`expected_rotation_version: int | None = None`、`expected_origin`、`expected_client_id_hash`、`gate`、`now`。
+  - 严格检查：状态匹配、可选 `connection_id` 与 `rotation_version` 匹配、`now < authorized_until`、`now < refresh_expires_at`、`upstream_origin`、`client_id_hash`、企业 `active`、员工 `active` 且属该企业、唯一已验证 Nextcloud 绑定匹配 `(binding_id, binding_verified_at, external_user_digest)`、6 变量沙箱门禁匹配。
+  - 返回 `ConnectionCheckResult(ok: bool, reason_code: str | None, should_transition_to: Literal["EXPIRED", "REVOKED"] | None)`，**绝不直接写库**。
 - **三种显式刷新模式**：
-  - `mode="business"`：先过 `require_usable_connection`；仅当通过且 `access_expires_at > now + 60s` 时直接解密返回，否则进入两阶段刷新。
-  - `mode="force_401"`（必传 `expected_rotation_version`）：先过 `require_usable_connection`；仅当通过且 `rotation_version != expected_rotation_version AND access_expires_at > now + 60s` 时复用并发刷新结果，否则进入两阶段刷新。
-  - `mode="keepalive"`：**绝不因 `access_expires_at` 提前返回**；先过 `require_usable_connection`，仅在 `refresh_expires_at <= now + 7 days` 时执行两阶段刷新，验收 `refresh_expires_at` 与 `rotation_version` 真实推进（`authorized_until` 保持不可变）。
-- **两阶段写前围栏刷新协议（进程内按主体持 `asyncio.Lock`，网络 I/O 期间不持任何 DB 行锁）**：
-  1. **Phase 1（发送前围栏）**：按统一锁序短事务 `EmployeeChannelBinding(FOR UPDATE)` → `UpstreamOAuthConnection(FOR UPDATE)` 过 `require_usable_connection` → 解密 `(access_1, refresh_1)` 仅存于栈帧内存 → 按 §6.3 矩阵转 `REFRESH_UNCERTAIN`（双密文逻辑置空、`refresh_started_at=now`、`rotation_version=v0+1`）并 **`COMMIT`**。
+  - `mode="business"`：纯只读评估 `expected_status="ACTIVE"`；通过且 `access_expires_at > now + 60s` 时直接解密返回 `(connection_id, access_token, rotation_version, refresh_seq)`；否则进入两阶段刷新。
+  - `mode="force_401"`（**必传 `expected_connection_id`、`expected_rotation_version`、`expected_refresh_seq`**）：纯只读评估 `expected_status="ACTIVE"`；**仅当** `row.connection_id == expected_connection_id AND row.refresh_seq > expected_refresh_seq AND row.access_expires_at > now + 60s` 时才复用并发刷新结果（确定未发送恢复不会递增 `refresh_seq`，因此绝不会误复用旧令牌！）；否则进入两阶段刷新。
+  - `mode="keepalive"`：绝不因 `access_expires_at` 提前返回；评估通过且 `refresh_expires_at <= now + 7 days` 时执行两阶段刷新，验收 `refresh_expires_at`、`rotation_version` 与 `refresh_seq` 真实推进。
+- **两阶段写前围栏刷新协议（进程内按主体持 `asyncio.Lock`，网络 I/O 期间不持 DB 行锁）**：
+  1. **Phase 1（`FOR UPDATE` 围栏）**：按统一锁序 `EmployeeChannelBinding(FOR UPDATE) -> UpstreamOAuthConnection(FOR UPDATE)` 调 `evaluate_connection_context(..., expected_status="ACTIVE")`；不通过则当场按 §6.3 矩阵转 `EXPIRED`/`REVOKED` 并退出；通过则解密 `(access_1, refresh_1)` 仅存栈帧内存，按矩阵转 `REFRESH_UNCERTAIN`（双密文逻辑置空、`rotation_version=v0+1`、`refresh_seq=OLD`、`refresh_started_at=now`）并 **`COMMIT`**。
   2. **HTTP 调用**：单次 `POST token_url`（`grant_type=refresh_token`、`trust_env=False`、`follow_redirects=False`、超时 `min(10.0, remaining)`）。
-  3. **Phase 2（四分支确定性结算，记 `v1 = v0 + 1`，所有 SQL 均带 `WHERE connection_id = :cid AND status = 'REFRESH_UNCERTAIN' AND rotation_version = v1`）**：
-     - **确定未发送（`ConnectError` / `ConnectTimeout`）**：先重跑 `require_usable_connection`（若期间已过期/失效则转 `EXPIRED`/`REVOKED`）；否则按 §6.3 矩阵以新 12 字节随机 nonce 重新加密恢复 `(access_1, refresh_1)` 至 `ACTIVE`（`rotation_version=v1+1`、`refresh_started_at=NULL`），返回 `503 service_unavailable`。
-     - **确定成功（`200 OK` 且合法）**：先重跑 `require_usable_connection`（若期间已过期/失效则丢弃新令牌并转 `EXPIRED`/`REVOKED`）；否则写入新密文至 `ACTIVE`（`rotation_version=v1+1`、`last_refreshed_at=now`、`refresh_started_at=NULL`）。若提交抛出不确定 DB 异常，另开只读诊断会话按 `connection_id` 核查：仅当 `status == 'ACTIVE' AND rotation_version == v1 + 1` 确认成功；否则绝不重放 `refresh_1`，尽力按条件转 `REVOKED(refresh_outcome_uncertain)` 并返回 `connection_required`。
-     - **确定拒绝（`400`/`401` 如 `invalid_grant`/`invalid_client`）**：转 `REVOKED(upstream_refresh_rejected)`（`rotation_version=v1+1`、`refresh_started_at=NULL`），写审计事件，返回 `connection_required`。
-     - **发送后不确定（`ReadTimeout`、`WriteError`、`RemoteProtocolError`、`5xx`、非法 JSON/缺字段）**：绝不恢复或重放 `refresh_1`；转 `REVOKED(refresh_outcome_uncertain)`（`rotation_version=v1+1`、`refresh_started_at=NULL`），返回 `connection_required`。
+  3. **Phase 2（`FOR UPDATE` 四分支结算，记 `v1 = v0 + 1`，条件 `WHERE connection_id = :cid AND status = 'REFRESH_UNCERTAIN' AND rotation_version = v1`）**：
+     - **确定未发送（`ConnectError` / `ConnectTimeout`）**：调 `evaluate_connection_context(..., expected_status="REFRESH_UNCERTAIN", expected_connection_id=cid, expected_rotation_version=v1)`；若 `not ok` 则按矩阵转 `EXPIRED`/`REVOKED`；若 `ok` 则以新 12 字节随机 nonce 重新加密恢复 `(access_1, refresh_1)` 至 `ACTIVE`（`rotation_version=v1+1`、`refresh_seq=OLD` 不变、原到期值与 `last_refreshed_at` 不变），返回 `503 service_unavailable`。
+     - **确定成功（`200 OK` 且合法）**：调 `evaluate_connection_context(..., expected_status="REFRESH_UNCERTAIN", expected_connection_id=cid, expected_rotation_version=v1)`；若 `not ok` 则丢弃新令牌并转 `EXPIRED`/`REVOKED`；若 `ok` 则写入新密文至 `ACTIVE`（`rotation_version=v1+1`、**`refresh_seq=OLD+1`**、`last_refreshed_at=now`、`refresh_started_at=NULL`）。提交不确定时另开只读诊断会话核查：仅当 `status == 'ACTIVE' AND rotation_version == v1 + 1 AND refresh_seq == OLD + 1` 确认成功；否则尽力转 `REVOKED(refresh_outcome_uncertain)` 返回 `connection_required`。
+     - **确定拒绝（`400`/`401` 如 `invalid_grant`/`invalid_client`）**：转 `REVOKED(upstream_refresh_rejected)`（`rotation_version=v1+1`、`refresh_seq=OLD`）。
+     - **发送后不确定（`ReadTimeout`、`WriteError`、`RemoteProtocolError`、`5xx`、非法 JSON/缺字段）**：绝不恢复旧令牌；转 `REVOKED(refresh_outcome_uncertain)`（`rotation_version=v1+1`、`refresh_seq=OLD`）。
 
-### 6.5 统一锁序、线程/事务边界、Hub 最终复核与自助撤销入口
+### 6.5 统一锁序、B2 判别响应、Hub 七项最终复核与自助撤销入口
 
 - **全方案唯一无环全局锁序**：
-  `HubRequest -> NextcloudReadHandoff -> UpstreamOAuthConnectHandoff -> EmployeeChannelBinding (FOR UPDATE on mutations / FOR SHARE on reads) -> HubToken (FOR SHARE) -> UpstreamOAuthConnection (FOR UPDATE on mutations / FOR SHARE on final release)`。
-- **MCP SDK 线程与三阶段会话所有权（含 Hub Txn 2 实时复核）**：
-  - 已核实 `mcp==2.3.0` 的 `FuncMetadata.call_fn` 将同步工具通过 `await anyio.to_thread.run_sync(...)` 派发至工作线程执行（Stage 3C 补专项回归测试）。
+  `HubRequest -> NextcloudReadHandoff -> UpstreamOAuthConnectHandoff -> EmployeeChannelBinding (FOR UPDATE on mutations / FOR SHARE on reads) -> HubToken (FOR SHARE) -> UpstreamOAuthConnection (FOR UPDATE on mutations / FOR SHARE on read-only checks)`。
+  - **禁止在 `FOR SHARE` 事务内执行任何 `UPDATE`**；到期/失效清理一律在释放共享锁后的独立短 `FOR UPDATE` 事务中按条件执行。
+- **B2 内部回环端点 `POST /internal/nextcloud/direct-read` 与判别响应联合类型**：
+  - 未启用返回 `404`；依次校验 `client.host in ("127.0.0.1", "::1")`（`403`）、禁止 `X-Forwarded-For` 与 `Forwarded`（`403`）、`X-AgentMgr-Internal-Auth` 经 `hmac.compare_digest` 比对 `AJAIMGR_INTERNAL_DIRECT_READ_SECRET`（`401`）、请求体 `<= 1024` 字节且严格 JSON 仅含合法 `handoff_id`（`400`）；强制 `Cache-Control: no-store`、`Pragma: no-cache`。
+  - 响应 JSON 强制携带判别字段 `kind`（`{"release_candidate", "refused", "connection_required", "refresh_in_progress", "cancelled", "error"}`）：
+    - **`kind == "release_candidate"`**（唯一进入 Hub Txn 2 七项正文放行门禁的分支）：含 `connection_id`、`payload_kind`、`content_bytes`、`payload`；
+    - **`kind == "refused"`**：含 `payload_kind`、`reason_code`（无正文）；
+    - **`kind == "connection_required"`**：含 `handoff_failed`（`bool`）、`retry_mode`（`"same_key_or_new_key"` | `"new_idempotency_key_required"`）；
+    - **`kind == "refresh_in_progress"`**：重试提示（HTTP `503`）；
+    - **`kind == "cancelled"`**：请求已取消（无正文）；
+    - **`kind == "error"`**：含固定 `status_code`、`reason_code`（无正文）。
+- **MCP SDK 线程与三阶段会话所有权（Hub Txn 2 判别分发与七项放行复核）**：
+  - 已核实 `mcp==2.3.0` 的 `FuncMetadata.call_fn` 将同步工具经 `await anyio.to_thread.run_sync(...)` 派发至工作线程执行（Stage 3C 补回归测试）。
   - 三阶段边界：
-    1. **DB Txn 1**：注册/命中 `HubRequest`（先算 `input_hash`，仅新建时整体重赋值 `"direct_read": True`）+ 创建/续建 `PENDING` `NextcloudReadHandoff`，显式 `session.commit()` 释放全部行锁；
-    2. **无事务回环调用**：`httpx2.Client(trust_env=False, follow_redirects=False, timeout=httpx2.Timeout(connect=3.0, read=40.0, write=5.0, pool=5.0))` 叠加单调时钟 `40.0s` 总读取截止时间与 `128 KiB` 响应体上限（严格大于 B2 `30.0s` 预算）；超时不假设 B2 已停止，返回 `ToolError("direct_read_timeout: ... request_id=<id>")`；
-    3. **DB Txn 2（最终放行实时复核门禁）**：`session.expire_all()` 后以 `populate_existing=True` 明确执行全部 5 项复核——(1) `_reverify_hub_actor`、(2) `gate = text_release_gate_from_env()` 与 `is_dedicated_readonly_token`、(3) `is_sole_verified_nextcloud_binding`、(4) `resolve_callable_hub_capability`、(5) 核实 `req.status == 'completed'`（非 `'cancelled'`）、`handoff.status == 'COMPLETED'`、`read_deliveries.is_task_succeeded`、`nextcloud_direct_read_outcomes.outcome_status == 'RELEASE_COMMITTED'` 且 `connection_id` 匹配 B2 响应、以及 `UpstreamOAuthConnection(connection_id)` 仍为 `ACTIVE` 且 `now < authorized_until`。任一失败即扣留正文返回 `403` / `REFUSED(authorization_revoked_before_delivery)`！
-- **B2 内部回环端点 `POST /internal/nextcloud/direct-read`**：未启用返回 `404`；依次校验 `client.host in ("127.0.0.1", "::1")`（`403`）、禁止 `X-Forwarded-For` 与 `Forwarded`（`403`）、`X-AgentMgr-Internal-Auth` 经 `hmac.compare_digest` 比对 `AJAIMGR_INTERNAL_DIRECT_READ_SECRET`（`401`）、请求体 `<= 1024` 字节且严格 JSON 仅含合法 `handoff_id`（`400`）；强制 `Cache-Control: no-store`、`Pragma: no-cache`。
-- **联合回环 URL 与 `AJAIMGR_B2_ALLOWED_HOSTS` Preflight**：非敏感 `AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL` 同时配置于 `hub.env` 与 `b2.env`；`ops/nextcloud/preflight.py` 拒绝占位符，校验 `B2`/`AWEB`/`AWEB_READ` + 6 变量门禁 + 32 字节非零 `KEK` + `>= 32` 可打印 ASCII `INTERNAL_SECRET` + `MAX_DAYS in 1..90` + 严格回环 URL，并按实际派生 HTTP `Host` 头（IPv4/IPv6、端口，省略 `:80`）调用 `load_entry_security_config("b2").host_allowed(derived_host)`。
-- **自助撤销端点与可达入口**：`POST /api/v1/connections/{service_key}/revoke` 经 `HubAuthMiddleware` + `_auth(session, request, required_scopes=())` 鉴权，限定 `source_kind == "hub_token"`、显式 **OR 作用域** `bool(actor.scopes & {"hub.read", "hub.write"})`、`service_key in {"nextcloud"}`、`_reverify_hub_actor`；按统一锁序将调用方 `ACTIVE`/`REFRESH_UNCERTAIN` 连接按 §6.3 矩阵置为 `REVOKED(user_revoked)`（`rotation_version = OLD + 1`、双密文逻辑置空、无需 KEK）；幂等返回 `200`（`Cache-Control: no-store`）。
-- **Nginx 路由边界（`<sandbox-hub-host>`）**：绝不代理 `/internal/*`（维持 `404`）；仅新增 `location ~ "^/aweb/nextcloud/connect/ncc_[0-9a-f]{32}$"`（仅 `GET`）与 `location = /api/v1/connections/nextcloud/revoke`（仅 `POST`，`4k`，剥离 `Cookie`）。
+    1. **DB Txn 1**：通过 `register_or_get_request(..., persisted_normalized_input=...)` 在首次 `INSERT` 前冻结 `"direct_read": True` + 创建/续建 `PENDING` `NextcloudReadHandoff`，显式 `session.commit()` 释放全部行锁；
+    2. **无事务回环流式调用**：`httpx2.Client(trust_env=False, follow_redirects=False, timeout=httpx2.Timeout(connect=3.0, write=5.0, pool=3.0, read=10.0))` 配合 `client.stream("POST", ...)` 在每次读块时校验单调时钟总截止时间 `40.0s` 与 `128 KiB` 上限；超时不假设 B2 已停止，返回 `ToolError("direct_read_timeout: ... request_id=<id>")`；
+    3. **DB Txn 2（按 `kind` 精确分发，`populate_existing=True`）**：
+       - **`release_candidate` → 执行全部 7 项纯只读放行复核**（任一失败扣留正文并抛 `ApiError(403, "authorization_revoked_before_delivery", ...)` 映射为 MCP `ToolError`；若 `should_transition_to == 'EXPIRED'` 则在释放读事务后另开短 `FOR UPDATE` 事务清理）：
+         1. `_reverify_hub_actor` + `req.requester_principal_id == actor.governance.principal_id` + `req.requester_employee_id == actor.employee_id` + `actor.auth_source.source_kind == "hub_token"` + `actor.auth_source.token_id == req.source_token_id`；
+         2. `read_handoffs.require_live_origin(session, handoff_id=handoff.handoff_id, actor=actor.governance, now=now)`；
+         3. `read_handoffs.result_access_refusal(session, handoff_id=handoff.handoff_id, actor=actor.governance, task_id=handoff.task_id) is None`（完整继承原始 claim 绑定快照 `read_binding_id` / `read_binding_verified_at` / `read_binding_digest` 与 Task 资源分类结果访问策略）；
+         4. `gate = text_release_gate_from_env()` + `is_dedicated_readonly_token(...)` + `is_sole_verified_nextcloud_binding(...)` + `read_handoffs.binding_matches_row(binding, row=handoff)` + `resolve_callable_hub_capability(...)`；
+         5. `req.status == "completed"`、`handoff.status == "COMPLETED"`、`read_deliveries.is_task_succeeded(...)`；
+         6. `nextcloud_direct_read_outcomes` 存在且 `outcome_status == "RELEASE_COMMITTED"`、`connection_id == b2.connection_id`、`payload_kind == handoff.upstream_tool_name`；
+         7. 纯只读 `evaluate_connection_context(..., expected_status="ACTIVE", expected_connection_id=b2.connection_id)` 通过，且 `conn.binding_id == handoff.read_binding_id`、`conn.binding_verified_at == handoff.read_binding_verified_at`。
+         - 全部通过 → 返回结构化 MCP 业务结果（`status: "completed"`、`authorized_delivery: {"status": "DELIVERED_ONCE", "payload_kind": ..., "content_bytes": ..., "replayable": false, "payload": ...}`）。
+       - **`refused`** → 复核 actor/origin/capability，读取账本，返回结构化 MCP 业务结果（`status: "completed"`、`authorized_delivery: {"status": "REFUSED", "payload_kind": ..., "reason_code": ...}`，非 `ToolError`）；
+       - **`connection_required`** → 复核 actor/origin/gate，创建或按 7 字段精确复用 `ncc_...` 并 `commit`，返回结构化 MCP 业务结果（`status: "connection_required"`、`connection_required: true`、`handoff_failed`、`retry_mode`、`connect_url`）；
+       - **`refresh_in_progress`** → 抛 `ApiError(503, "refresh_in_progress", ...)`（MCP `ToolError`，可重试）；
+       - **`cancelled`** → 返回结构化业务结果（`status: "cancelled"`，零正文）；
+       - **`error`** → 抛对应 `ApiError(status_code, reason_code, ...)`（MCP `ToolError`，零正文）。
+- **联合回环 URL 与 `AJAIMGR_B2_ALLOWED_HOSTS` Preflight**：非敏感 `AJAIMGR_HUB_NEXTCLOUD_DIRECT_READ_URL` 同时配置于 `hub.env` 与 `b2.env`；`ops/nextcloud/preflight.py` 拒绝占位符，校验 `B2`/`AWEB`/`AWEB_READ` + 6 变量门禁 + 32 字节非零 `KEK` + `>= 32` 可打印 ASCII `INTERNAL_SECRET` + `MAX_DAYS in 1..90` + 严格回环 URL，并按实际派生 HTTP `Host` 头调用 `load_entry_security_config("b2").host_allowed(derived_host)`。
+- **自助撤销端点与 Nginx 路由边界**：`POST /api/v1/connections/{service_key}/revoke` 经 `HubAuthMiddleware` + `_auth(session, request, required_scopes=())` 鉴权，限定 `source_kind == "hub_token"`、显式 **OR 作用域** `bool(actor.scopes & {"hub.read", "hub.write"})`、`service_key == "nextcloud"`、`_reverify_hub_actor`；按统一锁序 `FOR UPDATE` 按 §6.3 矩阵置为 `REVOKED(user_revoked)`（`rotation_version = OLD + 1`、`refresh_seq = OLD`、双密文逻辑置空、无需 KEK），幂等返回 `200`（`Cache-Control: no-store`）。Nginx `<sandbox-hub-host>` 绝不代理 `/internal/*`（维持 `404`），仅新增 `location ~ "^/aweb/nextcloud/connect/ncc_[0-9a-f]{32}$"`（仅 `GET`）与 `location = /api/v1/connections/nextcloud/revoke`（仅 `POST`，`4k`，剥离 `Cookie`）。
 
 ### 6.6 实施分期与验证计划（Stage 3A – 3D）
 
-- **Stage 3A**：`0032` 迁移（3 张表 + 完整约束矩阵 + 状态迁移与跨表插入触发器 + 降级锁表守卫）、ORM 模型、`app/plans/upstream_connections.py`（`require_usable_connection` 与按矩阵更新）、`app/plans/read_handoffs.py`（父先无死锁 `recover_stale_claimed(180s)` 仅限 `direct_read=True`）、`app/governance/nextcloud_text_release_gate.py`；隔离 PG17 验证全部合法/非法写入矩阵、跨表插入触发器负例、最小权限与并发取消/结算/恢复无死锁测试。
-- **Stage 3B**：`oauth_connection.py`（`AES-256-GCM`、独立令牌客户端、三模式两阶段写前围栏、单 worker 启动与运行期 `503 refresh_in_progress` 清扫、保活推进）、`read_relay.py`（双向入口隔离、Phase A 配额预留、内部精确 `401` 分类、`_require_published` 与刷新后身份复核、最终放行事务撤销拦截、单调时钟总时限）、`aweb.py`、`factory.py`、`ops/nextcloud/preflight.py`；补齐所有并发/边界/篡改/Host 联合测试。
-- **Stage 3C**：`hub_requests.py`（三阶段会话、`direct_read` 新建时整体重赋值、禁模式升级、`DELIVERED_ONCE`/`RELEASE_COMMITTED`/`REFUSED`/`OUTCOME_UNKNOWN`、Hub Txn 2 五项复核、禁 `read.url`、>300s 续建）、`hub_v1.py`（OR-scope 自助撤销）、`hub_mcp.py`（instructions 与线程派发回归测试，不改 `HUB_MCP_TOOLS`）。
-- **Stage 3D**：部署 `0032` 到隔离沙箱、更新 `grants.sql`、验证无开发依赖导入 `cryptography`/`httpx2`、配置 `b2.env`（仅 B2 含 KEK）与 `hub.env`、nginx 新增两条精确路由、全套非敏感探针（含 `/internal/*` 公网 `404` 与专用 Token 自助撤销可达性）；通知项目所有者真实体验；完成后依次执行 Codex Audit #2 → 对齐 `origin/main` + 全量 `app-tests` + `privacy-scan` → Codex Audit #3。
+- **Stage 3A**：`0032` 迁移（3 张表 + 初始插入/迁移/跨表插入触发器 + 降级锁表守卫）、ORM 模型、`app/plans/service.py`（`persisted_normalized_input`）、`app/plans/upstream_connections.py`（纯只读 `evaluate_connection_context` 与条件写入矩阵）、`app/plans/read_handoffs.py`（父先无死锁 `recover_stale_claimed(180s)` 含已取消收敛）、`app/governance/nextcloud_text_release_gate.py`；PG17 实测全矩阵、跨表插入负例、不可变 `requests_guard` 兼容与并发死锁/取消恢复。
+- **Stage 3B**：`oauth_connection.py`（`AES-256-GCM`、独立令牌客户端、三模式两阶段写前围栏、`refresh_seq`、单 worker 启动与运行期清扫）、`read_relay.py`（双向入口隔离、Phase A 配额、精确失败分类矩阵、`seal_arguments=True`、关键字 `_build_session`、零空窗发包前复核、纯只读最终放行事务、单调时钟与预留 5s 结算预算、判别响应 Union）、`aweb.py`、`factory.py`、`ops/nextcloud/preflight.py`。
+- **Stage 3C**：`hub_requests.py`（`persisted_normalized_input`、三阶段会话、流式 40s 总预算、判别分发、Hub Txn 2 七项复核、禁模式升级、禁 `read.url`、>300s 续建）、`hub_v1.py`（OR-scope 自助撤销）、`hub_mcp.py`（instructions 与线程回归测试，不改 `HUB_MCP_TOOLS`）。
+- **Stage 3D**：部署 `0032` 到隔离沙箱、更新 `grants.sql`、验证无开发依赖导入 `cryptography`/`httpx2`、配置 `b2.env`（仅 B2 含 KEK）与 `hub.env`、nginx 新增两条精确路由、全套非敏感探针（含 `/internal/*` 公网 `404`、重复启动锁失败与专用 Token 自助撤销可达性）；通知项目所有者真实体验；完成后依次执行 Codex Audit #2 → 对齐 `origin/main` + 全量 `app-tests` + `privacy-scan` → Codex Audit #3。
 
 ### 6.7 解耦后续议题
 
 1. 远端 `app-tests` 20 分钟超时调查（见第 5 节，独立 Issue/PR，不削减测试覆盖）。
 2. AgentMgr 后台上线服务流程人性化向导（独立 Issue/PR，与 `#245` 只读 MVP 解耦）。
 
-### 6.8 独立审核修订对照表（v9 & v10 → v11，待独立复审确认）
+### 6.8 Plan v11 独立复审修订对照表（会话 `01a2d59e-0442-7bc3-a589-819141d14027`，HEAD `a364928`）
 
-- **前序审核记录**：
-  - Plan v9（HEAD `0cb7be7`，会话 `01a2d58e-a4d9-7802-8f86-7423c562eeea`）：`VERDICT: FAIL`（`1B / 5H / 8M / 2L`）。
-  - Plan v10（HEAD `ea1146c`，会话 `01a2d595-c604-77b0-96e5-f6949913dc21`）：`VERDICT: FAIL`（`0B / 6H / 8M / 3L`；前序 `B-01`、`H-01`、`H-05`、`M-01`、`M-02`、`M-05`、`M-06`、`M-08`、`L-01`、`L-02` 共 10 项已核实闭环）。
-- **Plan v10 全部 17 项发现修订位置（v11 已修订，待独立复审核验）**：
+- **前序记录**：v9（`0cb7be7`，`01a2d58e-a4d9-7802-8f86-7423c562eeea`，`1B/5H/8M/2L`）、v10（`ea1146c`，`01a2d595-c604-77b0-96e5-f6949913dc21`，`0B/6H/8M/3L`）、v11（`a364928`，`01a2d59e-0442-7bc3-a589-819141d14027`，`2B/5H/8M/2L`）。
 
-| 编号 | 问题摘要 | Plan v11 修订位置 |
-| --- | --- | --- |
-| `H10-01` | 普通取令牌/并发复用/未发送恢复缺 90 天上限校验 | §6.4（统一 `require_usable_connection` 覆盖全部 6 条路径） |
-| `H10-02` | 本地撤销未拦截已取令牌的在途直读 | §6.1、§6.2.2、§6.5（发包前、B2 最终放行事务、Hub Txn 2 三点复核 `connection_id`） |
-| `H10-03` | 账本将服务端提交误判为客户端已收到正文 | §6.2.3、§6.3（改为 `RELEASE_COMMITTED` + `client_receipt_confirmed: false`） |
-| `H10-04` | `recover_stale_claimed` 反向锁序死锁且波及轨道 1/2 | §6.2.2（父先 `HubRequest -> NextcloudReadHandoff`、`SKIP LOCKED`、仅限 `direct_read=True`） |
-| `H10-05` | 通用 `AuthError` 误判 401 且缺 `_require_published` 与刷新后身份复核 | §6.2.2（内部 `_verify_identity_direct` 精确识别 401、显式保留 `_require_published` 与刷新后重验） |
-| `H10-06` | 缺少浏览器/直读双入口双向隔离与禁重放升级 | §6.2.2、§6.2.3（`direct_read` 仅新建写入，两入口互斥校验） |
-| `M10-01` | 同主体并发连接无锁定行且全局锁序前后不一致 | §6.2.1、§6.5（统一锁 `EmployeeChannelBinding FOR UPDATE` 与唯一锁序） |
-| `M10-02` | 单一 Flow Cookie 与多标签并发承诺冲突 | §6.2.1（明确单浏览器配置至多一流程，跨设备由 DB 锁串行替换） |
-| `M10-03` | `nextcloud_direct_read_outcomes` 缺跨表证据约束 | §6.3（复合 FK + 冻结 `BEFORE INSERT` 跨表触发器） |
-| `M10-04` | 状态迁移缺完整逐列变更契约与更新条件 | §6.3（完整 6 行迁移矩阵 + `WHERE connection_id/status/rotation_version`） |
-| `M10-05` | HTTP 超时非端到端总时限，120s 回收可能误杀 | §6.2.2、§6.5（B2 单调 30s + DB 超时、Hub 40s 总时限、回收阈值升至 180s） |
-| `M10-06` | `REFRESH_UNCERTAIN` 跨进程与启动清扫缺活跃识别 | §6.4（声明单 worker + `flock` 不变量，运行期 `<60s` 返回 `503 refresh_in_progress`） |
-| `M10-07` | Hub Txn 2 缺最终交付前完整实时授权复核 | §6.5（显式五项实时复核，任一失败扣留正文） |
-| `M10-08` | Phase A 上游网络请求绕过配额保护 | §6.2.2（Phase A 发包前即预留 1 单位 `_call_quota`） |
-| `L10-01` | §0 line 12 残留旧版本标识及超前闭环措辞 | 标题、§0、§6.8（统一 v11 并标注待独立复审确认） |
-| `L10-02` | 依赖来源需区分直接依赖与传递依赖 | §6.1、§6.6（精确记录 `mcp`/`httpx2`/`cryptography` 来源并加无开发依赖导入验收） |
-| `L10-03` | “物理擦除”表述超出 DB 事务保证 | §6.1、§6.4（统一改为逻辑置空表述） |
+| 编号 | 修订位置 | 预期解决机制 | 待验收条件 |
+| --- | --- | --- | --- |
+| `B11-01` | §6.2.2、§6.5 | `register_or_get_request(..., persisted_normalized_input=...)` 在首次 `INSERT` 前写入 `"direct_read": True`，不改 `requests_guard()` | PG17 测试新建、重放、并发与开关切换 |
+| `B11-02` | §6.4 | 拆分纯只读 `evaluate_connection_context(..., expected_status=...)`（Phase 2 传 `REFRESH_UNCERTAIN`） | 测试刷新 `200 OK` 与未发送恢复均通过 |
+| `H11-01` | §6.5 | Hub Txn 2 七项复核显式包含 `require_live_origin`、`result_access_refusal` 与绑定快照匹配 | 并发重绑/撤权/策略变化扣留正文测试 |
+| `H11-02` | §6.2.2 | 每次 `adapter.call_tool` 前（含刷新后重试目录加载完毕后）复核连接；最终事务用三态决策并提交 `REFUSED` | 撤销发生在目录加载期/执行期测试 |
+| `H11-03` | §6.2.2、§6.4、§6.5 | `FOR SHARE` 路径严禁写库；到期更新在释放共享锁后的独立 `FOR UPDATE` 事务执行；Phase B 先读后 claim | 并发到期无死锁与状态不丢失测试 |
+| `H11-04` | §6.2.2、§6.3 | `recover_stale_claimed` 允许收敛已取消父请求的超时 `CLAIMED`（保持 `cancelled`） | 取消后崩溃及 >50 条无饥饿测试 |
+| `H11-05` | §6.2.2 | 增加精确失败分类矩阵，禁止将非认证拒绝合成为虚假 HTTP `401` | 403/身份/绑定/发布失败证据测试 |
+| `M11-01` | §6.3 | 补齐首次插入、`BEFORE UPDATE` 逐列矩阵、`service_key='nextcloud'` 与历史期限非空 | PG17 正负写入与触发器矩阵测试 |
+| `M11-02` | §6.3 | `nextcloud_direct_read_outcomes` 严格要求 `r.status='completed'`、严格 JSON 布尔及 `OUTCOME_UNKNOWN` 原因对齐 | PG17 跨表触发器负例测试 |
+| `M11-03` | §6.3、§6.4 | 增加 `refresh_seq`（仅 `200 OK` 递增），`force_401` 必传 `expected_connection_id`/`rotation_version`/`refresh_seq` | 未发送恢复后绝不误复用测试 |
+| `M11-04` | §6.2.2、§6.5 | 25s 工作 + 5s 预留结算预算、DB 包装器注入超时、Hub 流式 40s 总预算 `<< 180s` | 分块慢响应与连接器 DB 超时测试 |
+| `M11-05` | §6.4 | 对齐模板 `ops/nextcloud/ajaimgr-nextcloud-gateway.service` 单锁路径，持锁后/`yield` 前清扫 | 重复启动失败与清扫顺序测试 |
+| `M11-06` | §6.5 | 定义 B2 判别字段 `kind` 联合类型，仅 `release_candidate` 进入七项正文门禁 | 全 6 种 `kind` 路由与 `ToolError` 映射测试 |
+| `M11-07` | §6.2.2 | 强制 `execute_read_call(..., seal_arguments=True)` | 检查 Task/Attempt/审计/日志无原路径与搜索词 |
+| `M11-08` | §6.3、§6.2.1 | 补齐 `upstream_oauth_connect_handoffs` 逐列 DDL、唯一键、初始/终态触发器与 7 字段复用 | PG17 DDL 负例与复用匹配测试 |
+| `L11-01` | §6.8 | 表格改为事实性修订位置、预期机制与待验收条件 | 方案复审确认 |
+| `L11-02` | §6.2.2 | 显式写出关键字 `_build_session(actor=..., authorization=..., client_addr="127.0.0.1", forwarded_for=None)` | 源码签名一致核对 |
